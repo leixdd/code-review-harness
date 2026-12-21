@@ -109,7 +109,15 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
 
 async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>, ApiError> {
     let (limit, running, queued) = db::settings(&state.pool).await?;
-    Ok(Json(json!({ "max_concurrent_reviews": limit, "running": running, "queued": queued })))
+    let (provider, model) = (state.config.provider, &state.config.model);
+    Ok(Json(json!({
+        "max_concurrent_reviews": limit,
+        "running": running,
+        "queued": queued,
+        "provider": provider.name(),
+        "model": (!model.is_empty()).then_some(model),
+        "model_source": provider.describe(model),
+    })))
 }
 
 /// `GET /api/settings`: how many reviews may run at once, and the queue now.

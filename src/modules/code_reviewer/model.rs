@@ -5,6 +5,7 @@ use super::db::{RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
 use crate::pipeline::{Draft, PullInfo};
 use crate::platform::prompts::PromptsUsed;
+use crate::platform::provider::Provider;
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
 use crate::shared::types::{GuidelinesUsed, PullRequest, Review};
@@ -133,7 +134,17 @@ pub struct ReviewJson {
     pub headline: Option<String>,
     pub review: Option<Review>,
     pub usage: Option<Usage>,
+    /// The cost billed per call (the API); null on a login with no
+    /// per-call price.
     pub actual_usd: Option<f64>,
+    /// Where the calls went (`api`, `claude-cli`, `opencode-cli`), once
+    /// it has used something.
+    pub provider: Option<String>,
+    /// On a command-line agent: "ran on the Claude Code login".
+    pub ran_on: Option<String>,
+    /// On a command-line agent: the tokens used and the figure the tool
+    /// reported, labelled as the tool's and not a charge, in a sentence.
+    pub usage_note: Option<String>,
     pub prompts: Option<PromptsUsed>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -155,6 +166,15 @@ pub struct ReviewJson {
     /// For a queued review shown alone: how many were queued before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_ahead: Option<i64>,
+}
+
+/// What a run on a command-line agent used, in a sentence; `None` for the
+/// API, whose cost is `actual_usd`.
+pub fn usage_note(usage: &Usage) -> Option<String> {
+    let ran_on = Provider::from_name(&usage.provider).ran_on()?;
+    let u = usage.total();
+    let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
+    Some(format!("It {ran_on}: {} input and {} output tokens in {} call(s){reported}.", u.prompt_tokens, u.completion_tokens, u.calls))
 }
 
 /// A pull request a review was of.
@@ -217,7 +237,10 @@ impl ReviewJson {
             post_error: row.post_error,
             queued_ahead: None,
             headline: review.as_ref().map(Review::headline),
-            actual_usd: usage.as_ref().and_then(|u| u.cost_usd),
+            actual_usd: usage.as_ref().filter(|u| Provider::from_name(&u.provider) == Provider::Api).and_then(|u| u.cost_usd),
+            provider: usage.as_ref().map(|u| u.provider.clone()),
+            ran_on: usage.as_ref().and_then(|u| Provider::from_name(&u.provider).ran_on()),
+            usage_note: usage.as_ref().and_then(usage_note),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -653,5 +676,18 @@ mod tests {
             let e = apply_edit(draft(), Some(edit)).unwrap_err();
             assert!(e.contains(says), "{e}");
         }
+    }
+
+    #[test]
+    fn a_review_on_a_login_shows_its_tokens_and_the_tools_figure_never_as_a_cost() {
+        use crate::platform::usage::TokenUsage;
+        let mut usage = Usage::new("");
+        usage.provider = "opencode-cli".into();
+        usage.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1200, completion_tokens: 300 }));
+        usage.tool("review-changes").add_reported_cost(Some(0.0123));
+        usage.on_login();
+        assert_eq!(usage_note(&usage).unwrap(), "It ran on the OpenCode login: 1200 input and 300 output tokens in 1 call(s); $0.0123 reported by the tool, not a charge.");
+        assert_eq!(Provider::from_name(&usage.provider).ran_on().unwrap(), "ran on the OpenCode login");
+        assert!(usage_note(&Usage::new("m")).is_none());
     }
 }

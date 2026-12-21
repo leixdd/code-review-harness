@@ -3,7 +3,7 @@
 Ask for a review of a change, watch it run, read its findings; connect GitHub repositories, review their pull requests by hand or automatically, and post the reviews back to them as comments.
 
 - **What you give it:** a checkout in the server's repos folder with a base (and a head, or the working tree), a pasted unified diff, or a pull request of a connected GitHub repository. Optionally your own guidelines.
-- **What you get:** findings by severity, each pointing at a line, each checked a second time (confirmed, unsure or rejected; rejected ones are set apart, never removed), what was not reviewed and why, the guidelines used, and the actual cost. For a pull request, the review posted to it as one GitHub review that only comments.
+- **What you get:** findings by severity, each pointing at a line, each checked a second time (confirmed, unsure or rejected; rejected ones are set apart, never removed), what was not reviewed and why, the guidelines used, and the actual cost (on a command-line agent's login: the tokens used and the tool's own figure, which is not a charge). For a pull request, the review posted to it as one GitHub review that only comments.
 
 ## API (under `/api`)
 
@@ -19,7 +19,7 @@ Every route, with its request and answer shapes and errors: [docs/api.md](../../
 | `GET /reviews/{id}/report` | The finished review as Markdown. |
 | `GET /reviews/{id}/post-preview` | The words a finished pull request review would be posted with (`{body, comments, listed_in_body}`). 400 when it is no pull request review, not finished, failed, or already posted. |
 | `POST /reviews/{id}/post` | Posts it now, as drafted or with `{body?, comments?: [{finding_id, body}]}`. At most once; 502 when GitHub refuses. |
-| `GET /settings`, `PUT /settings` | `{max_concurrent_reviews, running, queued}`; `PUT` takes `{max_concurrent_reviews}`, a whole number from 1 to 16. |
+| `GET /settings`, `PUT /settings` | `{max_concurrent_reviews, running, queued, provider, model, model_source}` (the last three read-only: set when the server starts); `PUT` takes `{max_concurrent_reviews}`, a whole number from 1 to 16. |
 | `GET /github` | `{configured, source}`: whether the server has a GitHub token and where from (`environment`, `gh`). |
 | `POST /repositories` | `{url}` → 201 the repository; 409 when connected already; 400 for a bad address, no access, or GitHub not connected. |
 | `GET /repositories`, `GET /repositories/{id}` | Each with `auto_review`, `auto_since`, `auto_post`, `last_polled_at`, `last_error`, `reviews`. |
@@ -50,7 +50,7 @@ Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 | File | What |
 |---|---|
 | `index.js` | Registers three pages: Reviews (`/reviews`), Repositories (`/repositories`) and Settings (`/settings`). |
-| `settings.js` | Reviews running at the same time, and how many run and wait now. |
+| `settings.js` | Reviews running at the same time, how many run and wait now, and which model the server uses. |
 | `reviews.js` | Ask for a review of a checkout or a diff; the recent reviews (a pull request one shows `owner/name #12`, an `auto` badge, `posted`). |
 | `review.js` | One review: its place in the queue or its progress, then findings; for a pull request, which one, and whether it was posted (link), why not, or a Post button. |
 | `repositories.js` | Connect a repository; the connected ones with their two switches and Remove (confirmed in the page); one repository's configuration and open pull requests with Review and Post buttons, refreshed every 5 s while a review runs. |

@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use reviewer::pipeline::Config;
 use reviewer::platform::prompts::DEFAULT_DIR;
+use reviewer::platform::provider::{CliSettings, Provider, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
@@ -41,8 +42,21 @@ struct Args {
     #[arg(long, env = "REVIEWER_GITHUB_TOKEN", hide_env_values = true)]
     github_token: Option<String>,
 
-    #[arg(long, env = "REVIEWER_MODEL", default_value = "deepseek/deepseek-v4.1-flash")]
-    model: String,
+    /// Where the model calls go: api (the default), claude-cli or opencode-cli (a command-line agent on this machine's login).
+    #[arg(long, env = "REVIEWER_PROVIDER", default_value = "api")]
+    provider: Provider,
+    /// The model. With api, deepseek/deepseek-v4.1-flash by default; with a command-line agent, passed only when set.
+    #[arg(long, env = "REVIEWER_MODEL")]
+    model: Option<String>,
+    #[arg(long, env = "REVIEWER_CLAUDE_BIN", default_value = "claude")]
+    claude_bin: String,
+    #[arg(long, env = "REVIEWER_OPENCODE_BIN", default_value = "opencode")]
+    opencode_bin: String,
+    /// The OpenCode agent to answer as: define one with every tool denied.
+    #[arg(long, env = "REVIEWER_OPENCODE_AGENT")]
+    opencode_agent: Option<String>,
+    #[arg(long, env = "REVIEWER_CLI_TIMEOUT_SECS", default_value_t = DEFAULT_CLI_TIMEOUT_SECS)]
+    cli_timeout_secs: u64,
     #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
     llm_url: String,
     /// The API key (REVIEWER_API_KEY, else NOVITA_API_KEY).
@@ -61,9 +75,12 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let Some(api_key) = args.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty()) else {
+    let api_key = args.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+    if args.provider == Provider::Api && api_key.is_none() {
         bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
-    };
+    }
+    let model = args.provider.model(args.model.as_deref());
+    eprintln!("Model: {}", args.provider.describe(&model));
     // Read once at startup; the log says where it came from, never what it is.
     let github = match args.github_token.filter(|t| !t.trim().is_empty()) {
         Some(t) => Some((t, TokenSource::Environment)),
@@ -74,9 +91,16 @@ async fn main() -> Result<()> {
         None => eprintln!("GitHub: not connected (no REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, and no `gh auth login`); pull requests cannot be reviewed or posted"),
     }
     let config = Config {
+        provider: args.provider,
+        cli: CliSettings {
+            claude_bin: args.claude_bin,
+            opencode_bin: args.opencode_bin,
+            opencode_agent: args.opencode_agent,
+            timeout: std::time::Duration::from_secs(args.cli_timeout_secs.max(1)),
+        },
         llm_url: args.llm_url,
-        api_key,
-        model: args.model,
+        api_key: api_key.unwrap_or_default(),
+        model,
         input_price: args.llm_input_price,
         output_price: args.llm_output_price,
         prompts_dir: args.prompts_dir,

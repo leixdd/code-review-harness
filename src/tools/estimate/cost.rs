@@ -31,6 +31,10 @@ pub struct Estimate {
     pub total_usd: f64,
     /// The total if every request is asked all three times.
     pub up_to_usd: f64,
+    /// Set when the dollar figures do not apply (a run on a login with no
+    /// per-call price; they are then 0): says so in a sentence.
+    #[serde(default)]
+    pub no_price: Option<String>,
 }
 
 /// `request_chars`: the characters of each batch's whole request (system,
@@ -54,6 +58,7 @@ pub fn estimate(request_chars: &[usize], checks: bool, prices: (f64, f64)) -> Es
         checks_usd,
         total_usd: review_usd + checks_usd,
         up_to_usd: (review_usd + checks_usd) * MAX_ATTEMPTS,
+        no_price: None,
     }
 }
 

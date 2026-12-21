@@ -118,7 +118,7 @@ mod tests {
         fn complete_json(&self, _: &str, user: &str) -> Result<ChatReply> {
             self.0.lock().unwrap().push(user.to_string());
             let content = if user.contains("Line: 51") { "not json".to_string() } else { r#"{"verdict": "Rejected", "confidence": 0.9, "reason": "handled above"}"#.to_string() };
-            Ok(ChatReply { content: Some(content), usage: None })
+            Ok(ChatReply { content: Some(content), usage: None, cost_usd: None })
         }
     }
 

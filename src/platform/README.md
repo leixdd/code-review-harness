@@ -4,12 +4,13 @@ What any AI harness needs, whatever it is for. Nothing here knows about diffs, f
 
 | File | What |
 |---|---|
-| `provider.rs` | `ChatModel`, the one trait every AI call goes through, and `OpenAiCompatChat`, which speaks to any OpenAI-compatible server (Novita by default). `complete_parsed` asks up to three times and counts every attempt. |
+| `provider.rs` | `ChatModel`, the one trait every AI call goes through; `OpenAiCompatChat`, which speaks to any OpenAI-compatible server (Novita by default); and `CliChat`, which runs Claude Code or OpenCode in headless mode once per call on the machine's login (`Provider` says which; decision 0020). `complete_parsed` asks up to three times and counts every attempt. |
 | `prompts.rs` | The prompt engine. A tool declares its instruction files (`Declaration`, `InstructionFile`); `Prompts::load` reads them from disk with the compiled-in text as fallback, removes comments, checks placeholders and fingerprints the set. |
-| `usage.rs` | What each call used (`ChatUsage`), per tool and per stage (`Usage`), the prices applied and the cost. |
+| `usage.rs` | What each call used (`ChatUsage`), per tool and per stage (`Usage`), the provider, the prices applied and the cost. On a login (a command-line agent) there is no cost: the tokens are counted and the tool's own figure is kept apart as `reported_cost_usd`. |
 
 ## Rules
 
 - Nothing outside `provider.rs` names a provider or a model.
 - Every call is counted, including retries and replies that could not be used.
+- A command-line agent gets the prompt on standard input (never in its arguments, never through a shell), runs in a fresh empty folder with no tools, and is stopped after its timeout. Its program is run through `RunProgram`, so tests never start a real agent.
 - A run never fails because of an edited instruction file: the built-in text is used for that file and the problem is reported.

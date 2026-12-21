@@ -1,6 +1,9 @@
-//! Counting what each paid call used, as the provider reported it, and
-//! working out the cost from the prices applied. The raw usage and the
-//! prices are both kept, so a cost can be worked out again later.
+//! Counting what each call used, as the provider reported it, and working
+//! out the cost from the prices applied. The raw usage and the prices are
+//! both kept, so a cost can be worked out again later. A run on a
+//! subscription's login (a command-line agent) has no per-call price: its
+//! tokens are counted, no cost is worked out, and the figure the tool
+//! itself reported is kept apart, as the tool's, never as a charge.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,9 +26,21 @@ pub struct ChatUsage {
     pub calls_without_usage: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// The dollars the provider itself reported for these calls, when it
+    /// did (a command-line agent's own figure; not a charge on a
+    /// subscription).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
 }
 
 impl ChatUsage {
+    /// Adds a figure the provider reported for one call.
+    pub fn add_reported_cost(&mut self, cost: Option<f64>) {
+        if let Some(c) = cost {
+            self.reported_cost_usd = Some(self.reported_cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+
     pub fn add_reply(&mut self, usage: Option<TokenUsage>) {
         self.calls += 1;
         match usage {
@@ -43,6 +58,7 @@ impl ChatUsage {
         self.calls_without_usage += other.calls_without_usage;
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
+        self.add_reported_cost(other.reported_cost_usd);
     }
 }
 
@@ -51,7 +67,9 @@ impl ChatUsage {
 pub struct Prices {
     pub input_per_m: f64,
     pub output_per_m: f64,
-    /// `provider` (its model list) or `settings` (the flags).
+    /// `provider` (its model list), `settings` (the flags) or
+    /// `subscription` (a login with no per-call price: both prices are 0
+    /// and no cost is worked out).
     pub from: String,
 }
 
@@ -66,17 +84,33 @@ impl Prices {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub version: u32,
+    /// Where the calls went: `api`, `claude-cli` or `opencode-cli`. Stored
+    /// usage from before there was a choice is `api`.
+    #[serde(default = "api")]
+    pub provider: String,
+    /// The model asked for; empty when a command-line agent used its own
+    /// default.
     pub chat_model: String,
     pub by_tool: BTreeMap<String, ChatUsage>,
     pub stages: BTreeMap<String, f64>,
     pub run_secs: f64,
     pub prices: Option<Prices>,
+    /// The cost at the prices applied: money billed per call. `None` on a
+    /// subscription's login.
     pub cost_usd: Option<f64>,
+    /// On a subscription's login: the sum of what the tool itself reported,
+    /// which is the tool's figure and not a charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+}
+
+fn api() -> String {
+    "api".to_string()
 }
 
 impl Usage {
     pub fn new(chat_model: &str) -> Usage {
-        Usage { version: 1, chat_model: chat_model.to_string(), ..Usage::default() }
+        Usage { version: 1, provider: api(), chat_model: chat_model.to_string(), ..Usage::default() }
     }
 
     pub fn tool(&mut self, tool: &str) -> &mut ChatUsage {
@@ -97,6 +131,14 @@ impl Usage {
         self.cost_usd = Some(prices.cost(all.prompt_tokens, all.completion_tokens));
         self.prices = Some(prices);
     }
+
+    /// A run on a subscription's login: no per-call price and no cost; the
+    /// figures the tool reported are summed apart.
+    pub fn on_login(&mut self) {
+        self.prices = Some(Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() });
+        self.cost_usd = None;
+        self.reported_cost_usd = self.total().reported_cost_usd;
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +156,35 @@ mod tests {
         assert_eq!((all.calls, all.failed_calls, all.calls_without_usage), (3, 1, 1));
         usage.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
         assert!((usage.cost_usd.unwrap() - 1.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_login_has_no_cost_and_the_tools_own_figure_is_kept_apart() {
+        let mut usage = Usage::new("");
+        usage.provider = "claude-cli".into();
+        let calls = usage.tool("review-changes");
+        calls.add_reply(Some(TokenUsage { prompt_tokens: 100, completion_tokens: 10 }));
+        calls.add_reported_cost(Some(0.25));
+        calls.add_reply(None);
+        calls.add_reported_cost(None);
+        usage.tool("check-finding").add_reported_cost(Some(0.5));
+        usage.on_login();
+        assert_eq!(usage.cost_usd, None);
+        assert_eq!(usage.reported_cost_usd, Some(0.75));
+        assert_eq!(usage.prices.as_ref().unwrap().from, "subscription");
+        assert_eq!(usage.total().prompt_tokens, 100);
+        let back: Usage = serde_json::from_str(&serde_json::to_string(&usage).unwrap()).unwrap();
+        assert_eq!(back, usage);
+    }
+
+    #[test]
+    fn usage_stored_before_providers_still_loads_as_the_api() {
+        let old = r#"{"version":1,"chat_model":"m","by_tool":{"review-changes":{"calls":1,"failed_calls":0,"calls_without_usage":0,"prompt_tokens":5,"completion_tokens":7}},"stages":{},"run_secs":1.0,"prices":{"input_per_m":0.3,"output_per_m":1.2,"from":"settings"},"cost_usd":0.001}"#;
+        let u: Usage = serde_json::from_str(old).unwrap();
+        assert_eq!((u.provider.as_str(), u.reported_cost_usd, u.cost_usd), ("api", None, Some(0.001)));
+        assert_eq!(u.by_tool["review-changes"].reported_cost_usd, None);
+        // And the API's usage is written as before: no new keys.
+        let api = serde_json::to_value(Usage::new("m")).unwrap();
+        assert!(api.get("reported_cost_usd").is_none());
     }
 }
