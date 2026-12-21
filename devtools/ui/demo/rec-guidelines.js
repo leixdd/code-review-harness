@@ -33,9 +33,12 @@ const CURSOR = () => {
   const t0 = Date.now();
   const mark = (what) => console.log(((Date.now() - t0) / 1000).toFixed(1).padStart(6), what);
   const pause = (ms) => p.waitForTimeout(ms);
+  // Every call must succeed: a snapshot or a put-back that fails stops the
+  // recording with the server's sentence, never silently.
   const api = async (method, path, data) => {
     const r = await p.request.fetch(`${base}/api${path}`, { method, data });
-    return r.ok() ? r.json() : null;
+    if (!r.ok()) throw new Error(`${method} ${path}: ${r.status()} ${await r.text()}`);
+    return r.json();
   };
   const hover = async (loc) => {
     await loc.scrollIntoViewIfNeeded();
@@ -48,18 +51,34 @@ const CURSOR = () => {
     await loc.click();
   };
 
-  // What is put back at the end.
-  const react = await api("GET", "/guidelines/defaults/react");
-  const list = await api("GET", "/guidelines");
-  const repo = given || (list.repositories[0] && list.repositories[0].repository);
-  const repoBefore = repo ? await api("GET", `/guidelines/repositories/${repo}`) : null;
+  // What is put back at the end (the API answers a repository with nothing
+  // stored as text null, not 404). If it cannot be read nothing is changed.
+  let react, repo, repoBefore;
+  try {
+    react = await api("GET", "/guidelines/defaults/react");
+    const list = await api("GET", "/guidelines");
+    repo = given || (list.repositories[0] && list.repositories[0].repository);
+    repoBefore = repo ? await api("GET", `/guidelines/repositories/${repo}`) : null;
+  } catch (e) {
+    await ctx.close();
+    await browser.close();
+    throw e;
+  }
+  // Each put-back is tried on its own; any that fails is said and the run fails.
   const restore = async () => {
-    if (react.text !== null) await api("PUT", "/guidelines/defaults/react", { text: react.text });
-    else await api("DELETE", "/guidelines/defaults/react");
-    if (repo && repoBefore) {
-      if (repoBefore.text !== null) await api("PUT", `/guidelines/repositories/${repo}`, { text: repoBefore.text });
-      else await api("DELETE", `/guidelines/repositories/${repo}`);
+    const failed = [];
+    const step = async (what, f) => {
+      try {
+        await f();
+      } catch (e) {
+        failed.push(`${what}: ${e.message}`);
+      }
+    };
+    await step("the React file", () => (react.text !== null ? api("PUT", "/guidelines/defaults/react", { text: react.text }) : api("DELETE", "/guidelines/defaults/react")));
+    if (repo) {
+      await step(repo, () => (repoBefore.text !== null ? api("PUT", `/guidelines/repositories/${repo}`, { text: repoBefore.text }) : api("DELETE", `/guidelines/repositories/${repo}`)));
     }
+    if (failed.length) throw new Error("Could not put back " + failed.join("; "));
   };
 
   try {
@@ -153,9 +172,13 @@ const CURSOR = () => {
     }
     mark(errors.length ? `console errors: ${errors.join(" | ")}` : "no console errors");
   } finally {
-    await restore();
-    await ctx.close();
-    await browser.close();
+    try {
+      await restore();
+    } finally {
+      // The video is finished and the browser closed whatever happened above.
+      await ctx.close();
+      await browser.close();
+    }
   }
   if (errors.length) process.exit(1);
 })();

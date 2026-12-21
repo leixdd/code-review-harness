@@ -101,13 +101,19 @@ pub async fn save_default(State(state): AppState, Path(name): Path<String>, ApiJ
     let texts = built_in(&state);
     let built = texts.get(&d);
     let stored = match model::save_default(d.name, &new.text, built).map_err(ApiError::bad_request)? {
-        Save::Store => Some(db::set_default(&state.pool, d.name, &new.text).await?),
+        Save::Store => {
+            let s = db::set_default(&state.pool, d.name, &new.text).await?;
+            changed(&state, "default", d.name, true);
+            Some(s)
+        }
         Save::SameAsBuiltIn => {
-            db::delete_default(&state.pool, d.name).await?;
+            // An event only when an override was removed: nothing else changed.
+            if db::delete_default(&state.pool, d.name).await? {
+                changed(&state, "default", d.name, false);
+            }
             None
         }
     };
-    changed(&state, "default", d.name, stored.is_some());
     Ok(Json(model::default_view(&d, built, stored.as_ref())))
 }
 
@@ -139,7 +145,8 @@ pub async fn repository_one(State(state): AppState, Path((owner, name)): Path<(S
 
 /// `PUT /api/guidelines/repositories/{owner}/{name}` `{"text": "..."}`:
 /// guidelines for a connected repository, used when it has no
-/// `.reviewer/guidelines.md` of its own.
+/// `.reviewer/guidelines.md` of its own. Refused (409) while which
+/// repositories are connected is not known (the code reviewer off).
 pub async fn save_repository(State(state): AppState, Path((owner, name)): Path<(String, String)>, ApiJson(new): ApiJson<NewText>) -> Result<Json<model::RepositoryView>, ApiError> {
     let full = repository_name(&owner, &name)?;
     crate::config::guidelines::check_text(None, &new.text).map_err(ApiError::bad_request)?;
@@ -147,8 +154,15 @@ pub async fn save_repository(State(state): AppState, Path((owner, name)): Path<(
     let on = is_connected(&list, &full);
     // Spelled as it was connected, so a review of it finds it.
     let full = list.as_ref().and_then(|l| l.iter().find(|r| r.eq_ignore_ascii_case(&full)).cloned()).unwrap_or(full);
-    if on == Some(false) {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, format!("{full} is not a connected repository: connect it on the Repositories page first.")));
+    match on {
+        Some(true) => {}
+        Some(false) => return Err(ApiError::new(StatusCode::NOT_FOUND, format!("{full} is not a connected repository: connect it on the Repositories page first."))),
+        None => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Which repositories are connected cannot be known while the code reviewer is off, so no guidelines are stored for a repository now. Switch the code reviewer on (REVIEWER_MODULES) and try again.",
+            ))
+        }
     }
     let stored = db::set_repository(&state.pool, &full, &new.text).await?;
     changed(&state, "repository", &stored.key, true);

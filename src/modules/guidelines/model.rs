@@ -97,7 +97,7 @@ pub fn repository_view(repository: &str, connected: Option<bool>, stored: Option
 /// `owner/name` as GitHub spells a repository: letters, digits, `_`, `.`,
 /// `-`; nothing that could be a path or an option.
 pub fn repository_ok(name: &str) -> bool {
-    let part = |p: &str| !p.is_empty() && p.len() <= 100 && p != "." && p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    let part = |p: &str| !p.is_empty() && p.len() <= 100 && p != "." && p != ".." && !p.starts_with('-') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     matches!(name.split_once('/'), Some((o, n)) if part(o) && part(n))
 }
 
@@ -144,7 +144,7 @@ mod tests {
         for ok in ["ann/shop", "a-b/c.d_e"] {
             assert!(repository_ok(ok), "{ok}");
         }
-        for bad in ["ann", "ann/", "/shop", "ann/shop/x", "../etc", "ann/..", "a b/c", "ann/-x;rm"] {
+        for bad in ["ann", "ann/", "/shop", "ann/shop/x", "../etc", "ann/..", "a b/c", "ann/-x;rm", "ann/-x", "-x/shop", "ann/--help"] {
             assert!(!repository_ok(bad), "{bad}");
         }
         assert_eq!(stacks(Some("React, nextjs,react")).unwrap(), [Stack::React, Stack::NextJs]);

@@ -163,7 +163,9 @@ function drawEditor(main, what, go) {
   const api = isDefault ? `/guidelines/defaults/${encodeURIComponent(what.name)}` : `/guidelines/repositories/${what.name.split("/").map(encodeURIComponent).join("/")}`;
   const title = h("h1", {}, what.name);
   const state = h("p", { class: "muted", "aria-live": "polite" });
-  const area = h("textarea", { id: "gl-text", rows: "18", spellcheck: "false", "aria-describedby": "gl-count gl-help" });
+  // Read-only, and every button off, until the stored text has loaded: one
+  // click must never send an empty text over what is stored.
+  const area = h("textarea", { id: "gl-text", rows: "18", spellcheck: "false", readonly: true, "aria-describedby": "gl-count gl-help" });
   const count = h("p", { id: "gl-count", class: "help" });
   const help = h("p", { id: "gl-help", class: "help" }, isDefault
     ? "Markdown, sent as written (<!-- comments --> left out) where the guidelines go, before the change. Saving the file's own text again removes the edit."
@@ -171,15 +173,17 @@ function drawEditor(main, what, go) {
   const message = h("p", { class: "gl-message", role: "status" });
   const error = h("p", { class: "error", role: "alert" });
   const elsewhere = h("p", { class: "notice", hidden: true }, "This was changed elsewhere since you opened it. Saving replaces that change.");
-  const save = h("button", { type: "button", class: "primary", onclick: () => submit() }, "Save");
-  const reset = h("button", { type: "button", class: "secondary", onclick: () => remove() }, isDefault ? "Back to the built-in" : "Remove");
-  const discard = h("button", { type: "button", class: "secondary", onclick: () => { area.value = saved; changed(); } }, "Discard changes");
+  const save = h("button", { type: "button", class: "primary", disabled: true, onclick: () => submit() }, "Save");
+  const reset = h("button", { type: "button", class: "secondary", hidden: true, onclick: () => remove() }, isDefault ? "Back to the built-in" : "Remove");
+  const discard = h("button", { type: "button", class: "secondary", disabled: true, onclick: () => { if (view) { area.value = saved; changed(); } } }, "Discard changes");
   const builtIn = h("pre", { class: "gl-pre" });
   const builtInBox = isDefault ? h("details", { class: "gl-builtin-box" }, h("summary", {}, "The built-in text"), builtIn) : null;
   let saved = "";
   let builtInText = "";
   let view = null;
   let stopped = false;
+  let busy = false; // a save or a removal is out
+  let asked = 0; // the newest load; an older answer is dropped
 
   main.append(
     h("p", {}, h("a", { href: "/guidelines" }, "← Guidelines")),
@@ -200,8 +204,9 @@ function drawEditor(main, what, go) {
     const limit = view ? view.limit_chars : 20000;
     count.textContent = `${thousands(n)} of ${thousands(limit)} characters` + (n > limit ? `: over the limit by ${thousands(n - limit)}.` : ".");
     count.className = n > limit ? "help error" : "help";
-    discard.disabled = !dirty();
-    save.disabled = !dirty();
+    discard.disabled = busy || !dirty();
+    save.disabled = busy || !dirty();
+    reset.disabled = busy;
     if (isDefault && view) {
       const differs = area.value.trim() !== builtInText.trim();
       state.textContent = (view.overridden ? `Edited here${view.updated_at ? ", saved " + when(view.updated_at) : ""}` : "Built in: no edit is saved") +
@@ -225,42 +230,61 @@ function drawEditor(main, what, go) {
       reset.hidden = !v.stored;
     }
     area.value = saved;
+    area.readOnly = false;
     elsewhere.hidden = true;
     changed();
   }
 
+  // A load never replaces text typed meanwhile: it says the file changed
+  // elsewhere instead. A failed first load leaves the editor read-only.
   async function load() {
+    const mine = ++asked;
     try {
       const v = await get(api);
-      if (!stopped) show(v);
+      if (stopped || mine !== asked) return;
+      if (dirty()) elsewhere.hidden = false;
+      else show(v);
     } catch (e) {
-      if (!stopped) error.textContent = e.message;
+      if (!stopped && mine === asked) error.textContent = (view ? "" : "The stored text could not be loaded, so it cannot be edited now: ") + e.message;
     }
   }
 
   async function submit() {
+    if (!view || busy || !dirty()) return;
+    busy = true;
     error.textContent = "";
     message.textContent = "";
-    save.disabled = true;
+    changed();
     try {
       const v = await put(api, { text: area.value });
+      asked++; // an older load's answer is not shown over this one
       show(v);
       message.textContent = isDefault && !v.overridden ? "Saved: it is the built-in text, so no edit is kept." : "Saved. Reviews started from now on use it.";
     } catch (e) {
       error.textContent = e.message;
+    } finally {
+      busy = false;
       changed();
     }
   }
 
   async function remove() {
+    if (!view || busy) return;
     const sure = isDefault ? "Go back to the built-in text? The edit is removed." : "Remove the guidelines stored for this repository?";
     if (!window.confirm(sure)) return;
+    busy = true;
     error.textContent = "";
+    changed();
     try {
-      show(await del(api));
+      const v = await del(api);
+      asked++;
+      show(v);
       message.textContent = isDefault ? "Back to the built-in text for reviews started from now on." : "Removed. Reviews of this repository use the default files.";
     } catch (e) {
       error.textContent = e.message;
+    } finally {
+      busy = false;
+      changed();
     }
   }
 
@@ -268,7 +292,7 @@ function drawEditor(main, what, go) {
   area.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "s") {
       event.preventDefault();
-      if (dirty()) submit();
+      submit();
     }
   });
 

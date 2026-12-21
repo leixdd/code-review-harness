@@ -55,17 +55,20 @@ mod tests {
         let mut thousands = Vec::new();
         for m in crate::server::MODULES.iter() {
             let own: Vec<i64> = m.migrations.iter().map(|x| x.version).collect();
-            let bridges = m.bridges.iter().flat_map(|b| b.migrations.iter().map(|x| x.version));
+            let bridges: Vec<i64> = m.bridges.iter().flat_map(|b| b.migrations.iter().map(|x| x.version)).collect();
+            // Every bridge names a module the server knows, whatever else the module has.
+            assert!(m.bridges.iter().all(|b| crate::server::MODULES.iter().any(|o| o.id == b.with)), "{}", m.id);
+            // A bridge sits in its module's own thousand, so a module with bridges has migrations of its own.
+            assert!(bridges.is_empty() || !own.is_empty(), "{} has bridges but no migrations of its own", m.id);
             let Some(first) = own.iter().min() else { continue };
             let thousand = first / 1000;
             assert!(thousand >= 1 && !thousands.contains(&thousand), "{} shares the thousand {thousand}", m.id);
             thousands.push(thousand);
             let range = thousand * 1000..(thousand + 1) * 1000;
-            for version in own.iter().copied().chain(bridges) {
+            for version in own.iter().chain(&bridges).copied() {
                 assert!(range.contains(&version), "{} {version}", m.id);
                 all.push(version);
             }
-            assert!(m.bridges.iter().all(|b| crate::server::MODULES.iter().any(|o| o.id == b.with)), "{}", m.id);
         }
         assert_eq!(&thousands[..2], [1, 2], "the code reviewer's and insights' ranges never move");
         let n = all.len();

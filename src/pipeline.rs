@@ -1009,12 +1009,21 @@ pub fn run_with_files(
         eprintln!("Instructions: {problem}");
     }
     let mut usage = Usage::new(&config.model);
-    let result = stages(req, config, models, host, sources, files, &prompts, stored.as_deref(), &mut usage, on_stage, on_progress);
+    // The guidelines chosen, once they are: a run that fails after that
+    // records the fingerprint of what it was told, as a finished one does.
+    let mut chosen: Option<GuidelinesUsed> = None;
+    let result = stages(req, config, models, host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     settle(&mut usage, llm, config);
     match result {
         Ok((review, pull)) => Ok(RunResult { prompts: instructions_fingerprint(&prompts.used, &review.guidelines), review, usage, pull }),
-        Err(e) => Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(prompts.used) }),
+        Err(e) => {
+            let used = match &chosen {
+                Some(g) => instructions_fingerprint(&prompts.used, g),
+                None => prompts.used,
+            };
+            Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(used) })
+        }
     }
 }
 
@@ -1028,6 +1037,7 @@ fn stages(
     given_files: Option<&dyn SourceFiles>,
     prompts: &Prompts,
     stored: Option<&str>,
+    chosen: &mut Option<GuidelinesUsed>,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
@@ -1047,6 +1057,7 @@ fn stages(
         on_stage(Stage::Splitting);
     };
     let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow } = prepare(req, config, prompts, stored, host, &mut fetched).context("reading the change")?;
+    *chosen = Some(guidelines_used.clone());
     on_progress(Progress::Guidelines(guidelines_used.clone()));
     lap(usage, Stage::Splitting.name());
 
@@ -2190,6 +2201,40 @@ diff --git a/Cargo.lock b/Cargo.lock
         assert_eq!(*store.reads.lock().unwrap(), [Some("ann/shop".to_string()), Some("ann/shop".to_string())]);
         let p = preview(&with, &[], Some("ann/shop")).unwrap();
         assert_eq!((p.guidelines.source, p.instructions.clone()), (GuidelinesSource::RepositoryOverride, r2.prompts.fingerprint.clone()));
+    }
+
+    #[test]
+    fn a_run_that_fails_after_its_guidelines_are_chosen_records_their_fingerprint() {
+        let store = stored(vec![], Some("Stored rule: report SQL."));
+        let with = Config { guidelines: Some(store), ..config() };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: false };
+        let bare = || Bare(Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) });
+        let done = run_with_host(&req, &with, &Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) }, &bare(), &mut |_| {}, &|_| {}).unwrap();
+        // Lines the decision check cannot use fail the run at the checks, after the guidelines were chosen.
+        let unusable = Config { check_lines: Some(CheckLines { confirm_at: 0.2, reject_at: 0.5, source: LinesSource::Profile }), ..with.clone() };
+        let req_checked = Request { checks: true, ..req.clone() };
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        struct Sure;
+        impl Classifier for Sure {
+            fn decide(&self, _: &[crate::platform::provider::Part], _: &str, _: &crate::platform::provider::Ask, _: Option<crate::platform::provider::Thinking>) -> Result<crate::platform::provider::Decision> {
+                Ok(crate::platform::provider::Decision { probabilities: Ok(vec![0.1, 0.9]), prompt_tokens: Some(1), completion_tokens: Some(1), thought: false, reasoning: None })
+            }
+        }
+        let failed = run_with_models(&req_checked, &unusable, Models { chat: &llm, classifier: Some(&Sure) }, &bare(), &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(failed.error.contains("must be lower"), "{}", failed.error);
+        assert_eq!((failed.prompts.fingerprint.clone(), failed.prompts.overridden.clone()), (done.prompts.fingerprint.clone(), done.prompts.overridden.clone()));
+        // A run that fails before (the change cannot be read) records the files'.
+        struct Broken;
+        impl GitHost for Broken {
+            fn repository(&self, _: &str) -> Result<crate::shared::types::RepoInfo> { bail!("down") }
+            fn open_pulls(&self, _: &str) -> Result<Vec<crate::shared::types::PullRequest>> { bail!("down") }
+            fn pull(&self, _: &str, _: u64) -> Result<crate::shared::types::PullRequest> { bail!("down") }
+            fn pull_diff(&self, _: &str, _: u64) -> Result<String> { bail!("down") }
+            fn file_at(&self, _: &str, _: &str, _: &str) -> Result<Option<String>> { bail!("down") }
+            fn post_review(&self, _: &str, _: u64, _: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> { bail!("down") }
+        }
+        let failed = run_with_host(&req, &with, &Fake { seen: Mutex::new(Vec::new()), review: None }, &Broken, &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(failed.prompts.overridden.is_empty() && failed.prompts.fingerprint != done.prompts.fingerprint);
     }
 
     #[test]

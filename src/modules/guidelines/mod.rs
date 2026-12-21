@@ -18,7 +18,8 @@
 //! (`store`), which the shell puts in the pipeline's `Config`: a run reads
 //! it once, when it starts, and records what it used. It imports no other
 //! module; the connected repositories come from the shell (`Connected`).
-//! A change is published as `guidelines.changed` (scope and name only).
+//! A change is published as `guidelines.changed` `{scope, name,
+//! overridden}`, never the text.
 
 mod api;
 mod db;
@@ -175,7 +176,7 @@ mod tests {
                 let (_, react) = call("GET", "/guidelines/defaults/react", None).await;
                 assert_eq!((react["overridden"].as_bool(), react["differs"].as_bool()), (Some(false), Some(false)));
                 assert!(react["built_in"].as_str().unwrap().contains("Hooks called conditionally"));
-                // Saved, then read back; the event names the file and nothing else.
+                // Saved, then read back; the event names the file and whether a stored text is in force, never the text.
                 let (status, saved) = call("PUT", "/guidelines/defaults/react", text("- <b>Ours</b>.")).await;
                 assert_eq!((status, saved["overridden"].as_bool(), saved["differs"].as_bool(), saved["text"].as_str()), (200, Some(true), Some(true), Some("- <b>Ours</b>.")));
                 let crate::server::events::Received::Event(e) = heard.next().await else { panic!() };
@@ -216,6 +217,11 @@ mod tests {
                 let (_, gone) = call("DELETE", "/guidelines/repositories/ann/shop", None).await;
                 assert_eq!(gone["stored"].as_bool(), Some(false));
                 assert_eq!(call("GET", "/guidelines/repositories/ann/..", None).await.0, 404);
+                // Which repositories are connected not known: nothing is stored for any.
+                let blind = router(start(pool.clone(), Events::new(), config(), None));
+                let req = axum::http::Request::put("/guidelines/repositories/ann/shop").header("content-type", "application/json").body(axum::body::Body::from(r#"{"text":"x"}"#)).unwrap();
+                assert_eq!(blind.oneshot(req).await.unwrap().status().as_u16(), 409);
+                assert!(db::repository_one(&pool, "ann/shop").await.unwrap().is_none());
             }
         });
         let outcome = body.await;

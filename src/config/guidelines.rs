@@ -97,7 +97,7 @@ pub fn default_file(name: &str) -> Option<DefaultFile> {
 pub fn check_text(name: Option<&str>, raw: &str) -> Result<String, String> {
     let n = raw.chars().count();
     if n > MAX_CHARS {
-        return Err(format!("The text is {} characters long; guidelines may be at most 20,000 characters per file. Shorten it and save again.", thousands(n)));
+        return Err(format!("The text is {} characters long; guidelines may be at most {} characters per file. Shorten it and save again.", thousands(n), thousands(MAX_CHARS)));
     }
     match clean(raw) {
         Ok(text) => Ok(text),
@@ -126,8 +126,10 @@ fn thousands(n: usize) -> String {
 }
 
 /// A stored text as it is sent: checked as `check_text` checks it (an
-/// unusable one is `None`), and with `<diff`, `<context` written `&lt;`,
-/// so it can never open or close the blocks the change is sent in.
+/// unusable one is `None`), and with every opening and closing tag of the
+/// blocks (`<diff`, `</diff`, `<context`, `</context`, any case, spaces
+/// allowed after `<` and `/`) written `&lt;`, so it can never open or close
+/// the blocks the change is sent in.
 pub fn as_sent(name: Option<&str>, raw: &str) -> Option<String> {
     check_text(name, raw).ok().map(|t| neutralise_tag(&neutralise_tag(&t, "diff"), "context"))
 }
@@ -140,7 +142,8 @@ pub fn apply(prompts: &mut Prompts, defaults: &BTreeMap<String, String>) {
     for (name, raw) in defaults {
         match (default_file(name), as_sent(Some(name), raw)) {
             (Some(d), Some(text)) => prompts.set_override(&GUIDELINES, d.file, text),
-            _ => prompts.used.problems.push(format!("The stored guidelines for \"{name}\" could not be used; the file's text was used instead.")),
+            (Some(_), None) => prompts.used.problems.push(format!("The stored guidelines for \"{name}\" could not be used; the file's text was used instead.")),
+            (None, _) => prompts.used.problems.push(format!("Stored guidelines named \"{name}\" name no default file and were ignored.")),
         }
     }
 }
@@ -276,6 +279,9 @@ mod tests {
         let mut q = run_prompts::built_in();
         apply(&mut q, &BTreeMap::from([("owasp".to_string(), "  ".to_string()), ("cobol".to_string(), "x".to_string())]));
         assert_eq!((q.used.fingerprint.clone(), q.used.problems.len()), (built.used.fingerprint.clone(), 2));
+        assert!(q.used.problems[0].contains("name no default file"), "{:?}", q.used.problems);
+        // Closing tags too, any case, with spaces.
+        assert_eq!(as_sent(Some("react"), "a </context> b < / DIFF > c <diffs>").unwrap(), "a &lt;/context> b &lt; / DIFF > c <diffs>");
     }
 
     #[test]

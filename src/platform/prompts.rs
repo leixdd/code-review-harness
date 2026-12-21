@@ -160,6 +160,9 @@ impl Prompts {
         if !self.used.overridden.contains(&logical) {
             self.used.overridden.push(logical.clone());
         }
+        // One source per file in the record: it is no longer the folder's or built in.
+        self.used.built_in.retain(|p| p != &logical);
+        self.used.from_folder.retain(|p| p != &logical);
         self.texts.insert(logical, text);
         self.used.fingerprint = fingerprint(&self.texts);
     }
@@ -417,6 +420,7 @@ mod tests {
         assert!(!p.is_overridden(&D, &F));
         p.set_override(&D, &F, "Edited.".into());
         assert_eq!((p.text(&D, &F), p.is_overridden(&D, &F), p.used.overridden.clone()), ("Edited.", true, vec!["guidelines/a.md".to_string()]));
+        assert!(p.used.built_in.is_empty() && p.used.from_folder.is_empty());
         assert_ne!(p.used.fingerprint, before);
         // The same text as built in reads as the same instructions.
         p.set_override(&D, &F, "Built in.".into());

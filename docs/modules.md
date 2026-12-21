@@ -23,6 +23,6 @@ Two today. The shell hands the insights module the code reviewer's finished revi
 1. A folder `src/modules/<module>/` with a `mod.rs`: a doc comment (what it is for, its routes, its tables, what it offers others), a `pub fn router(...) -> Router`, and a `pub static MODULE: Module`.
 2. A line `pub mod <module>;` in `src/modules/mod.rs`, an entry in `server::MODULES`, and where the routers are put together (`server::router`) a `.merge(<module>::router(...))` when it is on. A `start` like the code reviewer's if it has workers.
 3. A line `modules/<module> 5` in `devtools/arch/layers.txt` (no allow line). Run `devtools/arch/check-deps.sh`.
-4. Its tables in `migrations/<version>_<name>.sql`, in a thousand of its own that no other module uses (1000-1999 the code reviewer, 2000-2999 insights, 3000-3999 costs, 4000-4999 guidelines). Never edit a committed migration: add one.
+4. Its tables in `migrations/<version>_<name>.sql`, in a thousand of its own that no other module uses (1000-1999 the code reviewer, 2000-2999 insights, 3000-3999 costs, 4000-4999 guidelines; the costs module and its row come with the merge of B-08). Never edit a committed migration: add one.
 5. Its page in `ui/web/` with an `index.js` (`export default {id, setup(module)}`) that registers in `web/js/shell/registry.js`; its files import only the shell (`../../shell/...`) and themselves.
 6. Its README.md, and a row in the map above.

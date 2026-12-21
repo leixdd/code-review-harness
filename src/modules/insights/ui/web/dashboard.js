@@ -186,7 +186,7 @@ export function drawDashboard(main) {
     clear(periods).append(...PERIODS.map((p) => h("button", { type: "button", class: "tab" + (p === days ? " current" : ""), "aria-pressed": String(p === days), onclick: () => {
       if (p === days) return;
       days = p;
-      history.replaceState(null, "", `/insights?days=${p}`);
+      history.replaceState(history.state, "", `/insights?days=${p}`);
       drawPeriods();
       load();
     } }, `${p} days`)));

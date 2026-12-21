@@ -4,7 +4,7 @@ Everything the reviewer does is behind this API, under `/api`. The web page in `
 
 - Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
 - Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is `413 "The request is too large (over 4 MB). Review a smaller change."`
-- There is no sign-in: the server is for local or trusted-network use.
+- There is no sign-in: the server is for local or trusted-network use. Anyone who can reach it can use every route, including the [guidelines](#guidelines) routes that change what the reviewer is told.
 - GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
 
 ## The shell
@@ -402,11 +402,15 @@ The server's health now, as JSON; there in API-only mode too.
 
 ## Guidelines
 
-The guidelines module (decision 0031): the review guidelines kept on the server and edited in the page. On by default (`REVIEWER_MODULES` defaults to `code_reviewer,insights,guidelines`): a server upgraded without that variable runs its migration (4001: `guideline_defaults`, `guideline_repositories`); leaving `guidelines` out of the list keeps it off, and reviews then use the files only. Works in API-only mode. Like everything here there is no sign-in (B-11): anyone who can reach the API can change what the reviewer is told.
+The guidelines module (decision 0031): the review guidelines kept on the server and edited in the page.
+
+**Anyone who can reach this API can change what the reviewer is told.** There is no sign-in (B-11 is parked), and these routes have no access check: a caller can replace `general` or `owasp` with text that tells the model to ignore whole classes of problems, for every later review, and no author or history is kept. Until B-11, the server must not be reachable by anyone you would not let edit the reviewer's rules (bind it to `127.0.0.1` or a trusted network). To switch the module off, leave `guidelines` out of `REVIEWER_MODULES`: its routes are gone and reviews use the files only. A change is noticeable after the fact: each review records which default files were overridden and a fingerprint of every guideline text it sent (`review.guidelines.overridden`, `.texts`), and its instructions fingerprint (`prompts.fingerprint`) changes with any override.
+
+On by default (`REVIEWER_MODULES` defaults to every module): a server upgraded without that variable runs its migration (4001: `guideline_defaults`, `guideline_repositories`) and serves these routes. Works in API-only mode.
 
 **Which guidelines a review uses**, the first that exists: the request's (`guidelines` in the body); the repository's own `.reviewer/guidelines.md`, read from the base branch (it is reviewed with the code, so it wins); the guidelines stored here for the repository (pull request reviews only: a local checkout or a pasted diff has no connected repository); the default files (`general`, `owasp`, then each stack detected), each replaced by its override when one is stored. The stored texts are read once, when a review starts: a change applies to reviews started after it, never to one running. What a review used is in its `review.guidelines` (`GET /api/reviews/{id}`): `source` (`request`, `repository`, `repository_override`, `default`), `overridden` (the default files whose override was used) and `texts` (each text sent, with a fingerprint: the first 8 hex digits of FNV-1a), and its instructions fingerprint (`prompts.fingerprint`, what Insights groups by) changes with any override. If the stored texts cannot be read, the review fails with a sentence and nothing is sent to a model. The CLI has no database: it always uses the files.
 
-A text is Markdown, at most 20,000 characters, sent as written with `<!-- comments -->` left out, where the built-in guidelines go (before the diff's block; `<diff` and `<context` in it are written `&lt;`, so it can never open or close a block). It is never executed or interpreted, and the page shows it only as text.
+A text is Markdown, at most 20,000 characters, sent as written with `<!-- comments -->` left out, where the built-in guidelines go (before the diff's block; every opening and closing tag of the blocks in it, `<diff`, `</diff`, `<context`, `</context`, in any case and with spaces after `<` or `/`, is written with `&lt;`, so it can never open or close a block). It is never executed or interpreted, and the page shows it only as text.
 
 ### `GET /api/guidelines`
 
@@ -446,7 +450,7 @@ Back to the file's text for reviews started afterwards. Answers the file (`overr
 
 ### `PUT /api/guidelines/repositories/{owner}/{name}`
 
-`{"text": "…"}`. Stores guidelines for a connected repository (kept under its name as connected), used when it has no `.reviewer/guidelines.md`. 404 with a sentence for a repository that is not connected (while the code reviewer is on); 400 as for a default file (an empty text: remove them instead).
+`{"text": "…"}`. Stores guidelines for a connected repository (kept under its name as connected), used when it has no `.reviewer/guidelines.md`. 404 with a sentence for a repository that is not connected; 409 with a sentence while the code reviewer is off (which repositories are connected cannot be known, so nothing is stored for any); 400 as for a default file (an empty text: remove them instead).
 
 ### `DELETE /api/guidelines/repositories/{owner}/{name}`
 
