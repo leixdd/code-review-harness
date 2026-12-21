@@ -110,7 +110,15 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         Ok(Ok(done)) => {
             let head = done.pull.as_ref().map(|p| p.head_sha.clone());
             let posted = match (&done.pull, post) {
-                (Some(pull), true) => Some(post_now(state, &done.review, pull).await),
+                // Only while its repository is still connected, read again now.
+                (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
+                    Ok(Ok(())) => Some(post_now(state, &done.review, pull).await),
+                    Ok(Err(why)) => Some(Err(why.to_string())),
+                    Err(e) => {
+                        eprintln!("review {id}: reading its repository before posting failed: {e}");
+                        Some(Err("Not posted: whether its repository is still connected could not be read.".to_string()))
+                    }
+                },
                 _ => None,
             };
             let posting = match &posted {

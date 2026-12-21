@@ -16,6 +16,7 @@
 - Without a head it compares the working tree with the point it left the base, so uncommitted edits to tracked files are included and untracked files are not.
 - git runs with `--no-ext-diff --no-textconv`, so the repository's own configuration cannot start a program.
 - A base or head is checked with `shared::git::check_revision` first, so it can never be read as a git option.
+- When git fails because a base or head does not exist, the error is a sentence naming it: `"nope" is not a branch, tag or commit in this checkout.` Other failures keep git's words.
 
 ## Files
 

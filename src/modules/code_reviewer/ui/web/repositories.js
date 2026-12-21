@@ -66,8 +66,8 @@ export function drawRepositories(main, go) {
         h("a", { href: "/repositories/" + r.id }, h("strong", {}, r.full_name)),
         h("span", { class: "muted small" }, `${r.reviews} review${r.reviews === 1 ? "" : "s"}`)),
       h("div", { class: "toggles" },
-        toggle(`auto-review-${r.id}`, "Auto review", r.auto_review, (on) => put("/repositories/" + r.id, { auto_review: on })),
-        toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }))),
+        toggle(`auto-review-${r.id}`, "Auto review", r.auto_review, (on) => put("/repositories/" + r.id, { auto_review: on }), null, `Auto review for ${r.full_name}`),
+        toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }), null, `Auto post for ${r.full_name}`)),
       h("p", { class: "muted small" }, r.last_polled_at ? `Last checked ${when(r.last_polled_at)}.` : r.auto_review ? "Not checked yet." : "Automatic review is off."),
       r.last_error ? h("p", { class: "error small" }, r.last_error) : null,
       removeArea);
@@ -98,7 +98,9 @@ export function drawRepositories(main, go) {
 }
 
 // What a pull request's newest review says, and what can be done with it.
-function reviewCell(review, openPost) {
+// `openPost(button)` opens the preview; while it is open the button is
+// hidden, so the panel's own Post button is the only one of that name.
+function reviewCell(review, openPost, panelFor) {
   if (!review) return h("span", { class: "muted" }, "Not reviewed");
   const parts = [h("a", { href: "/reviews/" + review.id }, statusBadge(review.status)), review.trigger === "auto" ? h("span", { class: "badge" }, "auto") : null];
   if (review.stale) parts.push(h("span", { class: "muted small block" }, "new commits since this review"));
@@ -107,7 +109,9 @@ function reviewCell(review, openPost) {
     parts.push(h("span", { class: "small block" }, h("a", { href: review.posted_url, target: "_blank", rel: "noopener" }, "Posted")));
   } else if (review.status === "done") {
     if (review.post_error) parts.push(h("span", { class: "error small block" }, review.post_error));
-    parts.push(h("button", { type: "button", class: "secondary small-button", onclick: openPost }, "Post to pull request"));
+    const opener = h("button", { type: "button", class: "secondary small-button", hidden: panelFor === review.id }, "Post to pull request");
+    opener.addEventListener("click", () => openPost(opener));
+    parts.push(opener);
   } else if (review.status === "queued" || review.status === "running") {
     parts.push(h("span", { class: "muted small block" }, review.post ? "Posted when it finishes." : "Not posted by itself."));
   }
@@ -125,6 +129,7 @@ export function drawRepository(main, id) {
   let timer = null;
   let stopped = false;
   let panelOpen = false;
+  let panelFor = null;
 
   const info = h("div", {});
   // The switches are drawn once (so focus stays put); the line under them
@@ -153,17 +158,21 @@ export function drawRepository(main, id) {
       repo.last_error ? h("p", { class: "error" }, repo.last_error) : null));
   }
 
-  function openPost(reviewId) {
+  function openPost(reviewId, opener) {
     if (panelOpen) return;
     panelOpen = true;
+    panelFor = reviewId;
+    opener.hidden = true;
     clearTimeout(timer);
     const close = () => {
       panelOpen = false;
+      panelFor = null;
       clear(panelArea);
       loadPulls();
     };
     clear(panelArea).append(postPanel(reviewId, (review) => {
       panelOpen = false;
+      panelFor = null;
       clear(panelArea).append(h("p", { class: "card" }, "Posted: ", h("a", { href: review.posted_url, target: "_blank", rel: "noopener" }, review.posted_url)));
       loadPulls();
     }, close));
@@ -200,7 +209,7 @@ export function drawRepository(main, id) {
             h("td", { "data-label": "Author" }, p.author),
             h("td", { "data-label": "Branch" }, h("code", {}, p.head_ref), " → ", h("code", {}, p.base_ref)),
             h("td", { "data-label": "Updated" }, when(p.updated_at)),
-            h("td", { "data-label": "Review" }, reviewCell(p.review, () => openPost(p.review.id))),
+            h("td", { "data-label": "Review" }, reviewCell(p.review, (opener) => openPost(p.review.id, opener), panelFor)),
             h("td", { "data-label": "" }, button));
         })));
       clear(pullsArea).append(

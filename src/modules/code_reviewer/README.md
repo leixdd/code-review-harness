@@ -13,8 +13,8 @@ Every route, with its request and answer shapes and errors: [docs/api.md](../../
 |---|---|
 | `GET /repos` | `{repos: [name]}`: the git checkouts directly in the repos folder. |
 | `POST /estimates` | `{repo, base, head?}` or `{diff}`, with `guidelines?`, `checks?` → `{estimate, guidelines}`. No model is called. `guidelines.notice` is set when the defaults will be used. |
-| `POST /reviews` | The same body → 201 the review, queued. |
-| `GET /reviews` | The newest 50, without findings. |
+| `POST /reviews` | The same body → 201 the review, queued. Pasted text that is no unified diff is refused with `/estimates`' 400, before anything is queued or written. |
+| `GET /reviews` | The newest 50, with `review`, `usage` and `prompts` null. |
 | `GET /reviews/{id}` | One review: `status` (queued, running, done, failed), `stage`, `progress`, `headline`, `review`, `usage`, `actual_usd`, `prompts`, `error`; for a pull request `pull`, `trigger`, `post`, `posted_at`, `posted_url`, `post_error`. |
 | `GET /reviews/{id}/report` | The finished review as Markdown. |
 | `GET /reviews/{id}/post-preview` | The words a finished pull request review would be posted with (`{body, comments, listed_in_body}`). 400 when it is no pull request review, not finished, failed, or already posted. |
@@ -24,7 +24,7 @@ Every route, with its request and answer shapes and errors: [docs/api.md](../../
 | `POST /repositories` | `{url}` → 201 the repository; 409 when connected already; 400 for a bad address, no access, or GitHub not connected. |
 | `GET /repositories`, `GET /repositories/{id}` | Each with `auto_review`, `auto_since`, `auto_post`, `last_polled_at`, `last_error`, `reviews`. |
 | `PUT /repositories/{id}` | `{auto_review?, auto_post?}`: only the keys given change. Switching automatic review on starts it from now. |
-| `DELETE /repositories/{id}` | 204; its reviews are kept. |
+| `DELETE /repositories/{id}` | 204; its reviews are kept. Its queued reviews fail ("The repository was removed before this review ran."), in the same transaction. |
 | `GET /repositories/{id}/pulls` | Its open, non-draft pull requests from GitHub now, each with its newest review here (`stale` when it has new commits since). |
 | `POST /repositories/{id}/pulls/{number}/reviews` | `{guidelines?, checks?}` → 201 a review, queued (the Review button). Posted when it finishes if the repository's `auto_post` is on. |
 
@@ -43,6 +43,7 @@ Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 - **The queue and its limit:** at most `settings.max_concurrent_reviews` reviews run at once (3 by default, 1 to 16, set on the Settings page or `PUT /settings`); the rest wait, oldest first. There are always 16 workers; a worker claims a review only while fewer than the limit are running, and every claim takes the same Postgres advisory lock in its transaction, so the check and the claim cannot interleave and the limit cannot be exceeded (`db::claim`). A new limit applies to the next claim; running reviews are never stopped.
 - **Workers** (`worker.rs`) claim the oldest queued review and run the pipeline. A pull request review with `post` set is posted as it finishes, and marked done with the posted address or the reason it could not be posted, in one update. A failed review posts nothing; posting failing never fails the review.
 - **Automatic review** (`poller.rs`) starts only when GitHub is connected. Every `REVIEWER_POLL_SECS` (60, at least 15) it lists the open, non-draft pull requests of each repository with `auto_review` on and queues those opened at or after `auto_since` that have no review yet (`model::to_auto_review`), with trigger `auto`. Each pull request is reviewed automatically once; new commits are left to the Review button. Each repository's look is recorded (`last_polled_at`, `last_error` as a sentence); one failing never stops the others.
+- **Removing a repository** fails its queued reviews in the same transaction as the delete (`db::delete_repository`), and a review is posted by itself only while its repository is still connected, read again right before posting (`model::may_post_automatically`); otherwise `post_error` is "The repository was removed, so the review was not posted." A person can still post such a review with `POST /reviews/{id}/post`: they chose it.
 - **Posting** follows the repository's `auto_post` as it was when the review was queued (`model::queue_pull`). With it off, `post-preview` and `post` let a person read and edit the AI's draft first; the file and line of each comment always come from the stored review.
 
 ## The page (`ui/web/`)
@@ -66,4 +67,4 @@ All text from GitHub, a repository or a model is set as text, never as HTML.
 - GitHub only; one token for the whole server (the environment's, or the server machine's `gh` login), read at startup.
 - Automatic review polls: a new pull request is seen within `REVIEWER_POLL_SECS`. At most 1,000 open pull requests per repository are read.
 - Line comments are capped at 30 per review; the rest go in the summary.
-- Local use: no sign-in, one server process per database (posting by hand is guarded against a double post within the process).
+- Local use: no sign-in, one server process per database (posting by hand is guarded against a double post within the process: the guard for the review is taken before its row is read and checked, and let go after the result is written).

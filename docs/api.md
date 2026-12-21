@@ -3,7 +3,7 @@
 Everything the reviewer does is behind this API, under `/api`. The web page in `web/` and `src/modules/*/ui/web/` is one front end of it and does nothing the API does not; another (a desktop app, a page served elsewhere) talks to the same routes. Run the server with `REVIEWER_WEB_DIR=none` (or `--web-dir none`) to serve only `/api`.
 
 - Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
-- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api`, or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON, or has a field of the wrong type, is a 400.
+- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is `413 "The request is too large (over 4 MB). Review a smaller change."`
 - There is no sign-in: the server is for local or trusted-network use.
 - GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
 
@@ -45,15 +45,15 @@ Response:
 
 `guidelines.source` is `request`, `repository` or `default`; `notice` is set when the defaults are used.
 
-Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit, guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff.
+Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit (`"nope" is not a branch, tag or commit in this checkout.` when the checkout has no such revision), guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff (`the text given is not a unified diff (no file changes could be read from it)`).
 
 ### `POST /api/reviews`
 
-Queues a review of a checkout or a pasted diff. The same body as `/estimates`. Answers `201` with the review (below), `status: "queued"`. Same errors.
+Queues a review of a checkout or a pasted diff. The same body as `/estimates`. Answers `201` with the review (below), `status: "queued"`. Same errors: pasted text that is no unified diff is refused with the same 400 as `/estimates`, before anything is queued or written (a checkout's base and head are read when the review runs).
 
 ### `GET /api/reviews`
 
-The newest 50, as `{"reviews": [Review]}`, each without `review`, `usage` and `prompts`.
+The newest 50, as `{"reviews": [Review]}`, each with `review`, `usage` and `prompts` null (the other keys as below).
 
 ### `GET /api/reviews/{id}`
 
@@ -77,8 +77,8 @@ One review:
 }
 ```
 
-- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching`, `splitting`, `reviewing`, `checking`, `reporting`.
-- `review.status`: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings is a clean result; `headline` says so in words.
+- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `reviewing`, `checking`, `reporting`.
+- `review.status`: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings and none dropped is a clean result; `headline` says so in words. When every finding the reviewer proposed pointed at no line of the diff and was dropped, it says "Review complete: N files reviewed, no findings on its lines; M the reviewer proposed pointed at no line of the diff and were dropped. This is not a clean result."
 - A finding whose `check.verdict` is `rejected` is a likely false positive: it is kept, never removed. Severities are `critical`, `major`, `minor`, `trivial`, `info`.
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
 - `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed.
@@ -101,7 +101,7 @@ The words a finished pull request review would be posted with, to show and edit 
  "listed_in_body": ["f-31"]}
 ```
 
-`comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space and `<` is escaped in everything the model or the repository wrote.
+`comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space, `<` is escaped, links are made inert (`https:` + a zero-width space + `//`, `www` + a zero-width space, `](` written `]\(`) and a heading's `#` gets a `\` in everything the model or the repository wrote (not in a suggestion's fenced block). A title is one line; an unclosed code fence in a comment is closed.
 
 Errors (400, the same as posting): not a pull request review; not finished; failed; already posted.
 
@@ -119,6 +119,8 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
 - `body`, when given, replaces the summary: not empty, at most 60,000 characters.
 - `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
 - The text is posted as written (it is the person's own words).
+- A review whose repository was removed can still be posted this way (a person chose it); only posting by itself stops when the repository is removed.
+- Two requests for the same review never both post: the guard for the review is taken before its row is read and checked.
 - If GitHub refuses the line comments (a line it does not show), the review is posted once more with every comment in the summary under its `path:line`.
 
 Errors: 400 for any of the preview's reasons, a bad edit (each a sentence naming the comment), or a post already under way; 502 with the sentence when GitHub refused or could not be reached (the sentence is also stored as `post_error`, and the review can be posted again).
@@ -187,7 +189,7 @@ Answers `200` with the repository. Errors: 400 when neither key is given; 404.
 
 ### `DELETE /api/repositories/{id}`
 
-Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). 404 when there is none.
+Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). Its queued reviews fail, in the same transaction, with `error` "The repository was removed before this review ran."; one already running finishes but is not posted by itself (`post_error`: "The repository was removed, so the review was not posted."). 404 when there is none.
 
 ### `GET /api/repositories/{id}/pulls`
 
@@ -217,4 +219,4 @@ Errors: 404 for no such repository or a number that is not a positive integer; 4
 
 1. Queued (by the button, the API, or automatic review) with the pull request's current head.
 2. A worker fetches the pull request's diff from GitHub, reads `.reviewer/guidelines.md` and `package.json` at its base branch (never its head), redacts secrets, reviews and checks, as for any review.
-3. When it is `done` and `post` is true, it is posted, and only then is it marked done, with `posted_url` or `post_error`. A failed review posts nothing; posting failing never fails the review.
+3. When it is `done` and `post` is true, it is posted, and only then is it marked done, with `posted_url` or `post_error`. A failed review posts nothing; posting failing never fails the review. It is posted only if its repository is still connected at that moment.

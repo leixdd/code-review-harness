@@ -35,13 +35,29 @@ pub fn request(prompts: &Prompts, batch: &[DiffFile], guidelines: &str) -> (Stri
     (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{REPLY_FORMAT}"))
 }
 
-fn text(v: &serde_json::Value, max: usize) -> String {
-    let s: String = v.as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
+/// What ends a text that was cut, so a reader knows it was.
+pub const CUT_MARKER: &str = " […cut: the reviewer wrote more]";
+
+fn clean(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+}
+
+/// At most `max` characters of `s`, then the marker when it was cut.
+fn cut(s: String, max: usize) -> String {
     if s.chars().count() > max {
-        s.chars().take(max).collect::<String>() + "…"
+        s.chars().take(max).collect::<String>().trim_end().to_string() + CUT_MARKER
     } else {
         s
     }
+}
+
+fn text(v: &serde_json::Value, max: usize) -> String {
+    cut(clean(v), max)
+}
+
+/// One line: every run of whitespace (line breaks too) is one space.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Reads a reply into findings, each checked against the batch.
@@ -53,7 +69,7 @@ fn parse(reply: &str, batch: &[DiffFile], first_id: usize) -> Result<Reviewed> {
         let path = item["file"].as_str().unwrap_or("").trim().trim_start_matches("./");
         let asked = item["line"].as_u64().or_else(|| item["line"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0) as u32;
         let severity = item["severity"].as_str().and_then(Severity::parse);
-        let (title, comment) = (text(&item["title"], 200), text(&item["comment"], 2_000));
+        let (title, comment) = (cut(one_line(&clean(&item["title"])), 200), text(&item["comment"], 2_000));
         // A file reviewed in parts appears more than once: any part's line.
         let line = batch
             .iter()
@@ -75,7 +91,7 @@ fn parse(reply: &str, batch: &[DiffFile], first_id: usize) -> Result<Reviewed> {
             file: path.to_string(),
             line,
             severity,
-            title: if title.is_empty() { comment.chars().take(80).collect() } else { title },
+            title: if title.is_empty() { one_line(&comment.chars().take(80).collect::<String>()) } else { title },
             comment,
             suggestion,
             source: SOURCE.to_string(),
@@ -132,5 +148,24 @@ mod tests {
         assert!(parse(r#"{"findings": []}"#, &batch(), 1).unwrap().findings.is_empty());
         assert!(parse(r#"{"result": "fine"}"#, &batch(), 1).is_err());
         assert!(parse("LGTM", &batch(), 1).is_err());
+    }
+
+    #[test]
+    fn a_title_is_one_line_and_a_cut_text_says_it_was_cut() {
+        let long = "x".repeat(2_500);
+        let reply = serde_json::json!({"findings": [
+            {"file": "src/a.ts", "line": 12, "severity": "major", "title": "Off\n\n```js\nby   one", "comment": long, "suggestion": "y".repeat(4_001)},
+            {"file": "src/a.ts", "line": 12, "severity": "minor", "title": "t".repeat(201), "comment": "short"}
+        ]})
+        .to_string();
+        let r = parse(&reply, &batch(), 1).unwrap();
+        let (a, b) = (&r.findings[0], &r.findings[1]);
+        assert_eq!(a.title, "Off ```js by one");
+        assert!(a.comment.ends_with(CUT_MARKER) && a.comment.chars().count() == 2_000 + CUT_MARKER.chars().count(), "{}", a.comment.len());
+        let s = a.suggestion.as_deref().unwrap();
+        assert!(s.ends_with(CUT_MARKER) && s.chars().count() == 4_000 + CUT_MARKER.chars().count());
+        assert!(b.title.ends_with(CUT_MARKER) && b.title.chars().count() <= 200 + CUT_MARKER.chars().count());
+        // A text within its limit is left as it is.
+        assert_eq!(b.comment, "short");
     }
 }

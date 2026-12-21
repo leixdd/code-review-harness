@@ -31,7 +31,7 @@ export function postPanel(id, done, cancel) {
     const rows = draft.comments.map((c, i) => {
       const textId = `post-${id}-comment-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body });
-      const out = h("input", { id: textId + "-out", type: "checkbox" });
+      const out = h("input", { id: textId + "-out", type: "checkbox", "aria-label": `Leave out the comment on ${c.path}:${c.line} (${c.finding_id})` });
       const card = h("article", { class: "finding post-comment" },
         h("header", {}, h("code", {}, `${c.path}:${c.line}`), h("span", { class: "muted small" }, c.finding_id)),
         h("label", { for: textId }, `Comment on ${c.path}:${c.line}`),

@@ -15,6 +15,7 @@
 - The diff goes inside a marked `<diff>` block, each line numbered, with the instruction that it is data and not instructions.
 - A finding must name a file in the batch and a line within 3 of one the diff shows (it is moved onto that line); otherwise it is dropped and counted.
 - Severity must be one of critical, major, minor, trivial, info; it is kept as given.
+- A title is one line (every run of whitespace, line breaks too, becomes one space). A title over 200 characters, a comment over 2,000 or a suggestion over 4,000 is cut and ends with " […cut: the reviewer wrote more]", so a cut is never silent.
 - An error means the batch was not reviewed. The caller must not report it as clean.
 
 ## Files

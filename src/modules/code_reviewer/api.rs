@@ -4,10 +4,11 @@
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
 use super::{db, ReviewerState};
 use crate::pipeline::{self, Request, Source};
-use crate::server::http::{ApiError, ApiJson};
+use crate::server::http::{self, ApiError, ApiJson};
 use crate::shared::github::GitHost;
 use crate::tools::{list_pull_requests, report};
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
@@ -76,6 +77,9 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
             StoredRequest { repo: Some(name), base: Some(base), head, guidelines, checks, ..StoredRequest::default() }
         }
         Checked::Diff { text } => {
+            // Text that is no diff is refused now, as `/estimates` refuses it,
+            // not queued to fail.
+            pipeline::check_pasted(&text).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
             let file = format!("{id}.diff");
             tokio::fs::write(state.diffs_dir.join(&file), text).await.map_err(|e| ApiError::internal("saving the diff", e))?;
             StoredRequest { diff_file: Some(file), guidelines, checks, ..StoredRequest::default() }
@@ -201,10 +205,11 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
     Ok(Json(find_repository(&state, &id).await?.into()))
 }
 
-/// `DELETE /api/repositories/{id}`: its reviews are kept.
+/// `DELETE /api/repositories/{id}`: its reviews are kept; those still
+/// queued fail, so nothing is reviewed or posted for it once it is gone.
 pub async fn remove_repository(State(state): AppState, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let row = find_repository(&state, &id).await?;
-    db::delete_repository(&state.pool, row.id).await?;
+    db::delete_repository(&state.pool, row.id, model::REMOVED_BEFORE_RUN).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -264,22 +269,47 @@ pub async fn post_preview(State(state): AppState, Path(id): Path<String>) -> Res
     Ok(Json(pipeline::draft(&review)))
 }
 
+/// One post at a time per review: held from before the row is read until
+/// how the post went is written, and let go however the request ends.
+struct PostingGuard<'a> {
+    state: &'a ReviewerState,
+    id: Uuid,
+}
+
+impl<'a> PostingGuard<'a> {
+    fn take(state: &'a ReviewerState, id: Uuid) -> Result<Self, ApiError> {
+        if !state.posting.lock().map_err(|e| ApiError::internal("posting", e))?.insert(id) {
+            return Err(ApiError::bad_request("This review is being posted already."));
+        }
+        Ok(PostingGuard { state, id })
+    }
+}
+
+impl Drop for PostingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut posting) = self.state.posting.lock() {
+            posting.remove(&self.id);
+        }
+    }
+}
+
 /// `POST /api/reviews/{id}/post`: posts a finished pull request review now,
 /// as drafted or as edited (`{body?, comments?: [{finding_id, body}]}`). A
-/// review is posted at most once.
-pub async fn post(State(state): AppState, Path(id): Path<String>, body: Bytes) -> Result<Json<ReviewJson>, ApiError> {
+/// review is posted at most once: the guard for the review is taken first,
+/// then the row is read and checked (`posted_at`), posted, and written, so
+/// two requests can never both pass the check.
+pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<ReviewJson>, ApiError> {
+    let body = body.map_err(http::bytes_rejection)?;
     let edit: Option<PostEdit> = if body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
-        Some(serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("The request body could not be read: {e}")))?)
+        Some(serde_json::from_slice(&body).map_err(|e| http::json_error(&e))?)
     };
+    let review_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("review"))?;
+    let _guard = PostingGuard::take(&state, review_id)?;
     let row = find(&state, &id).await?;
     let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
     let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
-    // One post at a time per review, so two clicks cannot post it twice.
-    if !state.posting.lock().map_err(|e| ApiError::internal("posting", e))?.insert(row.id) {
-        return Err(ApiError::bad_request("This review is being posted already."));
-    }
     let config = state.config.clone();
     let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
     let result = match sent {
@@ -295,9 +325,6 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Bytes) -
         }
         Err(e) => Ok(Err(format!("Posting to the pull request stopped unexpectedly: {e}"))),
     };
-    if let Ok(mut posting) = state.posting.lock() {
-        posting.remove(&row.id);
-    }
     if let Err(sentence) = result? {
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence));
     }

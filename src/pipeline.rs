@@ -170,7 +170,23 @@ fn manifests(repo: &Path, paths: &[&str]) -> Manifests {
     }
 }
 
-fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost) -> Result<Prepared> {
+/// Whether pasted text is a diff this tool takes: not too large, and a
+/// unified diff (`split_diff::parse` reads a file change from it) unless it
+/// is blank. Cheap: no model, no git, nothing stored. `prepare` and the
+/// code reviewer's `POST /reviews` both use it, so they refuse alike.
+pub fn check_pasted(text: &str) -> Result<()> {
+    if text.len() > fetch_diff::MAX_DIFF_BYTES {
+        bail!("the diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
+    }
+    if !text.trim().is_empty() && split_diff::parse(text).is_empty() {
+        bail!("the text given is not a unified diff (no file changes could be read from it)");
+    }
+    Ok(())
+}
+
+/// Everything before a model is called. `fetched` is called once the
+/// change has been fetched, before it is split.
+fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost, fetched: &mut dyn FnMut()) -> Result<Prepared> {
     // What the repository says about itself: its own guidelines (from the
     // base, never the head) and its manifests. None for a pasted diff.
     let mut from_repo: Option<String> = None;
@@ -178,19 +194,17 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     let mut has_repo = false;
     let mut checkout: Option<&Path> = None;
     let mut pull = None;
-    let (diff, scope, strict) = match &req.source {
+    let (diff, scope) = match &req.source {
         Source::Repo { path, base, head } => {
             let fetched = fetch_diff::fetch(path, base, head.as_deref())?;
             has_repo = true;
             checkout = Some(path.as_path());
             from_repo = git::run(path, &["show", &format!("{base}:{}", guidelines::REPO_FILE)]).ok();
-            (fetched.diff, fetched.scope, false)
+            (fetched.diff, fetched.scope)
         }
         Source::Diff { text } => {
-            if text.len() > fetch_diff::MAX_DIFF_BYTES {
-                bail!("the diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
-            }
-            (text.clone(), "a pasted diff".to_string(), true)
+            check_pasted(text)?;
+            (text.clone(), "a pasted diff".to_string())
         }
         Source::Pull { repo, number } => {
             let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE)?;
@@ -201,13 +215,11 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
             from_repo = fetched.guidelines;
             found_manifests = Some(Manifests { package_jsons: fetched.package_json.into_iter().collect(), cargo_toml: false, python: false });
             pull = Some(PullInfo { repo: repo.clone(), number: *number, head_sha: fetched.head_sha, html_url: fetched.pull.html_url });
-            (fetched.diff, fetched.scope, false)
+            (fetched.diff, fetched.scope)
         }
     };
+    fetched();
     let mut files = split_diff::parse(&diff);
-    if files.is_empty() && strict && !diff.trim().is_empty() {
-        bail!("the text given is not a unified diff (no file changes could be read from it)");
-    }
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
@@ -239,7 +251,7 @@ fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
 /// calling a model.
 pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed)> {
     let prompts = run_prompts::load(&config.prompts_dir);
-    let p = prepare(req, config, &prompts, &config.github())?;
+    let p = prepare(req, config, &prompts, &config.github(), &mut || {})?;
     let chars: Vec<usize> = p
         .plan
         .batches
@@ -262,7 +274,7 @@ pub fn show_prompt(req: &Request, config: &Config) -> Result<String> {
 /// `show_prompt` with the git host given (the seam the tests use).
 pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> Result<String> {
     let prompts = run_prompts::load(&config.prompts_dir);
-    let p = prepare(req, config, &prompts, host)?;
+    let p = prepare(req, config, &prompts, host, &mut || {})?;
     let Some(first) = p.plan.batches.first() else { return Ok("Nothing would be sent: the diff holds no reviewable changes.".to_string()) };
     let (system, user) = review_changes::request(&prompts, first, &p.guidelines);
     Ok(format!("Request 1 of {} (instructions {}).\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len(), prompts.used.fingerprint))
@@ -326,9 +338,14 @@ fn stages(
         clock = Instant::now();
     };
 
+    // Fetching lasts until the change is in hand, so a fetch that fails
+    // fails in `fetching`; splitting starts only after.
     on_stage(Stage::Fetching);
-    on_stage(Stage::Splitting);
-    let Prepared { scope, plan, secrets, guidelines, guidelines_used, pull } = prepare(req, config, prompts, host).context("reading the change")?;
+    let mut fetched = || {
+        lap(usage, Stage::Fetching);
+        on_stage(Stage::Splitting);
+    };
+    let Prepared { scope, plan, secrets, guidelines, guidelines_used, pull } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
     on_progress(Progress::Guidelines(guidelines_used.clone()));
     lap(usage, Stage::Splitting);
 
@@ -478,6 +495,7 @@ diff --git a/package-lock.json b/package-lock.json
         let stages = Mutex::new(Vec::new());
         let r = run_with(&request(DIFF), &config(), &llm, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
         assert_eq!(*stages.lock().unwrap(), ["fetching", "splitting", "reviewing", "checking", "reporting"]);
+        assert!(["fetching", "splitting", "reviewing", "checking"].iter().all(|s| r.usage.stages.contains_key(*s)), "{:?}", r.usage.stages);
         let review = &r.review;
         assert_eq!(review.status, Status::Complete);
         assert_eq!(review.files_reviewed, ["app/page.tsx"]);
@@ -531,6 +549,19 @@ diff --git a/package-lock.json b/package-lock.json
         assert!(llm.seen.lock().unwrap().is_empty());
         let e = run_with(&request("please review my code"), &config(), &llm, &mut |_| {}, &|_| {}).unwrap_err();
         assert!(e.error.contains("not a unified diff"), "{}", e.error);
+        // The same check, alone, for a front end that queues the text.
+        assert!(check_pasted("please review my code").unwrap_err().to_string().contains("not a unified diff"));
+        assert!(check_pasted(DIFF).is_ok() && check_pasted("  \n").is_ok());
+    }
+
+    #[test]
+    fn a_fetch_that_fails_fails_in_the_fetching_stage() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let stages = Mutex::new(Vec::new());
+        let missing = Request { source: Source::Repo { path: std::env::temp_dir().join("reviewer-no-such-checkout"), base: "main".into(), head: None }, guidelines: None, checks: true };
+        let e = run_with(&missing, &config(), &llm, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap_err();
+        assert_eq!(*stages.lock().unwrap(), ["fetching"]);
+        assert!(!e.usage.stages.contains_key("splitting"), "{:?}", e.usage.stages);
     }
 
     #[test]

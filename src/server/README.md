@@ -6,7 +6,7 @@ The shell is in two parts because the code needs it that way.
 
 | File | What |
 |---|---|
-| `http.rs` | `ApiError` (every error is `{"error": "sentence"}` with a status) and `ApiJson` (a body extractor whose rejections are 400s in that shape). |
+| `http.rs` | `ApiError` (every error is `{"error": "sentence"}` with a status) and `ApiJson` (a body extractor whose rejections are answered in that shape, in plain words: 400 "The request body is not the JSON this route expects: …", 413 for a body over the limit; `json_error` and `bytes_rejection` say the same for a body read by hand). |
 | `module.rs` | `Module`: what a module says about itself (id, category, nav order, name, page paths, migrations, bridges). |
 
 **Above the modules (layer 6):** what starts and joins them.

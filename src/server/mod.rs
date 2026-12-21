@@ -127,7 +127,9 @@ pub fn router(parts: Parts) -> Router {
     if let Some(state) = code_reviewer {
         api = api.merge(code_reviewer::router(state));
     }
-    let app = Router::new().nest("/api", api.fallback(|| async { ApiError::new(axum::http::StatusCode::NOT_FOUND, "no such endpoint") }));
+    let no_such_endpoint = || async { ApiError::new(axum::http::StatusCode::NOT_FOUND, "no such endpoint") };
+    // `/api/` itself is not inside the nest: it gets the same answer.
+    let app = Router::new().nest("/api", api.fallback(no_such_endpoint)).route("/api/", axum::routing::any(no_such_endpoint));
     let Some(web_dir) = web_dir else { return app };
     let page_paths: Vec<&str> = enabled.modules().flat_map(|m| m.pages.iter().copied()).collect();
     let module_webs: Vec<(&str, PathBuf)> = enabled.modules().map(|m| (m.id, pages::module_web_dir(&modules_dir, m.id))).collect();
@@ -190,7 +192,9 @@ mod tests {
         let (status, body) = get("/api/modules").await;
         assert_eq!(status, 200);
         assert!(body.contains(r#""id":"code_reviewer""#) && body.contains(r#""category":"code""#), "{body}");
-        assert_eq!(get("/api/reviews").await, (404, r#"{"error":"no such endpoint"}"#.to_string()));
+        for path in ["/api/reviews", "/api/", "/api/nothing/here"] {
+            assert_eq!(get(path).await, (404, r#"{"error":"no such endpoint"}"#.to_string()), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -205,6 +209,9 @@ mod tests {
             async move { app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
         };
         assert_eq!(status("/api/modules").await, 200);
+        let res = app.clone().oneshot(axum::http::Request::get("/api/").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status().as_u16(), 404);
+        assert_eq!(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()[..], br#"{"error":"no such endpoint"}"#);
         for path in ["/", "/index.html", "/reviews", "/repositories", "/js/modules/code_reviewer/index.js"] {
             assert_eq!(status(path).await, 404, "{path}");
         }

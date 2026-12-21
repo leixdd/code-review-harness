@@ -34,19 +34,82 @@ pub struct DraftComment {
 /// Text a model or a repository wrote, made safe to post: `&` and `<`
 /// escaped so nothing reads as HTML; `@name` broken with a zero-width
 /// space so nobody is notified; `#12` broken the same way so no other
-/// issue or pull request gets a cross-reference.
+/// issue or pull request gets a cross-reference. Links are made inert, so
+/// a review cannot be made to post a live link under the reviewer's name:
+/// a zero-width space after a scheme's `:` (before `//`) and after a bare
+/// `www`, and a Markdown link or image's `](` written `]\(`. A line that
+/// would be a heading gets a `\` before its `#`.
 pub fn neutralise(text: &str) -> String {
-    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace("](", "]\\(");
+    let text = text.split('\n').map(unheaded).collect::<Vec<_>>().join("\n");
     let mut out = String::with_capacity(text.len() + 8);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut prev: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         out.push(c);
-        let next = chars.peek().copied();
-        if (c == '@' && next.is_some_and(|n| n.is_alphanumeric() || n == '-' || n == '_')) || (c == '#' && next.is_some_and(|n| n.is_ascii_digit())) {
+        let next = chars.peek().map(|&(_, n)| n);
+        let word_start = !prev.is_some_and(|p| p.is_alphanumeric() || ".-_/".contains(p));
+        if (c == '@' && next.is_some_and(|n| n.is_alphanumeric() || n == '-' || n == '_'))
+            || (c == '#' && next.is_some_and(|n| n.is_ascii_digit()))
+            || (c == ':' && text[i + 1..].starts_with("//"))
+        {
+            out.push('\u{200B}');
+        } else if word_start && text[i..].get(..4).is_some_and(|w| w.eq_ignore_ascii_case("www.")) {
+            // `www`, the zero-width space, then the `.`: no autolink.
+            for _ in 0..2 {
+                if let Some((_, w)) = chars.next() {
+                    out.push(w);
+                }
+            }
             out.push('\u{200B}');
         }
+        prev = out.chars().last();
     }
     out
+}
+
+/// A line that Markdown would read as a heading (up to three spaces, one
+/// or more `#`, then a space or nothing) gets a `\` before its `#`.
+fn unheaded(line: &str) -> String {
+    let rest = line.trim_start_matches(' ');
+    let indent = line.len() - rest.len();
+    let after = rest.trim_start_matches('#');
+    if indent <= 3 && after.len() < rest.len() && (after.is_empty() || after.starts_with([' ', '\t'])) {
+        format!("{}\\{rest}", &line[..indent])
+    } else {
+        line.to_string()
+    }
+}
+
+/// A finding's title as posted: one line, and no backtick to open a code
+/// span that runs on into the rest of the comment.
+fn title(text: &str) -> String {
+    neutralise(&text.split_whitespace().collect::<Vec<_>>().join(" ").replace('`', "'"))
+}
+
+/// Model text with a code fence it never closed gets the closing fence, so
+/// nothing after it is shown as code. A fence is a line starting with three
+/// or more backticks or tildes; a block is closed by a line of at least as
+/// many of the same character and nothing else.
+fn closed(text: &str) -> String {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(c) = line.chars().next().filter(|c| *c == '`' || *c == '~') else { continue };
+        let n = line.len() - line.trim_start_matches(c).len();
+        if n < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((c, n)),
+            Some((o, m)) if o == c && n >= m && line.trim_start_matches(c).trim().is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
+    match open {
+        Some((c, n)) => format!("{}\n{}", text.trim_end_matches('\n'), c.to_string().repeat(n)),
+        None => text.to_string(),
+    }
 }
 
 /// A path or a short value in a code span: no backtick or line break can
@@ -65,13 +128,13 @@ fn fenced(text: &str) -> String {
 
 /// One finding as the text of its line comment.
 fn comment(f: &Finding) -> String {
-    let mut out = format!("**{}**: {}\n\n{}", f.severity.name().to_uppercase(), neutralise(f.title.trim()), neutralise(f.comment.trim()));
+    let mut out = format!("**{}**: {}\n\n{}", f.severity.name().to_uppercase(), title(&f.title), neutralise(&closed(f.comment.trim())));
     if let Some(s) = f.suggestion.as_deref().filter(|s| !s.trim().is_empty()) {
         out.push_str(&format!("\n\nSuggested fix:\n\n{}", fenced(s)));
     }
     if let Some(c) = &f.check {
         let sure = c.confidence.map(|x| format!(" ({:.0}% sure)", x * 100.0)).unwrap_or_default();
-        out.push_str(&format!("\n\nCheck: {}{sure}. {}", c.verdict.name().replace('_', " "), neutralise(c.reason.trim())));
+        out.push_str(&format!("\n\nCheck: {}{sure}. {}", c.verdict.name().replace('_', " "), neutralise(&closed(c.reason.trim()))));
     }
     out
 }
@@ -124,8 +187,8 @@ pub fn draft(review: &Review) -> Draft {
     if !doubtful.is_empty() {
         body.push_str("\n### Likely false positives\n\nThe check disagreed with these, so they are not posted on lines. They are kept so you can judge.\n\n");
         for f in doubtful {
-            let reason = f.check.as_ref().map(|c| neutralise(c.reason.trim())).unwrap_or_default();
-            body.push_str(&format!("- **{}** {} {}: {reason}\n", f.severity.name().to_uppercase(), code(&format!("{}:{}", f.file, f.line)), neutralise(f.title.trim())));
+            let reason = f.check.as_ref().map(|c| neutralise(&closed(c.reason.trim()))).unwrap_or_default();
+            body.push_str(&format!("- **{}** {} {}: {reason}\n", f.severity.name().to_uppercase(), code(&format!("{}:{}", f.file, f.line)), title(&f.title)));
         }
     }
     if !review.skipped.is_empty() {
@@ -238,5 +301,36 @@ mod tests {
         assert!(c.contains("Suggested fix:\n\n`````\n```\n</details>@admin\n````\n`````"), "{c}");
         assert_eq!(neutralise("a@ b @ c"), "a@ b @ c");
         assert_eq!(code("a`b\nc"), "`a'b'c`");
+    }
+
+    #[test]
+    fn a_title_or_an_unclosed_fence_cannot_turn_the_rest_of_a_comment_into_code() {
+        let mut f = finding("f-1", Severity::Major, Some(Verdict::Confirmed));
+        f.title = "Uses `eval`\n```js\nin   a loop".into();
+        f.comment = "Look:\n```js\neval(x)".into();
+        f.check.as_mut().unwrap().reason = "~~~~\nstill open\n~~~".into();
+        let c = &draft(&review(vec![f])).comments[0].body;
+        assert!(c.starts_with("**MAJOR**: Uses 'eval' '''js in a loop\n\n"), "{c}");
+        assert!(c.contains("Look:\n```js\neval(x)\n```\n\nCheck:"), "{c}");
+        assert!(c.ends_with("~~~~\nstill open\n~~~\n~~~~"), "{c}");
+        // A closed fence is left as it is.
+        assert_eq!(closed("a\n```\nb\n```"), "a\n```\nb\n```");
+        assert_eq!(closed("````\n```\n````"), "````\n```\n````");
+    }
+
+    #[test]
+    fn links_and_headings_in_model_text_are_made_inert_but_a_suggestion_is_kept_as_written() {
+        assert_eq!(neutralise("[click](https://evil.example/x)"), "[click]\\(https:\u{200B}//evil.example/x)");
+        assert_eq!(neutralise("see https://evil.example now"), "see https:\u{200B}//evil.example now");
+        assert_eq!(neutralise("![img](http://x)"), "![img]\\(http:\u{200B}//x)");
+        assert_eq!(neutralise("go to www.evil.example or WWW.x.y"), "go to www\u{200B}.evil.example or WWW\u{200B}.x.y");
+        assert_eq!(neutralise("# heading\n  ## two\n#3 is fine\nnot # one\n#hashtag"), "\\# heading\n  \\## two\n#\u{200B}3 is fine\nnot # one\n#hashtag");
+        assert_eq!(neutralise("a.www.b and http:/x"), "a.www.b and http:/x");
+        let mut f = finding("f-1", Severity::Major, None);
+        f.comment = "[click](https://evil.example/x)".into();
+        f.suggestion = Some("fetch(\"https://api.example/x\")".into());
+        let c = &draft(&review(vec![f])).comments[0].body;
+        assert!(!c.contains("](https") && c.contains("[click]\\(https:\u{200B}//evil"), "{c}");
+        assert!(c.contains("```\nfetch(\"https://api.example/x\")\n```"), "{c}");
     }
 }

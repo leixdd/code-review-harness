@@ -115,6 +115,13 @@ mod tests {
     #[test]
     fn only_a_complete_review_with_no_findings_reads_as_clean() {
         assert_eq!(headline(&review(Status::Complete, vec![], 0)), "Review complete: 1 file reviewed, no problems found.");
+        // Every proposal dropped is no clean result.
+        let mut all_dropped = review(Status::Complete, vec![], 0);
+        all_dropped.dropped = 3;
+        assert_eq!(
+            headline(&all_dropped),
+            "Review complete: 1 file reviewed, no findings on its lines; 3 the reviewer proposed pointed at no line of the diff and were dropped. This is not a clean result."
+        );
         for r in [review(Status::Incomplete, vec![], 2), review(Status::NothingToReview, vec![], 0)] {
             let h = headline(&r);
             assert!(h.contains("not a clean result") && !h.contains("no problems"), "{h}");

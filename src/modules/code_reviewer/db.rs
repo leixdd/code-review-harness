@@ -104,11 +104,15 @@ const CLAIM_LOCK: i64 = 1_000_001;
 /// `running` by the same statement, and the lock is held until that
 /// change is committed, so the next claim counts it. A lower limit stops
 /// further claims; running reviews are never stopped.
+///
+/// `started_at` is `clock_timestamp()`, not `now()`: `now()` is the time
+/// the transaction began, taken before the wait for the lock, so a review
+/// queued during that wait would seem to start before it was created.
 pub async fn claim(pool: &PgPool) -> sqlx::Result<Option<ReviewRow>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(CLAIM_LOCK).execute(&mut *tx).await?;
     let row = sqlx::query_as(concat!(
-        "UPDATE reviews SET status = 'running', started_at = now(), stage = NULL, progress = NULL, error = NULL
+        "UPDATE reviews SET status = 'running', started_at = clock_timestamp(), stage = NULL, progress = NULL, error = NULL
          WHERE id = (SELECT id FROM reviews WHERE status = 'queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
            AND (SELECT count(*) FROM reviews WHERE status = 'running') < (SELECT max_concurrent_reviews FROM settings WHERE id)
          RETURNING ",
@@ -253,9 +257,24 @@ pub async fn set_auto_post(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()
     sqlx::query("UPDATE repositories SET auto_post = $2 WHERE id = $1").bind(id).bind(on).execute(pool).await.map(|_| ())
 }
 
-/// Removes a repository; its reviews are kept, no longer linked to it.
-pub async fn delete_repository(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
-    Ok(sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(pool).await?.rows_affected() == 1)
+/// Removes a repository; its reviews are kept, no longer linked to it. Its
+/// queued reviews fail first with `queued_error`, in the same transaction,
+/// so none of them runs (or is posted) after it is gone.
+pub async fn delete_repository(pool: &PgPool, id: Uuid, queued_error: &str) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE reviews SET status = 'failed', finished_at = now(), error = $2 WHERE repository_id = $1 AND status = 'queued'")
+        .bind(id)
+        .bind(queued_error)
+        .execute(&mut *tx)
+        .await?;
+    let deleted = sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected() == 1;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// A review's repository now (null once the repository is removed).
+pub async fn repository_of(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT repository_id FROM reviews WHERE id = $1").bind(id).fetch_one(pool).await
 }
 
 /// How the last look at a repository went.

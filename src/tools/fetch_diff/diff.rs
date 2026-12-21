@@ -25,7 +25,7 @@ pub fn fetch(repo: &Path, base: &str, head: Option<&str>) -> Result<Fetched> {
             (format!("{base}...{head}"), format!("{base}...{head} in {name}"))
         }
         None => {
-            let fork = git::run(repo, &["merge-base", base, "HEAD"])?.trim().to_string();
+            let fork = git::run(repo, &["merge-base", base, "HEAD"]).map_err(|e| no_such_revision(repo, e, &[base]))?.trim().to_string();
             if fork.is_empty() {
                 bail!("{base} and HEAD share no history");
             }
@@ -35,11 +35,24 @@ pub fn fetch(repo: &Path, base: &str, head: Option<&str>) -> Result<Fetched> {
     let mut args: Vec<&str> = FLAGS.to_vec();
     args.push(&range);
     args.push("--");
-    let diff = git::run(repo, &args)?;
+    let diff = git::run(repo, &args).map_err(|e| no_such_revision(repo, e, &[base, head.unwrap_or(base)]))?;
     if diff.len() > MAX_DIFF_BYTES {
         bail!("the diff is {} MB, over the {} MB this tool takes: review a smaller range", diff.len() / 1_048_576, MAX_DIFF_BYTES / 1_048_576);
     }
     Ok(Fetched { diff, scope })
+}
+
+/// git's failure when a revision does not exist becomes a sentence naming
+/// it (the first of `revs` that does not resolve to a commit); any other
+/// failure keeps git's words.
+fn no_such_revision(repo: &Path, e: anyhow::Error, revs: &[&str]) -> anyhow::Error {
+    let said = e.to_string();
+    if !["Not a valid object name", "unknown revision", "bad revision"].iter().any(|m| said.contains(m)) {
+        return e;
+    }
+    // Each was checked by `check_revision`, so none can be read as an option.
+    let missing = revs.iter().find(|r| git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]).is_err()).unwrap_or(&revs[0]);
+    anyhow::anyhow!("\"{missing}\" is not a branch, tag or commit in this checkout.")
 }
 
 #[cfg(test)]
@@ -85,7 +98,11 @@ mod tests {
     fn a_bad_base_or_a_folder_that_is_no_checkout_is_refused() {
         let dir = repo("bad");
         assert!(fetch(&dir, "--output=/tmp/x", None).is_err());
-        assert!(fetch(&dir, "no-such-branch", None).is_err());
+        for (base, head) in [("no-such-branch", None), ("no-such-branch", Some("feature")), ("main", Some("nope/x"))] {
+            let e = fetch(&dir, base, head).unwrap_err().to_string();
+            let name = if base == "main" { "nope/x" } else { base };
+            assert_eq!(e, format!("\"{name}\" is not a branch, tag or commit in this checkout."));
+        }
         assert!(fetch(&std::env::temp_dir().join("reviewer-no-such-dir"), "main", None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

@@ -19,12 +19,20 @@ export function field(id, label, control, help) {
 }
 
 // A labelled on/off switch: a real checkbox, so it works from the keyboard.
-// `change(on)` is awaited; when it fails the switch goes back.
-export function toggle(id, label, on, change, help) {
-  const input = h("input", { id, type: "checkbox", role: "switch", checked: on });
+// `change(on)` is awaited; when it fails the switch goes back. While it is
+// saving, further presses are ignored but the switch is never disabled
+// (disabling would take the keyboard focus away). `name`, when given, is
+// its accessible name (when the visible label is the same on every row).
+export function toggle(id, label, on, change, help, name) {
+  const input = h("input", { id, type: "checkbox", role: "switch", checked: on, "aria-label": name });
   const error = h("span", { class: "error small", role: "alert" });
+  let saving = false;
+  input.addEventListener("click", (event) => {
+    if (saving) event.preventDefault();
+  });
   input.addEventListener("change", async () => {
-    input.disabled = true;
+    saving = true;
+    input.setAttribute("aria-busy", "true");
     error.textContent = "";
     try {
       await change(input.checked);
@@ -32,7 +40,8 @@ export function toggle(id, label, on, change, help) {
       input.checked = !input.checked;
       error.textContent = err.message;
     }
-    input.disabled = false;
+    saving = false;
+    input.removeAttribute("aria-busy");
   });
   return h("div", { class: "toggle" },
     h("label", { class: "switch", for: id }, input, h("span", {}, label)),
