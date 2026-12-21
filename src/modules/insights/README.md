@@ -23,7 +23,7 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 
 **Who marks.** Nobody is signed in: the server has no sign-in (backlog B-11, parked), so a mark is anonymous. Anyone who can reach the API can set, change or take back any mark, and no author or history is kept, only the last mark per finding. Until B-11, the marks are as trustworthy as the network the server is on.
 
-**On by default.** `REVIEWER_MODULES` defaults to every module (`code_reviewer,insights,guidelines`), so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off, leave it out of the list (`REVIEWER_MODULES=code_reviewer,guidelines`); its table, if made, is kept.
+**On by default.** `REVIEWER_MODULES` defaults to every module (`code_reviewer,insights,costs,guidelines`), so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off, leave it out of the list (for example `REVIEWER_MODULES=code_reviewer,costs,guidelines`); its table, if made, is kept.
 
 ## Tables (migrations 2000-2999)
 

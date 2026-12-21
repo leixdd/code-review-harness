@@ -4,7 +4,10 @@
 //! module sees no other. Where one module needs another's function, it
 //! declares the plain function it wants and the shell hands it over here
 //! when both are on: the insights module gets the code reviewer's records
-//! and queue (`insights::Reviews`, built in `reviews_for_insights`).
+//! and queue (`insights::Reviews`, built in `reviews_for_insights`); the
+//! costs module gets the same records (`finished_since`), and the code
+//! reviewer's poller gets the costs module's answer to "may automatic
+//! reviews be queued now?" (`code_reviewer::AutoGate`, `auto_gate`).
 //!
 //! `http`, `module` and `events` (layer 4) are below the modules: every
 //! module's handlers answer with `http`, every module describes itself with
@@ -18,7 +21,7 @@ pub mod migrate;
 pub mod module;
 pub mod pages;
 
-use crate::modules::{code_reviewer, guidelines, insights};
+use crate::modules::{code_reviewer, costs, guidelines, insights};
 use crate::pipeline::Config;
 use anyhow::{bail, Context, Result};
 use axum::routing::get;
@@ -30,10 +33,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Every module the server knows, in navigation order.
-pub static MODULES: [&Module; 3] = [&code_reviewer::MODULE, &insights::MODULE, &guidelines::MODULE];
+pub static MODULES: [&Module; 4] = [&code_reviewer::MODULE, &insights::MODULE, &costs::MODULE, &guidelines::MODULE];
 
 /// The default `REVIEWER_MODULES`: all of them.
-pub const DEFAULT_MODULES: &str = "code_reviewer,insights,guidelines";
+pub const DEFAULT_MODULES: &str = "code_reviewer,insights,costs,guidelines";
 
 fn known() -> String {
     MODULES.iter().map(|m| m.id).collect::<Vec<_>>().join(", ")
@@ -120,6 +123,7 @@ pub struct Parts {
     pub events: events::Events,
     pub code_reviewer: Option<Arc<code_reviewer::ReviewerState>>,
     pub insights: Option<Arc<insights::InsightsState>>,
+    pub costs: Option<Arc<costs::CostsState>>,
     pub guidelines: Option<Arc<guidelines::GuidelinesState>>,
     /// `None`: the API only.
     pub web_dir: Option<PathBuf>,
@@ -132,13 +136,16 @@ pub struct Parts {
 /// `index.html`, every other path is a static file. With no web folder
 /// only `/api` is served: the API never depends on the page.
 pub fn router(parts: Parts) -> Router {
-    let Parts { enabled, events, code_reviewer, insights, guidelines, web_dir, modules_dir } = parts;
+    let Parts { enabled, events, code_reviewer, insights, costs, guidelines, web_dir, modules_dir } = parts;
     let mut api = Router::new().route("/modules", get(list_modules).with_state(enabled.clone())).merge(live::router(events));
     if let Some(state) = code_reviewer {
         api = api.merge(code_reviewer::router(state));
     }
     if let Some(state) = insights {
         api = api.merge(insights::router(state));
+    }
+    if let Some(state) = costs {
+        api = api.merge(costs::router(state));
     }
     if let Some(state) = guidelines {
         api = api.merge(guidelines::router(state));
@@ -172,8 +179,11 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
         let connected = enabled.has(code_reviewer::MODULE.id).then(|| connected_for_guidelines(pool.clone()));
         guidelines::start(pool.clone(), events.clone(), config.clone(), connected)
     });
-    let code_reviewer = if enabled.has(code_reviewer::MODULE.id) {
-        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir).await?;
+    let reviews_on = enabled.has(code_reviewer::MODULE.id);
+    let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone()))));
+    let code_reviewer = if reviews_on {
+        let gate = costs.clone().map(auto_gate);
+        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir, gate).await?;
         Some(state)
     } else {
         None
@@ -184,13 +194,40 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     if settings.web_dir.is_none() {
         eprintln!("Serving the API only (REVIEWER_WEB_DIR=none): no page");
     }
-    axum::serve(listener, router(Parts { enabled, events, code_reviewer, insights, guidelines: guidelines_state, web_dir: settings.web_dir, modules_dir: settings.modules_dir }))
+    axum::serve(listener, router(Parts { enabled, events, code_reviewer, insights, costs, guidelines: guidelines_state, web_dir: settings.web_dir, modules_dir: settings.modules_dir }))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             eprintln!("Shutting down; running reviews are requeued at the next start");
         })
         .await?;
     Ok(())
+}
+
+/// The code reviewer's finished reviews since a time, as records, for the
+/// insights module (handed over only while the code reviewer is on).
+fn finished_since(pool: sqlx::PgPool) -> insights::FinishedSince {
+    Arc::new(move |since| {
+        let pool = pool.clone();
+        Box::pin(async move { Ok(code_reviewer::finished_since(&pool, since).await?) })
+    })
+}
+
+/// The same query with an upper bound, as the costs module asks for it to
+/// read a whole month page by page.
+fn finished_between(pool: sqlx::PgPool) -> costs::FinishedBetween {
+    Arc::new(move |since, until| {
+        let pool = pool.clone();
+        Box::pin(async move { Ok(code_reviewer::finished_between(&pool, since, until).await?) })
+    })
+}
+
+/// The costs module's answer to "may automatic reviews be queued now?", as
+/// the code reviewer's poller asks it.
+fn auto_gate(costs: Arc<costs::CostsState>) -> code_reviewer::AutoGate {
+    Arc::new(move || {
+        let costs = costs.clone();
+        Box::pin(async move { costs::auto_paused(&costs).await })
+    })
 }
 
 /// The code reviewer's connected repositories, as the guidelines module
@@ -205,12 +242,9 @@ fn connected_for_guidelines(pool: sqlx::PgPool) -> guidelines::Connected {
 /// The code reviewer's records and queue, as the insights module asks for
 /// them (handed over only while the code reviewer is on).
 fn reviews_for_insights(pool: sqlx::PgPool) -> insights::Reviews {
-    let (a, b, c) = (pool.clone(), pool.clone(), pool);
+    let (b, c) = (pool.clone(), pool.clone());
     insights::Reviews {
-        finished_since: Arc::new(move |since| {
-            let pool = a.clone();
-            Box::pin(async move { Ok(code_reviewer::finished_since(&pool, since).await?) })
-        }),
+        finished_since: finished_since(pool),
         finished_one: Arc::new(move |id| {
             let pool = b.clone();
             Box::pin(async move { Ok(code_reviewer::finished_one(&pool, id).await?) })
@@ -229,11 +263,15 @@ fn reviews_for_insights(pool: sqlx::PgPool) -> insights::Reviews {
 mod tests {
     use super::*;
 
+    /// The tests that write this month's reviews to the scratch database
+    /// take turns, so one's sums never see the other's rows.
+    static THIS_MONTH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn the_module_list_is_parsed_plainly() {
         assert_eq!(Enabled::parse(" Code-Reviewer, code_reviewer ").unwrap().names(), "code_reviewer");
-        assert!(Enabled::parse("code_reviewer,billing").unwrap_err().to_string().contains("the modules are: code_reviewer, insights, guidelines"));
-        assert_eq!(Enabled::parse(DEFAULT_MODULES).unwrap().names(), "code_reviewer, insights, guidelines");
+        assert!(Enabled::parse("code_reviewer,billing").unwrap_err().to_string().contains("the modules are: code_reviewer, insights, costs, guidelines"));
+        assert_eq!(Enabled::parse(DEFAULT_MODULES).unwrap().names(), "code_reviewer, insights, costs, guidelines");
         assert_eq!(Enabled::parse("insights").unwrap().names(), "insights");
         assert!(Enabled::parse(" , ").unwrap_err().to_string().contains("no module is enabled"));
     }
@@ -243,7 +281,7 @@ mod tests {
         use tower::ServiceExt;
         let web = std::env::temp_dir().join(format!("reviewer-shell-{}", std::process::id()));
         // Only the shell's own route exists with no module state.
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, guidelines: None, web_dir: Some(web.clone()), modules_dir: web });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: None, guidelines: None, web_dir: Some(web.clone()), modules_dir: web });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -271,7 +309,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
         let state = insights::start(pool, events::Events::new(), None);
         let dir = std::env::temp_dir().join(format!("reviewer-insights-{}", std::process::id()));
-        let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), guidelines: None, web_dir: None, modules_dir: dir });
+        let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), costs: None, guidelines: None, web_dir: None, modules_dir: dir });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -303,6 +341,7 @@ mod tests {
     async fn insights_reads_the_code_reviewers_reviews_through_the_shell() {
         use tower::ServiceExt;
         let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let _turn = THIS_MONTH.lock().await;
         let pool = PgPoolOptions::new().connect(&url).await.unwrap();
         migrate::run(&pool, &[&code_reviewer::MODULE, &insights::MODULE]).await.unwrap();
         let (done, failed) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
@@ -338,7 +377,7 @@ mod tests {
             let events = events::Events::new();
             let mut heard = events.subscribe();
             let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())));
-            let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), guidelines: None, web_dir: None, modules_dir: std::env::temp_dir() });
+            let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), costs: None, guidelines: None, web_dir: None, modules_dir: std::env::temp_dir() });
             let call = |method: &'static str, path: String, body: Option<&'static str>| {
                 let app = app.clone();
                 async move {
@@ -404,7 +443,7 @@ mod tests {
         let web = std::env::temp_dir().join(format!("reviewer-apionly-{}", std::process::id()));
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("index.html"), "INDEX").unwrap();
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, guidelines: None, web_dir: None, modules_dir: web.clone() });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: None, guidelines: None, web_dir: None, modules_dir: web.clone() });
         let status = |path: &'static str| {
             let app = app.clone();
             async move { app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
@@ -419,5 +458,149 @@ mod tests {
             assert_eq!(status(path).await, 404, "{path}");
         }
         std::fs::remove_dir_all(web).unwrap();
+    }
+
+    #[tokio::test]
+    async fn costs_answers_with_the_code_reviewer_off_and_in_api_only_mode() {
+        use tower::ServiceExt;
+        // No query of reviews runs without the code reviewer; the month needs no table.
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let state = costs::start(pool, events::Events::new(), None);
+        let app = router(Parts { enabled: Enabled::parse("costs").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: Some(state), guidelines: None, web_dir: None, modules_dir: std::env::temp_dir() });
+        let get = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                let status = res.status().as_u16();
+                (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap())
+            }
+        };
+        let (status, m) = get("/api/costs?month=2026-11").await;
+        assert_eq!(status, 200);
+        assert_eq!((m["month"].as_str(), m["reviews_available"].as_bool(), m["totals"]["reviews"].as_u64()), (Some("2026-11"), Some(false), Some(0)));
+        let (status, list) = get("/api/costs/months").await;
+        assert_eq!((status, list["months"].as_array().map(Vec::len)), (200, Some(12)));
+        assert_eq!(get("/api/costs?month=2026-13").await.0, 400);
+        assert_eq!(get("/api/reviews").await.0, 404);
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one (a scratch database). The code reviewer's rows read by the costs
+    /// module through the shell: billed sums split by model, a login review
+    /// apart with its reported figure, an unknown one counted; the budget
+    /// set, a crossing published once, the pause answer the poller gets.
+    #[tokio::test]
+    async fn costs_reads_the_code_reviewers_reviews_and_keeps_the_budget() {
+        use tower::ServiceExt;
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let _turn = THIS_MONTH.lock().await;
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        migrate::run(&pool, &[&code_reviewer::MODULE, &costs::MODULE]).await.unwrap();
+        let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+        let before: (Option<f64>, i32, String, Option<String>, Option<String>) = sqlx::query_as("SELECT monthly_usd::float8, warn_at_percent, on_exceed, alert_month, alert_level FROM cost_budget").fetch_one(&pool).await.unwrap();
+        // From no budget and nothing published, whatever an earlier run left.
+        sqlx::query("UPDATE cost_budget SET monthly_usd = NULL, alert_month = NULL, alert_level = NULL").execute(&pool).await.unwrap();
+        let body = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                // What this month spent before these rows, so the test holds on a used database.
+                let (records, _) = code_reviewer::finished_since(&pool, costs::model::Month::of(chrono::Utc::now()).start()).await.unwrap();
+                let mut base = costs::model::Sums::default();
+                records.iter().for_each(|r| base.add(r));
+                let repo_name = format!("o/test-costs-{}", ids[0].simple());
+                let tool = serde_json::json!({"review-changes": {"calls": 1, "failed_calls": 0, "calls_without_usage": 0, "prompt_tokens": 10, "completion_tokens": 10}});
+                let api = serde_json::json!({"version": 1, "provider": "api", "chat_model": "m", "by_tool": tool, "stages": {}, "run_secs": 1.0,
+                                             "prices": {"input_per_m": 1.0, "output_per_m": 1.0, "from": "settings"}, "cost_usd": 0.6});
+                let login = serde_json::json!({"version": 1, "provider": "claude-cli", "chat_model": "", "by_tool": tool, "stages": {}, "run_secs": 1.0,
+                                               "prices": {"input_per_m": 0.0, "output_per_m": 0.0, "from": "subscription"}, "cost_usd": null, "reported_cost_usd": 0.9});
+                let unknown = serde_json::json!({"version": 1, "provider": "gemini-cli", "chat_model": "m", "by_tool": tool, "stages": {}, "run_secs": 1.0, "prices": null, "cost_usd": 3.0});
+                let request = serde_json::json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": repo_name, "pull_number": 3});
+                for (id, usage) in ids.iter().zip([api, login, unknown]) {
+                    sqlx::query("INSERT INTO reviews (id, status, request, error, usage, started_at, finished_at) VALUES ($1, 'failed', $2, 'x', $3, now(), now())")
+                        .bind(id).bind(&request).bind(&usage).execute(&pool).await.unwrap();
+                }
+                let events = events::Events::new();
+                let mut heard = events.subscribe();
+                let state = costs::start(pool.clone(), events.clone(), Some(finished_between(pool.clone())));
+                let app = router(Parts { enabled: Enabled::parse("code_reviewer,costs").unwrap(), events, code_reviewer: None, insights: None, costs: Some(state.clone()), guidelines: None, web_dir: None, modules_dir: std::env::temp_dir() });
+                let call = |method: &'static str, path: &'static str, body: Option<String>| {
+                    let app = app.clone();
+                    async move {
+                        let mut req = axum::http::Request::builder().method(method).uri(path);
+                        if body.is_some() {
+                            req = req.header("content-type", "application/json");
+                        }
+                        let res = app.oneshot(req.body(axum::body::Body::from(body.unwrap_or_default())).unwrap()).await.unwrap();
+                        let status = res.status().as_u16();
+                        (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap()).unwrap_or_default())
+                    }
+                };
+                let (status, m) = call("GET", "/api/costs", None).await;
+                assert_eq!(status, 200, "{m}");
+                let repo = m["by_repository"].as_array().unwrap().iter().find(|r| r["repository"] == repo_name.as_str()).unwrap().clone();
+                assert_eq!((repo["reviews"].as_u64(), repo["known"].as_u64(), repo["unknown"].as_u64(), repo["login"].as_u64(), repo["api"].as_u64()), (Some(3), Some(2), Some(1), Some(1), Some(1)));
+                assert!((repo["billed_usd"].as_f64().unwrap() - 0.6).abs() < 1e-9 && (repo["reported_usd"].as_f64().unwrap() - 0.9).abs() < 1e-9, "{repo}");
+                // The 0.6 review is among the most expensive unless ten dearer ones already are.
+                let top = m["top"].as_array().unwrap();
+                assert!(top.iter().any(|r| r["id"] == serde_json::json!(ids[0])) || (top.len() == 10 && top.iter().all(|r| r["billed_usd"].as_f64().unwrap() >= 0.6)), "{m}");
+                // A budget just above what is spent: warning at 80%, published once.
+                let spent = base.billed_usd + 0.6;
+                let budget = ((spent / 0.85) * 100.0).ceil() / 100.0;
+                let (status, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"budget_usd": budget, "warn_at_percent": 80, "on_exceed": "pause_auto"}).to_string())).await;
+                assert_eq!(status, 200, "{b}");
+                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool()), (Some("warning"), Some(false)));
+                let mut kinds = Vec::new();
+                for _ in 0..2 {
+                    let Ok(events::Received::Event(e)) = tokio::time::timeout(std::time::Duration::from_secs(5), heard.next()).await else { panic!("an expected event did not come") };
+                    kinds.push((e.kind.clone(), e.data["state"].as_str().map(str::to_owned)));
+                }
+                assert_eq!(kinds, [("costs.changed".to_string(), None), ("costs.budget".to_string(), Some("warning".to_string()))]);
+                // Saved again at the same level: changed, no second crossing.
+                call("PUT", "/api/costs/budget", Some(serde_json::json!({"warn_at_percent": 80}).to_string())).await;
+                // Over: published, and automatic review paused with a reason.
+                let small = ((spent * 0.5) * 100.0).floor().max(1.0) / 100.0;
+                let (_, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"budget_usd": small}).to_string())).await;
+                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool()), (Some("over"), Some(true)), "{b}");
+                assert!(costs::auto_paused(&state).await.unwrap().contains("Automatic review is paused"));
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    let Ok(events::Received::Event(e)) = tokio::time::timeout(std::time::Duration::from_secs(5), heard.next()).await else { panic!("an expected event did not come") };
+                    seen.push((e.kind.clone(), e.data["state"].as_str().map(str::to_owned)));
+                }
+                assert_eq!(seen, [("costs.changed".to_string(), None), ("costs.changed".to_string(), None), ("costs.budget".to_string(), Some("over".to_string()))]);
+                // The budget raised above the spend, still pause_auto: no longer over, going on.
+                let raised = ((spent * 4.0) * 100.0).ceil() / 100.0;
+                let (_, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"budget_usd": raised}).to_string())).await;
+                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool(), b["on_exceed"].as_str()), (Some("ok"), Some(false), Some("pause_auto")), "{b}");
+                assert_eq!(costs::auto_paused(&state).await, None);
+                // Over again with warn only: over, but not paused.
+                let (_, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"budget_usd": small, "on_exceed": "warn"}).to_string())).await;
+                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool(), b["complete"].as_bool()), (Some("over"), Some(false), Some(true)));
+                assert_eq!(costs::auto_paused(&state).await, None);
+                // Two updates of different keys at once: both kept (one statement each).
+                for _ in 0..10 {
+                    let (x, y) = tokio::join!(
+                        call("PUT", "/api/costs/budget", Some(r#"{"warn_at_percent": 61}"#.into())),
+                        call("PUT", "/api/costs/budget", Some(r#"{"on_exceed": "pause_auto"}"#.into()))
+                    );
+                    assert_eq!((x.0, y.0), (200, 200));
+                    let (_, b) = call("GET", "/api/costs/budget", None).await;
+                    assert_eq!((b["warn_at_percent"].as_i64(), b["on_exceed"].as_str()), (Some(61), Some("pause_auto")), "{b}");
+                    call("PUT", "/api/costs/budget", Some(r#"{"warn_at_percent": 80, "on_exceed": "warn"}"#.into())).await;
+                }
+                assert_eq!(call("PUT", "/api/costs/budget", Some(r#"{"budget_usd": -2}"#.into())).await.0, 400);
+                assert_eq!(call("PUT", "/api/costs/budget", Some(r#"{"warn_at_percent": 100}"#.into())).await.0, 400);
+                let (status, b) = call("PUT", "/api/costs/budget", Some(r#"{"budget_usd": null}"#.into())).await;
+                assert_eq!(status, 200, "{b}");
+                assert_eq!((b["state"].as_str(), b["budget_usd"].clone()), (Some("none"), serde_json::Value::Null));
+            }
+        });
+        let outcome = body.await;
+        sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(ids.to_vec()).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE cost_budget SET monthly_usd = $1::float8::numeric(14, 2), warn_at_percent = $2, on_exceed = $3, alert_month = $4, alert_level = $5")
+            .bind(before.0).bind(before.1).bind(before.2).bind(before.3).bind(before.4).execute(&pool).await.unwrap();
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e.into_panic());
+        }
     }
 }

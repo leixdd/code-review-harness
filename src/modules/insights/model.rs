@@ -407,6 +407,7 @@ mod tests {
             guideline_files: vec![],
             stacks: vec!["Rust".into(), "Python".into()],
             cost_usd: cost,
+            charges: crate::pipeline::record::charges(None, false),
             requests: Requests { chat_calls: 4, no_answer: 1, retries: 1, ..Requests::default() },
             dropped: 1,
             not_reviewed: 0,

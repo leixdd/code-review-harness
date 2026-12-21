@@ -341,6 +341,17 @@ pub struct RepositoryJson {
     /// With automatic review on: the new commits of a pull request
     /// reviewed here are reviewed too (a follow-up review).
     pub review_new_commits: bool,
+    /// With automatic review on: why nothing is queued automatically now
+    /// (the monthly budget is spent); `null` when it is not paused.
+    pub auto_paused: Option<String>,
+}
+
+impl RepositoryJson {
+    /// With the gate's answer: said only while automatic review is on.
+    pub fn paused(mut self, why: Option<String>) -> RepositoryJson {
+        self.auto_paused = why.filter(|_| self.auto_review);
+        self
+    }
 }
 
 impl From<RepositoryRow> for RepositoryJson {
@@ -356,6 +367,7 @@ impl From<RepositoryRow> for RepositoryJson {
             created_at: r.created_at,
             reviews: r.reviews,
             review_new_commits: r.review_new_commits,
+            auto_paused: None,
         }
     }
 }
@@ -1225,6 +1237,16 @@ mod tests {
         assert_eq!(usage_note(&usage).unwrap(), "It ran on the OpenCode login: 1200 input and 300 output tokens in 1 call(s); $0.0123 reported by the tool, not a charge.");
         assert_eq!(ran_on(&usage).unwrap(), "ran on the OpenCode login");
         assert!(usage_note(&Usage::new("m")).is_none());
+    }
+
+    #[test]
+    fn auto_paused_is_said_only_for_a_repository_with_automatic_review_on() {
+        let now = Utc::now();
+        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true };
+        let why = Some("Automatic review is paused: over budget.".to_string());
+        assert_eq!(RepositoryJson::from(row(true)).paused(why.clone()).auto_paused, why);
+        assert_eq!(RepositoryJson::from(row(false)).paused(why).auto_paused, None);
+        assert_eq!(RepositoryJson::from(row(true)).paused(None).auto_paused, None);
     }
 
     #[test]

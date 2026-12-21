@@ -17,7 +17,8 @@ What any front end builds its navigation from.
 
 ```json
 {"modules": [{"id": "code_reviewer", "enabled": true, "category": "code", "order": 1, "name": "Code reviewer"},
-             {"id": "insights", "enabled": true, "category": "general", "order": 2, "name": "Insights"}]}
+             {"id": "insights", "enabled": true, "category": "general", "order": 2, "name": "Insights"},
+             {"id": "costs", "enabled": true, "category": "general", "order": 3, "name": "Costs"}]}
 ```
 
 ## Code reviewer: reviews
@@ -214,8 +215,10 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
- "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true}
+ "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null}
 ```
+
+`auto_paused`: with automatic review on, the sentence saying why nothing is queued automatically now (the costs module's monthly budget is spent and set to `pause_auto`, [Costs](#costs)); null otherwise, and always null with the costs module off. While it is set the poller does not look at the repository, so `last_polled_at` stays as it was; a pull request opened meanwhile is reviewed at the first look once it is null again.
 
 Errors: 400 for an address that is not a GitHub repository, GitHub not connected, or a repository GitHub does not have or the token cannot see (GitHub's own reason in the sentence: bad token, no access, rate limit); 409 when it is connected already (names compare without case).
 
@@ -324,7 +327,7 @@ Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "do
 
 ## Insights
 
-The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,guidelines`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; leaving `insights` out of the list keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
 ### `GET /api/insights?days=30`
 
@@ -399,6 +402,52 @@ The server's health now, as JSON; there in API-only mode too.
 ```
 
 `queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did.
+
+## Costs
+
+The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
+
+**Who can change the budget.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and set it low with `pause_auto` to stop automatic review on every repository. No author or history is kept. Until B-11, the budget is as trustworthy as the network the server is on.
+
+**What is billed.** `billed_usd` = `chat_usd` + `decision_usd`, over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
+
+A **sums** object: `{reviews, billed_usd, chat_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
+
+### `GET /api/costs?month=YYYY-MM`
+
+One month; the current one without `month`. 400 for a month that is not `YYYY-MM` (2000-01 to 2100-12).
+
+```json
+{"month": "2026-12", "timezone": "UTC", "reviews_available": true, "truncated": false,
+ "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "decision_usd": 0.0, "known": 5, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
+ "by_repository": [{"repository": "ann/shop", "reviews": 6, "billed_usd": 0.96, "...": "the same sums"}],
+ "top": [{"id": "…", "finished_at": "…", "status": "done", "repository": "ann/shop", "pull_number": 4, "trigger": "auto",
+          "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "decision_usd": 0.0, "reported_usd": null}],
+ "reported_note": "Reported by the tool, not a charge: …"}
+```
+
+`truncated: true`: the month was not read whole, so its sums are a lower bound. `by_repository`: most billed first; `repository` is null for pasted diffs. `top`: the 10 most billed reviews of the month (billed above 0); `billing` is `api`, `login`, `none` (never started) or `unknown`.
+
+### `GET /api/costs/months`
+
+The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "reviews_available": true, "truncated": false, "months": [{"month": "2026-01", "truncated": false, ...sums}], "reported_note": "…"}`. Each month is read on its own; its `truncated` says it was not read whole (its sums are a lower bound), and the top-level `truncated` is true when any month is.
+
+### `GET /api/costs/budget`
+
+```json
+{"budget_usd": 1.1, "warn_at_percent": 80, "on_exceed": "pause_auto", "month": "2026-12", "timezone": "UTC",
+ "spent_usd": 0.96, "unknown_reviews": 1, "percent_used": 87.3, "remaining_usd": 0.14, "state": "warning",
+ "projection_usd": 1.44, "projection_note": "A straight-line estimate: …", "auto_paused": false, "paused_reason": null,
+ "complete": true, "problem": null, "reviews_available": true}
+```
+
+`budget_usd` null: no budget (the default); then `percent_used` and `remaining_usd` are null and `state` is `none`. `state`: `ok`, `warning` (at or above `warn_at_percent`), `over` (at or above the budget). `spent_usd` is the month's billed sum; the reviews with an unknown cost are not in it (`unknown_reviews`). `projection_usd` is a straight-line estimate (the spend so far divided by the share of the month gone), null in the first 3 days of the month. `auto_paused` is true when `on_exceed` is `pause_auto` and `state` is `over`: automatic reviews and follow-ups are not queued (manual reviews still run); `paused_reason` is the sentence the repository pages show.
+
+`complete: false` with `problem` (a sentence): the month was not read whole, so `spent_usd` is a lower bound and `state` may be too low, never too high (an `over` it shows is real and pauses). When this month's spend could not be read at all, `spent_usd`, `percent_used`, `remaining_usd` and `projection_usd` are null, `state` is `unknown` (with a budget set), `problem` says so, and automatic review is not held back for it (the reading failure is logged); the page and its header say the budget could not be checked.
+
+### `PUT /api/costs/budget`
+
+`{"budget_usd": 25, "warn_at_percent": 80, "on_exceed": "warn"}`; only the keys given change. `budget_usd`: above 0 and at most 1,000,000 US dollars a month, rounded to cents, or null to remove the budget. `warn_at_percent`: a whole number from 1 to 99. `on_exceed`: `warn` (reviews go on) or `pause_auto`. Answers as `GET`, with the settings as saved. 400 for a value out of range, an unknown key or an empty object. The keys given are changed in one statement, so two updates of different keys at once never undo each other. Publishes `costs.changed`, then checks the month (which may publish `costs.budget`); if that check cannot be made the answer still has the saved settings, with `state: "unknown"` and `problem` saying the month could not be checked.
 
 ## Guidelines
 
@@ -502,6 +551,8 @@ Every frame from the server is one JSON text message:
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings`. |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
+| `costs.budget` | `{month, state: "warning" \| "over", percent_used, warn_at_percent, auto_paused}` | This month crossed the warning threshold or the budget, upward; once per crossing (kept across restarts). A fall (the budget raised) publishes nothing, so a later crossing is published again. Checked after each review finishes or fails, when the budget is saved, at start and every 5 minutes. |
+| `costs.changed` | `{month}` | The budget's settings were saved (`PUT /costs/budget`). |
 | `guidelines.changed` | `{scope: "default" \| "repository", name, overridden}` | A default file's override was saved or removed (`name`: `react`), or a repository's guidelines were stored or removed (`name`: `owner/name`); `overridden` says whether a stored text is now in force. Never the text. |
 
 New kinds may be added; a client ignores kinds it does not know.
