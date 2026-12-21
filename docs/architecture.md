@@ -40,6 +40,7 @@ src/
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
     code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
     insights/         mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, /api/metrics)
+    costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
   server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs,
                       live.rs (the bus as a WebSocket at GET /api/events)
 web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom, live)

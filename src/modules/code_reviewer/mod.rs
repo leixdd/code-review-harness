@@ -22,7 +22,9 @@
 //! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
 //! offers other modules, through the shell, each finished review as a
 //! `pipeline::record::ReviewRecord` and the queue now (`records.rs`:
-//! `finished_since`, `finished_one`, `queue_now`), and uses none.
+//! `finished_since`, `finished_one`, `queue_now`), and uses none. It takes
+//! from the shell one plain function, `AutoGate` ("may automatic reviews
+//! be queued now?", the costs module's budget); without it, yes.
 //!
 //! The logic is the pipeline's; this module queues reviews in Postgres,
 //! runs them on its workers, looks for new pull requests (the poller) and
@@ -73,6 +75,12 @@ pub static MODULE: Module = Module {
 /// Its tables: `migrations/*.sql`, versions 1000-1999.
 static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/code_reviewer/migrations");
 
+/// Whether automatic reviews and follow-ups may be queued now: `None`
+/// yes; `Some(why)` no, with the sentence the repository page shows. A
+/// pull request not queued for it is not marked in any way: the next look
+/// once the answer is yes queues it. Handed over by the shell.
+pub type AutoGate = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>> + Send + Sync>;
+
 /// The module's own state.
 pub struct ReviewerState {
     pub pool: PgPool,
@@ -93,6 +101,20 @@ pub struct ReviewerState {
     pub eval_dir: PathBuf,
     /// The calibration run this process is running, if any.
     pub calibrating: calibration::Calibrating,
+    /// "May automatic reviews be queued now?"; `None`: always yes.
+    pub auto_gate: Option<AutoGate>,
+    /// The poller's last answer from `auto_gate`, so a change is published.
+    pub auto_paused: Mutex<Option<String>>,
+}
+
+impl ReviewerState {
+    /// Why automatic review is paused now; `None` when it is not.
+    pub async fn auto_paused_now(&self) -> Option<String> {
+        match &self.auto_gate {
+            Some(gate) => gate().await,
+            None => None,
+        }
+    }
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
@@ -127,7 +149,7 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
 /// at once is the `settings` table's limit, checked where a review is
 /// claimed (`db::claim`), so it can change while the server runs.
 #[allow(clippy::too_many_arguments)]
-pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path) -> Result<Arc<ReviewerState>> {
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
@@ -144,7 +166,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default() });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None) });
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
     }

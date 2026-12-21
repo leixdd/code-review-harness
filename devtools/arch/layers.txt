@@ -77,6 +77,7 @@ closed 5
 sealed 5
 modules/code_reviewer 5  # reviews: the queue, the workers, the API, the page
 modules/insights 5       # how the reviewer is doing: records added up, feedback, metrics
+modules/costs 5          # what reviews cost, the monthly budget, the auto-review pause
 
 # Module-to-module imports allowed: none.
 

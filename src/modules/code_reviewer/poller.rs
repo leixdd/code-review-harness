@@ -14,6 +14,14 @@
 //! A look that changed what the repository shows (its first look, a new
 //! error or the error gone, reviews queued) is a `repository.changed`; a
 //! look that changed only the time is not published.
+//!
+//! Before each look the poller asks the gate the shell handed over ("may
+//! automatic reviews be queued now?", the costs module's budget). While the
+//! answer is no, nothing is queued and GitHub is not asked: the pull
+//! requests are not marked in any way, so the first look after the answer
+//! turns to yes queues them. A change of the answer is published as
+//! `repository.changed` for each repository with automatic review on, so
+//! its page says why automatic review is paused.
 
 use super::model::{self, Trigger};
 use super::{db, notify, ReviewerState};
@@ -39,6 +47,26 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
             return;
         }
     };
+    let paused = state.auto_paused_now().await;
+    let changed = {
+        let mut seen = state.auto_paused.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *seen != paused;
+        seen.clone_from(&paused);
+        changed
+    };
+    if changed {
+        if let Some(why) = &paused {
+            eprintln!("automatic review: {why}");
+        } else {
+            eprintln!("automatic review: going on again");
+        }
+        for repository in &repositories {
+            state.events.publish("repository.changed", notify::repository(repository.id));
+        }
+    }
+    if paused.is_some() {
+        return;
+    }
     for repository in repositories {
         let outcome = one(state, &repository).await;
         if let Ok(n) = outcome {

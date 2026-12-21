@@ -341,6 +341,17 @@ pub struct RepositoryJson {
     /// With automatic review on: the new commits of a pull request
     /// reviewed here are reviewed too (a follow-up review).
     pub review_new_commits: bool,
+    /// With automatic review on: why nothing is queued automatically now
+    /// (the monthly budget is spent); `null` when it is not paused.
+    pub auto_paused: Option<String>,
+}
+
+impl RepositoryJson {
+    /// With the gate's answer: said only while automatic review is on.
+    pub fn paused(mut self, why: Option<String>) -> RepositoryJson {
+        self.auto_paused = why.filter(|_| self.auto_review);
+        self
+    }
 }
 
 impl From<RepositoryRow> for RepositoryJson {
@@ -356,6 +367,7 @@ impl From<RepositoryRow> for RepositoryJson {
             created_at: r.created_at,
             reviews: r.reviews,
             review_new_commits: r.review_new_commits,
+            auto_paused: None,
         }
     }
 }
