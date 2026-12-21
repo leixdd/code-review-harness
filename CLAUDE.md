@@ -40,7 +40,9 @@ DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... 
 - `developer` (`.claude/agents/developer.md`): Opus 5.5, medium effort. Implements scoped changes.
 - `tester` (`.claude/agents/tester.md`): Haiku, xhigh effort. Probes the tool and reports defects; does not fix them.
 
-Delegate work that is independent and can run in parallel; do small edits directly.
+Delegate work that is independent and can run in parallel (up to three agents; backend and page work can go to separate ones); do small edits directly.
+
+**Code review is the harness's own job** (decision 0019): a feature or fix goes on a branch and a pull request in this repository, the harness reviews it and posts its findings, and they are dealt with before merging. Do not hand code review to another sub-agent, and do not commit features straight to `main`. The tester still probes behaviour by running the tool.
 
 ## Status
 

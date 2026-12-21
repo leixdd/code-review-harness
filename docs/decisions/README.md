@@ -24,6 +24,7 @@ One record per decision, in [MADR](https://adr.github.io/madr/) format. A decisi
 | [0016](0016-post-one-review-that-only-comments.md) | Post one GitHub review that only comments, with inline comments on findings and mentions neutralised; posting is a per-repository toggle with a preview-and-edit step | Owner (the toggle and the preview); the form by the implementer, not yet reviewed |
 | [0017](0017-the-backend-is-a-rest-api-independent-of-its-front-ends.md) | The backend is a REST API independent of its front ends | Owner |
 | [0018](0018-a-queue-with-a-configurable-limit-on-reviews-running-at-once.md) | A queue with a configurable limit on reviews running at once | Owner (3 by default, set in the page); enforcement by the implementer, not yet reviewed |
+| [0019](0019-changes-are-reviewed-by-the-harness-itself.md) | Changes to the harness are reviewed by the harness itself | Owner |
 
 ## Not decided yet
 

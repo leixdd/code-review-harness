@@ -4,6 +4,8 @@ What could be added to the harness, planned ahead. Nothing here is built or deci
 
 **Built, so not in this list:** connecting a GitHub repository, listing its pull requests, manual and automatic review, posting the review with a toggle and a preview-and-edit step, the `gh` login, the API-only server mode, and the queue's limit on reviews running at once.
 
+**Tracked as issues:** every item is an issue in this repository, numbered #3 to #33, labelled `backlog` with a priority (`P1` to `P5`, `parked`), a size and a kind. Status lives there; this file is the written plan.
+
 Each item says where it would live, so the layering stays as it is: a new job is a new tool in `src/tools/`, a new feature a new module in `src/modules/`.
 
 Size: **S** about a day, **M** a few days, **L** a week or more.
