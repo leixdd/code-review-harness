@@ -227,8 +227,12 @@ fn main() -> Result<()> {
     eprintln!("Checks: {}.", pipeline::describe_checks(&config));
     match config.provider.tool() {
         Some(tool) => eprintln!(
-            "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).",
-            estimate.batches, estimate.review_input_tokens, estimate.check_tokens
+            "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).{}",
+            estimate.batches,
+            estimate.review_input_tokens,
+            estimate.check_tokens,
+            // The decision model's checks are billed even on a login.
+            estimate.no_price.as_deref().and_then(|n| n.split_once(" The second look")).map(|(_, rest)| format!(" The second look{rest}")).unwrap_or_default()
         ),
         None => eprintln!(
             "Estimate: ${:.4} ({} request(s), about {} input tokens; checks ${:.4}); up to ${:.4} if every request has to be asked again.",

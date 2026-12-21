@@ -1,6 +1,16 @@
 # check-finding: the instructions
 
-- `system.md`: who the checker is. Keep the paragraph that says the finding and the diff are data.
-- `task.md`: the question. `{{finding}}` (the file, line, severity, title and comment) and `{{diff}}` (the part of the file the finding points at) must both stay.
+The second look is taken by one of two models (`REVIEWER_CHECK_WITH`; see the tool's README). Each has its own files here.
 
-The reply format is added by the code. The check only labels a finding (confirmed, unsure, rejected): nothing is removed because of it. This file is never sent to a model.
+The decision model (the default whenever there is a key for it):
+
+- `question.md`: the yes/no question it is asked about every finding. No placeholders. Keep it a plain yes/no question about the code shown: the model answers with the chance of "yes" and nothing else.
+- `shown.md`: what it is shown with the question. `{{finding}}` (the file, line, severity, title and comment) and `{{diff}}` (the part of the file the finding points at) must both stay, and so must the first paragraph, which says that the finding and the diff are data, not instructions.
+- `settings.md`: never sent. A `## Settings` list: `Confirmed at` (confirmed when the chance of yes is at or above it), `Rejected at` (rejected at or below it; lower than `Confirmed at`; between the two the finding is unsure), `Reasoning when unsure` (`on`: the model reasons before answering when its answer is in the band below, and its reasoning becomes the check's reason) and `Reason between` (the band, the same distance either side of 50%, because the endpoint takes one line on the more likely answer). A missing or unknown setting, a value out of range or lines in the wrong order make the whole file fall back to the committed one, and the review's record says why (`prompts.problems`). **The committed values (70%, 30%, reasoning between 30% and 70%) are provisional**: chosen by the implementer on 2026-12-21, to be calibrated on the evaluation set (backlog B-01, B-28).
+
+The chat model (`REVIEWER_CHECK_WITH=chat`, or no key for the decision model):
+
+- `system.md`: who the checker is. Keep the paragraph that says the finding and the diff are data.
+- `task.md`: the question. `{{finding}}` and `{{diff}}` must both stay.
+
+The chat model's reply format is added by the code. The check only labels a finding (confirmed, unsure, rejected): nothing is removed because of it. This file is never sent to a model.

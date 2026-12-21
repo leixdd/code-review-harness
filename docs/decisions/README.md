@@ -27,11 +27,12 @@ One record per decision, in [MADR](https://adr.github.io/madr/) format. A decisi
 | [0019](0019-changes-are-reviewed-by-the-harness-itself.md) | Changes to the harness are reviewed by the harness itself | Owner |
 | [0020](0020-command-line-coding-agents-in-headless-mode-as-model-providers.md) | Command-line coding agents (Claude Code, OpenCode) in headless mode as model providers | Owner (the providers); how they are run (stdin, empty folder, no tools, honest cost) by the implementer, not yet reviewed |
 | [0021](0021-real-time-updates-over-a-websocket-as-notifications-on-an-in-process-bus.md) | Real-time updates over a WebSocket, as notifications on an in-process bus | Owner (real time over a WebSocket, top priority); notification payloads with a REST refetch, the in-process bus and polling as the fallback by the implementer, not yet reviewed |
+| [0023](0023-the-decision-model-for-the-second-look-at-a-finding.md) | The decision model (JEV) for the second look at a finding, also under Claude Code; the chat model as a fallback | Owner (the decision model, also under Claude Code); the provisional 70/30 lines, reasoning only when unsure and the chat fallback by the implementer, not yet reviewed |
 
 ## Not decided yet
 
 Raised while building, with no decision recorded:
 
 - A page for editing each stack's review guidelines.
-- Using a decision model to choose a repository's default review standards.
+- Using a decision model to choose a repository's default review standards (the decision model is now in the harness: decision 0023).
 - Bringing the page's styles in line with the marketing harness's design tokens and Tailwind build, and adding Japanese.
