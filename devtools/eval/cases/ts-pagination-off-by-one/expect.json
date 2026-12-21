@@ -1,0 +1,21 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "off-by-one",
+      "file": "src/lib/paginate.ts",
+      "lines": [18, 18],
+      "about": [
+        "off-by-one",
+        "off by one",
+        "skip",
+        "first page",
+        "page - 1",
+        "1-based",
+        "one-based",
+        "first pageSize"
+      ],
+      "min_severity": "major"
+    }
+  ]
+}

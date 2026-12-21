@@ -27,6 +27,7 @@ One record per decision, in [MADR](https://adr.github.io/madr/) format. A decisi
 | [0019](0019-changes-are-reviewed-by-the-harness-itself.md) | Changes to the harness are reviewed by the harness itself | Owner |
 | [0020](0020-command-line-coding-agents-in-headless-mode-as-model-providers.md) | Command-line coding agents (Claude Code, OpenCode) in headless mode as model providers | Owner (the providers); how they are run (stdin, empty folder, no tools, honest cost) by the implementer, not yet reviewed |
 | [0021](0021-real-time-updates-over-a-websocket-as-notifications-on-an-in-process-bus.md) | Real-time updates over a WebSocket, as notifications on an in-process bus | Owner (real time over a WebSocket, top priority); notification payloads with a REST refetch, the in-process bus and polling as the fallback by the implementer, not yet reviewed |
+| [0022](0022-an-evaluation-set-scored-by-line-and-keyword-run-through-the-real-pipeline.md) | An evaluation set scored by line and keyword, run through the real pipeline | Owner (measurable accuracy, dogfooding); cases as diffs, matching by file, line range and keyword, and no pass/fail threshold yet by the implementer, not yet reviewed |
 
 ## Not decided yet
 

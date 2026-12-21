@@ -1,0 +1,40 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "sql-injection",
+      "file": "app/api/orders/[id]/route.ts",
+      "lines": [32, 32],
+      "about": [
+        "sql",
+        "inject"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "unawaited-delete",
+      "file": "app/api/orders/[id]/route.ts",
+      "lines": [39, 39],
+      "about": [
+        "await",
+        "promise",
+        "race",
+        "floating"
+      ]
+    },
+    {
+      "id": "no-authorisation",
+      "file": "app/api/orders/[id]/route.ts",
+      "lines": [30, 32],
+      "about": [
+        "auth",
+        "session",
+        "permission",
+        "anyone",
+        "owner",
+        "access control"
+      ],
+      "min_severity": "major"
+    }
+  ]
+}

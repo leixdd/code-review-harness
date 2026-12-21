@@ -1,0 +1,53 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "sql-injection",
+      "file": "src/export.rs",
+      "lines": [16, 17],
+      "about": [
+        "sql",
+        "inject"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "slice-panic",
+      "file": "src/export.rs",
+      "lines": [28, 28],
+      "about": [
+        "panic",
+        "out of bounds",
+        "char boundary",
+        "shorter than",
+        "slice",
+        "index"
+      ],
+      "min_severity": "minor"
+    },
+    {
+      "id": "shell-injection",
+      "file": "src/export.rs",
+      "lines": [33, 35],
+      "about": [
+        "shell",
+        "command injection",
+        "inject",
+        "sh -c"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "io-unwrap",
+      "file": "src/export.rs",
+      "lines": [23, 24],
+      "about": [
+        "unwrap",
+        "I/O error",
+        "io error",
+        "error handling",
+        "propagat"
+      ]
+    }
+  ]
+}

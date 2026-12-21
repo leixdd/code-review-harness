@@ -1,0 +1,39 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "xss",
+      "file": "app/search/page.tsx",
+      "lines": [26, 26],
+      "about": [
+        "xss",
+        "dangerouslySetInnerHTML",
+        "cross-site",
+        "inject",
+        "script"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "effect-deps",
+      "file": "app/search/page.tsx",
+      "lines": [14, 22],
+      "about": [
+        "dependenc",
+        "every render",
+        "infinite",
+        "loop"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "index-key",
+      "file": "app/search/page.tsx",
+      "lines": [30, 30],
+      "about": [
+        "key",
+        "index"
+      ]
+    }
+  ]
+}

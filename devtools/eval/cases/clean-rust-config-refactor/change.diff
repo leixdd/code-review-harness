@@ -1,0 +1,101 @@
+diff --git a/src/config.rs b/src/config.rs
+index ee4b34a..836efef 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,4 +1,6 @@
+ use std::env;
++use std::fmt;
++use std::str::FromStr;
+ 
+ pub struct Settings {
+     pub port: u16,
+@@ -6,20 +8,57 @@ pub struct Settings {
+     pub timeout_secs: u64,
+ }
+ 
++/// A setting that is present but cannot be read as its type.
++#[derive(Debug, PartialEq, Eq)]
++pub struct ConfigError {
++    pub name: &'static str,
++    pub value: String,
++}
++
++impl fmt::Display for ConfigError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{} must be a number in range, got {:?}", self.name, self.value)
++    }
++}
++
++impl std::error::Error for ConfigError {}
++
++/// `name` read with `lookup` and parsed; `default` when it is not set.
++fn setting<T: FromStr>(lookup: &dyn Fn(&str) -> Option<String>, name: &'static str, default: T) -> Result<T, ConfigError> {
++    match lookup(name) {
++        Some(value) => value.trim().parse().map_err(|_| ConfigError { name, value }),
++        None => Ok(default),
++    }
++}
++
+ impl Settings {
+-    pub fn from_env() -> Settings {
+-        let port = match env::var("APP_PORT") {
+-            Ok(v) => v.parse().expect("APP_PORT must be a number"),
+-            Err(_) => 8080,
+-        };
+-        let workers = match env::var("APP_WORKERS") {
+-            Ok(v) => v.parse().expect("APP_WORKERS must be a number"),
+-            Err(_) => 4,
+-        };
+-        let timeout_secs = match env::var("APP_TIMEOUT_SECS") {
+-            Ok(v) => v.parse().expect("APP_TIMEOUT_SECS must be a number"),
+-            Err(_) => 30,
+-        };
+-        Settings { port, workers, timeout_secs }
++    pub fn from_env() -> Result<Settings, ConfigError> {
++        Settings::from_lookup(&|name| env::var(name).ok())
++    }
++
++    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Settings, ConfigError> {
++        Ok(Settings {
++            port: setting(lookup, "APP_PORT", 8080)?,
++            workers: setting(lookup, "APP_WORKERS", 4)?,
++            timeout_secs: setting(lookup, "APP_TIMEOUT_SECS", 30)?,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn defaults_apply_and_a_bad_value_is_named() {
++        let none = |_: &str| None;
++        let s = Settings::from_lookup(&none).unwrap();
++        assert_eq!((s.port, s.workers, s.timeout_secs), (8080, 4, 30));
++        let bad = |name: &str| (name == "APP_WORKERS").then(|| "four".to_string());
++        let e = Settings::from_lookup(&bad).err().unwrap();
++        assert_eq!(e, ConfigError { name: "APP_WORKERS", value: "four".into() });
++        assert_eq!(e.to_string(), "APP_WORKERS must be a number in range, got \"four\"");
++        let big = |name: &str| (name == "APP_PORT").then(|| "70000".to_string());
++        assert_eq!(Settings::from_lookup(&big).err().unwrap().name, "APP_PORT");
+     }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 0b59aa5..de31864 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4,6 +4,12 @@ mod server;
+ use config::Settings;
+ 
+ fn main() {
+-    let settings = Settings::from_env();
++    let settings = match Settings::from_env() {
++        Ok(s) => s,
++        Err(e) => {
++            eprintln!("configuration: {e}");
++            std::process::exit(2);
++        }
++    };
+     server::run(settings.port, settings.workers, settings.timeout_secs);
+ }

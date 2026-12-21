@@ -1,0 +1,53 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "unlocked-read",
+      "file": "src/session.rs",
+      "lines": [31, 33],
+      "about": [
+        "lock",
+        "race",
+        "static mut",
+        "synchroni",
+        "thread",
+        "unsafe"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "inverted-expiry",
+      "file": "src/session.rs",
+      "lines": [34, 35],
+      "about": [
+        "expir",
+        "inverted",
+        "reversed",
+        "backwards",
+        "opposite"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "admin-default",
+      "file": "src/session.rs",
+      "lines": [41, 41],
+      "about": [
+        "admin",
+        "unwrap_or(true)",
+        "privilege",
+        "default"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "token-logged",
+      "file": "src/session.rs",
+      "lines": [24, 24],
+      "about": [
+        "log"
+      ],
+      "min_severity": "minor"
+    }
+  ]
+}
