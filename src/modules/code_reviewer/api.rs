@@ -1,8 +1,9 @@
 //! The code reviewer's handlers. Each checks the request, then calls the
-//! pipeline or the module's queries; no review logic lives here.
+//! pipeline or the module's queries; no review logic lives here. A
+//! handler that changes something publishes it (`notify`) once written.
 
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
-use super::{db, ReviewerState};
+use super::{db, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source};
 use crate::server::http::{ApiError, ApiJson};
 use crate::shared::github::GitHost;
@@ -83,6 +84,7 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
     };
     let row = db::insert(&state.pool, id, &stored).await?;
     state.queued.notify_one();
+    notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger).await;
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(row, true))))
 }
 
@@ -124,6 +126,8 @@ pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model
     db::set_max_concurrent(&state.pool, limit).await?;
     // Idle workers look again now, in case the limit went up.
     state.queued.notify_waiters();
+    state.events.publish("settings.changed", notify::settings(limit));
+    notify::queue_changed(&state.pool, &state.events).await;
     settings_json(&state).await
 }
 
@@ -173,6 +177,7 @@ pub async fn connect(State(state): AppState, ApiJson(new): ApiJson<NewRepository
     let Some(row) = db::insert_repository(&state.pool, Uuid::new_v4(), &info.full_name).await? else {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("{} is already connected.", info.full_name)));
     };
+    state.events.publish("repository.changed", notify::repository(row.id));
     Ok((StatusCode::CREATED, Json(RepositoryJson::from(row))))
 }
 
@@ -198,6 +203,7 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
     if let Some(on) = settings.auto_post {
         db::set_auto_post(&state.pool, row.id, on).await?;
     }
+    state.events.publish("repository.changed", notify::repository(row.id));
     Ok(Json(find_repository(&state, &id).await?.into()))
 }
 
@@ -205,6 +211,7 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
 pub async fn remove_repository(State(state): AppState, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let row = find_repository(&state, &id).await?;
     db::delete_repository(&state.pool, row.id).await?;
+    state.events.publish("repository.changed", notify::repository(row.id));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -253,6 +260,8 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     let queued = model::queue_pull(&row, &pull, Trigger::Manual, guidelines, checks);
     let review = db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await?;
     state.queued.notify_one();
+    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name()).await;
+    state.events.publish("pulls.changed", notify::pulls(row.id));
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
 }
 
@@ -287,11 +296,19 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Bytes) -
             if !posted.inline {
                 eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
             }
-            db::set_posted(&state.pool, row.id, &posted.html_url).await.map(|_| Ok(()))
+            let saved = db::set_posted(&state.pool, row.id, &posted.html_url).await;
+            if matches!(saved, Ok(true)) {
+                state.events.publish("review.posted", notify::posted(row.id, &posted.html_url));
+            }
+            saved.map(|_| Ok(()))
         }
         Ok(Err(e)) => {
             let sentence = format!("Posting to the pull request failed: {e:#}");
-            db::set_post_error(&state.pool, row.id, &sentence).await.map(|_| Err(sentence))
+            let saved = db::set_post_error(&state.pool, row.id, &sentence).await;
+            if saved.is_ok() {
+                state.events.publish("review.post_failed", notify::post_failed(row.id, &sentence));
+            }
+            saved.map(|_| Err(sentence))
         }
         Err(e) => Ok(Err(format!("Posting to the pull request stopped unexpectedly: {e}"))),
     };

@@ -1,9 +1,13 @@
 // The Reviews page: ask for a review, and the recent ones. The checks on
 // the request are the server's; this page only shows what it answers.
+// The list follows the server's events (any review's change refetches it,
+// once per burst); it asks every few seconds only while the live
+// connection is down and a review is under way. The form is never redrawn.
 
 import { get, post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge, when } from "./parts.js";
+import { debounced, fallback, listen } from "./live.js";
 
 export function drawList(main, go) {
   let source = "repo";
@@ -89,10 +93,13 @@ export function drawList(main, go) {
     for (const name of repos) repo.append(h("option", { value: name }, name));
   }).catch(() => {});
 
-  let timer = null;
+  let busy = false;
+  let stopped = false;
+  const poll = fallback(() => load(), 3000, () => busy);
   async function load() {
     try {
       const { reviews } = await get("/reviews");
+      if (stopped) return;
       clear(list);
       if (!reviews.length) list.append(h("p", { class: "muted" }, "No reviews yet."));
       for (const r of reviews) {
@@ -105,14 +112,25 @@ export function drawList(main, go) {
           h("span", { class: "muted" }, r.actual_usd === null ? "" : money(r.actual_usd)),
           h("span", { class: "muted" }, when(r.created_at))));
       }
-      const busy = reviews.some((r) => r.status === "queued" || r.status === "running");
-      timer = busy ? setTimeout(load, 3000) : null;
+      busy = reviews.some((r) => r.status === "queued" || r.status === "running");
     } catch (err) {
-      clear(list).append(h("p", { class: "error" }, err.message));
+      if (!stopped) clear(list).append(h("p", { class: "error" }, err.message));
     }
+    if (!stopped) poll.arm();
   }
+  const refresh = debounced(load);
+  // The list shows each review's status and stage, not its progress.
+  const unlisten = listen([
+    [["review.queued", "review.started", "review.stage", "review.finished", "review.failed", "review.posted", "review.post_failed", "live.resync"], refresh],
+    ["live.state", poll.state],
+  ]);
   load();
-  return () => clearTimeout(timer);
+  return () => {
+    stopped = true;
+    poll.stop();
+    refresh.cancel();
+    unlisten();
+  };
 }
 
 function field(id, label, control, help) {

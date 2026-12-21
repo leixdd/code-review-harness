@@ -49,6 +49,10 @@ Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`). The ser
 
 Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.
 
+## Live updates
+
+The page never needs a refresh to show what the background jobs are doing. The server publishes each change (a review queued, started, its stage and progress, finished, failed, posted; the queue's counts; a repository's look; a pull request the poller picked up) as a small notification over a WebSocket, `GET /api/events` ([docs/api.md](docs/api.md#events)); the page keeps one connection, shows the review running now in its header ("Reviewing owner/name #12 · checking 3 of 8 · 2 waiting") and refetches what an event says has changed. While the connection is down the header says "Reconnecting…" and the views ask every few seconds instead. Any other front end can subscribe the same way, also in API-only mode. The events come from the one server process (an in-process bus).
+
 ## Review guidelines
 
 The first that exists wins:

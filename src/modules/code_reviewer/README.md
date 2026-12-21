@@ -30,6 +30,8 @@ Every route, with its request and answer shapes and errors: [docs/api.md](../../
 
 Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 
+**Events.** What the module's jobs do is published to the shell's event bus and reaches any front end over `GET /api/events` (a WebSocket; [docs/api.md](../../../docs/api.md#events)): `review.queued`, `review.started`, `review.stage`, `review.progress`, `review.finished`, `review.failed`, `review.posted`, `review.post_failed`, `queue.changed`, `repository.changed`, `pulls.changed`, `settings.changed`. They are published from where the change is written (the worker and its writer task, the poller, the handlers), right after the write succeeds, so a client that refetches on an event sees the new state. Payloads are notifications (`notify.rs`): ids, counts, a stage, a headline, never findings, diffs, guidelines or tokens. The poller publishes `repository.changed` only when a look changed more than its time (its first look, an error appearing or going, reviews queued).
+
 ## Tables (migrations 1000-1999)
 
 | Table | What |
@@ -49,15 +51,17 @@ Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 
 | File | What |
 |---|---|
-| `index.js` | Registers three pages: Reviews (`/reviews`), Repositories (`/repositories`) and Settings (`/settings`). |
-| `settings.js` | Reviews running at the same time, and how many run and wait now. |
-| `reviews.js` | Ask for a review of a checkout or a diff; the recent reviews (a pull request one shows `owner/name #12`, an `auto` badge, `posted`). |
-| `review.js` | One review: its place in the queue or its progress, then findings; for a pull request, which one, and whether it was posted (link), why not, or a Post button. |
-| `repositories.js` | Connect a repository; the connected ones with their two switches and Remove (confirmed in the page); one repository's configuration and open pull requests with Review and Post buttons, refreshed every 5 s while a review runs. |
+| `index.js` | Registers three pages: Reviews (`/reviews`), Repositories (`/repositories`) and Settings (`/settings`), and the header's "now running" widget. |
+| `now.js` | The header widget: "Reviewing owner/name #12 · checking 3 of 8 · 2 waiting" linking to that review, "3 reviews running · 2 waiting" linking to the list, nothing while idle. Counts from `queue.changed`, stage and progress from the review's events; it asks the API when a review starts and on a resync. |
+| `live.js` | The views' side of the events: `listen` (subscribe, and a function that unsubscribes), `debounced` (one request per burst, 300 ms), `fallback` (ask on a timer only while the live connection is down). |
+| `settings.js` | Reviews running at the same time, and how many run and wait now (from `queue.changed`). The field follows `settings.changed` only while nobody is editing it. |
+| `reviews.js` | Ask for a review of a checkout or a diff; the recent reviews (a pull request one shows `owner/name #12`, an `auto` badge, `posted`), refetched when any review's status or stage changes. The form is never redrawn. |
+| `review.js` | One review: its place in the queue or its progress (stage and progress events patch the card in place), then findings; for a pull request, which one, and whether it was posted (link), why not, or a Post button. An open post preview is never redrawn by an event. |
+| `repositories.js` | Connect a repository; the connected ones with their two switches and Remove (confirmed in the page); one repository's configuration and open pull requests with Review and Post buttons. Both follow `repository.changed`, `pulls.changed` (a pull request the poller picked up appears without a reload) and the status of the reviews the table shows. |
 | `post-preview.js` | The preview before posting: the summary and each line comment as text fields, "Leave this one out", a count, Post and Cancel. |
 | `parts.js` | Small shared pieces: money, times, badges, fields, switches. |
 
-All text from GitHub, a repository or a model is set as text, never as HTML.
+Views update from events, never on a timer while the page's live connection is up; while it is down they ask every few seconds instead (2 s for a review, 3 s for the list and 5 s for a repository while a review is under way; 5 s for Settings). All text from GitHub, a repository, a model or an event is set as text, never as HTML.
 
 ## Limits
 

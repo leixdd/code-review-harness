@@ -3,10 +3,11 @@
 //! Stage changes and progress travel over a channel to a task that writes
 //! them, so the run never waits on the database. A pull request review
 //! whose row says `post` is posted as it finishes; posting failing never
-//! fails the review, and a failed review posts nothing.
+//! fails the review, and a failed review posts nothing. Each change is
+//! published to the event bus once it is written (`notify`).
 
 use super::model::{Progress, StoredRequest};
-use super::{db, model, ReviewerState};
+use super::{db, model, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +21,11 @@ enum Report {
 pub async fn run(state: Arc<ReviewerState>) {
     loop {
         match db::claim(&state.pool).await {
-            Ok(Some(row)) => one(&state, row).await,
+            Ok(Some(row)) => {
+                state.events.publish("review.started", notify::id(row.id));
+                notify::queue_changed(&state.pool, &state.events).await;
+                one(&state, row).await;
+            }
             Ok(None) => {
                 // Woken when a review is queued; the timeout covers a wake
                 // that another worker took and rows requeued elsewhere.
@@ -58,31 +63,34 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     let request = match request_of(state, &stored).await {
         Ok(r) => r,
         Err(why) => {
-            if let Err(e) = db::fail(&state.pool, id, &why, None, None).await {
-                eprintln!("review {id}: saving the failure failed: {e}");
+            match db::fail(&state.pool, id, &why, None, None).await {
+                Ok(()) => state.events.publish("review.failed", notify::failed(id, &why)),
+                Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
             }
+            notify::queue_changed(&state.pool, &state.events).await;
             return;
         }
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Report>();
-    let pool = state.pool.clone();
+    let (pool, events) = (state.pool.clone(), state.events.clone());
     let writer = tokio::spawn(async move {
         let mut progress = Progress::default();
         while let Some(report) = rx.recv().await {
-            let saved = match report {
-                Report::Stage(stage) => db::set_stage(&pool, id, stage.name()).await,
+            let (saved, event) = match report {
+                Report::Stage(stage) => (db::set_stage(&pool, id, stage.name()).await, ("review.stage", notify::stage(id, stage.name()))),
                 Report::Progress(p) => {
                     match p {
                         pipeline::Progress::Guidelines(g) => progress.guidelines = Some(g),
                         pipeline::Progress::Batch { done, total } => (progress.batches_done, progress.batches_total) = (done, total),
                         pipeline::Progress::Check { done, total } => (progress.checks_done, progress.checks_total) = (done, total),
                     }
-                    db::set_progress(&pool, id, &progress).await
+                    (db::set_progress(&pool, id, &progress).await, ("review.progress", notify::progress(id, &progress)))
                 }
             };
-            if let Err(e) = saved {
-                eprintln!("review {id}: saving its progress failed: {e}");
+            match saved {
+                Ok(()) => events.publish(event.0, event.1),
+                Err(e) => eprintln!("review {id}: saving its progress failed: {e}"),
             }
         }
     });
@@ -106,6 +114,8 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // overwritten by a late stage.
     let _ = writer.await;
 
+    // What to publish once the end is written.
+    let mut ended: Vec<(&str, serde_json::Value)> = Vec::new();
     let saved = match result {
         Ok(Ok(done)) => {
             let head = done.pull.as_ref().map(|p| p.head_sha.clone());
@@ -118,14 +128,30 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 Some(Err(e)) => db::Posting { url: None, error: Some(e) },
                 None => db::Posting::default(),
             };
+            ended.push(("review.finished", notify::finished(id, &done.review, posting.url)));
+            if let Some(url) = posting.url {
+                ended.push(("review.posted", notify::posted(id, url)));
+            }
+            if let Some(error) = posting.error {
+                ended.push(("review.post_failed", notify::post_failed(id, error)));
+            }
             db::finish(&state.pool, id, &done.review, &done.usage, &done.prompts, head.as_deref(), posting).await
         }
-        Ok(Err(failure)) => db::fail(&state.pool, id, &failure.error, Some(&failure.usage), Some(&failure.prompts)).await,
-        Err(e) => db::fail(&state.pool, id, &format!("the review stopped unexpectedly: {e}"), None, None).await,
+        Ok(Err(failure)) => {
+            ended.push(("review.failed", notify::failed(id, &failure.error)));
+            db::fail(&state.pool, id, &failure.error, Some(&failure.usage), Some(&failure.prompts)).await
+        }
+        Err(e) => {
+            let error = format!("the review stopped unexpectedly: {e}");
+            ended.push(("review.failed", notify::failed(id, &error)));
+            db::fail(&state.pool, id, &error, None, None).await
+        }
     };
-    if let Err(e) = saved {
-        eprintln!("review {id}: saving how it ended failed: {e}");
+    match saved {
+        Ok(()) => ended.into_iter().for_each(|(kind, data)| state.events.publish(kind, data)),
+        Err(e) => eprintln!("review {id}: saving how it ended failed: {e}"),
     }
+    notify::queue_changed(&state.pool, &state.events).await;
     // The pasted diff is not kept once its review has ended.
     if let Some(file) = &stored.diff_file {
         let _ = tokio::fs::remove_file(state.diffs_dir.join(file)).await;

@@ -4,9 +4,13 @@
 //! queued (trigger `auto`; posted when it finishes if the repository's
 //! `auto_post` is on). Which ones is `model::to_auto_review`. One
 //! repository's failure is recorded on it and never stops the others.
+//! Each queued review is published (`review.queued`, `pulls.changed`), and
+//! a look that changed what the repository shows (its first look, a new
+//! error or the error gone, reviews queued) is a `repository.changed`; a
+//! look that changed only the time is not published.
 
 use super::model::{self, Trigger};
-use super::{db, ReviewerState};
+use super::{db, notify, ReviewerState};
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +39,15 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
                 eprintln!("automatic review: queued {n} pull request(s) of {}", repository.full_name);
             }
         }
-        if let Err(e) = db::set_polled(&state.pool, repository.id, outcome.err().as_deref()).await {
-            eprintln!("automatic review: saving the look at {} failed: {e}", repository.full_name);
+        let queued = *outcome.as_ref().unwrap_or(&0);
+        let error = outcome.err();
+        match db::set_polled(&state.pool, repository.id, error.as_deref()).await {
+            Ok(()) => {
+                if worth_telling(&repository, error.as_deref(), queued) {
+                    state.events.publish("repository.changed", notify::repository(repository.id));
+                }
+            }
+            Err(e) => eprintln!("automatic review: saving the look at {} failed: {e}", repository.full_name),
         }
     }
 }
@@ -57,12 +68,48 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
     let mut queued = 0;
     for pull in model::to_auto_review(&pulls, &reviewed, since) {
         let q = model::queue_pull(repository, pull, Trigger::Auto, None, true);
-        db::insert_pull(&state.pool, Uuid::new_v4(), &q).await.map_err(|e| {
+        let row = db::insert_pull(&state.pool, Uuid::new_v4(), &q).await.map_err(|e| {
             eprintln!("automatic review: queueing #{} of {} failed: {e}", pull.number, repository.full_name);
             format!("Queueing pull request #{} failed.", pull.number)
         })?;
         queued += 1;
         state.queued.notify_one();
+        notify::review_queued(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name()).await;
+        state.events.publish("pulls.changed", notify::pulls(repository.id));
     }
     Ok(queued)
+}
+
+/// Whether a look changed what the repository shows, apart from the time
+/// of the look: its first look, its error, or reviews queued.
+fn worth_telling(before: &db::RepositoryRow, error: Option<&str>, queued: usize) -> bool {
+    before.last_polled_at.is_none() || before.last_error.as_deref() != error || queued > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_that_changed_only_its_time_is_not_published() {
+        let now = chrono::Utc::now();
+        let r = db::RepositoryRow {
+            id: Uuid::nil(),
+            full_name: "o/n".into(),
+            auto_review: true,
+            auto_since: Some(now),
+            auto_post: false,
+            last_polled_at: Some(now),
+            last_error: None,
+            created_at: now,
+            reviews: 0,
+        };
+        assert!(!worth_telling(&r, None, 0));
+        assert!(worth_telling(&r, None, 1));
+        assert!(worth_telling(&r, Some("GitHub said no."), 0));
+        assert!(worth_telling(&db::RepositoryRow { last_polled_at: None, ..r.clone() }, None, 0));
+        let failing = db::RepositoryRow { last_error: Some("GitHub said no.".into()), ..r };
+        assert!(!worth_telling(&failing, Some("GitHub said no."), 0));
+        assert!(worth_telling(&failing, None, 0));
+    }
 }

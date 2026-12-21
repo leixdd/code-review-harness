@@ -1,7 +1,8 @@
 // The code reviewer's entry: registers its pages with the shell: Reviews,
-// Repositories and Settings.
+// Repositories and Settings, and the header's "now running" widget.
 
-import { page } from "../../shell/registry.js";
+import { page, status } from "../../shell/registry.js";
+import { nowWidget } from "./now.js";
 import { drawList } from "./reviews.js";
 import { drawReview } from "./review.js";
 import { drawRepositories, drawRepository } from "./repositories.js";
@@ -10,6 +11,7 @@ import { drawSettings } from "./settings.js";
 export default {
   id: "code_reviewer",
   setup(module) {
+    status(nowWidget);
     page({
       id: module.id,
       nav: "Reviews",

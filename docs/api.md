@@ -9,6 +9,8 @@ Everything the reviewer does is behind this API, under `/api`. The web page in `
 
 ## The shell
 
+The shell's routes: `GET /api/modules` below, and `GET /api/events`, the live events ([Events](#events)).
+
 ### `GET /api/modules`
 
 What any front end builds its navigation from.
@@ -212,6 +214,41 @@ Queues a review of the pull request now (the Review button), whether or not it w
 Request (all optional): `{"guidelines": "text that wins over the repository's own", "checks": true}`. Answers `201` with the review (`trigger: "manual"`).
 
 Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see.
+
+## Events
+
+### `GET /api/events` (WebSocket)
+
+What the background jobs are doing, as it happens, for any front end; there in API-only mode too. Connect with a WebSocket upgrade (`ws://host/api/events`, `wss://` behind TLS); a plain GET without the upgrade is `426 {"error": "This is a WebSocket: ..."}`.
+
+Every frame from the server is one JSON text message:
+
+```json
+{"kind": "review.stage", "data": {"id": "6f1c...", "stage": "checking"}, "at": "2026-12-21T10:22:01.123Z"}
+```
+
+- First, on connect: `{"kind": "hello", "data": {"server_time": "..."}}`.
+- Then every event, in the order published. The server pings every 25 s; a browser answers by itself. What the client sends is ignored, apart from closing.
+- **`resync`** (`data` is null): this connection fell behind and missed events (more than 1,024 waiting). Refetch what you show over the REST routes; do not trust the gap. Treat a reconnect the same way: events published while you were away are not replayed.
+
+**Events are notifications, not data.** A payload carries ids, counts, a stage, a sentence the REST answer has anyway; never a review's findings, a diff, guidelines or a token. Fetch the rest from the routes above. Each event is published right after the change is written, so a refetch on it sees the new state. The bus is inside the server process: one process per database, as the queue assumes.
+
+| Kind | `data` | When |
+|---|---|---|
+| `review.queued` | `{id, pull: {repo, number} \| null, trigger: "manual" \| "auto", queued_ahead}` | A review was queued (`POST /reviews`, the Review button, automatic review). |
+| `review.started` | `{id}` | A worker claimed it: it is `running`. |
+| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `reviewing`, `checking`, `reporting`. |
+| `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
+| `review.finished` | `{id, status: "done", headline, findings, posted_url \| null}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. |
+| `review.failed` | `{id, error}` | It is `failed`; `error` is the stored sentence. |
+| `review.posted` | `{id, posted_url}` | Posted to its pull request (as it finished, or by `POST /reviews/{id}/post`). |
+| `review.post_failed` | `{id, post_error}` | Posting failed; the review stays done. |
+| `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change. |
+| `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
+| `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by automatic review or the Review button). |
+| `settings.changed` | `{max_concurrent_reviews}` | `PUT /settings`. |
+
+New kinds may be added; a client ignores kinds it does not know.
 
 ## How a pull request review runs
 

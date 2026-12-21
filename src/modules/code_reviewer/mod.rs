@@ -18,14 +18,18 @@
 //! The logic is the pipeline's; this module queues reviews in Postgres,
 //! runs them on its workers, looks for new pull requests (the poller) and
 //! answers the API. The page stays thin: anything it does, the API does.
+//! What its jobs do is published to the event bus the shell hands it
+//! (`notify`; the kinds are in docs/api.md, "Events").
 
 mod api;
 mod db;
 pub mod model;
+mod notify;
 mod poller;
 mod worker;
 
 use crate::pipeline::Config;
+use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::github::TokenSource;
 use crate::shared::types::Material;
@@ -70,6 +74,8 @@ pub struct ReviewerState {
     pub github_source: Option<TokenSource>,
     /// Reviews being posted by hand right now.
     pub posting: Mutex<HashSet<Uuid>>,
+    /// Where what its jobs do is published (the shell's bus).
+    pub events: Events,
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
@@ -98,7 +104,7 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
 /// There are always `model::MAX_CONCURRENT` workers; how many reviews run
 /// at once is the `settings` table's limit, checked where a review is
 /// claimed (`db::claim`), so it can change while the server runs.
-pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64) -> Result<Arc<ReviewerState>> {
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
@@ -107,7 +113,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
         eprintln!("Requeued {requeued} review(s) left running by a previous process");
     }
     let github = config.github_token.is_some();
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Mutex::new(HashSet::new()) });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Mutex::new(HashSet::new()), events });
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
     }

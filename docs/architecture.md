@@ -28,10 +28,12 @@ src/
   pipeline.rs      3  a review: the tools in order, usage, the result; drafting and posting it to its pull request
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
+  server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs migrations/ ui/web/ README.md
-  server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs
-web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom)
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs migrations/ ui/web/ README.md
+  server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs,
+                      live.rs (the bus as a WebSocket at GET /api/events)
+web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom, live)
 ```
 
 ## The rules
@@ -45,6 +47,8 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 - Layer 5 is closed and sealed: a module imports no other module, and is imported only through its `mod.rs`. The shell hands one module's function to another as a plain function.
 - In the page the same: the shell imports no module; a module imports only the shell and itself (`devtools/arch/jsdeps.py`).
 - Migrations live with their module, in its own range of versions. Never edit a committed one.
+- A module publishes what its jobs do to the `Events` bus the shell hands it (`server/events`, below the modules), right after the change is written, and knows no listener. Events are notifications with small payloads (ids, counts, a stage), never a review's findings, a diff, guidelines or a token; publishing never changes what a job does. The bus is in-process: one server process per database, as today (several processes would need Postgres LISTEN/NOTIFY, backlog B-25).
+- In the page, views hear the server's events only through the registry (`on`/`off`; the shell's `live.js` keeps the one WebSocket and `emit`s each event), refetch over the API when an event says something changed, and unsubscribe when left. A view asks the API on a timer only while the live connection is down.
 
 ## A review, stage by stage (`pipeline::run`)
 
@@ -60,7 +64,7 @@ After the run, and never inside it: `pipeline::draft` turns a finished review of
 
 ## The API and its front ends
 
-The server is a REST API (`/api`, [api.md](api.md)); every behaviour is there. The page is one front end: plain files that show answers and send requests, with no logic of their own. `REVIEWER_WEB_DIR=none` serves the API alone, for a front end deployed elsewhere or a desktop app. A module keeps each front end in `ui/<platform>/`.
+The server is a REST API (`/api`, [api.md](api.md)); every behaviour is there. The page is one front end: plain files that show answers and send requests, with no logic of their own. `REVIEWER_WEB_DIR=none` serves the API alone, for a front end deployed elsewhere or a desktop app. What the background jobs do reaches every front end the same way, as events over a WebSocket (`GET /api/events`, decision 0021). A module keeps each front end in `ui/<platform>/`.
 
 ## What is trusted
 

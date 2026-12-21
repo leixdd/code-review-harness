@@ -1,10 +1,14 @@
 // One review: its progress while it runs, then its findings. Everything a
-// model or a repository wrote is put in as text.
+// model or a repository wrote is put in as text. While it runs, its stage
+// and progress events update the running card in place; its start and end
+// refetch it once. It asks every two seconds only while the live
+// connection is down. An open post preview is never redrawn by an event.
 
 import { get } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
+import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 
@@ -105,12 +109,18 @@ export function drawReview(main, id) {
   const title = h("h1", {}, "Review");
   const body = h("div", {});
   main.append(h("p", {}, h("a", { href: "/reviews" }, "← All reviews")), title, body);
-  let timer = null;
   let stopped = false;
+  let r = null;
+  let card = null;
+  const under = () => r && (r.status === "queued" || r.status === "running");
+  const poll = fallback(() => load(), 2000, under);
+  // The post preview is open: what the person is writing stays.
+  const editing = () => body.querySelector(".post-panel") !== null;
   async function load() {
     try {
-      const r = await get("/reviews/" + id);
+      r = await get("/reviews/" + id);
       if (stopped) return;
+      card = null;
       clear(title).append("Review ", statusBadge(r.status));
       clear(body);
       const pull = pullCard(r, load);
@@ -120,16 +130,46 @@ export function drawReview(main, id) {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`)));
       } else {
-        body.append(running(r));
-        timer = setTimeout(load, 2000);
+        card = running(r);
+        body.append(card);
       }
     } catch (err) {
-      clear(body).append(h("p", { class: "error" }, err.message));
+      if (!stopped) clear(body).append(h("p", { class: "error" }, err.message));
     }
+    if (!stopped) poll.arm();
   }
+  const refresh = debounced(() => {
+    if (!editing()) load();
+  });
+  const mine = (fn) => (data) => {
+    if (data && data.id === id) fn(data);
+  };
+  // Stage and progress come with what the card shows: patched in place.
+  function patch(fields) {
+    if (!r || !card || r.status === "done" || r.status === "failed") return;
+    if (r.status === "queued") {
+      r.status = "running";
+      clear(title).append("Review ", statusBadge(r.status));
+    }
+    Object.assign(r, fields);
+    const next = running(r);
+    card.replaceWith(next);
+    card = next;
+  }
+  const unlisten = listen([
+    ["review.stage", mine((d) => patch({ stage: d.stage }))],
+    ["review.progress", mine((d) => patch({ progress: { ...(r && r.progress), ...d } }))],
+    [REVIEW_STATUS, mine(refresh)],
+    // A queued review says how many are ahead of it.
+    ["queue.changed", () => r && r.status === "queued" && refresh()],
+    ["live.resync", refresh],
+    ["live.state", poll.state],
+  ]);
   load();
   return () => {
     stopped = true;
-    clearTimeout(timer);
+    poll.stop();
+    refresh.cancel();
+    unlisten();
   };
 }

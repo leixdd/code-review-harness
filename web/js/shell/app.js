@@ -1,12 +1,17 @@
 // The web shell: asks which modules are on, loads each one's entry, draws
-// the navigation and routes between the modules' pages. It names no module.
+// the navigation and routes between the modules' pages, places the modules'
+// status widgets in the header and keeps the live connection to the server
+// (live.js). It names no module.
 
 import { get } from "./api.js";
 import { h, clear } from "./dom.js";
-import { allPages } from "./registry.js";
+import { allPages, allStatus, on } from "./registry.js";
+import { start as startLive } from "./live.js";
 
 const main = document.getElementById("main");
 const nav = document.getElementById("nav");
+const now = document.getElementById("now");
+const live = document.getElementById("live");
 let leave = null;
 
 function pageFor(path) {
@@ -51,7 +56,18 @@ document.addEventListener("click", (event) => {
 });
 window.addEventListener("popstate", route);
 
+// "Live" while the page hears the server; "Reconnecting…" while not.
+function liveState({ connected }) {
+  live.textContent = connected ? "Live" : "Reconnecting…";
+  live.className = connected ? "live on" : "live off";
+  live.title = connected ? "Updates arrive as they happen." : "The page lost its live connection; it checks every few seconds until it is back.";
+}
+
 async function start() {
+  on("live.state", liveState);
+  live.textContent = "Connecting…";
+  live.className = "live";
+  startLive();
   try {
     const { modules } = await get("/modules");
     const on = modules.filter((m) => m.enabled).sort((a, b) => a.order - b.order);
@@ -62,6 +78,14 @@ async function start() {
   } catch (e) {
     main.append(h("p", { class: "error" }, "The page could not start: " + e.message));
     return;
+  }
+  for (const widget of allStatus()) {
+    try {
+      const node = widget();
+      if (node) now.append(node);
+    } catch (e) {
+      console.error(e);
+    }
   }
   route();
 }
