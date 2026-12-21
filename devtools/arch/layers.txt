@@ -77,6 +77,7 @@ closed 5
 sealed 5
 modules/code_reviewer 5  # reviews: the queue, the workers, the API, the page
 modules/insights 5       # how the reviewer is doing: records added up, feedback, metrics
+modules/guidelines 5     # the review guidelines kept on the server: overrides, a repository's own, a preview
 
 # Module-to-module imports allowed: none.
 

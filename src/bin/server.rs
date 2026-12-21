@@ -160,6 +160,8 @@ async fn main() -> Result<()> {
         // The code reviewer module keeps each file's symbols in its table.
         context: ContextSetting { on: args.context, budget_chars: args.context_chars, cache: None },
         check_lines: CheckLines::from_flags_or_env(args.confirm_at, args.reject_at, &|name| std::env::var(name).ok()).map_err(|e| anyhow::anyhow!("{e}"))?,
+        // The guidelines module's store, put in by the shell when it is on.
+        guidelines: None,
     };
     pipeline::check_settings(&config)?;
     eprintln!("{}", pipeline::describe_checks(&config));

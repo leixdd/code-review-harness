@@ -155,3 +155,10 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     }
     Ok(state)
 }
+
+/// The full names (`owner/name`) of the connected GitHub repositories, as
+/// another module asks for them through the shell (the guidelines module's
+/// page lists them).
+pub async fn connected_repositories(pool: &PgPool) -> sqlx::Result<Vec<String>> {
+    Ok(db::repositories(pool).await?.into_iter().map(|r| r.full_name).collect())
+}

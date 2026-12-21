@@ -13,12 +13,20 @@ const nav = document.getElementById("nav");
 const now = document.getElementById("now");
 const live = document.getElementById("live");
 let leave = null;
+let shown = null;
 
 function pageFor(path) {
   return allPages().find((p) => p.paths.some((prefix) => path === prefix || path.startsWith(prefix + "/")));
 }
 
+// A view's leave function may carry stay(): true keeps the view (it asked
+// the person, e.g. about unsaved text).
+function staying(path) {
+  return Boolean(leave && leave.stay && shown !== null && path !== shown && leave.stay());
+}
+
 export function go(path) {
+  if (staying(new URL(path, location.origin).pathname)) return;
   history.pushState(null, "", path);
   route();
 }
@@ -42,6 +50,7 @@ function route() {
     main.append(h("p", { class: "muted" }, "No module is switched on."));
     return;
   }
+  shown = location.pathname;
   leave = page.draw(main, location.pathname, go) || null;
   main.focus();
 }
@@ -54,7 +63,11 @@ document.addEventListener("click", (event) => {
   event.preventDefault();
   go(a.pathname + a.search);
 });
-window.addEventListener("popstate", route);
+window.addEventListener("popstate", () => {
+  // Kept: the address goes back to the view.
+  if (staying(location.pathname)) history.pushState(null, "", shown);
+  else route();
+});
 
 // "Live" while the page hears the server; "Reconnecting…" while not.
 function liveState({ connected }) {

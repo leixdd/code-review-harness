@@ -236,7 +236,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     skipped: Vec::new(),
                     dropped: 0,
                     checked: true,
-                    guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None },
+                    guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None, overridden: Vec::new(), texts: Vec::new() },
                     context: None,
                     follow_up: None,
                 };
@@ -309,7 +309,7 @@ mod tests {
     use crate::tools::split_diff;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {

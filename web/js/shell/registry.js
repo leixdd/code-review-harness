@@ -6,6 +6,9 @@
 //
 //   page({id, nav, paths, draw})  a page: its nav label, the path prefixes
 //                                 it answers, how it is drawn into <main>
+//                                 (draw may return a leave function; a
+//                                 leave.stay() that returns true keeps the
+//                                 view, e.g. after asking about unsaved text)
 //   provide(name, value)          something another module may use;
 //   hook(name)                    gives it, or undefined when that module is
 //                                 off, so a module hides what it cannot do

@@ -1083,7 +1083,7 @@ mod tests {
             skipped: Vec::new(),
             dropped: 0,
             checked: true,
-            guidelines: GuidelinesUsed { source: crate::shared::types::GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None },
+            guidelines: GuidelinesUsed { source: crate::shared::types::GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None, overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: Some(FollowUp {
                 since: "a".into(),

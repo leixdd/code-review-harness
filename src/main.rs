@@ -212,6 +212,8 @@ impl ModelArgs {
             vuln_sources_unreadable: None,
             context: ContextSetting { on: self.context, budget_chars: self.context_chars, cache: None },
             check_lines,
+            // The CLI has no database: the guidelines are the files.
+            guidelines: None,
         };
         if need_key {
             pipeline::check_settings(&config)?;
