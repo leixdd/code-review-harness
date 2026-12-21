@@ -64,7 +64,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         Ok(r) => r,
         Err(why) => {
             match db::fail(&state.pool, id, &why, None, None).await {
-                Ok(()) => state.events.publish("review.failed", notify::failed(id, &why)),
+                Ok(()) => state.events.publish("review.failed", notify::failed(id)),
                 Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
             }
             notify::queue_changed(&state.pool, &state.events).await;
@@ -132,18 +132,18 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             if let Some(url) = posting.url {
                 ended.push(("review.posted", notify::posted(id, url)));
             }
-            if let Some(error) = posting.error {
-                ended.push(("review.post_failed", notify::post_failed(id, error)));
+            if posting.error.is_some() {
+                ended.push(("review.post_failed", notify::post_failed(id)));
             }
             db::finish(&state.pool, id, &done.review, &done.usage, &done.prompts, head.as_deref(), posting).await
         }
         Ok(Err(failure)) => {
-            ended.push(("review.failed", notify::failed(id, &failure.error)));
+            ended.push(("review.failed", notify::failed(id)));
             db::fail(&state.pool, id, &failure.error, Some(&failure.usage), Some(&failure.prompts)).await
         }
         Err(e) => {
             let error = format!("the review stopped unexpectedly: {e}");
-            ended.push(("review.failed", notify::failed(id, &error)));
+            ended.push(("review.failed", notify::failed(id)));
             db::fail(&state.pool, id, &error, None, None).await
         }
     };

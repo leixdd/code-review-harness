@@ -1,7 +1,8 @@
 //! What the code reviewer tells the event bus, right after each change is
 //! written, so a listener that refetches on an event sees the new state.
-//! Notifications only: ids, counts, a stage, a sentence the API shows
-//! anyway; never a review's findings, a diff, guidelines or a token.
+//! Notifications only: ids, counts, a stage, a headline; never a review's
+//! findings, an error's text, a diff, guidelines or a token (a client that
+//! wants the error refetches the review, where the stored sentence is).
 //! Publishing never changes what a review does: it is called after the
 //! write, ignores whether anyone listens, and a failed count is skipped.
 //! The kinds and their payloads are listed in docs/api.md ("Events").
@@ -38,16 +39,16 @@ pub fn finished(id: Uuid, review: &Review, posted_url: Option<&str>) -> Value {
     json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url })
 }
 
-pub fn failed(id: Uuid, error: &str) -> Value {
-    json!({ "id": id, "error": error })
+pub fn failed(id: Uuid) -> Value {
+    json!({ "id": id })
 }
 
 pub fn posted(id: Uuid, url: &str) -> Value {
     json!({ "id": id, "posted_url": url })
 }
 
-pub fn post_failed(id: Uuid, error: &str) -> Value {
-    json!({ "id": id, "post_error": error })
+pub fn post_failed(id: Uuid) -> Value {
+    json!({ "id": id })
 }
 
 pub fn queue(running: i64, queued: i64, limit: i32) -> Value {
@@ -75,10 +76,15 @@ pub async fn queue_changed(pool: &PgPool, events: &Events) {
     }
 }
 
-/// `review.queued` (with how many wait before it), then `queue.changed`.
-pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
+/// `review.queued` alone, with how many wait before it.
+pub async fn queued_only(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
     let ahead = db::queued_ahead(pool, id).await.unwrap_or(0);
     events.publish("review.queued", queued(id, stored, trigger, ahead));
+}
+
+/// `review.queued` (with how many wait before it), then `queue.changed`.
+pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
+    queued_only(pool, events, id, stored, trigger).await;
     queue_changed(pool, events).await;
 }
 
@@ -104,9 +110,9 @@ mod tests {
         assert_eq!(queued(id, &pasted, "manual", 0)["pull"], Value::Null);
         assert_eq!(keys(&stage(id, "reviewing")), ["id", "stage"]);
         assert_eq!(keys(&progress(id, &Progress::default())), ["batches_done", "batches_total", "checks_done", "checks_total", "id"]);
-        assert_eq!(keys(&failed(id, "e")), ["error", "id"]);
+        assert_eq!(keys(&failed(id)), ["id"]);
         assert_eq!(keys(&posted(id, "u")), ["id", "posted_url"]);
-        assert_eq!(keys(&post_failed(id, "e")), ["id", "post_error"]);
+        assert_eq!(keys(&post_failed(id)), ["id"]);
         assert_eq!(keys(&queue(1, 2, 3)), ["max_concurrent_reviews", "queued", "running"]);
         assert_eq!(keys(&pulls(id)), ["repository_id"]);
         assert_eq!(keys(&settings(3)), ["max_concurrent_reviews"]);

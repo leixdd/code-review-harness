@@ -4,8 +4,10 @@
 //! queued (trigger `auto`; posted when it finishes if the repository's
 //! `auto_post` is on). Which ones is `model::to_auto_review`. One
 //! repository's failure is recorded on it and never stops the others.
-//! Each queued review is published (`review.queued`, `pulls.changed`), and
-//! a look that changed what the repository shows (its first look, a new
+//! Each queued review is published (`review.queued`), then, once per
+//! repository per look, `queue.changed` and `pulls.changed`; a worker is
+//! woken only after that, so `review.queued` comes before `review.started`.
+//! A look that changed what the repository shows (its first look, a new
 //! error or the error gone, reviews queued) is a `repository.changed`; a
 //! look that changed only the time is not published.
 
@@ -66,18 +68,30 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
         "Reading this repository's reviews failed.".to_string()
     })?;
     let mut queued = 0;
+    let mut failed = None;
     for pull in model::to_auto_review(&pulls, &reviewed, since) {
         let q = model::queue_pull(repository, pull, Trigger::Auto, None, true);
-        let row = db::insert_pull(&state.pool, Uuid::new_v4(), &q).await.map_err(|e| {
-            eprintln!("automatic review: queueing #{} of {} failed: {e}", pull.number, repository.full_name);
-            format!("Queueing pull request #{} failed.", pull.number)
-        })?;
-        queued += 1;
-        state.queued.notify_one();
-        notify::review_queued(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name()).await;
-        state.events.publish("pulls.changed", notify::pulls(repository.id));
+        match db::insert_pull(&state.pool, Uuid::new_v4(), &q).await {
+            Ok(row) => {
+                queued += 1;
+                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name()).await;
+            }
+            Err(e) => {
+                eprintln!("automatic review: queueing #{} of {} failed: {e}", pull.number, repository.full_name);
+                failed = Some(format!("Queueing pull request #{} failed.", pull.number));
+                break;
+            }
+        }
     }
-    Ok(queued)
+    // The reviews queued before a failure are still told about and run.
+    if queued > 0 {
+        notify::queue_changed(&state.pool, &state.events).await;
+        state.events.publish("pulls.changed", notify::pulls(repository.id));
+        for _ in 0..queued {
+            state.queued.notify_one();
+        }
+    }
+    failed.map_or(Ok(queued), Err)
 }
 
 /// Whether a look changed what the repository shows, apart from the time

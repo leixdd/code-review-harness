@@ -83,8 +83,10 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
         }
     };
     let row = db::insert(&state.pool, id, &stored).await?;
-    state.queued.notify_one();
+    // Published before a worker is woken, so `review.queued` comes before
+    // its `review.started`.
     notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger).await;
+    state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(row, true))))
 }
 
@@ -259,9 +261,11 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     let pull = on_host(&state, "reading the pull request", move |host| host.pull(&name, number)).await?.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     let queued = model::queue_pull(&row, &pull, Trigger::Manual, guidelines, checks);
     let review = db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await?;
-    state.queued.notify_one();
+    // Published before a worker is woken, so `review.queued` comes before
+    // its `review.started`.
     notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name()).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
+    state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
 }
 
@@ -291,32 +295,68 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Bytes) -
     }
     let config = state.config.clone();
     let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
-    let result = match sent {
+    let attempt = match sent {
         Ok(Ok(posted)) => {
             if !posted.inline {
                 eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
             }
-            let saved = db::set_posted(&state.pool, row.id, &posted.html_url).await;
-            if matches!(saved, Ok(true)) {
-                state.events.publish("review.posted", notify::posted(row.id, &posted.html_url));
-            }
-            saved.map(|_| Ok(()))
+            Ok(posted.html_url)
         }
-        Ok(Err(e)) => {
-            let sentence = format!("Posting to the pull request failed: {e:#}");
-            let saved = db::set_post_error(&state.pool, row.id, &sentence).await;
-            if saved.is_ok() {
-                state.events.publish("review.post_failed", notify::post_failed(row.id, &sentence));
-            }
-            saved.map(|_| Err(sentence))
+        Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
+        Err(e) => {
+            release(&state, row.id);
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("Posting to the pull request stopped unexpectedly: {e}")));
         }
-        Err(e) => Ok(Err(format!("Posting to the pull request stopped unexpectedly: {e}"))),
     };
-    if let Ok(mut posting) = state.posting.lock() {
-        posting.remove(&row.id);
+    // Written before the review is free to be posted again.
+    let written = match &attempt {
+        Ok(url) => db::set_posted(&state.pool, row.id, url).await,
+        Err(sentence) => db::set_post_error(&state.pool, row.id, sentence).await,
+    };
+    release(&state, row.id);
+    let changed = written?;
+    match post_event(row.id, attempt.as_deref().map_err(|_| ()), changed) {
+        Some((kind, data)) => state.events.publish(kind, data),
+        None => eprintln!("review {}: the post's outcome was not written (posted already or removed meanwhile); nothing published", row.id),
     }
-    if let Err(sentence) = result? {
+    // The answer is what is stored: the failure when it was written, the
+    // review as it now is otherwise.
+    if let (true, Err(sentence)) = (changed, attempt) {
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence));
     }
     Ok(Json(ReviewJson::from_row(find(&state, &id).await?, true)))
+}
+
+fn release(state: &ReviewerState, id: Uuid) {
+    if let Ok(mut posting) = state.posting.lock() {
+        posting.remove(&id);
+    }
+}
+
+/// The event for a post attempt once its write is known: `review.posted`
+/// (with its URL) or `review.post_failed`, and only when the write changed
+/// the row. A row posted already or removed meanwhile publishes nothing.
+fn post_event(id: Uuid, attempt: Result<&str, ()>, changed: bool) -> Option<(&'static str, serde_json::Value)> {
+    if !changed {
+        return None;
+    }
+    Some(match attempt {
+        Ok(url) => ("review.posted", notify::posted(id, url)),
+        Err(()) => ("review.post_failed", notify::post_failed(id)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_post_is_published_only_when_its_outcome_was_written() {
+        let id = Uuid::nil();
+        let (kind, data) = post_event(id, Ok("https://x/1"), true).unwrap();
+        assert_eq!((kind, data["posted_url"].as_str()), ("review.posted", Some("https://x/1")));
+        assert_eq!(post_event(id, Err(()), true).unwrap().0, "review.post_failed");
+        assert!(post_event(id, Ok("https://x/1"), false).is_none());
+        assert!(post_event(id, Err(()), false).is_none());
+    }
 }

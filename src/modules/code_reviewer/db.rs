@@ -188,8 +188,10 @@ pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str) -> sqlx::Result<bool
         == 1)
 }
 
-pub async fn set_post_error(pool: &PgPool, id: Uuid, error: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE reviews SET post_error = $2 WHERE id = $1 AND posted_at IS NULL").bind(id).bind(error).execute(pool).await.map(|_| ())
+/// Records why posting failed; whether a row was changed (false once the
+/// review is posted or removed).
+pub async fn set_post_error(pool: &PgPool, id: Uuid, error: &str) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE reviews SET post_error = $2 WHERE id = $1 AND posted_at IS NULL").bind(id).bind(error).execute(pool).await?.rows_affected() == 1)
 }
 
 /// The newest review of each of a repository's pull requests.

@@ -228,10 +228,10 @@ Every frame from the server is one JSON text message:
 ```
 
 - First, on connect: `{"kind": "hello", "data": {"server_time": "..."}}`.
-- Then every event, in the order published. The server pings every 25 s; a browser answers by itself. What the client sends is ignored, apart from closing.
+- Then every event, in the order published. A review's `review.queued` comes before its `review.started`. The server pings every 25 s; a browser answers by itself. What the client sends is ignored, apart from closing.
 - **`resync`** (`data` is null): this connection fell behind and missed events (more than 1,024 waiting). Refetch what you show over the REST routes; do not trust the gap. Treat a reconnect the same way: events published while you were away are not replayed.
 
-**Events are notifications, not data.** A payload carries ids, counts, a stage, a sentence the REST answer has anyway; never a review's findings, a diff, guidelines or a token. Fetch the rest from the routes above. Each event is published right after the change is written, so a refetch on it sees the new state. The bus is inside the server process: one process per database, as the queue assumes.
+**Events are notifications, not data.** A payload carries ids, counts, a stage, a headline; never a review's findings, an error's text, a diff, guidelines or a token. Fetch the rest from the routes above. Each event is published right after the change is written, so a refetch on it sees the new state. The bus is inside the server process: one process per database, as the queue assumes.
 
 | Kind | `data` | When |
 |---|---|---|
@@ -240,12 +240,12 @@ Every frame from the server is one JSON text message:
 | `review.stage` | `{id, stage}` | `fetching`, `splitting`, `reviewing`, `checking`, `reporting`. |
 | `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
 | `review.finished` | `{id, status: "done", headline, findings, posted_url \| null}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. |
-| `review.failed` | `{id, error}` | It is `failed`; `error` is the stored sentence. |
+| `review.failed` | `{id}` | It is `failed`; the sentence is the review's `error` (`GET /reviews/{id}`). |
 | `review.posted` | `{id, posted_url}` | Posted to its pull request (as it finished, or by `POST /reviews/{id}/post`). |
-| `review.post_failed` | `{id, post_error}` | Posting failed; the review stays done. |
-| `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change. |
+| `review.post_failed` | `{id}` | Posting failed; the review stays done, and the sentence is its `post_error`. |
+| `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
-| `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by automatic review or the Review button). |
+| `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued). |
 | `settings.changed` | `{max_concurrent_reviews}` | `PUT /settings`. |
 
 New kinds may be added; a client ignores kinds it does not know.

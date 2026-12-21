@@ -1,21 +1,42 @@
 // The Settings page: how many reviews run at the same time. The limit is
 // the server's (GET/PUT /api/settings); this page shows and sends it. The
 // queue line follows "queue.changed"; the field follows "settings.changed"
-// only while the person is not editing it.
+// only while the person is not editing it. Leaving the field with the
+// server's value in it ends the editing; leaving it with another value
+// keeps the person's text and says it is not saved.
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { fallback, listen } from "./live.js";
 
 export function drawSettings(main) {
-  const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-error" });
+  const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-unsaved max-concurrent-error" });
   const error = h("p", { id: "max-concurrent-error", class: "error", role: "alert" });
   const queue = h("p", { class: "muted", role: "status" }, "Loading…");
   const saved = h("span", { class: "muted", role: "status" });
+  const unsaved = h("span", { id: "max-concurrent-unsaved", class: "help", role: "status" });
   let stopped = false;
   let edited = false;
-  input.addEventListener("input", () => (edited = true));
-  const poll = fallback(() => load(false), 5000, () => true);
+  let server = null; // the last value from the server
+  function fromServer(value) {
+    server = value;
+    if (!edited && document.activeElement !== input) input.value = value;
+  }
+  input.addEventListener("input", () => {
+    edited = true;
+    clear(unsaved);
+  });
+  input.addEventListener("blur", () => {
+    clear(unsaved);
+    if (server === null) return;
+    if (!edited || Number(input.value) === server) {
+      edited = false;
+      input.value = server;
+    } else {
+      unsaved.append(`Not saved (the saved value is ${server}).`);
+    }
+  });
+  const poll = fallback(() => load(), 5000, () => true);
 
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
@@ -27,8 +48,10 @@ export function drawSettings(main) {
     clear(saved);
     try {
       const s = await put("/settings", { max_concurrent_reviews: Number(input.value) });
-      input.value = s.max_concurrent_reviews;
       edited = false;
+      clear(unsaved);
+      server = s.max_concurrent_reviews;
+      input.value = server;
       show(s);
       saved.append("Saved.");
     } catch (err) {
@@ -36,11 +59,11 @@ export function drawSettings(main) {
     }
   }
 
-  async function load(first) {
+  async function load() {
     try {
       const s = await get("/settings");
       if (stopped) return;
-      if (first) input.value = s.max_concurrent_reviews;
+      fromServer(s.max_concurrent_reviews);
       show(s);
     } catch (err) {
       if (!stopped) clear(queue).append(h("span", { class: "error" }, err.message));
@@ -49,10 +72,8 @@ export function drawSettings(main) {
   }
   const unlisten = listen([
     ["queue.changed", show],
-    ["settings.changed", (d) => {
-      if (!edited && document.activeElement !== input) input.value = d.max_concurrent_reviews;
-    }],
-    ["live.resync", () => load(false)],
+    ["settings.changed", (d) => fromServer(d.max_concurrent_reviews)],
+    ["live.resync", () => load()],
     ["live.state", poll.state],
   ]);
 
@@ -63,11 +84,12 @@ export function drawSettings(main) {
       h("div", { class: "field narrow" },
         h("label", { for: "max-concurrent" }, "Reviews running at the same time"),
         input,
+        unsaved,
         h("p", { id: "max-concurrent-help", class: "help" }, "From 1 to 16. More than this wait in the queue and start as others finish."),
         error),
       h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), saved),
       queue));
-  load(true);
+  load();
   return () => {
     stopped = true;
     poll.stop();

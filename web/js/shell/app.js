@@ -70,8 +70,8 @@ async function start() {
   startLive();
   try {
     const { modules } = await get("/modules");
-    const on = modules.filter((m) => m.enabled).sort((a, b) => a.order - b.order);
-    for (const m of on) {
+    const enabled = modules.filter((m) => m.enabled).sort((a, b) => a.order - b.order);
+    for (const m of enabled) {
       const entry = await import(`/js/modules/${m.id}/index.js`);
       entry.default.setup(m);
     }

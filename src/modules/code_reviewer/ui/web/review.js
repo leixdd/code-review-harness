@@ -113,9 +113,10 @@ export function drawReview(main, id) {
   let r = null;
   let card = null;
   const under = () => r && (r.status === "queued" || r.status === "running");
-  const poll = fallback(() => load(), 2000, under);
   // The post preview is open: what the person is writing stays.
   const editing = () => body.querySelector(".post-panel") !== null;
+  // The fallback keeps an open preview too: it waits and asks again.
+  const poll = fallback(() => (editing() ? poll.arm() : load()), 2000, under);
   async function load() {
     try {
       r = await get("/reviews/" + id);

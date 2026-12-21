@@ -22,6 +22,16 @@ export function nowWidget() {
     running.set(r.id, { label: label(r), stage: r.stage, progress: r.progress || {} });
   }
 
+  // While a load is waiting for its answers, what events change is also
+  // kept here and done again on top of the answers, so a review tracked
+  // (or ended) meanwhile is not lost when the snapshot replaces the map.
+  let journal = null;
+  let generation = 0;
+  function change(op) {
+    op();
+    if (journal) journal.push(op);
+  }
+
   function detail(one) {
     const p = one.progress || {};
     if (one.stage === "checking" && p.checks_total) return `checking ${p.checks_done} of ${p.checks_total}`;
@@ -46,14 +56,21 @@ export function nowWidget() {
   // Everything, from the API: on start and when the page may have missed
   // events.
   async function load() {
+    const mine = ++generation;
+    journal = [];
     try {
       const [{ reviews }, s] = await Promise.all([get("/reviews"), get("/settings")]);
+      // A newer load replaces this one's answers.
+      if (mine !== generation) return;
       running.clear();
       for (const r of reviews) if (r.status === "running") track(r);
       counts = { running: s.running, queued: s.queued };
+      for (const op of journal) op();
     } catch {
       // Left as it was; the next event or resync tries again.
+      if (mine !== generation) return;
     }
+    journal = null;
     draw();
   }
   const reload = debounced(load);
@@ -61,7 +78,7 @@ export function nowWidget() {
   async function started({ id }) {
     try {
       const r = await get("/reviews/" + id);
-      if (r.status === "running") track(r);
+      if (r.status === "running") change(() => track(r));
     } catch {
       return;
     }
@@ -70,20 +87,24 @@ export function nowWidget() {
 
   function patch(fn) {
     return (data) => {
-      const one = running.get(data.id);
-      if (!one) return;
-      fn(one, data);
+      // During a load the review may be in the coming snapshot only.
+      if (!running.has(data.id) && !journal) return;
+      change(() => {
+        const one = running.get(data.id);
+        if (one) fn(one, data);
+      });
       draw();
     };
   }
 
   function ended({ id }) {
-    if (running.delete(id)) draw();
+    change(() => running.delete(id));
+    draw();
   }
 
   listen([
     ["queue.changed", (d) => {
-      counts = { running: d.running, queued: d.queued };
+      change(() => (counts = { running: d.running, queued: d.queued }));
       draw();
     }],
     ["review.started", started],
