@@ -1,0 +1,15 @@
+# modules: layer 5
+
+The features people use. Each module is one folder you can carry: its routes (`api.rs`), its JSON and pure logic (`model.rs`), its queries (`db.rs`), its workers, its tables (`migrations/`), its web page (`ui/web/`) and its README.
+
+| Module | What it is for |
+|---|---|
+| [`code_reviewer`](code_reviewer/README.md) | Ask for a review, watch it run, read its findings. |
+
+## Rules
+
+- A module never imports another module. Where one needs another's function, it declares the plain function it wants and the server shell hands it over when both are on.
+- A module is switched on or off with `REVIEWER_MODULES`. Off means no routes, no migrations run and no page; its tables are never dropped.
+- Logic stays behind the API; the page stays thin.
+
+How to add one: [docs/modules.md](../../docs/modules.md).

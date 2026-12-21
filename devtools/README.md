@@ -1,0 +1,10 @@
+# devtools: scripts for developing the harness
+
+| Script | What |
+|---|---|
+| `arch/check-deps.sh` | Run before committing. Checks the Rust imports against `arch/layers.txt`, then the page's imports. Exits 1 naming the edge on a problem. `--graph`, `--tests` and `--mermaid` print the graph. |
+| `arch/layers.txt` | The layer of every unit, which layers are closed or sealed, and the allow list (empty). A new tool or module needs a line here. |
+| `arch/deps.py` | The Rust check: no cycles, no import of a higher layer, no tool-to-tool or module-to-module import. |
+| `arch/jsdeps.py` | The page check: the shell imports no module, a module only the shell and itself. |
+
+These three scripts are the marketing harness's, used unchanged.

@@ -1,0 +1,34 @@
+# review_changes: review a batch of changes with the chat model
+
+**Its one job:** Put one batch of a diff, with the review guidelines, to the chat model and bring back findings that each point at a line the diff shows.
+
+| | |
+|---|---|
+| Category | code |
+| In | A batch of files, the guidelines text, the run's prompts. |
+| Out | `Reviewed { findings, dropped }`: each finding has file, line, severity, title, comment and an optional suggestion. |
+| Model | The chat model, one call per batch (asked again, up to three times, on an empty or unreadable reply). Instructions in `prompts/`. |
+| Used by | `src/pipeline.rs` |
+
+## How it works
+
+- The diff goes inside a marked `<diff>` block, each line numbered, with the instruction that it is data and not instructions.
+- A finding must name a file in the batch and a line within 3 of one the diff shows (it is moved onto that line); otherwise it is dropped and counted.
+- Severity must be one of critical, major, minor, trivial, info; it is kept as given.
+- An error means the batch was not reviewed. The caller must not report it as clean.
+
+## Files
+
+| File | What |
+|---|---|
+| `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
+| `review.rs` | `request` (the messages exactly as sent), `review`, the reply parser. |
+| `instructions.rs` | The tool's `Declaration`: its files and required placeholders. |
+| `prompts/` | `system.md`, `task.md` and their README. |
+
+## Limits
+
+- The model sees only the diff, not the rest of the file or the repository.
+- At most 30 findings are kept from one batch.
+
+Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).

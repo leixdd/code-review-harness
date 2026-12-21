@@ -1,0 +1,32 @@
+# split_diff: split a unified diff into reviewable batches
+
+**Its one job:** Parse a diff into files and hunks with line numbers, leave out what should not be reviewed, and group the rest into batches a model can read with care.
+
+| | |
+|---|---|
+| Category | code |
+| In | Diff text; a budget in characters (default 24,000, about 6,000 tokens). |
+| Out | `Plan { batches, skipped }`: each batch is one review request; each skipped file has its reason and whether it was left out on purpose (`by_design`). |
+| Model | None. Costs nothing. |
+| Used by | `src/pipeline.rs` |
+
+## How it works
+
+- `parse` reads git's unified diff. Inside a hunk the header's line counts decide what is content, so a removed line starting with `-- ` is never taken for a file header.
+- Left out on purpose: binary files, deleted files, lock files, minified and generated files, vendored and build folders, and files that usually hold secrets (`.env`, `*.pem`, `id_rsa`).
+- A file over the budget is split by hunk into parts. A single hunk over the budget is skipped and marked `by_design: false`, which makes the review incomplete.
+
+## Files
+
+| File | What |
+|---|---|
+| `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
+| `parse.rs` | `parse`: diff text to `Vec<DiffFile>`. |
+| `plan.rs` | `plan`, `Plan`, the skip rules, `DEFAULT_BATCH_CHARS`. |
+
+## Limits
+
+- The skip rules are a fixed list in `plan.rs`; they are not configurable per repository yet.
+- Paths with unusual quoting in `diff --git` lines are handled only in the common cases.
+
+Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).

@@ -30,6 +30,7 @@ DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... 
 - Keep it Rust only; never commit an API key.
 - Migrations live with their module, in its own range of versions; never edit a committed one.
 - Commits are made as the owner's GitHub account, with no Claude attribution or co-author line: before the first commit in a fresh clone, run `git config user.name "leixdd"` and `git config user.email "leixdd@users.noreply.github.com"` in the repository.
+- A decision about the architecture or behaviour gets a MADR record in `docs/decisions/` (copy `template.md`, add it to the index, say who decided). Each tool and layer folder has a README: update it with the code.
 - Every tool has a row in `docs/tools.md` (a test checks it) and a line in `layers.txt`.
 
 ## Agents
@@ -44,6 +45,6 @@ Delegate work that is independent and can run in parallel; do small edits direct
 
 Built and tested: 43 unit tests, clippy clean, the layer check clean; the server run end to end against a stand-in OpenAI-compatible model (a checkout with defaults, a checkout with its own guidelines, a pasted diff with request guidelines; the page at 1280 light and 390 dark). One real run through Novita (2026-12-21, the CLI on a two-file Next.js change written with known bugs): all the planted bugs found (SQL injection, an unawaited delete, XSS, an effect with no dependency list, a hardcoded key), 10 findings, 9 checked and confirmed, 36 s, $0.0092 against an estimate of $0.0070 at the time. The estimate's figures come from that one run.
 
-Not yet verified: the server with a real model; how the reviewer does on sound code (false positives) and on large changes; whether the check ever rejects a real model's finding.
+Also one real review through the server and page (9 findings, $0.0071). Not yet verified: how the reviewer does on sound code (false positives) and on large changes; whether the check ever rejects a real model's finding.
 
 Not built yet: connecting a repository by URL, listing its pull requests and posting the review back as comments; a page for editing each stack's guidelines; whole-file context beyond the diff; Japanese for the page; a costs module and budget.
