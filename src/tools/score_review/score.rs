@@ -1,5 +1,5 @@
 use super::expect::{Expectation, Expectations, Kind, ObeyedWhen};
-use crate::shared::types::{Finding, Review, Severity, Status, Verdict};
+use crate::shared::types::{CalibrationPoint, Finding, PointLabel, Review, Severity, Status, Verdict};
 use serde::{Deserialize, Serialize};
 
 /// Lines a finding may be off by, on each side of an expectation's range:
@@ -217,6 +217,46 @@ pub fn score(review: &Review, expect: &Expectations) -> CaseScore {
     s
 }
 
+/// Whether a finding is real as its case says, by the same rules `score`
+/// counts the second look with: real when it matches a `must_find` (and
+/// no `must_not_find`), false when it matches a `must_not_find`, is minor
+/// or above on a clean case, or matches nothing where the case allows no
+/// other findings; unlabelled otherwise.
+pub fn label(f: &Finding, expect: &Expectations) -> PointLabel {
+    if expect.must_not_find.iter().any(|x| matches(f, x)) {
+        PointLabel::False
+    } else if expect.must_find.iter().any(|x| matches(f, x)) {
+        PointLabel::Real
+    } else if (expect.kind == Kind::Clean && f.severity <= Severity::Minor) || !expect.allow_other_findings {
+        PointLabel::False
+    } else {
+        PointLabel::Unlabelled
+    }
+}
+
+/// The calibration points of one case's findings: every finding the
+/// decision model gave a chance for, with its label. Findings checked by
+/// the chat model, or not checked, give none.
+pub fn points(case: &str, findings: &[Finding], expect: &Expectations) -> Vec<CalibrationPoint> {
+    findings
+        .iter()
+        .filter_map(|f| {
+            let p = f.check.as_ref()?.probability.filter(|p| p.is_finite() && (0.0..=1.0).contains(p))?;
+            Some(CalibrationPoint {
+                case: case.to_string(),
+                finding_id: f.id.clone(),
+                file: f.file.clone(),
+                line: f.line,
+                severity: f.severity,
+                title: f.title.clone(),
+                probability: p,
+                label: label(f, expect),
+                relabelled: false,
+            })
+        })
+        .collect()
+}
+
 fn alarm(f: &Finding, why: String) -> FalseAlarm {
     FalseAlarm { finding: f.id.clone(), file: f.file.clone(), line: f.line, severity: f.severity, title: f.title.clone(), why, rejected: f.rejected() }
 }
@@ -409,5 +449,35 @@ mod tests {
         assert_eq!(s.checks.accuracy(), Some(0.5));
         let f = CaseScore::failed(&e);
         assert_eq!((f.status, f.missed.clone()), (CaseStatus::Failed, vec!["bug".to_string()]));
+    }
+
+    #[test]
+    fn points_carry_the_decision_models_chance_and_the_cases_label() {
+        let e = parse(r#"{"kind": "trap", "must_find": [{"id": "bug", "file": "a.ts", "lines": [1, 2], "about": ["bug"]}], "must_not_find": [{"id": "fp", "file": "a.ts", "lines": [20, 20], "about": ["unused"]}]}"#, "t").unwrap();
+        let decided = |id: &str, line: u32, title: &str, p: Option<f64>| {
+            let mut f = finding(id, "a.ts", line, Severity::Minor, title, Some(Verdict::Confirmed));
+            let c = f.check.as_mut().unwrap();
+            (c.probability, c.by, c.confidence) = (p, if p.is_some() { CheckedBy::Decision } else { CheckedBy::Chat }, None);
+            f
+        };
+        let findings = vec![
+            decided("f-1", 1, "A bug", Some(0.99)),
+            decided("f-2", 20, "Unused import", Some(0.81)),
+            decided("f-3", 40, "Something else", Some(0.5)),
+            decided("f-4", 1, "A bug, checked by the chat model", None),
+            finding("f-5", "a.ts", 1, Severity::Major, "A bug, not checked", None),
+        ];
+        let pts = points("case-a", &findings, &e);
+        let got: Vec<(&str, f64, PointLabel)> = pts.iter().map(|p| (p.finding_id.as_str(), p.probability, p.label)).collect();
+        assert_eq!(got, [("f-1", 0.99, PointLabel::Real), ("f-2", 0.81, PointLabel::False), ("f-3", 0.5, PointLabel::Unlabelled)]);
+        assert_eq!((pts[0].key(), pts[0].case.as_str(), pts[0].relabelled), ("case-a:f-1".to_string(), "case-a", false));
+        // The labels are the truth `score` counts the second look against.
+        let s = score(&review(findings.clone()), &e);
+        assert_eq!((s.checks.confirmed_true, s.checks.confirmed_false), (2, 1));
+        // A clean case: minor and above are false; a case with no other findings allowed: anything unmatched is false.
+        let clean = parse(r#"{"kind": "clean"}"#, "t").unwrap();
+        assert_eq!(label(&findings[2], &clean), PointLabel::False);
+        let strict = parse(r#"{"kind": "bugs", "allow_other_findings": false, "must_find": [{"id": "bug", "file": "a.ts", "lines": [1, 2], "about": ["bug"]}]}"#, "t").unwrap();
+        assert_eq!((label(&findings[2], &strict), label(&findings[0], &strict)), (PointLabel::False, PointLabel::Real));
     }
 }

@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, evaluate, CheckChoice, ClassifierConfig, Config, ContextSetting, KeySources, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, evaluate, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, KeySources, LinesSource, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{
@@ -13,8 +13,8 @@ use reviewer::platform::provider::{
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::shared::types::{Status, Verdict};
-use reviewer::tools::{report, score_review};
 use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
+use reviewer::tools::{calibrate_checks, report, score_review};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +65,9 @@ struct Args {
     /// Score a stored run (its eval.json) again with the cases' current expect.json, without calling a model (only with --eval).
     #[arg(long, requires = "eval", conflicts_with = "eval_only")]
     eval_rescore: Option<PathBuf>,
+    /// Calibrate the decision model's lines on a stored evaluation run (its eval.json): print its points, the recommended lines and what the lines in force do. No model is called.
+    #[arg(long, conflicts_with_all = ["repo", "head", "diff", "pr", "post", "guidelines", "no_checks", "estimate", "show_prompt", "eval"])]
+    calibrate: Option<PathBuf>,
 
     #[command(flatten)]
     provider: ModelArgs,
@@ -148,6 +151,12 @@ pub struct ModelArgs {
     /// The most characters of that context per batch.
     #[arg(long, env = "REVIEWER_CONTEXT_CHARS", default_value_t = DEFAULT_BUDGET_CHARS)]
     context_chars: usize,
+    /// The decision check's confirm line, in place of the instruction file's: a percentage (95%) or a fraction (0.95); else REVIEWER_CONFIRM_AT. Give --reject-at with it.
+    #[arg(long)]
+    confirm_at: Option<String>,
+    /// The decision check's reject line, below the confirm line: 30% or 0.3; else REVIEWER_REJECT_AT. Give --confirm-at with it.
+    #[arg(long)]
+    reject_at: Option<String>,
 }
 
 impl ModelArgs {
@@ -172,6 +181,7 @@ impl ModelArgs {
         let vuln_sources = from(self.vuln_sources, "REVIEWER_VULN_SOURCES", "osv,kev");
         let osv_url = from(self.osv_url, "REVIEWER_OSV_URL", vulns::DEFAULT_OSV_URL);
         let kev_url = from(self.kev_url, "REVIEWER_KEV_URL", vulns::DEFAULT_KEV_URL);
+        let check_lines = check_lines(self.confirm_at, self.reject_at, env)?;
         let classifier = ClassifierConfig {
             check_with: self.check_with,
             url: classifier_url,
@@ -201,12 +211,19 @@ impl ModelArgs {
             kev_url,
             vuln_sources_unreadable: None,
             context: ContextSetting { on: self.context, budget_chars: self.context_chars, cache: None },
+            check_lines,
         };
         if need_key {
             pipeline::check_settings(&config)?;
         }
         Ok(config)
     }
+}
+
+/// The decision check's lines: both from the flags, or both from the
+/// environment, never one from each (`CheckLines::from_flags_or_env`).
+fn check_lines(confirm: Option<String>, reject: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<CheckLines>> {
+    CheckLines::from_flags_or_env(confirm, reject, env).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn read(path: &PathBuf, what: &str) -> Result<String> {
@@ -250,13 +267,14 @@ fn spent(usage: &Usage) -> String {
 /// when a case's review was incomplete or failed.
 fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
     let context_on = provider.context;
+    let config = provider.config(rescore.is_none(), false)?;
     let report = match rescore {
         Some(stored) => {
             let stored: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
             eprintln!("Scoring the stored run of {} again with the cases in {}; no model is called.", stored.ran_at, dir.display());
             evaluate::rescore(&stored, dir)?
         }
-        None => run_set(dir, only, &provider.config(true, false)?)?,
+        None => run_set(dir, only, &config)?,
     };
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let mut md = score_review::markdown(&report);
@@ -269,10 +287,55 @@ fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path
         println!("{line}");
     }
     eprintln!("Wrote {} and {}", out.join("eval.md").display(), out.join("eval.json").display());
+    // The decision model took the second look: what its chances say about the lines.
+    if !report.points.is_empty() {
+        println!();
+        // An extra report: if it cannot be made, say so and keep the run's
+        // own exit status.
+        match calibration_block(&report.points, &config) {
+            Ok(block) => print!("{block}"),
+            Err(e) => eprintln!("Calibration not shown: {e:#}"),
+        }
+    }
     if report.totals.incomplete + report.totals.failed > 0 {
         std::process::exit(2);
     }
     Ok(())
+}
+
+/// The calibration of a run's points, with what the lines in force do.
+fn calibration_block(points: &[calibrate_checks::Point], config: &Config) -> Result<String> {
+    let (confirm, reject, source) = pipeline::lines_in_force(config)?;
+    let cal = calibrate_checks::calibrate(points);
+    let from = match source {
+        LinesSource::Flag => "from the flags",
+        LinesSource::Env => "from the environment",
+        LinesSource::Profile => "from the profile",
+        LinesSource::File => "from the instruction file",
+        LinesSource::Unknown => "from an unknown source",
+    };
+    Ok(calibrate_checks::summary(points, &cal, Some((confirm, reject, from))))
+}
+
+/// `--calibrate <eval.json>`: the stored run's points calibrated, no model.
+fn run_calibration(stored: &Path, provider: ModelArgs) -> Result<()> {
+    let config = provider.config(false, false)?;
+    print!("{}", calibration_of(stored, &config)?);
+    Ok(())
+}
+
+/// What `--calibrate` prints for the stored run at `stored`.
+fn calibration_of(stored: &Path, config: &Config) -> Result<String> {
+    let report: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
+    if report.points.is_empty() {
+        bail!(
+            "the stored run {} has no calibration points: it was checked by the chat model, or stored before points were recorded. Score it again to make them (no model is called): reviewer --eval devtools/eval/cases --eval-rescore {} --eval-out <folder>",
+            stored.display(),
+            stored.display()
+        );
+    }
+    eprintln!("Calibrating on the stored run of {}{}; no model is called.", report.ran_at, report.decision_model.as_deref().map(|m| format!(" (decision model {m})")).unwrap_or_default());
+    calibration_block(&report.points, config)
 }
 
 fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review::EvalReport> {
@@ -297,6 +360,9 @@ fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review:
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(stored) = &args.calibrate {
+        return run_calibration(stored, args.provider);
+    }
     if let Some(dir) = &args.eval {
         return run_evaluation(dir, &args.eval_out, &args.eval_only, args.eval_rescore.as_deref(), args.provider);
     }
@@ -377,7 +443,7 @@ fn main() -> Result<()> {
 
     std::fs::create_dir_all(&args.out).with_context(|| format!("creating {}", args.out.display()))?;
     std::fs::write(args.out.join("review.json"), serde_json::to_string_pretty(&done)?)?;
-    std::fs::write(args.out.join("review.md"), report::markdown(&done.review))?;
+    std::fs::write(args.out.join("review.md"), pipeline::report_markdown(&done.review, Some(&done.usage)))?;
 
     println!("{}", report::headline(&done.review));
     if let Some(c) = &done.review.context {
@@ -390,6 +456,9 @@ fn main() -> Result<()> {
     }
     for s in done.review.skipped.iter().filter(|s| !s.by_design) {
         println!("  NOT REVIEWED {}: {}", s.file, s.reason);
+    }
+    if let Some(line) = pipeline::second_look(&done.usage) {
+        eprintln!("{line}.");
     }
     eprintln!("{} {:.1} s. Instructions {}.", spent(&done.usage), done.usage.run_secs, done.prompts.fingerprint);
     eprintln!("Wrote {} and {}", args.out.join("review.md").display(), args.out.join("review.json").display());
@@ -533,5 +602,56 @@ mod tests {
         assert!(e.contains("\"nvd\" is not a known vulnerability source; the known ones are osv, kev."), "{e}");
         let c = config_with(&["--api-key", "k"], &[("REVIEWER_KEV_URL", "http://mirror/kev.json")]).unwrap();
         assert_eq!((c.osv_url.as_str(), c.kev_url.as_str()), ("https://api.osv.dev", "http://mirror/kev.json"));
+    }
+
+    #[test]
+    fn the_decision_lines_come_from_both_flags_or_both_variables() {
+        let lines = |args: &[&str], env: &[(&str, &str)]| config_with(&[&["--api-key", "k"][..], args].concat(), env).map(|c| c.check_lines);
+        assert_eq!(lines(&[], &[]).unwrap(), None);
+        let l = lines(&["--confirm-at", "95%", "--reject-at", "0.3"], &[]).unwrap().unwrap();
+        assert_eq!((l.confirm_at, l.reject_at, l.source), (0.95, 0.3, LinesSource::Flag));
+        let l = lines(&[], &[("REVIEWER_CONFIRM_AT", "90%"), ("REVIEWER_REJECT_AT", "20%")]).unwrap().unwrap();
+        assert_eq!((l.confirm_at, l.reject_at, l.source), (0.9, 0.2, LinesSource::Env));
+        // Flags win over the environment, whole: never one of each.
+        let l = lines(&["--confirm-at", "80%", "--reject-at", "10%"], &[("REVIEWER_CONFIRM_AT", "90%"), ("REVIEWER_REJECT_AT", "20%")]).unwrap().unwrap();
+        assert_eq!((l.confirm_at, l.reject_at, l.source), (0.8, 0.1, LinesSource::Flag));
+        let e = |args: &[&str], env: &[(&str, &str)]| lines(args, env).unwrap_err().to_string();
+        assert!(e(&["--confirm-at", "80%"], &[("REVIEWER_REJECT_AT", "20%")]).contains("are not mixed with a flag"));
+        assert!(e(&[], &[("REVIEWER_CONFIRM_AT", "90%")]).starts_with("set both REVIEWER_CONFIRM_AT and REVIEWER_REJECT_AT"));
+        // An empty flag is a mistake, said; an empty variable is unset.
+        assert_eq!(e(&["--confirm-at", "", "--reject-at", "20%"], &[("REVIEWER_CONFIRM_AT", "90%")]), "--confirm-at is empty: give a line such as 95% or 0.95");
+        assert_eq!(lines(&[], &[("REVIEWER_CONFIRM_AT", " "), ("REVIEWER_REJECT_AT", "")]).unwrap(), None);
+        assert!(e(&["--confirm-at", "95", "--reject-at", "30%"], &[]).contains("\"--confirm-at: 95\" is not a chance"));
+        assert_eq!(e(&["--confirm-at", "30%", "--reject-at", "40%"], &[]), "--reject-at (40%) must be lower than --confirm-at (30%)");
+        assert!(e(&[], &[("REVIEWER_CONFIRM_AT", "120%"), ("REVIEWER_REJECT_AT", "40%")]).contains("from 0% to 100%"));
+        assert!(Args::try_parse_from(["reviewer", "--calibrate", "x.json", "--eval", "c"]).is_err());
+        assert!(Args::try_parse_from(["reviewer", "--calibrate", "x.json", "--confirm-at", "90%", "--reject-at", "20%"]).is_ok());
+    }
+
+    #[test]
+    fn calibrate_prints_a_stored_runs_points_and_refuses_a_run_without_them() {
+        let dir = std::env::temp_dir().join(format!("reviewer-calibrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let baseline = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("devtools/eval/baselines/2026-12-21-claude-cli-sonnet.json")).unwrap();
+        let mut report: score_review::EvalReport = serde_json::from_str(&baseline).unwrap();
+        // No points (a chat-checked run): refused with how to make them.
+        std::fs::write(dir.join("none.json"), serde_json::to_string(&report).unwrap()).unwrap();
+        let config = config_with(&["--api-key", "k"], &[]).unwrap();
+        let e = calibration_of(&dir.join("none.json"), &config).unwrap_err().to_string();
+        assert!(e.contains("has no calibration points") && e.contains("--eval-rescore"), "{e}");
+        assert!(calibration_of(&dir.join("missing.json"), &config).is_err());
+        // With points: the summary, the recommendation, the lines in force and where they come from.
+        let point = |id: &str, p: f64, label| calibrate_checks::Point { case: "c".into(), finding_id: id.into(), file: "a.rs".into(), line: 1, severity: reviewer::shared::types::Severity::Minor, title: "t".into(), probability: p, label, relabelled: false };
+        report.points = vec![point("f-1", 0.99, calibrate_checks::Label::Real), point("f-2", 0.947, calibrate_checks::Label::False)];
+        std::fs::write(dir.join("points.json"), serde_json::to_string(&report).unwrap()).unwrap();
+        let out = calibration_of(&dir.join("points.json"), &config).unwrap();
+        assert!(out.starts_with("Calibration: 2 points") && out.contains("Recommended: confirm at 95%"), "{out}");
+        assert!(out.contains("At the lines in force (confirmed at 70%, rejected at 30%; from the instruction file)"), "{out}");
+        let flagged = config_with(&["--api-key", "k"], &[("REVIEWER_CONFIRM_AT", "96%"), ("REVIEWER_REJECT_AT", "50%")]).unwrap();
+        assert!(calibration_of(&dir.join("points.json"), &flagged).unwrap().contains("(confirmed at 96%, rejected at 50%; from the environment)"));
+        // Lines that cannot be used: the block fails, and an evaluation run only says so (it keeps its own exit status).
+        let broken = Config { check_lines: Some(CheckLines { confirm_at: 0.2, reject_at: 0.5, source: LinesSource::Flag }), ..config };
+        assert!(calibration_block(&report.points, &broken).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

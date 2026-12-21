@@ -3,12 +3,14 @@
 
 use super::db::{RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{Draft, PullInfo};
+use crate::pipeline::{CheckLines, Draft, LinesSource, PullInfo};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
-use crate::shared::types::{GuidelinesUsed, PullRequest, Review};
+use crate::shared::types::{CalibrationPoint, GuidelinesUsed, PointLabel, PullRequest, Review};
+use crate::tools::calibrate_checks;
+use crate::tools::score_review::EvalReport;
 use crate::shared::vulns;
 use crate::tools::fetch_diff::MAX_DIFF_BYTES;
 use chrono::{DateTime, SubsecRound, Utc};
@@ -150,6 +152,10 @@ pub struct ReviewJson {
     /// for an unknown provider, that no cost is shown, with the tokens.
     pub usage_note: Option<String>,
     pub prompts: Option<PromptsUsed>,
+    /// The decision model and the lines its checks were labelled with, in
+    /// words ("Second look: decision model autotrust/jev-27b-vl, confirmed
+    /// at 95%, rejected at 30% (profile)"); null when it did not check.
+    pub second_look: Option<String>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -273,6 +279,7 @@ impl ReviewJson {
             provider: usage.as_ref().map(|u| u.provider.clone()),
             ran_on: usage.as_ref().and_then(ran_on),
             usage_note: usage.as_ref().and_then(usage_note),
+            second_look: usage.as_ref().and_then(crate::pipeline::second_look),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -583,6 +590,139 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
     Ok(draft)
 }
 
+/// The lines a review started now uses: the server's flag or environment
+/// (`flag`), else the decision model's profile as read (`profile`: `None`
+/// when it could not be read, `Some(None)` when there is none), else none,
+/// which is the instruction file's.
+pub fn lines_for_review(flag: Option<CheckLines>, profile: Option<Option<(f64, f64)>>) -> Option<CheckLines> {
+    flag.or_else(|| profile.flatten().map(|(confirm_at, reject_at)| CheckLines { confirm_at, reject_at, source: LinesSource::Profile }))
+}
+
+/// What `PUT /api/calibration/lines` takes: fractions from 0 to 1.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewLines {
+    pub confirm_at: Option<f64>,
+    pub reject_at: Option<f64>,
+}
+
+/// The lines to store as the decision model's profile, checked as the
+/// table checks them (`0 <= reject_at < confirm_at <= 1`). Each error is a
+/// sentence.
+pub fn check_lines(new: &NewLines) -> Result<(f64, f64), String> {
+    let (Some(confirm), Some(reject)) = (new.confirm_at, new.reject_at) else {
+        return Err("Give both lines: confirm_at and reject_at, each a fraction from 0 to 1 (0.95 for 95%).".into());
+    };
+    if !confirm.is_finite() || !reject.is_finite() || !(0.0..=1.0).contains(&confirm) || !(0.0..=1.0).contains(&reject) {
+        return Err("Each line is a fraction from 0 to 1 (0.95 for 95%).".into());
+    }
+    if reject >= confirm {
+        return Err(format!("The reject line ({}) must be below the confirm line ({}).", pct(reject), pct(confirm)));
+    }
+    Ok((confirm, reject))
+}
+
+fn pct(p: f64) -> String {
+    format!("{}%", (p * 1000.0).round() / 10.0)
+}
+
+/// What `PUT /api/calibration/runs/{id}/points/{key}` takes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewLabel {
+    pub label: Option<String>,
+}
+
+pub fn check_label(new: &NewLabel) -> Result<PointLabel, String> {
+    let Some(label) = given(&new.label) else { return Err("Give the label: real, false or unlabelled.".into()) };
+    PointLabel::parse(label).ok_or_else(|| format!("\"{label}\" is not a label: use real, false or unlabelled."))
+}
+
+/// Sets the label of the point `key` (`<case>:<finding id>`), marked as
+/// set by a person. False when the run has no such point.
+pub fn relabel(points: &mut [CalibrationPoint], key: &str, label: PointLabel) -> bool {
+    match points.iter_mut().find(|p| p.key() == key) {
+        Some(p) => {
+            p.label = label;
+            p.relabelled = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// A run's points as the API shows them: sorted by the decision model's
+/// chance, highest first, each with its key.
+pub fn points_json(points: &[CalibrationPoint]) -> Vec<serde_json::Value> {
+    let mut sorted: Vec<&CalibrationPoint> = points.iter().collect();
+    sorted.sort_by(|a, b| b.probability.total_cmp(&a.probability).then_with(|| a.key().cmp(&b.key())));
+    sorted
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "key": p.key(),
+                "case": p.case,
+                "finding_id": p.finding_id,
+                "file": p.file,
+                "line": p.line,
+                "severity": p.severity,
+                "title": p.title,
+                "probability": p.probability,
+                "label": p.label,
+                "relabelled": p.relabelled,
+            })
+        })
+        .collect()
+}
+
+/// The calibration of a run's points: `{counts, curve, recommendation,
+/// points}` (`calibrate_checks`).
+pub fn calibration_json(points: &[CalibrationPoint]) -> serde_json::Value {
+    let cal = calibrate_checks::calibrate(points);
+    serde_json::json!({ "counts": cal.counts, "curve": cal.curve, "recommendation": cal.recommendation, "points": points_json(points) })
+}
+
+/// What a finished run keeps as its summary: the counts and the
+/// recommendation (the curve is worked out again from the points).
+pub fn calibration_summary(points: &[CalibrationPoint]) -> serde_json::Value {
+    let cal = calibrate_checks::calibrate(points);
+    serde_json::json!({ "counts": cal.counts, "recommendation": cal.recommendation })
+}
+
+/// Whether a stored run (`eval.json`) can be brought in for `model`: it
+/// has points (`decision_points`, worked out by the caller), and it was not
+/// checked by another decision model. Each error is a sentence.
+pub fn check_import(report: &EvalReport, decision_points: usize, model: &str) -> Result<(), String> {
+    if let Some(m) = report.decision_model.as_deref().filter(|m| *m != model) {
+        return Err(format!("This run's second look was taken by the decision model {m}, not {model}: its chances say nothing about {model}'s lines."));
+    }
+    if decision_points == 0 {
+        return Err("This run has no decision probabilities: its findings were checked by the chat model, or not checked. Run the evaluation set with the decision model first.".into());
+    }
+    Ok(())
+}
+
+/// What a calibration run cost, from its report: kept as the run's usage.
+pub fn calibration_usage(report: &EvalReport) -> serde_json::Value {
+    let t = &report.totals;
+    // The decision model's cost: the sum over the cases that called it, or
+    // none when any of them has no figure (a partial sum would read as the
+    // whole). No case called it: none either.
+    let called: Vec<Option<f64>> = report.cases.iter().filter(|c| c.decision_calls > 0).map(|c| c.decision_cost_usd).collect();
+    let decision_usd: Option<f64> = if called.is_empty() { None } else { called.into_iter().sum() };
+    let decision_calls: u64 = report.cases.iter().map(|c| c.decision_calls).sum();
+    serde_json::json!({
+        "on_login": report.on_login,
+        "calls": t.calls,
+        "prompt_tokens": t.prompt_tokens,
+        "completion_tokens": t.completion_tokens,
+        "cost_usd": t.cost_usd,
+        "reported_cost_usd": t.reported_cost_usd,
+        "decision_calls": decision_calls,
+        "decision_cost_usd": decision_usd,
+        "wall_secs": report.wall_secs,
+        "cases": t.cases,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +1008,76 @@ mod tests {
         chat.price_classifier(0.03);
         assert_eq!(actual_usd(&chat), None);
         assert_eq!(usage_note(&chat).unwrap(), "It ran on the Claude Code login: 1000000 input and 0 output tokens in 1 call(s).");
+    }
+
+    #[test]
+    fn the_lines_are_checked_as_the_table_checks_them() {
+        let lines = |c: Option<f64>, r: Option<f64>| check_lines(&NewLines { confirm_at: c, reject_at: r });
+        assert_eq!(lines(Some(0.95), Some(0.3)), Ok((0.95, 0.3)));
+        assert_eq!(lines(Some(1.0), Some(0.0)), Ok((1.0, 0.0)));
+        assert!(lines(Some(0.95), None).unwrap_err().starts_with("Give both lines"));
+        assert!(lines(Some(95.0), Some(30.0)).unwrap_err().contains("a fraction from 0 to 1"));
+        assert!(lines(Some(0.9), Some(-0.1)).unwrap_err().contains("a fraction from 0 to 1"));
+        assert!(lines(Some(f64::NAN), Some(0.1)).is_err());
+        assert_eq!(lines(Some(0.3), Some(0.3)).unwrap_err(), "The reject line (30%) must be below the confirm line (30%).");
+    }
+
+    fn point(case: &str, id: &str, p: f64, label: PointLabel) -> CalibrationPoint {
+        CalibrationPoint { case: case.into(), finding_id: id.into(), file: "a.rs".into(), line: 3, severity: crate::shared::types::Severity::Minor, title: "t".into(), probability: p, label, relabelled: false }
+    }
+
+    #[test]
+    fn a_point_is_relabelled_by_its_key_and_the_calibration_follows() {
+        assert_eq!(check_label(&NewLabel { label: Some("false".into()) }), Ok(PointLabel::False));
+        assert!(check_label(&NewLabel { label: None }).unwrap_err().starts_with("Give the label"));
+        assert_eq!(check_label(&NewLabel { label: Some("wrong".into()) }).unwrap_err(), "\"wrong\" is not a label: use real, false or unlabelled.");
+        let mut pts = vec![point("a", "f-1", 0.99, PointLabel::Real), point("b", "f-1", 0.9, PointLabel::Unlabelled)];
+        assert!(!relabel(&mut pts, "c:f-1", PointLabel::False));
+        assert!(relabel(&mut pts, "b:f-1", PointLabel::False));
+        assert_eq!((pts[1].label, pts[1].relabelled, pts[0].relabelled), (PointLabel::False, true, false));
+        let v = calibration_json(&pts);
+        assert_eq!((v["counts"]["real"].as_u64(), v["counts"]["false"].as_u64(), v["curve"].as_array().map(Vec::len)), (Some(1), Some(1), Some(101)));
+        assert_eq!(v["recommendation"]["confirm_at"].as_f64(), Some(0.91));
+        assert_eq!((v["points"][0]["key"].as_str(), v["points"][1]["key"].as_str(), v["points"][1]["relabelled"].as_bool()), (Some("a:f-1"), Some("b:f-1"), Some(true)));
+        assert_eq!(calibration_summary(&pts)["counts"]["false"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn a_stored_run_is_brought_in_only_with_the_decision_models_chances() {
+        let stored = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("devtools/eval/baselines/2026-12-21-claude-cli-sonnet.json")).unwrap();
+        let report: EvalReport = serde_json::from_str(&stored).unwrap();
+        assert!(check_import(&report, 0, "autotrust/jev-27b-vl").unwrap_err().contains("no decision probabilities"));
+        assert!(check_import(&report, 3, "autotrust/jev-27b-vl").is_ok());
+        let other = EvalReport { decision_model: Some("other/model".into()), ..report.clone() };
+        assert!(check_import(&other, 3, "autotrust/jev-27b-vl").unwrap_err().starts_with("This run's second look was taken by the decision model other/model"));
+        let u = calibration_usage(&report);
+        assert_eq!((u["cases"].as_u64(), u["decision_calls"].as_u64(), u["on_login"].as_bool()), (Some(15), Some(0), Some(true)));
+    }
+
+    #[test]
+    fn a_review_takes_the_flag_then_the_profile_then_the_file() {
+        let flag = CheckLines { confirm_at: 0.9, reject_at: 0.2, source: LinesSource::Env };
+        // The flag (or environment) wins over a profile.
+        assert_eq!(lines_for_review(Some(flag), Some(Some((0.95, 0.3)))), Some(flag));
+        // The profile, marked as the profile's.
+        assert_eq!(lines_for_review(None, Some(Some((0.95, 0.3)))), Some(CheckLines { confirm_at: 0.95, reject_at: 0.3, source: LinesSource::Profile }));
+        // No profile, or one that could not be read: the file's (none given).
+        assert_eq!(lines_for_review(None, Some(None)), None);
+        assert_eq!(lines_for_review(None, None), None);
+    }
+
+    #[test]
+    fn a_partly_priced_run_shows_no_decision_cost() {
+        let stored = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("devtools/eval/baselines/2026-12-21-claude-cli-sonnet.json")).unwrap();
+        let mut report: EvalReport = serde_json::from_str(&stored).unwrap();
+        for c in report.cases.iter_mut() {
+            (c.decision_calls, c.decision_cost_usd) = (2, Some(0.001));
+        }
+        assert!((calibration_usage(&report)["decision_cost_usd"].as_f64().unwrap() - 0.015).abs() < 1e-12);
+        report.cases[3].decision_cost_usd = None;
+        assert!(calibration_usage(&report)["decision_cost_usd"].is_null());
+        // A case that did not call it does not count.
+        report.cases[3].decision_calls = 0;
+        assert!((calibration_usage(&report)["decision_cost_usd"].as_f64().unwrap() - 0.014).abs() < 1e-12);
     }
 }

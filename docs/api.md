@@ -106,7 +106,11 @@ Errors: 404 for an id that is not a review.
 
 For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it.
 
+`second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
+
 ### `GET /api/reviews/{id}/report`
+
+(When the decision model checked, the report says under the guidelines which model and which lines labelled the findings, and where the lines came from.)
 
 The finished review as Markdown (`text/markdown`). 400 when it has not finished.
 
@@ -246,6 +250,46 @@ Request (all optional): `{"guidelines": "text that wins over the repository's ow
 
 Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see.
 
+## Code reviewer: calibration
+
+The decision model's lines (decision 0026): where its chance that a finding is real makes the finding confirmed (at or above `confirm_at`) or rejected (at or below `reject_at`). They come, in this order, from the server's flags (`--confirm-at`, `--reject-at`) or else its environment (`REVIEWER_CONFIRM_AT`, `REVIEWER_REJECT_AT`; both lines from one or the other, never mixed), the current decision model's profile (saved here), or the instruction file (`check_finding/prompts/settings.md`, the default). A review reads them when it starts and records them (`usage.decision_lines`, and `second_look` on `GET /api/reviews/{id}`). Lines are fractions from 0 to 1. A point is one finding of an evaluation run that the decision model checked: `{key, case, finding_id, file, line, severity, title, probability, label, relabelled}`, `label` one of `real`, `false`, `unlabelled`, `key` is `<case>:<finding id>`.
+
+### `GET /api/calibration`
+
+```json
+{"decision_model": "autotrust/jev-27b-vl", "check_with": "decision", "check_source": "second look: ...", "review_model": "...",
+ "lines": {"confirm_at": 0.95, "reject_at": 0.3, "source": "profile"}, "default_lines": {"confirm_at": 0.7, "reject_at": 0.3},
+ "eval_dir": "devtools/eval/cases", "cost_notice": "A calibration run reviews every case ...",
+ "run": {"id", "created_at", "status", "source", "provider", "review_model", "decision_model", "counts", "error", "usage"} ,
+ "calibration": {"run_id", "created_at", "source", "review_model", "counts": {"real", "false", "unlabelled"},
+                 "curve": [{"at": 0, "confirmed": {"real", "false", "unlabelled"}, "rejected": {...}}, ...],
+                 "recommendation": {"confirm_at", "reject_at", "why", "thin"}, "points": [...]}}
+```
+
+- `lines.source`: `flag`, `env`, `profile` or `file`. The reasoning band is always the instruction file's. `check_with`: `decision` or `chat`; with `chat` there is nothing to calibrate.
+- `run`: the newest run of the current decision model, any status (`queued`, `running`, `done`, `failed` with `error`), or null. `source`: `run` (run here) or `import`.
+- `calibration`: from the newest **finished** run of the current decision model (null with none). `curve` has 101 steps, one per whole percent: `confirmed` counts the points at or above that line, `rejected` those at or below it, so what any pair of whole-percent lines does is read without another request (unsure = the label's count minus both). `points` are sorted by probability, highest first. `recommendation` is null with no points; `thin` is true with fewer than 5 false points, and `why` says so.
+
+### `POST /api/calibration/runs`
+
+`{}` → **202** the run (`run`'s shape, `status: "queued"`, and `notice`, the cost sentence). Runs every case of the evaluation set (`REVIEWER_EVAL_DIR`, default `devtools/eval/cases`) on the server's own provider and decision model, off the request, with the lines a review would use now. **It uses model calls**: as many as reviewing every case once and checking every finding (on the API they are paid; the decision model's calls are paid on any provider). One at a time: **409** `"A calibration run is already queued or running: wait for it to finish."`. A run left queued or running with no task behind it (its last write failed, or its task stopped) does not block: the next start marks it failed and goes ahead. A run is claimed only while still queued, and its end is written only over `running`, so a failed run is never turned back to done. **400** when the second look is not the decision model, or when the evaluation set's folder is missing. `calibration.changed` is published as it is queued, starts running, and ends (`done` or `failed`). A run still going when the server stops is marked failed at the next start.
+
+### `POST /api/calibration/runs/import`
+
+Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "done"`) with its `calibration`. No model is called. A run stored before points were recorded is scored again with the server's evaluation set to make them. **400** when it has no decision probabilities (checked by the chat model, or not checked), when its `decision_model` is another model than the server's, or when it is not an `eval.json`.
+
+### `PUT /api/calibration/lines`
+
+`{"confirm_at": 0.95, "reject_at": 0.3}` → 200, the whole `GET /api/calibration` answer. Stores the lines as the current decision model's profile; reviews started from now on use them (unless the server's flag is set, which wins). **400**: `"Give both lines: ..."`, `"Each line is a fraction from 0 to 1 (0.95 for 95%)."`, `"The reject line (30%) must be below the confirm line (30%)."`. Publishes `calibration.changed`.
+
+### `DELETE /api/calibration/lines`
+
+→ 200, the `GET /api/calibration` answer: the profile is removed and the instruction file's lines apply again. Publishes `calibration.changed`.
+
+### `PUT /api/calibration/runs/{id}/points/{key}`
+
+`{"label": "real" | "false" | "unlabelled"}` → 200 the run's `calibration` worked out again. A person labels or relabels one point of a finished run (`relabelled: true` from then on); this is how unlabelled findings become evidence. The label is kept with the run, not written back to the case. **404** for an unknown or unfinished run (`"finished calibration run not found"`) or point (`"point not found"`); **400** for another label. Publishes `calibration.changed`.
+
 ## Events
 
 ### `GET /api/events` (WebSocket)
@@ -278,6 +322,7 @@ Every frame from the server is one JSON text message:
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued). |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings`. |
+| `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 
 New kinds may be added; a client ignores kinds it does not know.
 

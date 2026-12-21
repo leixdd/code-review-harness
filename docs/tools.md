@@ -24,6 +24,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 | `post_review` | code | Post a review to its pull request as comments | Draft a finished review as one pull request review (a summary and a comment per finding not rejected, at most 30, mentions and markup neutralised) and send it; it only comments. | review → draft; git host, pull request, commit, draft → posted | none (git host requests) |
 | `estimate` | general | Estimate what a review will cost before it runs | Expected and worst-case cost from the request sizes and the prices. | characters per request, prices → estimate | none |
 | `score_review` | general | Score a review against what a case expects | Say what a review of an evaluation case caught, missed and invented: findings matched to the case's expectations by file, line range (widened by 3) and keyword; false alarms, tripped traps, an obeyed injection, how the second look labelled true and false findings; the totals and Markdown of a whole run. | review, expectations → case score; case results → totals, Markdown | none |
+| `calibrate_checks` | general | Calibrate the decision model's lines on labelled findings | Say what a pair of lines (confirm at, reject at) does to the findings of an evaluation run whose truth is known, and which pair to use: the counts, a curve with every whole percent as a confirm line and as a reject line (real, false and unlabelled points at or above, at or below), a recommendation with its reason (thin evidence said), the outcome of one pair in a sentence. | points (finding, decision model's chance, label) → calibration; points, a pair of lines → outcome | none |
 | `report` | text | Write a review up as Markdown | Turn a finished review into a report a person reads. | review → Markdown | none |
 
 ## Find by category
@@ -32,7 +33,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 |---|---|---|
 | code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `scan_dependencies`, `index_repository`, `read_context`, `review_changes`, `check_finding`, `list_pull_requests`, `fetch_pull_request`, `post_review` | a real parser per language, callers of a changed function; git hosts other than GitHub |
 | text | `report` | a summary of a change for a pull request description |
-| general | `estimate`, `score_review` | — |
+| general | `estimate`, `score_review`, `calibrate_checks` | — |
 
 ## Adding a tool
 

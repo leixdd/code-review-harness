@@ -9,11 +9,16 @@
 //! `GET|PUT /settings` (reviews running at once); GitHub:
 //! `GET /github`, `POST|GET /repositories`, `GET|PUT|DELETE
 //! /repositories/{id}`, `GET /repositories/{id}/pulls`,
-//! `POST /repositories/{id}/pulls/{number}/reviews`. The whole API is in
-//! docs/api.md. Tables: `reviews`, `repositories`, `settings`, `symbols`
-//! (each source file's names and definitions by content id, for the
-//! context beyond the diff) (migrations 1000-1999).
-//! Pages: `/reviews`, `/repositories`, `/settings`. It offers other modules nothing
+//! `POST /repositories/{id}/pulls/{number}/reviews`; the decision model's
+//! calibration (`calibration.rs`): `GET /calibration`,
+//! `POST /calibration/runs`, `POST /calibration/runs/import`,
+//! `PUT|DELETE /calibration/lines`,
+//! `PUT /calibration/runs/{id}/points/{key}`. The whole API is in
+//! docs/api.md. Tables: `reviews`, `repositories`, `settings`,
+//! `decision_profiles`, `calibration_runs`, `symbols` (each source file's
+//! names and definitions by content id, for the context beyond the diff)
+//! (migrations 1000-1999).
+//! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It offers other modules nothing
 //! yet, and uses none.
 //!
 //! The logic is the pipeline's; this module queues reviews in Postgres,
@@ -23,6 +28,7 @@
 //! (`notify`; the kinds are in docs/api.md, "Events").
 
 mod api;
+mod calibration;
 mod db;
 pub mod model;
 mod notify;
@@ -36,7 +42,7 @@ use crate::server::module::Module;
 use crate::shared::github::TokenSource;
 use crate::shared::types::Material;
 use anyhow::{Context, Result};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -53,7 +59,7 @@ pub static MODULE: Module = Module {
     material: Material::Code,
     order: 1,
     name: "Code reviewer",
-    pages: &["/reviews", "/reviews/{*rest}", "/repositories", "/repositories/{*rest}", "/settings"],
+    pages: &["/reviews", "/reviews/{*rest}", "/repositories", "/repositories/{*rest}", "/settings", "/calibration"],
     migrations: &MIGRATIONS,
     bridges: &[],
 };
@@ -77,6 +83,10 @@ pub struct ReviewerState {
     pub posting: api::Posting,
     /// Where what its jobs do is published (the shell's bus).
     pub events: Events,
+    /// The evaluation set a calibration run reviews (`REVIEWER_EVAL_DIR`).
+    pub eval_dir: PathBuf,
+    /// The calibration run this process is running, if any.
+    pub calibrating: calibration::Calibrating,
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
@@ -94,6 +104,11 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/repositories/{id}", get(api::repository).put(api::update_repository).delete(api::remove_repository))
         .route("/repositories/{id}/pulls", get(api::pulls))
         .route("/repositories/{id}/pulls/{number}/reviews", post(api::review_pull))
+        .route("/calibration", get(calibration::get))
+        .route("/calibration/runs", post(calibration::start_run))
+        .route("/calibration/runs/import", post(calibration::import))
+        .route("/calibration/lines", put(calibration::put_lines).delete(calibration::delete_lines))
+        .route("/calibration/runs/{id}/points/{key}", put(calibration::label_point))
         .layer(axum::extract::DefaultBodyLimit::max(model::MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -105,7 +120,8 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
 /// There are always `model::MAX_CONCURRENT` workers; how many reviews run
 /// at once is the `settings` table's limit, checked where a review is
 /// claimed (`db::claim`), so it can change while the server runs.
-pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events) -> Result<Arc<ReviewerState>> {
+#[allow(clippy::too_many_arguments)]
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
@@ -113,12 +129,16 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     if requeued > 0 {
         eprintln!("Requeued {requeued} review(s) left running by a previous process");
     }
+    let stopped = db::fail_unfinished_calibration_runs(&pool, "The server stopped while this calibration run was going: start it again.").await?;
+    if stopped > 0 {
+        eprintln!("Marked {stopped} calibration run(s) left unfinished by a previous process as failed");
+    }
     let github = config.github_token.is_some();
     // Each file's names and definitions are kept by content id, shared by
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default() });
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
     }

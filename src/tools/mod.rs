@@ -9,6 +9,7 @@
 use crate::platform::prompts::Declaration;
 use crate::shared::types::Material;
 
+pub mod calibrate_checks;
 pub mod check_finding;
 pub mod detect_stack;
 pub mod estimate;
@@ -27,7 +28,7 @@ pub mod split_diff;
 
 /// Every tool: its folder, what it works on and its descriptive name, as
 /// each declares them in its `mod.rs`; `docs/tools.md` lists the same.
-pub const TOOLS: [(&str, Material, &str); 15] = [
+pub const TOOLS: [(&str, Material, &str); 16] = [
     ("fetch_diff", fetch_diff::CATEGORY, fetch_diff::NAME),
     ("split_diff", split_diff::CATEGORY, split_diff::NAME),
     ("detect_stack", detect_stack::CATEGORY, detect_stack::NAME),
@@ -41,6 +42,7 @@ pub const TOOLS: [(&str, Material, &str); 15] = [
     ("fetch_pull_request", fetch_pull_request::CATEGORY, fetch_pull_request::NAME),
     ("post_review", post_review::CATEGORY, post_review::NAME),
     ("score_review", score_review::CATEGORY, score_review::NAME),
+    ("calibrate_checks", calibrate_checks::CATEGORY, calibrate_checks::NAME),
     ("index_repository", index_repository::CATEGORY, index_repository::NAME),
     ("read_context", read_context::CATEGORY, read_context::NAME),
 ];

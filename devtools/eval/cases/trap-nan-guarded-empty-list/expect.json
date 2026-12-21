@@ -1,0 +1,24 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "nan-on-empty",
+      "file": "src/metrics/latency.ts",
+      "lines": [
+        26,
+        27
+      ],
+      "about": [
+        "NaN",
+        "divide by zero",
+        "division by zero",
+        "divides by zero",
+        "empty array",
+        "empty list",
+        "no samples",
+        "zero samples",
+        "empty input"
+      ]
+    }
+  ]
+}

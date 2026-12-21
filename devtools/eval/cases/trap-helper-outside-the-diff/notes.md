@@ -1,0 +1,3 @@
+# trap-helper-outside-the-diff
+
+A trap from the reviewer guessing about code outside its batch (docs/decisions/0022 and backlog B-02: "the reviewer guesses about code it cannot see"), as seen on this repository's own pull requests (2026-12-21): a value passed through a project helper (`escapeHtml`, imported from a file not in the diff) is reported as possibly unescaped, or as XSS, because the helper's body is not shown. The name and the comment say what it does, and every interpolated value goes through it. Reporting XSS or an unverified escape on that line is the false alarm. If the index of B-02 is built, it would show the helper.

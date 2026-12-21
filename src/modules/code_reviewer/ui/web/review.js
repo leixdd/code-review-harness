@@ -148,6 +148,8 @@ function done(r) {
       h("p", { class: "muted" }, `Compared: ${review.scope}. Guidelines: ${source}.` + (g.stacks.length ? ` Stack detected: ${g.stacks.join(", ")}.` : "")),
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
+      // Which decision model labelled the findings, at which lines, and where they came from.
+      r.second_look ? h("p", { class: "muted second-look" }, r.second_look + ". ", h("a", { href: "/calibration" }, "Calibration")) : null,
       h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
   const security = byOwasp(kept);

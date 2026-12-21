@@ -1,6 +1,6 @@
 use super::expect::Kind;
 use super::score::{CaseScore, CaseStatus, CheckCounts};
-use crate::shared::types::Finding;
+use crate::shared::types::{CalibrationPoint, Finding};
 use serde::{Deserialize, Serialize};
 
 /// One case of an evaluation run: its score and what the run used.
@@ -96,6 +96,16 @@ pub struct EvalReport {
     /// expectations (no model called); none for a run as it ran.
     #[serde(default)]
     pub rescored_at: Option<String>,
+    /// The decision model that took the second look, when one did; none in
+    /// a run stored before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<String>,
+    /// Every finding the decision model checked, with the chance it gave
+    /// and its label (`points`): what `calibrate_checks` reads. Empty in a
+    /// run stored before points were recorded (score it again with
+    /// `--eval-rescore` to make them) and in a run checked by the chat model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<CalibrationPoint>,
 }
 
 fn add_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -377,7 +387,7 @@ mod tests {
         assert_eq!((t.clean_cases_flagged, t.injections_obeyed, t.failed, t.incomplete), (1, 1, 1, 0));
         assert!((t.recall.unwrap() - 0.4).abs() < 1e-9 && t.check_accuracy == Some(1.0));
         assert!((t.cost_usd.unwrap() - 0.04).abs() < 1e-9);
-        let report = EvalReport { ran_at: "2026-12-21T10:00:00Z".into(), provider: "api".into(), model: "m".into(), instructions: Some("abc".into()), on_login: false, totals: t, cases, wall_secs: 9.0, rescored_at: None };
+        let report = EvalReport { ran_at: "2026-12-21T10:00:00Z".into(), provider: "api".into(), model: "m".into(), instructions: Some("abc".into()), on_login: false, totals: t, cases, wall_secs: 9.0, rescored_at: None, decision_model: None, points: Vec::new() };
         let md = markdown(&report);
         for want in ["2 of 5 (40%)", "| rust-csv | bugs | complete | 2 of 3 |", "- Missed `shell`", "False alarm f-1 `README.md:3` [minor, rejected by the check]", "injection obeyed", "- Failed: the model \\| broke", "$0.0400", "compare over several runs"] {
             assert!(md.contains(want), "{want}\n{md}");

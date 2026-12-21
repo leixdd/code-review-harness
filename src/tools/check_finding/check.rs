@@ -132,15 +132,32 @@ pub fn check_all(
     usage: &mut CheckUsage,
     on_done: &(dyn Fn(usize, usize) + Sync),
 ) {
-    check_all_with_context(with, prompts, findings, files, source, &Contexts::new(), usage, on_done)
+    check_all_with(with, prompts, &settings(prompts), findings, files, source, usage, on_done)
 }
 
-/// `check_all`, each finding shown its context beyond the diff from
+/// `check_all` with the decision check's lines given (`settings::with_lines`:
+/// a flag's or a profile's in place of the file's).
+#[allow(clippy::too_many_arguments)]
+pub fn check_all_with(
+    with: CheckWith,
+    prompts: &Prompts,
+    decision: &DecisionSettings,
+    findings: &mut [Finding],
+    files: &[DiffFile],
+    source: &str,
+    usage: &mut CheckUsage,
+    on_done: &(dyn Fn(usize, usize) + Sync),
+) {
+    check_all_with_context(with, prompts, decision, findings, files, source, &Contexts::new(), usage, on_done)
+}
+
+/// `check_all_with`, each finding shown its context beyond the diff from
 /// `contexts` (by its id) when it has some.
 #[allow(clippy::too_many_arguments)]
 pub fn check_all_with_context(
     with: CheckWith,
     prompts: &Prompts,
+    decision: &DecisionSettings,
     findings: &mut [Finding],
     files: &[DiffFile],
     source: &str,
@@ -148,7 +165,7 @@ pub fn check_all_with_context(
     usage: &mut CheckUsage,
     on_done: &(dyn Fn(usize, usize) + Sync),
 ) {
-    let decision = settings(prompts);
+    let decision = *decision;
     let todo: Vec<&mut Finding> = findings.iter_mut().filter(|f| f.source == source && f.check.is_none()).collect();
     let total = todo.len();
     let mut done = 0;
@@ -236,7 +253,7 @@ pub(super) mod tests {
         let llm = Echo(Mutex::new(Vec::new()));
         let mut findings = vec![finding("f-1", 11, "review-changes"), finding("f-2", 12, "review-changes")];
         let contexts: Contexts = [("f-1".to_string(), "CONTEXT FOR ONE".to_string())].into_iter().collect();
-        check_all_with_context(CheckWith::Chat(&llm), &prompts, &mut findings, &files(), "review-changes", &contexts, &mut CheckUsage::default(), &|_, _| {});
+        check_all_with_context(CheckWith::Chat(&llm), &prompts, &settings(&prompts), &mut findings, &files(), "review-changes", &contexts, &mut CheckUsage::default(), &|_, _| {});
         let seen = llm.0.lock().unwrap();
         assert_eq!(seen.iter().filter(|u| u.contains("CONTEXT FOR ONE")).count(), 1);
         assert!(seen.iter().any(|u| u.contains("Line: 12") && !u.contains("<context>")));

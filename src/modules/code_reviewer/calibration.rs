@@ -1,0 +1,333 @@
+//! Calibrating the decision model's lines (backlog B-34, decision 0026):
+//! the decision model's profile (the lines its checks are labelled with),
+//! calibration runs (the evaluation set run on the server's own models, or
+//! a stored run brought in) and the handlers of `/api/calibration...`. The
+//! maths is the `calibrate_checks` tool's; the JSON and the checks are
+//! `model`'s; the queries `db`'s. A change is published as
+//! `calibration.changed` once written.
+
+use super::model::{self, NewLabel, NewLines};
+use super::{db, notify, ReviewerState};
+use crate::pipeline::{self, evaluate, CheckLines, Checker, Config, LinesSource};
+use crate::server::http::{ApiError, ApiJson};
+use crate::shared::types::CalibrationPoint;
+use crate::tools::score_review::EvalReport;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+type AppState = State<Arc<ReviewerState>>;
+
+/// Said before a run starts, by the API and the page: it is paid for.
+const COST_NOTICE: &str = "A calibration run reviews every case of the evaluation set with the review model and checks every finding with the decision model, as real reviews do: it uses model calls (on the API they are paid; on a login they count against its limits; the decision model's calls are paid either way).";
+
+/// The lines a review started now is labelled with, and where they come
+/// from: the server's flag (`REVIEWER_CONFIRM_AT`), else the decision
+/// model's profile, else none (the instruction file's). A profile that
+/// cannot be read leaves the file's lines, said in the log; the review's
+/// record says which lines it used.
+pub async fn lines_for_review(state: &ReviewerState) -> Option<CheckLines> {
+    if state.config.check_lines.is_some() {
+        return state.config.check_lines;
+    }
+    let profile = db::decision_profile(&state.pool, &state.config.classifier.model).await;
+    if let Err(e) = &profile {
+        eprintln!("reading the decision model's profile failed, so the instruction file's lines are used: {e}");
+    }
+    model::lines_for_review(state.config.check_lines, profile.ok())
+}
+
+/// The server's settings with the lines a review would use now.
+async fn config_now(state: &ReviewerState) -> Config {
+    let mut config = state.config.clone();
+    config.check_lines = lines_for_review(state).await;
+    config
+}
+
+fn run_json(row: &db::CalibrationRow) -> Value {
+    let counts = row.summary.as_ref().map(|s| s.0["counts"].clone()).unwrap_or(Value::Null);
+    json!({
+        "id": row.id,
+        "created_at": row.created_at,
+        "status": row.status,
+        "source": row.source,
+        "provider": row.provider,
+        "review_model": row.review_model,
+        "decision_model": row.decision_model,
+        "counts": counts,
+        "error": row.error,
+        "usage": row.usage.as_ref().map(|u| &u.0),
+    })
+}
+
+fn calibration_of(row: &db::CalibrationRow) -> Value {
+    let points: &[CalibrationPoint] = row.points.as_ref().map(|p| p.0.as_slice()).unwrap_or(&[]);
+    let mut v = model::calibration_json(points);
+    v["run_id"] = json!(row.id);
+    v["created_at"] = json!(row.created_at);
+    v["source"] = json!(row.source);
+    v["review_model"] = json!(row.review_model);
+    v
+}
+
+/// `GET /api/calibration`.
+pub async fn get(State(state): AppState) -> Result<Json<Value>, ApiError> {
+    calibration_json(&state).await.map(Json)
+}
+
+async fn calibration_json(state: &ReviewerState) -> Result<Value, ApiError> {
+    let decision_model = &state.config.classifier.model;
+    let config = state.config.clone();
+    let (file_confirm, file_reject) = tokio::task::spawn_blocking(move || pipeline::file_lines(&config)).await.map_err(|e| ApiError::internal("reading the lines", e))?;
+    let (lines, source) = match &state.config.check_lines {
+        Some(l) => ((l.confirm_at, l.reject_at), LinesSource::Flag),
+        None => match db::decision_profile(&state.pool, decision_model).await? {
+            Some(p) => (p, LinesSource::Profile),
+            None => ((file_confirm, file_reject), LinesSource::File),
+        },
+    };
+    let run = db::newest_calibration_run(&state.pool, decision_model, false).await?;
+    let done = match &run {
+        Some(r) if r.status == "done" => None,
+        _ => db::newest_calibration_run(&state.pool, decision_model, true).await?,
+    };
+    let done_row = done.as_ref().or(run.as_ref().filter(|r| r.status == "done"));
+    Ok(json!({
+        "decision_model": decision_model,
+        "check_with": pipeline::checker(&state.config).name(),
+        "check_source": pipeline::describe_checks(&state.config),
+        "review_model": state.config.provider.describe(&state.config.model),
+        "lines": {"confirm_at": lines.0, "reject_at": lines.1, "source": source.name()},
+        "default_lines": {"confirm_at": file_confirm, "reject_at": file_reject},
+        "eval_dir": state.eval_dir.display().to_string(),
+        "cost_notice": COST_NOTICE,
+        "run": run.as_ref().map(run_json),
+        "calibration": done_row.map(calibration_of),
+    }))
+}
+
+fn not_the_decision_model(state: &ReviewerState) -> Option<ApiError> {
+    (pipeline::checker(&state.config) != Checker::Decision).then(|| {
+        ApiError::bad_request(format!(
+            "The second look is not taken by the decision model on this server ({}), so there are no lines to calibrate. Give the server a key for the decision model (REVIEWER_CLASSIFIER_KEY, or NOVITA_API_KEY) and set REVIEWER_CHECK_WITH=auto or decision.",
+            pipeline::describe_checks(&state.config)
+        ))
+    })
+}
+
+/// `POST /api/calibration/runs`: queues a run of the evaluation set on the
+/// server's own models and starts it off the request; one at a time.
+pub async fn start_run(State(state): AppState) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Some(e) = not_the_decision_model(&state) {
+        return Err(e);
+    }
+    if !state.eval_dir.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "The evaluation set is not at {} on the server: start the server from the repository's folder, or set REVIEWER_EVAL_DIR to the cases folder.",
+            state.eval_dir.display()
+        )));
+    }
+    let config = config_now(&state).await;
+    let id = Uuid::new_v4();
+    // Claimed in this process first: a second request waits for no write.
+    let active = Active::claim(&state.calibrating, id).ok_or_else(|| ApiError::new(StatusCode::CONFLICT, ALREADY))?;
+    let new = || db::NewCalibrationRun {
+        id,
+        status: "queued",
+        source: "run",
+        provider: config.provider.name(),
+        review_model: &config.model,
+        decision_model: &config.classifier.model,
+        points: None,
+        summary: None,
+        usage: None,
+    };
+    let row = match db::insert_calibration_run(&state.pool, new()).await? {
+        Some(row) => row,
+        None => {
+            // A row still queued or running with no task of this process
+            // behind it (its last write failed, or its task stopped): it
+            // can never finish, so it is failed and the new run goes ahead.
+            // One server process per database, as the queue assumes.
+            let stale = db::fail_unfinished_calibration_runs(&state.pool, STOPPED).await?;
+            if stale > 0 {
+                eprintln!("calibration: {stale} run(s) left queued or running with no task were marked failed");
+                state.events.publish("calibration.changed", notify::calibration(None, Some("failed"), "run"));
+            }
+            db::insert_calibration_run(&state.pool, new()).await?.ok_or_else(|| ApiError::new(StatusCode::CONFLICT, ALREADY))?
+        }
+    };
+    state.events.publish("calibration.changed", notify::calibration(Some(id), Some("queued"), "run"));
+    tokio::spawn(run(state.clone(), id, config, active));
+    let mut answer = run_json(&row);
+    answer["notice"] = json!(COST_NOTICE);
+    Ok((StatusCode::ACCEPTED, Json(answer)))
+}
+
+const ALREADY: &str = "A calibration run is already queued or running: wait for it to finish.";
+const STOPPED: &str = "This calibration run stopped before it could record how it ended: start it again.";
+
+/// The calibration run this process is running, if any. Held by the run's
+/// task: let go when the task ends, however it ends (a panic included).
+pub type Calibrating = Arc<std::sync::Mutex<Option<Uuid>>>;
+
+struct Active {
+    slot: Calibrating,
+}
+
+impl Active {
+    fn claim(slot: &Calibrating, id: Uuid) -> Option<Active> {
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            return None;
+        }
+        *held = Some(id);
+        Some(Active { slot: slot.clone() })
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// A run's last write, tried three times; false when it never went in.
+async fn write_end<F, Fut>(id: Uuid, what: &str, write: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = sqlx::Result<bool>>,
+{
+    for attempt in 1..=3 {
+        match write().await {
+            Ok(changed) => return changed,
+            Err(e) => {
+                eprintln!("calibration run {id}: writing that it {what} failed (attempt {attempt}): {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+            }
+        }
+    }
+    false
+}
+
+/// Runs the evaluation set for calibration run `id`, off the async
+/// runtime, and stores its points or why it failed. It goes on only if the
+/// run was still queued (claimed conditionally), and its end is written
+/// only over `running`, so a run failed meanwhile is never turned back.
+/// `_active` is held to the end. A run whose last write never goes in stays
+/// `running` with no task, and the next start marks it failed.
+async fn run(state: Arc<ReviewerState>, id: Uuid, config: Config, _active: Active) {
+    let publish = |status: &str| state.events.publish("calibration.changed", notify::calibration(Some(id), Some(status), "run"));
+    match db::set_calibration_running(&state.pool, id).await {
+        Ok(true) => publish("running"),
+        Ok(false) => {
+            eprintln!("calibration run {id}: it was no longer queued, so it does not run");
+            return;
+        }
+        Err(e) => {
+            eprintln!("calibration run {id}: marking it running failed, so it does not run: {e}");
+            let _ = write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, "The run could not be started: the database did not answer.", None)).await;
+            publish("failed");
+            return;
+        }
+    }
+    let dir = state.eval_dir.clone();
+    let result = tokio::task::spawn_blocking(move || evaluate::evaluate(&dir, &[], &config, &|c| eprintln!("  calibration: {} done", c.name))).await;
+    let (status, written) = match result {
+        Ok(Ok(report)) if report.points.is_empty() => {
+            let usage = model::calibration_usage(&report);
+            ("failed", write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, "The run finished but no finding was checked by the decision model, so it gives no points.", Some(usage.clone()))).await)
+        }
+        Ok(Ok(report)) => {
+            let (summary, usage) = (model::calibration_summary(&report.points), model::calibration_usage(&report));
+            ("done", write_end(id, "finished", || db::finish_calibration_run(&state.pool, id, &report.points, summary.clone(), usage.clone())).await)
+        }
+        Ok(Err(e)) => {
+            let why = format!("The evaluation set could not be run: {e:#}");
+            ("failed", write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, &why, None)).await)
+        }
+        Err(e) => {
+            let why = format!("The run stopped unexpectedly: {e}");
+            ("failed", write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, &why, None)).await)
+        }
+    };
+    if written {
+        publish(status);
+    } else {
+        eprintln!("calibration run {id}: how it ended was not written (it was failed meanwhile, or the database did not answer)");
+    }
+}
+
+/// `POST /api/calibration/runs/import`: a stored run's `eval.json`, kept
+/// as a run of the current decision model (source `import`). A run stored
+/// before points were recorded is scored again with the server's
+/// evaluation set to make them (no model).
+pub async fn import(State(state): AppState, ApiJson(report): ApiJson<EvalReport>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if let Some(e) = not_the_decision_model(&state) {
+        return Err(e);
+    }
+    let dir = state.eval_dir.clone();
+    let stored = report.clone();
+    let points = tokio::task::spawn_blocking(move || evaluate::points_of(&stored, &dir))
+        .await
+        .map_err(|e| ApiError::internal("reading the stored run", e))?
+        .map_err(|e| ApiError::bad_request(format!("This run has no points and could not be scored again with the evaluation set at {}: {e:#}", state.eval_dir.display())))?;
+    let model_name = state.config.classifier.model.clone();
+    model::check_import(&report, points.len(), &model_name).map_err(ApiError::bad_request)?;
+    let id = Uuid::new_v4();
+    let row = db::insert_calibration_run(
+        &state.pool,
+        db::NewCalibrationRun {
+            id,
+            status: "done",
+            source: "import",
+            provider: &report.provider,
+            review_model: &report.model,
+            decision_model: &model_name,
+            points: Some(&points),
+            summary: Some(model::calibration_summary(&points)),
+            usage: Some(model::calibration_usage(&report)),
+        },
+    )
+    .await?
+    .ok_or_else(|| ApiError::internal("storing the run", "the insert was refused"))?;
+    state.events.publish("calibration.changed", notify::calibration(Some(id), Some("done"), "run"));
+    let mut answer = run_json(&row);
+    answer["calibration"] = calibration_of(&row);
+    Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// `PUT /api/calibration/lines`: stores the lines as the current decision
+/// model's profile; reviews started from now on use them.
+pub async fn put_lines(State(state): AppState, ApiJson(new): ApiJson<NewLines>) -> Result<Json<Value>, ApiError> {
+    let (confirm, reject) = model::check_lines(&new).map_err(ApiError::bad_request)?;
+    db::set_decision_profile(&state.pool, &state.config.classifier.model, confirm, reject).await?;
+    state.events.publish("calibration.changed", notify::calibration(None, None, "lines"));
+    calibration_json(&state).await.map(Json)
+}
+
+/// `DELETE /api/calibration/lines`: back to the instruction file's lines.
+pub async fn delete_lines(State(state): AppState) -> Result<Json<Value>, ApiError> {
+    db::delete_decision_profile(&state.pool, &state.config.classifier.model).await?;
+    state.events.publish("calibration.changed", notify::calibration(None, None, "lines"));
+    calibration_json(&state).await.map(Json)
+}
+
+/// `PUT /api/calibration/runs/{id}/points/{key}`: a person labels a point
+/// of a finished run; the answer is the run's calibration worked out again.
+pub async fn label_point(State(state): AppState, Path((id, key)): Path<(String, String)>, ApiJson(new): ApiJson<NewLabel>) -> Result<Json<Value>, ApiError> {
+    let id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("calibration run"))?;
+    let label = model::check_label(&new).map_err(ApiError::bad_request)?;
+    match db::relabel_point(&state.pool, id, &key, label, model::calibration_summary).await? {
+        None => Err(ApiError::not_found("finished calibration run")),
+        Some(None) => Err(ApiError::not_found("point")),
+        Some(Some(_)) => {
+            state.events.publish("calibration.changed", notify::calibration(Some(id), Some("done"), "labels"));
+            let row = db::calibration_run(&state.pool, id).await?.ok_or_else(|| ApiError::not_found("calibration run"))?;
+            Ok(Json(calibration_of(&row)))
+        }
+    }
+}

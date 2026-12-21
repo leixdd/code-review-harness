@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, CheckChoice, ClassifierConfig, Config, ContextSetting, KeySources};
+use reviewer::pipeline::{self, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, KeySources};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
@@ -99,6 +99,17 @@ struct Args {
     /// The most characters of that context per batch.
     #[arg(long, env = "REVIEWER_CONTEXT_CHARS", default_value_t = DEFAULT_BUDGET_CHARS)]
     context_chars: usize,
+    /// The decision check's confirm line for every review, over the decision model's profile and the instruction file (95% or 0.95). Give --reject-at with it.
+    /// Else REVIEWER_CONFIRM_AT (both lines from the flags, or both from the environment).
+    #[arg(long)]
+    confirm_at: Option<String>,
+    /// The decision check's reject line (30% or 0.3), below the confirm line. Give --confirm-at with it.
+    /// Else REVIEWER_REJECT_AT.
+    #[arg(long)]
+    reject_at: Option<String>,
+    /// The evaluation set a calibration run reviews (the Calibration page's "Run the evaluation set now").
+    #[arg(long, env = "REVIEWER_EVAL_DIR", default_value = "devtools/eval/cases")]
+    eval_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -148,6 +159,7 @@ async fn main() -> Result<()> {
         },
         // The code reviewer module keeps each file's symbols in its table.
         context: ContextSetting { on: args.context, budget_chars: args.context_chars, cache: None },
+        check_lines: CheckLines::from_flags_or_env(args.confirm_at, args.reject_at, &|name| std::env::var(name).ok()).map_err(|e| anyhow::anyhow!("{e}"))?,
     };
     pipeline::check_settings(&config)?;
     eprintln!("{}", pipeline::describe_checks(&config));
@@ -162,6 +174,7 @@ async fn main() -> Result<()> {
         github_source: github.map(|(_, s)| s),
         modules: Enabled::parse(&args.modules)?,
         modules_dir: args.modules_dir,
+        eval_dir: args.eval_dir,
     };
     server::serve(settings, config).await
 }

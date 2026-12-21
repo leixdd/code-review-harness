@@ -154,6 +154,55 @@ pub struct Usage {
     /// On the API it is also part of `cost_usd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_cost_usd: Option<f64>,
+    /// The lines the decision model's chance was judged by, and where they
+    /// came from, when the run used it; none in usage stored before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_lines: Option<LinesUsed>,
+}
+
+/// The lines a run's decision checks used: confirmed at or above
+/// `confirm_at`, rejected at or below `reject_at` (fractions), and where
+/// they came from: `flag` (the command line or the environment),
+/// `profile` (the decision model's profile on the server) or `file` (the
+/// instruction file's).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesUsed {
+    pub confirm_at: f64,
+    pub reject_at: f64,
+    pub source: LinesSource,
+}
+
+/// Where a run's decision lines came from, in the order they win: a flag,
+/// the environment, the decision model's profile, the instruction file.
+/// Stored with each review as its lowercase name; a name this build does
+/// not know is read as `Unknown`, so a stored review always loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinesSource {
+    Flag,
+    Env,
+    Profile,
+    File,
+    #[serde(other)]
+    Unknown,
+}
+
+impl LinesSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            LinesSource::Flag => "flag",
+            LinesSource::Env => "env",
+            LinesSource::Profile => "profile",
+            LinesSource::File => "file",
+            LinesSource::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for LinesSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 fn api() -> String {
@@ -178,6 +227,7 @@ impl Default for Usage {
             classifier_by_tool: BTreeMap::new(),
             classifier_price_per_m: None,
             classifier_cost_usd: None,
+            decision_lines: None,
         }
     }
 }
@@ -388,5 +438,16 @@ mod tests {
         // A classifier entry without the later counts loads too.
         let c: ClassifierUsage = serde_json::from_str(r#"{"calls":2,"failed_calls":0,"prompt_tokens":900}"#).unwrap();
         assert_eq!((c.calls, c.completion_tokens, c.calls_without_usage), (2, 0, 0));
+    }
+
+    #[test]
+    fn the_lines_source_is_stored_by_name_and_an_unknown_one_still_loads() {
+        for s in [LinesSource::Flag, LinesSource::Env, LinesSource::Profile, LinesSource::File] {
+            assert_eq!(serde_json::to_string(&s).unwrap(), format!("\"{}\"", s.name()));
+        }
+        let l: LinesUsed = serde_json::from_str(r#"{"confirm_at":0.9,"reject_at":0.2,"source":"profile"}"#).unwrap();
+        assert_eq!(l.source, LinesSource::Profile);
+        let l: LinesUsed = serde_json::from_str(r#"{"confirm_at":0.9,"reject_at":0.2,"source":"from-a-later-build"}"#).unwrap();
+        assert_eq!(l.source, LinesSource::Unknown);
     }
 }

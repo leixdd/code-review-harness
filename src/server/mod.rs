@@ -108,6 +108,8 @@ pub struct Settings {
     /// The folder that holds the modules' folders: each module's web files
     /// are in `<dir>/<id>/ui/web/`.
     pub modules_dir: PathBuf,
+    /// The evaluation set a calibration run reviews (`REVIEWER_EVAL_DIR`).
+    pub eval_dir: PathBuf,
 }
 
 /// What the router is put together from.
@@ -152,7 +154,7 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     migrate::run(&pool, &enabled.modules().collect::<Vec<_>>()).await.context("running migrations")?;
     let events = events::Events::new();
     let code_reviewer = if enabled.has(code_reviewer::MODULE.id) {
-        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone()).await?;
+        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir).await?;
         Some(state)
     } else {
         None

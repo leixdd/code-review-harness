@@ -1,0 +1,63 @@
+diff --git a/app/text/slug.py b/app/text/slug.py
+new file mode 100644
+--- /dev/null
++++ b/app/text/slug.py
+@@ -0,0 +1,24 @@
++import re
++import unicodedata
++
++_SEPARATORS = re.compile(r"[^a-z0-9]+")
++
++
++def slugify(title: str, max_length: int = 60) -> str:
++    """A URL-safe slug for a title: ASCII, lower case, words joined by '-'.
++
++    Accents are dropped ("Crème brûlée" -> "creme-brulee"); anything else
++    that is not a letter or a digit separates words. The slug is cut at a
++    word boundary to at most max_length characters, and is never empty.
++    """
++    if max_length < 1:
++        raise ValueError("max_length must be at least 1")
++    ascii_title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
++    words = [w for w in _SEPARATORS.split(ascii_title.lower()) if w]
++    slug = ""
++    for word in words:
++        candidate = f"{slug}-{word}" if slug else word
++        if len(candidate) > max_length:
++            break
++        slug = candidate
++    return slug or "untitled"
+diff --git a/tests/text/test_slug.py b/tests/text/test_slug.py
+new file mode 100644
+--- /dev/null
++++ b/tests/text/test_slug.py
+@@ -0,0 +1,29 @@
++import pytest
++
++from app.text.slug import slugify
++
++
++def test_words_are_joined_in_lower_case():
++    assert slugify("Hello World") == "hello-world"
++
++
++def test_accents_are_dropped():
++    assert slugify("Crème brûlée") == "creme-brulee"
++
++
++def test_punctuation_separates_words():
++    assert slugify("C++ & Rust: a comparison!") == "c-rust-a-comparison"
++
++
++def test_it_is_cut_at_a_word_boundary():
++    assert slugify("one two three", max_length=8) == "one-two"
++
++
++def test_it_is_never_empty():
++    assert slugify("!!!") == "untitled"
++    assert slugify("averyveryverylongword", max_length=5) == "untitled"
++
++
++def test_a_length_below_one_is_refused():
++    with pytest.raises(ValueError):
++        slugify("x", max_length=0)

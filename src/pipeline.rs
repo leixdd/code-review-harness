@@ -13,12 +13,12 @@
 pub mod evaluate;
 
 use crate::config::{guidelines, run_prompts};
-use crate::platform::prompts::{Prompts, PromptsUsed};
+use crate::platform::prompts::{chance, Prompts, PromptsUsed};
 use crate::platform::provider::{
     host_of, ChatModel, Classifier, CliChat, CliSettings, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE,
     DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
 };
-use crate::platform::usage::{ChatUsage, Prices, Usage};
+use crate::platform::usage::{ChatUsage, LinesUsed, Prices, Usage};
 use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
@@ -82,6 +82,11 @@ pub struct Config {
     pub classifier: ClassifierConfig,
     /// The context beyond the diff (`--context`, `REVIEWER_CONTEXT`).
     pub context: ContextSetting,
+    /// The decision check's lines in place of the instruction file's
+    /// (`check_finding/prompts/settings.md`): from a flag (`--confirm-at`,
+    /// `--reject-at`) or the decision model's profile on the server. None:
+    /// the file's.
+    pub check_lines: Option<CheckLines>,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -118,6 +123,92 @@ pub fn parse_on_off(s: &str) -> Result<bool, String> {
         "off" | "no" | "false" | "0" => Ok(false),
         other => Err(format!("`{other}` is not on or off")),
     }
+}
+
+pub use crate::platform::usage::LinesSource;
+
+/// The decision check's lines given in place of the file's: confirmed at
+/// or above `confirm_at`, rejected at or below `reject_at` (fractions;
+/// reject below confirm). The reasoning band is always the file's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CheckLines {
+    pub confirm_at: f64,
+    pub reject_at: f64,
+    /// `Flag`, `Env` or `Profile`.
+    pub source: LinesSource,
+}
+
+impl CheckLines {
+    /// The lines from two texts in the strict format the settings file
+    /// takes (`95%` or `0.95`; a bare `95` is refused), the reject line
+    /// below the confirm line. Each error is a sentence naming `names`.
+    pub fn parse(confirm: &str, reject: &str, names: (&str, &str), source: LinesSource) -> Result<CheckLines, String> {
+        let confirm_at = chance(confirm, names.0)?;
+        let reject_at = chance(reject, names.1)?;
+        if let Some(why) = check_finding::lines_problem(confirm_at, reject_at, names.1, names.0) {
+            return Err(why);
+        }
+        Ok(CheckLines { confirm_at, reject_at, source })
+    }
+
+    /// The lines given when a program starts: both from the flags
+    /// (`--confirm-at`, `--reject-at`) when either flag is given, else both
+    /// from the environment (`REVIEWER_CONFIRM_AT`, `REVIEWER_REJECT_AT`,
+    /// read through `env`), never one from each; none when neither is set.
+    /// A flag given empty is an error; an empty variable counts as unset.
+    pub fn from_flags_or_env(confirm: Option<String>, reject: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<CheckLines>, String> {
+        if confirm.is_some() || reject.is_some() {
+            return match (confirm, reject) {
+                (Some(c), _) if c.trim().is_empty() => Err("--confirm-at is empty: give a line such as 95% or 0.95".into()),
+                (_, Some(r)) if r.trim().is_empty() => Err("--reject-at is empty: give a line such as 30% or 0.3".into()),
+                (Some(c), Some(r)) => CheckLines::parse(&c, &r, ("--confirm-at", "--reject-at"), LinesSource::Flag).map(Some),
+                _ => Err("give both --confirm-at and --reject-at, or neither (the environment's REVIEWER_CONFIRM_AT and REVIEWER_REJECT_AT are not mixed with a flag)".into()),
+            };
+        }
+        let var = |name: &str| env(name).filter(|v| !v.trim().is_empty());
+        match (var("REVIEWER_CONFIRM_AT"), var("REVIEWER_REJECT_AT")) {
+            (None, None) => Ok(None),
+            (Some(c), Some(r)) => CheckLines::parse(&c, &r, ("REVIEWER_CONFIRM_AT", "REVIEWER_REJECT_AT"), LinesSource::Env).map(Some),
+            _ => Err("set both REVIEWER_CONFIRM_AT and REVIEWER_REJECT_AT, or neither to use the profile's or the instruction file's lines".into()),
+        }
+    }
+}
+
+/// The decision check's settings a run uses: the file's (the run's
+/// instructions), with the lines of `config.check_lines` in their place
+/// when given; and where the lines came from.
+pub fn decision_settings(config: &Config, prompts: &Prompts) -> Result<(check_finding::DecisionSettings, LinesSource)> {
+    let file = check_finding::settings(prompts);
+    match &config.check_lines {
+        Some(l) => Ok((check_finding::with_lines(file, l.confirm_at, l.reject_at).map_err(|e| anyhow!("{e}"))?, l.source)),
+        None => Ok((file, LinesSource::File)),
+    }
+}
+
+/// The lines in force with these settings, read without calling a model:
+/// `(confirm_at, reject_at, source)`.
+pub fn lines_in_force(config: &Config) -> Result<(f64, f64, LinesSource)> {
+    let prompts = run_prompts::load(&config.prompts_dir);
+    let (s, source) = decision_settings(config, &prompts)?;
+    Ok((s.confirm_at, s.reject_at, source))
+}
+
+/// The instruction file's lines (the default when there is no flag and no
+/// profile): `(confirm_at, reject_at)`.
+pub fn file_lines(config: &Config) -> (f64, f64) {
+    let s = check_finding::settings(&run_prompts::load(&config.prompts_dir));
+    (s.confirm_at, s.reject_at)
+}
+
+/// The second look's lines in words, for the report and the page:
+/// "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%,
+/// rejected at 30% (profile)". None when the run did not use the decision
+/// model or its usage was stored before the lines were recorded.
+pub fn second_look(usage: &Usage) -> Option<String> {
+    let l = usage.decision_lines.as_ref()?;
+    let pct = |p: f64| format!("{}%", (p * 1000.0).round() / 10.0);
+    let model = if usage.classifier_model.is_empty() { String::new() } else { format!(" {}", usage.classifier_model) };
+    Some(format!("Second look: decision model{model}, confirmed at {}, rejected at {} ({})", pct(l.confirm_at), pct(l.reject_at), l.source))
 }
 
 /// Which model takes the second look at each finding, as set
@@ -981,14 +1072,21 @@ fn stages(
             Some(c) => CheckWith::Decision(c),
             None => CheckWith::Chat(llm),
         };
+        // The lines matter only to the decision model: a chat check never
+        // reads them, so lines it could not use never stop it.
+        let (decision, lines_from) = match with {
+            CheckWith::Decision(_) => decision_settings(config, prompts)?,
+            CheckWith::Chat(_) => (check_finding::settings(prompts), LinesSource::File),
+        };
         let contexts = match (&context, &remembered) {
             (Some(RunContext { index: Some(index), .. }), Some(files)) => finding_contexts(&findings, &sent, index, files),
             _ => Contexts::new(),
         };
-        check_finding::check_all_with_context(with, prompts, &mut findings, &sent, review_changes::SOURCE, &contexts, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
+        check_finding::check_all_with_context(with, prompts, &decision, &mut findings, &sent, review_changes::SOURCE, &contexts, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
         match with {
             CheckWith::Decision(_) => {
                 usage.classifier_model = config.classifier.model.clone();
+                usage.decision_lines = Some(LinesUsed { confirm_at: decision.confirm_at, reject_at: decision.reject_at, source: lines_from });
                 usage.classifier_tool("check-finding").add(&used.decision);
             }
             CheckWith::Chat(_) => usage.tool("check-finding").add(&used.chat),
@@ -1015,6 +1113,27 @@ fn stages(
         Status::Complete
     };
     Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used) }, pull))
+}
+
+/// A finished review as Markdown (`report::markdown`), with the second
+/// look's lines said under the guidelines when the decision model checked.
+pub fn report_markdown(review: &Review, usage: Option<&Usage>) -> String {
+    let md = crate::tools::report::markdown(review);
+    match usage.and_then(second_look) {
+        Some(line) => after_guidelines(&md, &line),
+        None => md,
+    }
+}
+
+/// `md` with `line.` as a paragraph of its own after its guidelines' line.
+fn after_guidelines(md: &str, line: &str) -> String {
+    // As a paragraph of its own right after the line that starts with
+    // "Guidelines: " (wherever it is, the first line included); at the end
+    // when there is none.
+    let start = if md.starts_with("Guidelines: ") { Some(0) } else { md.find("\nGuidelines: ").map(|g| g + 1) };
+    let at = start.and_then(|g| md[g..].find('\n').map(|n| g + n + 1)).unwrap_or(md.len());
+    let lead = if at == md.len() && !md.ends_with('\n') { "\n\n" } else { "\n" };
+    format!("{}{lead}{line}.\n{}", &md[..at], &md[at..])
 }
 
 /// The words a finished review would be posted to its pull request with
@@ -1061,7 +1180,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, context: crate::pipeline::ContextSetting::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -1800,4 +1919,57 @@ diff --git a/Cargo.lock b/Cargo.lock
         assert!(host.0.read.lock().unwrap().contains(&"app/q.ts@head1".to_string()));
     }
 
+    #[test]
+    fn lines_from_a_flag_or_a_profile_win_over_the_file_and_the_record_says_which() {
+        use crate::platform::provider::{Decision, Part, Thinking, Ask};
+        struct Chance(f64);
+        impl Classifier for Chance {
+            fn decide(&self, _: &[Part], _: &str, _: &Ask, _: Option<Thinking>) -> Result<crate::platform::provider::Decision> {
+                Ok(Decision { probabilities: Ok(vec![1.0 - self.0, self.0]), prompt_tokens: Some(500), completion_tokens: Some(1), thought: false, reasoning: None })
+            }
+        }
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let run = |lines: Option<CheckLines>| {
+            let config = Config { check_lines: lines, ..config() };
+            let r = run_with_models(&request(DIFF), &config, Models { chat: &llm, classifier: Some(&Chance(0.9)) }, &config.github(), &mut |_| {}, &|_| {}).unwrap();
+            (r.review.findings[1].check.clone().unwrap(), r.usage)
+        };
+        // The file's lines (70%, 30%): 90% is confirmed.
+        let (check, usage) = run(None);
+        assert_eq!(check.verdict, Verdict::Confirmed);
+        assert_eq!(usage.decision_lines, Some(LinesUsed { confirm_at: 0.7, reject_at: 0.3, source: LinesSource::File }));
+        assert_eq!(second_look(&usage).unwrap(), "Second look: decision model autotrust/jev-27b-vl, confirmed at 70%, rejected at 30% (file)");
+        // A profile's 95%: 90% is unsure, and the reason names the line used.
+        let (check, usage) = run(Some(CheckLines { confirm_at: 0.95, reject_at: 0.3, source: LinesSource::Profile }));
+        assert_eq!(check.verdict, Verdict::Unsure);
+        assert!(check.reason.contains("between the 30% and 95% lines"), "{}", check.reason);
+        assert_eq!(second_look(&usage).unwrap(), "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)");
+        // A flag's 92% reject line: rejected.
+        let (check, usage) = run(Some(CheckLines::parse("99%", "0.92", ("--confirm-at", "--reject-at"), LinesSource::Flag).unwrap()));
+        assert_eq!((check.verdict, usage.decision_lines.unwrap().source), (Verdict::Rejected, LinesSource::Flag));
+        // The chat model's check records no lines, and lines it would not use never stop it.
+        let r = run_with(&request(DIFF), &config(), &llm, &mut |_| {}, &|_| {}).unwrap();
+        let unusable = Config { check_lines: Some(CheckLines { confirm_at: 0.2, reject_at: 0.5, source: LinesSource::Profile }), ..config() };
+        let chat = run_with(&request(DIFF), &unusable, &llm, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!((chat.review.status, chat.usage.decision_lines.clone()), (Status::Complete, None));
+        assert!(run_with_models(&request(DIFF), &unusable, Models { chat: &llm, classifier: Some(&Chance(0.9)) }, &unusable.github(), &mut |_| {}, &|_| {}).unwrap_err().error.contains("must be lower"));
+        assert_eq!((r.usage.decision_lines.clone(), second_look(&r.usage)), (None, None));
+        // The report says it under the guidelines; usage stored before says nothing.
+        let (_, usage) = run(None);
+        let md = report_markdown(&r.review, Some(&usage));
+        let g = md.find("Guidelines: ").unwrap();
+        assert!(md[g..].contains(".\n\nSecond look: decision model autotrust/jev-27b-vl, confirmed at 70%, rejected at 30% (file).\n"), "{md}");
+        assert_eq!(report_markdown(&r.review, None), crate::tools::report::markdown(&r.review));
+        // Wherever the guidelines' line is, the first line included; at the end when there is none.
+        assert_eq!(after_guidelines("Guidelines: x.\nNext\n", "L"), "Guidelines: x.\n\nL.\nNext\n");
+        assert_eq!(after_guidelines("# R\n\nGuidelines: x.\n", "L"), "# R\n\nGuidelines: x.\n\nL.\n");
+        assert_eq!(after_guidelines("# R\n", "L"), "# R\n\nL.\n");
+        assert_eq!(after_guidelines("# R", "L"), "# R\n\nL.\n");
+        let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
+        assert_eq!(old.decision_lines, None);
+        assert_eq!(lines_in_force(&config()).unwrap(), (0.7, 0.3, LinesSource::File));
+        let flagged = Config { check_lines: Some(CheckLines { confirm_at: 0.9, reject_at: 0.2, source: LinesSource::Flag }), ..config() };
+        assert_eq!(lines_in_force(&flagged).unwrap(), (0.9, 0.2, LinesSource::Flag));
+        assert_eq!(file_lines(&flagged), (0.7, 0.3));
+    }
 }

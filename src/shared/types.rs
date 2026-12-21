@@ -634,6 +634,64 @@ pub struct PostedReview {
     pub html_url: String,
 }
 
+/// Whether a finding of an evaluation run was real, as its case says
+/// (`score_review`) or as a person relabelled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointLabel {
+    /// It matched a `must_find`.
+    Real,
+    /// It matched a `must_not_find`, or the case counts it as a false alarm.
+    False,
+    /// Its case says nothing about it.
+    Unlabelled,
+}
+
+impl PointLabel {
+    pub const ALL: [PointLabel; 3] = [PointLabel::Real, PointLabel::False, PointLabel::Unlabelled];
+
+    /// Its name, as serde writes it (a test holds the two together).
+    pub fn name(self) -> &'static str {
+        match self {
+            PointLabel::Real => "real",
+            PointLabel::False => "false",
+            PointLabel::Unlabelled => "unlabelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PointLabel> {
+        PointLabel::ALL.into_iter().find(|l| l.name() == s)
+    }
+}
+
+/// One finding of an evaluation run that the decision model checked: the
+/// chance of yes it gave, and whether the finding was real. Written by
+/// `score_review` (in `eval.json`), read by `calibrate_checks`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPoint {
+    /// The evaluation case (its folder name).
+    pub case: String,
+    /// The finding's id in that case's review (`f-3`).
+    pub finding_id: String,
+    pub file: String,
+    pub line: u32,
+    pub severity: Severity,
+    pub title: String,
+    /// The decision model's chance that the finding is real, 0 to 1.
+    pub probability: f64,
+    pub label: PointLabel,
+    /// A person set the label (the Calibration page), not the case.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relabelled: bool,
+}
+
+impl CalibrationPoint {
+    /// The point's key in a run: `<case>:<finding id>`.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.case, self.finding_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +773,15 @@ mod tests {
         assert_eq!(Check { probability: Some(0.913), ..new.clone() }.how_sure(), " (91% likely real · decision model)");
         assert_eq!(old.how_sure(), " (90% sure)");
         assert_eq!(Check { confidence: None, ..old }.how_sure(), "");
+    }
+
+    #[test]
+    fn a_point_label_has_one_name_everywhere() {
+        for l in PointLabel::ALL {
+            assert_eq!(serde_json::to_string(&l).unwrap(), format!("\"{}\"", l.name()));
+            assert_eq!(PointLabel::parse(l.name()), Some(l));
+            assert_eq!(serde_json::from_str::<PointLabel>(&format!("\"{}\"", l.name())).unwrap(), l);
+        }
+        assert_eq!(PointLabel::parse("Real"), None);
     }
 }

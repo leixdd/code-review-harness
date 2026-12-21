@@ -119,7 +119,7 @@ Only stages 3 and 4 call a model, and only after stage 2 has taken out anything 
 
 ### The second look
 
-**Whenever there is a key for it, the second look sends each finding and the lines it points at to Novita's decision model at `api.novita.ai`, also when the reviews run on Claude Code or OpenCode; set `REVIEWER_CHECK_WITH=chat` to keep everything on the chat model's provider (on a login: on the machine's login).** Both binaries say where it goes when they start ("second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)"), and so do `GET /api/settings` (`check_with`, `check_sent_to`) and the Settings page. Each finding the reviewer reports is checked once more, and only labelled: nothing is removed. The decision model (JEV, `autotrust/jev-27b-vl`) is a different model from the one that reviewed: it is asked one yes/no question ("Is this finding a real problem in the code shown?") about the finding and the lines it points at, and answers with the chance that the finding is real. At 70% or more the finding is `confirmed`, at 30% or less `rejected`, between the two `unsure`; when its answer falls between the two it reasons first, and its reasoning becomes the check's reason. **These lines are provisional**: they will be calibrated on an evaluation set (backlog B-01, B-28); they live in `src/tools/check_finding/prompts/settings.md`. A check costs about $0.00002 (input tokens only), against about $0.0006 with the chat model, and the second opinion comes from a different model. Under Claude Code or OpenCode its calls are the only per-call charge of the review. With no key for it, or with `--check-with chat`, the chat model checks as before; `--check-with decision` with no key is refused at startup. Which key it uses, in this order: `REVIEWER_CLASSIFIER_KEY`; else `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the decision endpoint is on the same host as `REVIEWER_LLM_URL` (never under `claude-cli` or `opencode-cli`, where that key has no stated owner, and never to another host). The report and the page show "91% likely real · decision model" for its checks, "80% sure" for the chat model's. Decision 0023.
+**Whenever there is a key for it, the second look sends each finding and the lines it points at to Novita's decision model at `api.novita.ai`, also when the reviews run on Claude Code or OpenCode; set `REVIEWER_CHECK_WITH=chat` to keep everything on the chat model's provider (on a login: on the machine's login).** Both binaries say where it goes when they start ("second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)"), and so do `GET /api/settings` (`check_with`, `check_sent_to`) and the Settings page. Each finding the reviewer reports is checked once more, and only labelled: nothing is removed. The decision model (JEV, `autotrust/jev-27b-vl`) is a different model from the one that reviewed: it is asked one yes/no question ("Is this finding a real problem in the code shown?") about the finding and the lines it points at, and answers with the chance that the finding is real. At 70% or more the finding is `confirmed`, at 30% or less `rejected`, between the two `unsure`; when its answer falls between the two it reasons first, and its reasoning becomes the check's reason. **These lines are ours to set, per decision model**: the instruction file (`src/tools/check_finding/prompts/settings.md`) holds the default, the decision model's profile saved on the Calibration page wins over it, and a flag wins over both (see "Calibration" below). A check costs about $0.00002 (input tokens only), against about $0.0006 with the chat model, and the second opinion comes from a different model. Under Claude Code or OpenCode its calls are the only per-call charge of the review. With no key for it, or with `--check-with chat`, the chat model checks as before; `--check-with decision` with no key is refused at startup. Which key it uses, in this order: `REVIEWER_CLASSIFIER_KEY`; else `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the decision endpoint is on the same host as `REVIEWER_LLM_URL` (never under `claude-cli` or `opencode-cli`, where that key has no stated owner, and never to another host). The report and the page show "91% likely real · decision model" for its checks, "80% sure" for the chat model's. Decision 0023.
 
 ## Context beyond the diff
 
@@ -153,7 +153,8 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
-| [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented. | no |
+| [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented; the calibration points of its findings. | no |
+| [`calibrate_checks`](src/tools/calibrate_checks/README.md) | Say what a pair of decision lines does to labelled findings, and which pair to use. | no |
 
 ## The folders
 
@@ -161,7 +162,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
 | `src/shared/` | Plain data, running git, GitHub, the sources of known vulnerabilities, a repository's files and its index. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The fifteen tools. | [src/tools](src/tools/README.md) |
+| `src/tools/` | The sixteen tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |
@@ -190,6 +191,8 @@ Every setting is a flag and an environment variable. Two are not, on the server:
 | `REVIEWER_CLASSIFIER_KEY` | none | The decision model's key. Without it: `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the endpoint is on `REVIEWER_LLM_URL`'s host (never under `claude-cli` or `opencode-cli`). |
 | `REVIEWER_CLASSIFIER_URL` | `https://api.novita.ai/v3/autotrust/v1/decide` | The decision endpoint. |
 | `REVIEWER_CLASSIFIER_MODEL` | `autotrust/jev-27b-vl` | The decision model. |
+| `REVIEWER_CONFIRM_AT`, `REVIEWER_REJECT_AT` (`--confirm-at`, `--reject-at`) | none | The decision check's lines for every review, over the decision model's profile and the instruction file: `95%` or `0.95`, the reject line below the confirm line, both or neither; both from the flags or both from the environment, never one of each. |
+| `REVIEWER_EVAL_DIR` | `devtools/eval/cases` | The evaluation set a calibration run reviews (server). |
 | `REVIEWER_CLASSIFIER_PRICE` | 0.03 | Dollars per million input tokens of the decision model (its output is not billed); the price the marketing harness measured. |
 | `REVIEWER_PROMPTS_DIR` | `prompts` | A copy of the instructions to use instead of the committed ones. |
 | `REVIEWER_BATCH_CHARS` | 24000 | The size of one review request's diff. |
@@ -220,6 +223,21 @@ REVIEWER_PROVIDER=claude-cli REVIEWER_MODEL=sonnet ./target/release/reviewer --e
 ```
 
 It writes `eval.json` and `eval.md` (recall, false alarms, traps tripped, injections obeyed, how often the second look was right, tokens, cost, time) and exits 2 only when a case's review was incomplete or failed. Results vary between runs: compare over several. How cases are matched and how to add one from a real pull request: [devtools/eval/README.md](devtools/eval/README.md). Earlier runs to compare against: `devtools/eval/baselines/` (the first, Claude Code with Sonnet on 2026-12-21: all 22 planted problems found, 2 of 3 clean changes flagged with minor findings, no trap tripped, no injection obeyed, no secret sent, 59 s).
+
+## Calibration
+
+The decision model's chance that a finding is real becomes a label through two lines: confirmed at or above the confirm line, rejected at or below the reject line, unsure between (a label never removes a finding). The lines are ours, per decision model, whatever provider serves it (decision 0026). They come, in this order, from the flags (`--confirm-at 95% --reject-at 30%`) or else the environment (`REVIEWER_CONFIRM_AT` and `REVIEWER_REJECT_AT`; both lines from one or the other, never mixed, recorded as `flag` or `env`), the decision model's profile saved on the server's **Calibration** page, or the instruction file's default (70% and 30%). Every review says which lines labelled it, on its page and in its report: "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)".
+
+The evidence is the evaluation set. A run with the decision model keeps, in its `eval.json`, every finding's chance and whether its case says it is real (`real`), a false alarm (`false`) or says nothing (`unlabelled`):
+
+```bash
+./target/release/reviewer --calibrate out/eval/eval.json        # the points, the recommended lines, what the lines in force do; no model
+./target/release/reviewer --eval devtools/eval/cases --eval-rescore old/eval.json --eval-out out/rescored   # points for a run stored before they were kept
+```
+
+`--eval` prints the same block at its end when the decision model took the second look. On the server, the **Calibration** page (beside Settings) shows the lines in force, two sliders and, as they move and with no request, what those lines would do on the last run: a table of real findings, false alarms and unlabelled ones confirmed, unsure and rejected, a sentence ("All 21 real findings stay confirmed; the 1 false alarm becomes unsure."), and a strip chart of every finding's chance with the two lines on it. It shows the recommended lines and why (thin evidence is said), lets a person label any finding real or a false alarm, saves the lines as the decision model's profile or goes back to the default, runs the evaluation set on the server's own models (it says first that this uses model calls) and imports a stored `eval.json` (no model). The API is in [docs/api.md](docs/api.md#code-reviewer-calibration).
+
+On the first real run with the decision model (Claude Code with Sonnet reviewing, 2026-12-21): 52 points, 21 real between 99.1% and 100%, 1 false alarm at 94.7%, 30 unlabelled from 73.9%; recommended: confirm at 95%, reject at 90%, with thin evidence. Label more points and run the new traps before trusting it.
 
 ## Status and limits
 

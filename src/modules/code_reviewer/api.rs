@@ -8,7 +8,7 @@ use crate::pipeline::{self, Request, Source};
 use crate::server::http::{self, ApiError, ApiJson};
 use crate::shared::github::GitHost;
 use crate::shared::vulns;
-use crate::tools::{list_pull_requests, report};
+use crate::tools::list_pull_requests;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
@@ -165,7 +165,7 @@ pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model
 pub async fn report(State(state): AppState, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let row = find(&state, &id).await?;
     let Some(review) = row.result else { return Err(ApiError::bad_request("This review has not finished, so it has no report yet.")) };
-    Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], report::markdown(&review.0)))
+    Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], pipeline::report_markdown(&review.0, row.usage.as_ref().map(|u| &u.0))))
 }
 
 /// Runs a git host call off the async runtime.
