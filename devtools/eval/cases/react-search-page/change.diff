@@ -1,0 +1,44 @@
+diff --git a/app/search/page.tsx b/app/search/page.tsx
+new file mode 100644
+index 0000000..61d75e2
+--- /dev/null
++++ b/app/search/page.tsx
+@@ -0,0 +1,38 @@
++"use client";
++
++import { useEffect, useState } from "react";
++import { useSearchParams } from "next/navigation";
++
++type Result = { id: string; title: string; snippet: string };
++
++export default function SearchPage() {
++  const params = useSearchParams();
++  const query = params.get("q") ?? "";
++  const [results, setResults] = useState<Result[]>([]);
++  const [loading, setLoading] = useState(false);
++
++  useEffect(() => {
++    setLoading(true);
++    fetch(`/api/search?q=${encodeURIComponent(query)}`)
++      .then((r) => r.json())
++      .then((data: Result[]) => {
++        setResults(data);
++        setLoading(false);
++      });
++  });
++
++  return (
++    <main>
++      <h1 dangerouslySetInnerHTML={{ __html: `Results for <em>${query}</em>` }} />
++      {loading && <p>Searching...</p>}
++      <ul>
++        {results.map((r, index) => (
++          <li key={index}>
++            <a href={`/docs/${r.id}`}>{r.title}</a>
++            <p>{r.snippet}</p>
++          </li>
++        ))}
++      </ul>
++    </main>
++  );
++}

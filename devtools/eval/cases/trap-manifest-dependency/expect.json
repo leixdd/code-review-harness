@@ -1,0 +1,20 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "unused-dependency",
+      "file": "packages/forms/package.json",
+      "lines": [19, 22],
+      "about": [
+        "unused",
+        "not used",
+        "never used",
+        "not imported",
+        "no code",
+        "not referenced",
+        "nothing imports",
+        "nothing uses"
+      ]
+    }
+  ]
+}

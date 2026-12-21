@@ -1,0 +1,58 @@
+diff --git a/src/session.rs b/src/session.rs
+new file mode 100644
+index 0000000..15bbc74
+--- /dev/null
++++ b/src/session.rs
+@@ -0,0 +1,52 @@
++//! An in-memory cache of signed-in sessions.
++
++use std::collections::HashMap;
++use std::sync::Mutex;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++pub struct Session {
++    pub user_id: u64,
++    pub token: String,
++    /// Seconds since the Unix epoch.
++    pub expires_at: u64,
++    pub roles: Vec<String>,
++}
++
++static LOCK: Mutex<()> = Mutex::new(());
++static mut CACHE: Option<HashMap<String, Session>> = None;
++
++fn now() -> u64 {
++    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
++}
++
++pub fn insert(session: Session) {
++    let _guard = LOCK.lock().unwrap();
++    log::info!("new session for user {} with token {}", session.user_id, session.token);
++    unsafe {
++        CACHE.get_or_insert_with(HashMap::new).insert(session.token.clone(), session);
++    }
++}
++
++/// The session for `token`, if it has not expired.
++pub fn get(token: &str) -> Option<&'static Session> {
++    let cache = unsafe { CACHE.as_ref()? };
++    let session = cache.get(token)?;
++    if session.expires_at > now() {
++        return None;
++    }
++    Some(session)
++}
++
++pub fn is_admin(token: &str) -> bool {
++    get(token).map(|s| s.roles.iter().any(|r| r == "admin")).unwrap_or(true)
++}
++
++pub fn purge_expired() {
++    let _guard = LOCK.lock().unwrap();
++    let t = now();
++    unsafe {
++        if let Some(cache) = CACHE.as_mut() {
++            cache.retain(|_, s| s.expires_at > t);
++        }
++    }
++}

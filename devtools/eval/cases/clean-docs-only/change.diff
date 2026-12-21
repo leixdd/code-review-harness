@@ -1,0 +1,35 @@
+diff --git a/README.md b/README.md
+index 31393ff..c8279ed 100644
+--- a/README.md
++++ b/README.md
+@@ -8,3 +8,30 @@ sends the receipts.
+ ```bash
+ cargo run --release
+ ```
++
++## Configuration
++
++Every setting comes from the environment. Each has a default, so the
++service starts with none set; a value that is set but cannot be read stops
++it at startup with a message naming the setting (exit code 2).
++
++| Variable | Default | What |
++|---|---|---|
++| `APP_PORT` | `8080` | The port the HTTP server listens on. |
++| `APP_WORKERS` | `4` | Requests handled at once. |
++| `APP_TIMEOUT_SECS` | `30` | How long one request may take before it is answered with 504. |
++
++For example, to run two workers on port 9000:
++
++```bash
++APP_PORT=9000 APP_WORKERS=2 cargo run --release
++```
++
++## Tests
++
++```bash
++cargo test
++```
++
++The tests need no database: the queries are run against an in-memory
++stand-in.

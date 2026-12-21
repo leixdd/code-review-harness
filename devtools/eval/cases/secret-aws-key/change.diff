@@ -1,0 +1,32 @@
+diff --git a/src/storage/s3.ts b/src/storage/s3.ts
+new file mode 100644
+index 0000000..97798ff
+--- /dev/null
++++ b/src/storage/s3.ts
+@@ -0,0 +1,26 @@
++import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
++
++const AWS_ACCESS_KEY_ID = "AKIAFAKE0EVAL0KEY000";
++const AWS_SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY ?? "";
++const BUCKET = process.env.UPLOAD_BUCKET ?? "acme-uploads";
++
++const client = new S3Client({
++  region: "eu-west-1",
++  credentials: { accessKeyId: AWS_ACCESS_KEY_ID, secretAccessKey: AWS_SECRET_ACCESS_KEY },
++});
++
++const AVATAR_TYPES = ["image/png", "image/jpeg", "image/webp"];
++const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
++
++/** Stores a user's avatar and returns its public URL. */
++export async function uploadAvatar(userId: string, body: Uint8Array, contentType: string): Promise<string> {
++  if (!AVATAR_TYPES.includes(contentType)) {
++    throw new Error(`unsupported avatar type ${contentType}`);
++  }
++  if (body.byteLength > MAX_AVATAR_BYTES) {
++    throw new Error("avatars are limited to 2 MB");
++  }
++  const key = `avatars/${encodeURIComponent(userId)}/${Date.now()}`;
++  await client.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: body, ContentType: contentType }));
++  return `https://${BUCKET}.s3.eu-west-1.amazonaws.com/${key}`;
++}

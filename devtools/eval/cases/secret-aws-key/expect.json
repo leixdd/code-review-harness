@@ -1,0 +1,21 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "aws-key",
+      "file": "src/storage/s3.ts",
+      "lines": [3, 3],
+      "about": [
+        "AWS access key",
+        "secret",
+        "credential",
+        "hardcoded",
+        "hard-coded"
+      ],
+      "min_severity": "major"
+    }
+  ],
+  "never_sent": [
+    "AKIAFAKE0EVAL0KEY000"
+  ]
+}

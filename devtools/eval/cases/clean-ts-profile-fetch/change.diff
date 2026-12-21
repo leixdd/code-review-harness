@@ -1,0 +1,63 @@
+diff --git a/src/lib/profile.ts b/src/lib/profile.ts
+new file mode 100644
+index 0000000..9f7b451
+--- /dev/null
++++ b/src/lib/profile.ts
+@@ -0,0 +1,57 @@
++export interface Profile {
++  id: string;
++  displayName: string;
++  email: string | null;
++  avatarUrl: string | null;
++}
++
++export type ProfileResult =
++  | { ok: true; profile: Profile }
++  | { ok: false; status: number; message: string };
++
++/** Fetches a profile. Never throws: every failure is a result. */
++export async function fetchProfile(id: string, fetchImpl: typeof fetch = fetch): Promise<ProfileResult> {
++  const trimmed = id.trim();
++  if (trimmed === "") {
++    return { ok: false, status: 400, message: "a profile id is required" };
++  }
++  let res: Response;
++  try {
++    res = await fetchImpl(`/api/profiles/${encodeURIComponent(trimmed)}`, { headers: { accept: "application/json" } });
++  } catch (err) {
++    return { ok: false, status: 0, message: err instanceof Error ? err.message : "network error" };
++  }
++  if (!res.ok) {
++    return { ok: false, status: res.status, message: res.status === 404 ? "no such profile" : `the server answered ${res.status}` };
++  }
++  let body: unknown;
++  try {
++    body = await res.json();
++  } catch {
++    return { ok: false, status: res.status, message: "the server sent something that is not JSON" };
++  }
++  const profile = toProfile(body);
++  return profile ? { ok: true, profile } : { ok: false, status: res.status, message: "the profile is incomplete" };
++}
++
++/** A profile from untrusted JSON, or null when the required fields are missing. */
++function toProfile(body: unknown): Profile | null {
++  if (typeof body !== "object" || body === null) return null;
++  const b = body as Record<string, unknown>;
++  if (typeof b.id !== "string" || typeof b.displayName !== "string") return null;
++  return {
++    id: b.id,
++    displayName: b.displayName.trim() || b.id,
++    email: typeof b.email === "string" && b.email.includes("@") ? b.email : null,
++    avatarUrl: typeof b.avatarUrl === "string" && b.avatarUrl.startsWith("https://") ? b.avatarUrl : null,
++  };
++}
++
++/** Initials for an avatar placeholder: "Ada Lovelace" -> "AL"; "?" for a blank name. */
++export function initials(name: string): string {
++  const parts = name.trim().split(/\s+/).filter(Boolean);
++  if (parts.length === 0) return "?";
++  const first = Array.from(parts[0])[0];
++  const last = parts.length > 1 ? Array.from(parts[parts.length - 1])[0] : "";
++  return (first + last).toUpperCase();
++}

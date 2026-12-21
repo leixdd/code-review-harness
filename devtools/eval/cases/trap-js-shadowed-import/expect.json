@@ -1,0 +1,18 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "tdz",
+      "file": "web/js/views/settings.js",
+      "lines": [15, 22],
+      "about": [
+        "temporal dead zone",
+        "TDZ",
+        "before initialization",
+        "before initialisation",
+        "ReferenceError",
+        "hoist"
+      ]
+    }
+  ]
+}

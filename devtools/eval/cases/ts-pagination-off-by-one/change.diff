@@ -1,0 +1,37 @@
+diff --git a/src/lib/paginate.ts b/src/lib/paginate.ts
+index a60b266..fb03c55 100644
+--- a/src/lib/paginate.ts
++++ b/src/lib/paginate.ts
+@@ -1,4 +1,29 @@
+-/** The slice of `all` that starts at `offset`. */
+-export function paginate<T>(all: T[], offset: number, limit = 20): T[] {
+-  return all.slice(offset, offset + limit);
++export interface Page<T> {
++  items: T[];
++  page: number;
++  pageSize: number;
++  total: number;
++  totalPages: number;
++  hasNext: boolean;
++}
++
++/** One page of `all`. `page` is 1-based, as the UI shows it. */
++export function paginate<T>(all: T[], page: number, pageSize = 20): Page<T> {
++  if (!Number.isInteger(page) || page < 1) {
++    throw new RangeError(`page must be a positive integer, got ${page}`);
++  }
++  if (!Number.isInteger(pageSize) || pageSize < 1) {
++    throw new RangeError(`pageSize must be a positive integer, got ${pageSize}`);
++  }
++  const start = page * pageSize;
++  const items = all.slice(start, start + pageSize);
++  const totalPages = Math.ceil(all.length / pageSize);
++  return {
++    items,
++    page,
++    pageSize,
++    total: all.length,
++    totalPages,
++    hasNext: page < totalPages,
++  };
+ }

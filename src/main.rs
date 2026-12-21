@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, CheckChoice, ClassifierConfig, Config, KeySources, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, evaluate, CheckChoice, ClassifierConfig, Config, KeySources, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{
@@ -12,9 +12,9 @@ use reviewer::platform::provider::{
 };
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::types::{Status, Verdict};
-use reviewer::tools::report;
+use reviewer::tools::{report, score_review};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(name = "reviewer", version, about = "Review a code change with an AI model: findings, each checked a second time, as JSON and Markdown")]
@@ -51,6 +51,18 @@ struct Args {
     /// Print the first review request exactly as it would be sent, and stop. No model is called and no key is needed.
     #[arg(long)]
     show_prompt: bool,
+    /// Run the evaluation set in this folder (devtools/eval/cases) through the reviewer and score what it caught, missed and invented.
+    #[arg(long, conflicts_with_all = ["repo", "head", "diff", "pr", "post", "guidelines", "no_checks", "estimate", "show_prompt"])]
+    eval: Option<PathBuf>,
+    /// Where eval.json and eval.md are written (only with --eval).
+    #[arg(long, requires = "eval", default_value = "out/eval")]
+    eval_out: PathBuf,
+    /// Only these cases, by folder name, comma-separated (only with --eval).
+    #[arg(long, requires = "eval", value_delimiter = ',')]
+    eval_only: Vec<String>,
+    /// Score a stored run (its eval.json) again with the cases' current expect.json, without calling a model (only with --eval).
+    #[arg(long, requires = "eval", conflicts_with = "eval_only")]
+    eval_rescore: Option<PathBuf>,
 
     #[command(flatten)]
     provider: ModelArgs,
@@ -206,8 +218,56 @@ fn spent(usage: &Usage) -> String {
     }
 }
 
+/// Runs the evaluation set, writes eval.json and eval.md, and prints the
+/// summary. The numbers are the result: it exits 0 when the set ran, 2
+/// when a case's review was incomplete or failed.
+fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
+    let report = match rescore {
+        Some(stored) => {
+            let stored: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
+            eprintln!("Scoring the stored run of {} again with the cases in {}; no model is called.", stored.ran_at, dir.display());
+            evaluate::rescore(&stored, dir)?
+        }
+        None => run_set(dir, only, &provider.config(true, false)?)?,
+    };
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let md = score_review::markdown(&report);
+    std::fs::write(out.join("eval.json"), serde_json::to_string_pretty(&report)?)?;
+    std::fs::write(out.join("eval.md"), &md)?;
+    for line in score_review::summary(&report).lines() {
+        println!("{line}");
+    }
+    eprintln!("Wrote {} and {}", out.join("eval.md").display(), out.join("eval.json").display());
+    if report.totals.incomplete + report.totals.failed > 0 {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review::EvalReport> {
+    eprintln!("Evaluating the cases in {} on {}...", dir.display(), config.provider.name());
+    eprintln!("{}.", pipeline::describe_checks(config));
+    evaluate::evaluate(dir, only, config, &|c| {
+        let s = &c.score;
+        let total = s.found.len() + s.missed.len();
+        eprintln!(
+            "  {:<34} {:<10} {:<11} found {}/{}, {} false alarm(s), {:.0} s",
+            c.name,
+            c.kind.name(),
+            s.status.name(),
+            s.found.len(),
+            total,
+            s.false_alarms.len(),
+            c.secs
+        );
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(dir) = &args.eval {
+        return run_evaluation(dir, &args.eval_out, &args.eval_only, args.eval_rescore.as_deref(), args.provider);
+    }
     let source = match (&args.diff, &args.pr) {
         (Some(file), _) => Source::Diff { text: read(file, "diff")? },
         (None, Some(pr)) => {
@@ -320,6 +380,20 @@ mod tests {
         assert!(Args::try_parse_from(["reviewer", "--pr", "ann/shop#12", "--diff", "x.diff"]).is_err());
         assert!(Args::try_parse_from(["reviewer", "checkout", "--pr", "ann/shop#12"]).is_err());
         assert!(!Args::try_parse_from(["reviewer", "--pr", "ann/shop#12"]).unwrap().post);
+    }
+
+    #[test]
+    fn the_evaluation_set_is_its_own_source() {
+        let args = Args::try_parse_from(["reviewer", "--eval", "devtools/eval/cases", "--eval-only", "a,b", "--eval-out", "x"]).unwrap();
+        assert_eq!((args.eval.unwrap(), args.eval_only, args.eval_out), (PathBuf::from("devtools/eval/cases"), vec!["a".to_string(), "b".to_string()], PathBuf::from("x")));
+        assert_eq!(Args::try_parse_from(["reviewer", "--eval", "c"]).unwrap().eval_out, PathBuf::from("out/eval"));
+        for clash in [&["--diff", "x.diff"][..], &["--pr", "a/b#1"], &["checkout"], &["--no-checks"], &["--estimate"]] {
+            let argv: Vec<&str> = ["reviewer", "--eval", "c"].iter().chain(clash).copied().collect();
+            assert!(Args::try_parse_from(argv).is_err(), "{clash:?}");
+        }
+        assert!(Args::try_parse_from(["reviewer", "--eval-only", "a"]).is_err(), "--eval-only needs --eval");
+        assert!(Args::try_parse_from(["reviewer", "--eval", "c", "--eval-rescore", "out/eval/eval.json"]).unwrap().eval_rescore.is_some());
+        assert!(Args::try_parse_from(["reviewer", "--eval-rescore", "x.json"]).is_err());
     }
 
     #[test]

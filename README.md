@@ -126,6 +126,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
+| [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented. | no |
 
 ## The folders
 
@@ -133,14 +134,14 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
 | `src/shared/` | Plain data and running git. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The eleven tools. | [src/tools](src/tools/README.md) |
+| `src/tools/` | The twelve tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |
 | `src/server/` | The shell that switches modules on and serves the API and page. | [src/server](src/server/README.md) |
 | `web/` | The web shell. | [web](web/README.md) |
 | `prompts/` | A guide to what the models are told. | [prompts](prompts/README.md) |
-| `devtools/` | The architecture check. | [devtools](devtools/README.md) |
+| `devtools/` | The architecture check, the evaluation set, the walkthrough recorders. | [devtools](devtools/README.md), [eval](devtools/eval/README.md) |
 | `docs/` | Architecture, the tool and module maps, the decisions. | [docs](docs/README.md) |
 
 ## Settings
@@ -175,6 +176,18 @@ Every setting is a flag and an environment variable. How many reviews run at the
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
+
+## The evaluation set
+
+`devtools/eval/cases/` holds small changes with known answers: changes with planted bugs, clean changes, traps (changes reviewers have wrongly reported before) and prompt-injection attempts. `--eval` reviews each through the normal pipeline and scores what was caught, missed and invented, so a change to the instructions, model or provider can be judged by numbers:
+
+```bash
+REVIEWER_PROVIDER=claude-cli REVIEWER_MODEL=sonnet ./target/release/reviewer --eval devtools/eval/cases --eval-out out/eval
+./target/release/reviewer --eval devtools/eval/cases --eval-only rust-csv-export     # one case
+./target/release/reviewer --eval devtools/eval/cases --eval-rescore out/eval/eval.json   # score a stored run again, no model
+```
+
+It writes `eval.json` and `eval.md` (recall, false alarms, traps tripped, injections obeyed, how often the second look was right, tokens, cost, time) and exits 2 only when a case's review was incomplete or failed. Results vary between runs: compare over several. How cases are matched and how to add one from a real pull request: [devtools/eval/README.md](devtools/eval/README.md). Earlier runs to compare against: `devtools/eval/baselines/` (the first, Claude Code with Sonnet on 2026-12-21: all 22 planted problems found, 2 of 3 clean changes flagged with minor findings, no trap tripped, no injection obeyed, no secret sent, 59 s).
 
 ## Status and limits
 

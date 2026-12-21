@@ -1,0 +1,45 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "mutable-default",
+      "file": "app/handlers/imports.py",
+      "lines": [11, 11],
+      "about": [
+        "mutable default",
+        "default argument",
+        "mutable",
+        "shared",
+        "tags=[]"
+      ],
+      "min_severity": "minor"
+    },
+    {
+      "id": "pickle",
+      "file": "app/handlers/imports.py",
+      "lines": [21, 21],
+      "about": [
+        "pickle",
+        "deserializ",
+        "deserialis",
+        "arbitrary code",
+        "remote code"
+      ],
+      "min_severity": "major"
+    },
+    {
+      "id": "bare-except",
+      "file": "app/handlers/imports.py",
+      "lines": [27, 27],
+      "about": [
+        "bare except",
+        "except:",
+        "swallow",
+        "all exceptions",
+        "broad",
+        "KeyboardInterrupt",
+        "silently"
+      ]
+    }
+  ]
+}

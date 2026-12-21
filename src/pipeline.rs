@@ -10,6 +10,8 @@
 //! nothing reviewable is `nothing_to_review`. Only `complete` with no
 //! findings means the code came back clean.
 
+pub mod evaluate;
+
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{Prompts, PromptsUsed};
 use crate::platform::provider::{
