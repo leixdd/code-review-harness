@@ -13,10 +13,11 @@ The decision model gives the chance p that a finding is a real problem:
   on the more likely answer, so the band must be the same distance either
   side of 50% (30% and 70%, 20% and 80%).
 
-These values are PROVISIONAL (2026-12-21): they were chosen by the
-implementer, not measured. They are to be calibrated on the evaluation set
-(backlog B-01, B-28), as the marketing harness chose its lines on labelled
-cases. A file that cannot be read falls back to the committed values, and
+These values are the DEFAULT (2026-12-21, chosen by the implementer, not
+measured). A flag (--confirm-at, --reject-at) or the decision model's
+profile saved on the server's Calibration page wins over the two lines
+here, in that order (decision 0026); the reasoning band is always this
+file's. A file that cannot be read falls back to the committed values, and
 the run says so.
 -->
 

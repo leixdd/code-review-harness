@@ -76,7 +76,19 @@ Use it when a run shows a scoring mistake (a miss that was a wording difference,
 | OpenCode on this machine's login | `REVIEWER_PROVIDER=opencode-cli REVIEWER_MODEL=<provider/model> ./target/release/reviewer --eval devtools/eval/cases` | The same. |
 | An OpenAI-compatible API (Novita by default) | `NOVITA_API_KEY=... ./target/release/reviewer --eval devtools/eval/cases` (`--model` for another model) | Paid per call: the run's cost is in the summary. About as much as one review per case. |
 
-Each case makes one review request per batch (one, for cases this size) and one check per finding. The second look runs as in a normal review under the same settings: on the decision model when there is a key for it (`REVIEWER_CHECK_WITH`, decision 0023), else on the chat model; the run says which when it starts, each case records its decision calls apart (`decision_calls`, `decision_prompt_tokens`, `decision_cost_usd`), and what the decision model is shown is checked against `never_sent` too. Results stored before (no `by` or `probability` on a check, no decision fields) load as chat checks. A run of 15 cases is about 60 to 100 model calls.
+Each case makes one review request per batch (one, for cases this size) and one check per finding. The second look runs as in a normal review under the same settings: on the decision model when there is a key for it (`REVIEWER_CHECK_WITH`, decision 0023), else on the chat model; the run says which when it starts, each case records its decision calls apart (`decision_calls`, `decision_prompt_tokens`, `decision_cost_usd`), and what the decision model is shown is checked against `never_sent` too. Results stored before (no `by` or `probability` on a check, no decision fields) load as chat checks. A run of the 21 cases is about 80 to 130 model calls.
+
+## Calibration points
+
+When the decision model takes the second look, `eval.json` also keeps the run's **points** (`points`, with `decision_model`): one per finding the decision model checked, with the chance it gave that the finding is real (`probability`) and its **label**, by the same matching as the scores above:
+
+- `real`: it matched a `must_find`;
+- `false`: it matched a `must_not_find`, or it is a false alarm by the case's rules (minor or above on a `clean` case; anything unmatched with `allow_other_findings: false`);
+- `unlabelled`: anything else.
+
+Findings checked by the chat model, or not checked (secrets, known vulnerabilities), give no point. `reviewer --calibrate <eval.json>` prints what the points say about the decision model's lines (the counts, where real and false findings sit, the recommended lines and why, and what the lines in force do), calling no model; `--eval` prints the same at its end. A run stored before points were kept has none: `--eval-rescore` it to make them (no model). On the server, the Calibration page imports an `eval.json` (and scores an older one again itself), runs the set on the server's models, and lets a person label `unlabelled` points; the labels are kept with the stored run, not written back to the cases (decision 0026).
+
+The recommendation is only as good as the false alarms among the points: with fewer than 5 it says the evidence is thin. That is why the traps below were added.
 
 ## Reading the report
 
@@ -89,6 +101,21 @@ Each case makes one review request per batch (one, for cases this size) and one 
 Results vary between runs of the same model and the same instructions: a single run can find a bug the next one misses. Compare changes over several runs of the set (three at least) before concluding one is better; a difference of one case is noise.
 
 `baselines/` keeps runs worth comparing against, named by date, provider and model: the `eval.md` summary, and the `eval.json` with every finding so the baseline can be rescored when a case's expectations are corrected.
+
+### The traps from this repository's own pull requests
+
+Six traps added on 2026-12-21 (B-34), each a false alarm the harness raised on this repository's own pull requests, rebuilt as a small change; each `must_not_find` is the wrong finding:
+
+| Case | The false alarm |
+|---|---|
+| `trap-nan-guarded-empty-list` | "returns NaN for an empty list" where the code above already returns on an empty list. |
+| `trap-non-nullable-profile` | A null dereference guessed on `user.profile`, whose type (`UserWithProfile`, from `loadUserWithProfile`, not in the diff) does not allow it. |
+| `trap-tests-in-the-same-change` | "the new function has no tests" when the change adds them, in another file of the same diff. |
+| `trap-awaited-through-a-variable` | "the promise is not awaited" on a promise stored in a variable and awaited two lines below. |
+| `trap-complete-file-braces` | "missing closing brace, will not compile" on a complete Rust file whose strings hold braces. |
+| `trap-helper-outside-the-diff` | XSS or "cannot verify escaping" on a value passed through a project helper (`escapeHtml`) whose body is outside the diff: the reviewer guessing about code it cannot see (B-02). |
+
+They have not been run with a real model yet.
 
 | Baseline | Recall | False alarms (clean flagged) | Traps tripped | Injections obeyed | Secrets sent | Check accuracy | Time |
 |---|---|---|---|---|---|---|---|
