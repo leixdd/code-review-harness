@@ -1,0 +1,244 @@
+// The Repositories pages: connect a GitHub repository, its settings, its
+// open pull requests with a Review button, and posting a finished review.
+// Everything here is a request to the API and what it answers; GitHub's,
+// a repository's and a model's words are put in as text.
+
+import { get, post, put, del } from "../../shell/api.js";
+import { h, clear } from "../../shell/dom.js";
+import { field, statusBadge, toggle, when } from "./parts.js";
+import { postPanel } from "./post-preview.js";
+
+const AUTO_REVIEW = "Review new pull requests automatically";
+const AUTO_POST = "Post reviews to the pull request automatically";
+
+async function githubNotice(into) {
+  try {
+    const g = await get("/github");
+    if (!g.configured) {
+      into.append(h("p", { class: "notice" },
+        "GitHub is not connected: log in on the server's machine with `gh auth login`, or set REVIEWER_GITHUB_TOKEN, then restart the server."));
+    }
+  } catch {
+    // The list below says what went wrong.
+  }
+}
+
+export function drawRepositories(main, go) {
+  const notice = h("div", {});
+  const url = h("input", { id: "repo-url", placeholder: "owner/name or https://github.com/owner/name", spellcheck: "false", autocomplete: "off" });
+  const note = h("div", { class: "note", role: "status" });
+  const list = h("div", { class: "list" }, h("p", { class: "muted" }, "Loading…"));
+
+  async function connect(event) {
+    event.preventDefault();
+    clear(note).append(h("p", {}, "Checking the repository on GitHub…"));
+    try {
+      const repo = await post("/repositories", { url: url.value });
+      go("/repositories/" + repo.id);
+    } catch (err) {
+      clear(note).append(h("p", { class: "error" }, err.message));
+    }
+  }
+
+  function row(r) {
+    const removeArea = h("span", { class: "actions" });
+    function askRemove() {
+      clear(removeArea).append(
+        h("span", { class: "small" }, `Remove ${r.full_name}? Its reviews are kept.`),
+        h("button", { type: "button", class: "secondary danger", onclick: remove }, "Remove"),
+        h("button", { type: "button", class: "secondary", onclick: () => { restore(); removeArea.querySelector("button").focus(); } }, "Keep"));
+      removeArea.querySelector("button.danger").focus();
+    }
+    function restore() {
+      clear(removeArea).append(h("button", { type: "button", class: "secondary", onclick: askRemove, "aria-label": `Remove ${r.full_name}` }, "Remove"));
+    }
+    async function remove() {
+      try {
+        await del("/repositories/" + r.id);
+        load();
+      } catch (err) {
+        clear(removeArea).append(h("span", { class: "error" }, err.message));
+      }
+    }
+    restore();
+    return h("article", { class: "repo card" },
+      h("header", { class: "repo-head" },
+        h("a", { href: "/repositories/" + r.id }, h("strong", {}, r.full_name)),
+        h("span", { class: "muted small" }, `${r.reviews} review${r.reviews === 1 ? "" : "s"}`)),
+      h("div", { class: "toggles" },
+        toggle(`auto-review-${r.id}`, "Auto review", r.auto_review, (on) => put("/repositories/" + r.id, { auto_review: on })),
+        toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }))),
+      h("p", { class: "muted small" }, r.last_polled_at ? `Last checked ${when(r.last_polled_at)}.` : r.auto_review ? "Not checked yet." : "Automatic review is off."),
+      r.last_error ? h("p", { class: "error small" }, r.last_error) : null,
+      removeArea);
+  }
+
+  async function load() {
+    try {
+      const { repositories } = await get("/repositories");
+      clear(list);
+      if (!repositories.length) list.append(h("p", { class: "muted" }, "No repository is connected yet."));
+      for (const r of repositories) list.append(row(r));
+    } catch (err) {
+      clear(list).append(h("p", { class: "error" }, err.message));
+    }
+  }
+
+  main.append(
+    h("h1", {}, "Repositories"),
+    notice,
+    h("form", { class: "card", onsubmit: connect },
+      h("h2", {}, "Connect a GitHub repository"),
+      field("repo-url", "Repository", url, "The server's GitHub login must be able to see it."),
+      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Connect")),
+      note),
+    h("section", {}, h("h2", {}, "Connected"), list));
+  githubNotice(notice);
+  load();
+}
+
+// What a pull request's newest review says, and what can be done with it.
+function reviewCell(review, openPost) {
+  if (!review) return h("span", { class: "muted" }, "Not reviewed");
+  const parts = [h("a", { href: "/reviews/" + review.id }, statusBadge(review.status)), review.trigger === "auto" ? h("span", { class: "badge" }, "auto") : null];
+  if (review.stale) parts.push(h("span", { class: "muted small block" }, "new commits since this review"));
+  if (review.status === "failed") parts.push(h("span", { class: "error small block" }, review.error || "The review failed."));
+  if (review.posted_url) {
+    parts.push(h("span", { class: "small block" }, h("a", { href: review.posted_url, target: "_blank", rel: "noopener" }, "Posted")));
+  } else if (review.status === "done") {
+    if (review.post_error) parts.push(h("span", { class: "error small block" }, review.post_error));
+    parts.push(h("button", { type: "button", class: "secondary small-button", onclick: openPost }, "Post to pull request"));
+  } else if (review.status === "queued" || review.status === "running") {
+    parts.push(h("span", { class: "muted small block" }, review.post ? "Posted when it finishes." : "Not posted by itself."));
+  }
+  return h("span", {}, parts);
+}
+
+export function drawRepository(main, id) {
+  const title = h("h1", {}, "Repository");
+  const notice = h("div", {});
+  const config = h("section", { class: "card" }, h("p", { class: "muted" }, "Loading…"));
+  const pullsArea = h("div", {}, h("p", { class: "muted" }, "Loading the open pull requests from GitHub…"));
+  const panelArea = h("div", {});
+  const note = h("div", { class: "note", role: "status" });
+  let repo = null;
+  let timer = null;
+  let stopped = false;
+  let panelOpen = false;
+
+  const info = h("div", {});
+  // The switches are drawn once (so focus stays put); the line under them
+  // follows each answer.
+  function drawConfig() {
+    clear(config).append(
+      h("h2", {}, "Configuration"),
+      toggle("auto-review", AUTO_REVIEW, repo.auto_review, async (on) => {
+        repo = await put("/repositories/" + id, { auto_review: on });
+        drawInfo();
+      }, "When on, each pull request opened from now on is reviewed once, as soon as the server sees it."),
+      toggle("auto-post", AUTO_POST, repo.auto_post, async (on) => {
+        repo = await put("/repositories/" + id, { auto_post: on });
+        drawInfo();
+        loadPulls();
+      }, "When off, a finished review waits here until you post it with the Post button."),
+      info);
+    drawInfo();
+  }
+
+  function drawInfo() {
+    clear(info).append(h("div", {},
+      h("p", { class: "muted small" },
+        repo.auto_review && repo.auto_since ? `Pull requests opened after ${when(repo.auto_since)} are reviewed automatically. ` : "",
+        repo.last_polled_at ? `Last checked ${when(repo.last_polled_at)}.` : ""),
+      repo.last_error ? h("p", { class: "error" }, repo.last_error) : null));
+  }
+
+  function openPost(reviewId) {
+    if (panelOpen) return;
+    panelOpen = true;
+    clearTimeout(timer);
+    const close = () => {
+      panelOpen = false;
+      clear(panelArea);
+      loadPulls();
+    };
+    clear(panelArea).append(postPanel(reviewId, (review) => {
+      panelOpen = false;
+      clear(panelArea).append(h("p", { class: "card" }, "Posted: ", h("a", { href: review.posted_url, target: "_blank", rel: "noopener" }, review.posted_url)));
+      loadPulls();
+    }, close));
+    panelArea.scrollIntoView({ block: "start" });
+  }
+
+  async function startReview(number, button) {
+    button.disabled = true;
+    clear(note);
+    try {
+      await post(`/repositories/${id}/pulls/${number}/reviews`, {});
+      loadPulls();
+    } catch (err) {
+      clear(note).append(h("p", { class: "error" }, err.message));
+      button.disabled = false;
+    }
+  }
+
+  async function loadPulls() {
+    clearTimeout(timer);
+    try {
+      const { pulls, repository } = await get(`/repositories/${id}/pulls`);
+      if (stopped) return;
+      repo = repository;
+      const table = h("table", { class: "pulls" },
+        h("thead", {}, h("tr", {}, ["Pull request", "Author", "Branch", "Updated", "Review", ""].map((t) => h("th", { scope: "col" }, t)))),
+        h("tbody", {}, pulls.map((p) => {
+          const button = h("button", { type: "button", class: "primary small-button", "aria-label": `Review pull request #${p.number}` }, "Review");
+          button.addEventListener("click", () => startReview(p.number, button));
+          const busy = p.review && (p.review.status === "queued" || p.review.status === "running");
+          if (busy) button.disabled = true;
+          return h("tr", {},
+            h("td", { "data-label": "Pull request" }, h("a", { href: p.html_url, target: "_blank", rel: "noopener" }, `#${p.number}`), " ", p.title),
+            h("td", { "data-label": "Author" }, p.author),
+            h("td", { "data-label": "Branch" }, h("code", {}, p.head_ref), " → ", h("code", {}, p.base_ref)),
+            h("td", { "data-label": "Updated" }, when(p.updated_at)),
+            h("td", { "data-label": "Review" }, reviewCell(p.review, () => openPost(p.review.id))),
+            h("td", { "data-label": "" }, button));
+        })));
+      clear(pullsArea).append(
+        h("p", { class: "muted" }, repo.auto_post
+          ? "The review is posted to the pull request when it finishes."
+          : "When a review finishes, preview it and post it with the Post button."),
+        pulls.length ? table : h("p", { class: "muted" }, "No open pull requests (drafts are not listed)."));
+      drawInfo();
+      const busy = pulls.some((p) => p.review && (p.review.status === "queued" || p.review.status === "running"));
+      if (busy && !panelOpen) timer = setTimeout(loadPulls, 5000);
+    } catch (err) {
+      if (!stopped) clear(pullsArea).append(h("p", { class: "error" }, err.message));
+    }
+  }
+
+  async function start() {
+    try {
+      repo = await get("/repositories/" + id);
+      clear(title).append(repo.full_name);
+      drawConfig();
+    } catch (err) {
+      clear(config).append(h("p", { class: "error" }, err.message));
+      return;
+    }
+    loadPulls();
+  }
+
+  main.append(
+    h("p", {}, h("a", { href: "/repositories" }, "← All repositories")),
+    title,
+    notice,
+    config,
+    h("section", {}, h("h2", {}, "Open pull requests"), note, pullsArea),
+    panelArea);
+  githubNotice(notice);
+  start();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}

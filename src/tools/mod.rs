@@ -13,6 +13,9 @@ pub mod check_finding;
 pub mod detect_stack;
 pub mod estimate;
 pub mod fetch_diff;
+pub mod fetch_pull_request;
+pub mod list_pull_requests;
+pub mod post_review;
 pub mod report;
 pub mod review_changes;
 pub mod scan_secrets;
@@ -20,7 +23,7 @@ pub mod split_diff;
 
 /// Every tool: its folder, what it works on and its descriptive name, as
 /// each declares them in its `mod.rs`; `docs/tools.md` lists the same.
-pub const TOOLS: [(&str, Material, &str); 8] = [
+pub const TOOLS: [(&str, Material, &str); 11] = [
     ("fetch_diff", fetch_diff::CATEGORY, fetch_diff::NAME),
     ("split_diff", split_diff::CATEGORY, split_diff::NAME),
     ("detect_stack", detect_stack::CATEGORY, detect_stack::NAME),
@@ -29,6 +32,9 @@ pub const TOOLS: [(&str, Material, &str); 8] = [
     ("check_finding", check_finding::CATEGORY, check_finding::NAME),
     ("estimate", estimate::CATEGORY, estimate::NAME),
     ("report", report::CATEGORY, report::NAME),
+    ("list_pull_requests", list_pull_requests::CATEGORY, list_pull_requests::NAME),
+    ("fetch_pull_request", fetch_pull_request::CATEGORY, fetch_pull_request::NAME),
+    ("post_review", post_review::CATEGORY, post_review::NAME),
 ];
 
 /// Every tool that talks to a model, in the order their files are read.

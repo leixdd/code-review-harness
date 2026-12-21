@@ -1,0 +1,220 @@
+# The API
+
+Everything the reviewer does is behind this API, under `/api`. The web page in `web/` and `src/modules/*/ui/web/` is one front end of it and does nothing the API does not; another (a desktop app, a page served elsewhere) talks to the same routes. Run the server with `REVIEWER_WEB_DIR=none` (or `--web-dir none`) to serve only `/api`.
+
+- Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
+- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api`, or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON, or has a field of the wrong type, is a 400.
+- There is no sign-in: the server is for local or trusted-network use.
+- GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
+
+## The shell
+
+### `GET /api/modules`
+
+What any front end builds its navigation from.
+
+```json
+{"modules": [{"id": "code_reviewer", "enabled": true, "category": "code", "order": 1, "name": "Code reviewer"}]}
+```
+
+## Code reviewer: reviews
+
+### `GET /api/repos`
+
+The git checkouts in the server's repos folder that a review may name: `{"repos": ["shop", "api-server"]}`.
+
+### `POST /api/estimates`
+
+What a review would cost and which guidelines it would use. No model is called and nothing is stored.
+
+Request, one of:
+
+```json
+{"repo": "shop", "base": "main", "head": "feature/x", "guidelines": "optional text", "checks": true}
+{"diff": "diff --git a/x b/x\n...", "guidelines": "optional text", "checks": true}
+```
+
+`head` may be left out (the working tree). `checks` defaults to true.
+
+Response:
+
+```json
+{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172},
+ "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "react"], "notice": "This repository has no review guidelines of its own ..."}}
+```
+
+`guidelines.source` is `request`, `repository` or `default`; `notice` is set when the defaults are used.
+
+Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit, guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff.
+
+### `POST /api/reviews`
+
+Queues a review of a checkout or a pasted diff. The same body as `/estimates`. Answers `201` with the review (below), `status: "queued"`. Same errors.
+
+### `GET /api/reviews`
+
+The newest 50, as `{"reviews": [Review]}`, each without `review`, `usage` and `prompts`.
+
+### `GET /api/reviews/{id}`
+
+One review:
+
+```json
+{
+  "id": "…", "status": "done", "stage": null,
+  "progress": {"batches_done": 1, "batches_total": 1, "checks_done": 1, "checks_total": 1, "guidelines": {…}},
+  "request": {"pull": {"repo": "ann/shop", "number": 12}, "repo": null, "base": null, "head": null, "pasted_diff": false, "own_guidelines": false, "checks": true},
+  "headline": "Review complete: 1 file reviewed, 2 findings.",
+  "review": {"status": "complete", "scope": "pull request #12 of ann/shop: Add search", "files_reviewed": ["app/page.tsx"],
+             "findings": [{"id": "f-1", "file": "app/page.tsx", "line": 3, "severity": "critical", "title": "…", "comment": "…", "suggestion": "…" , "source": "review-changes",
+                           "check": {"verdict": "confirmed", "confidence": 0.9, "reason": "…"}}],
+             "skipped": [{"file": "package-lock.json", "reason": "…", "by_design": true}], "dropped": 0, "checked": true, "guidelines": {…}},
+  "usage": {…}, "actual_usd": 0.0008, "prompts": {…}, "error": null,
+  "created_at": "…", "started_at": "…", "finished_at": "…",
+  "pull": {"repo": "ann/shop", "number": 12, "head_sha": "9f2c…", "html_url": "https://github.com/ann/shop/pull/12"},
+  "repository_id": "…", "trigger": "manual", "post": true,
+  "posted_at": "…", "posted_url": "https://github.com/ann/shop/pull/12#pullrequestreview-1", "post_error": null
+}
+```
+
+- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching`, `splitting`, `reviewing`, `checking`, `reporting`.
+- `review.status`: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings is a clean result; `headline` says so in words.
+- A finding whose `check.verdict` is `rejected` is a likely false positive: it is kept, never removed. Severities are `critical`, `major`, `minor`, `trivial`, `info`.
+- `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
+- `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed.
+
+Errors: 404 for an id that is not a review.
+
+For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it.
+
+### `GET /api/reviews/{id}/report`
+
+The finished review as Markdown (`text/markdown`). 400 when it has not finished.
+
+### `GET /api/reviews/{id}/post-preview`
+
+The words a finished pull request review would be posted with, to show and edit before posting. Nothing is sent.
+
+```json
+{"body": "**Review complete: …**\n\nCompared: …",
+ "comments": [{"finding_id": "f-2", "path": "app/page.tsx", "line": 3, "body": "**CRITICAL**: …"}],
+ "listed_in_body": ["f-31"]}
+```
+
+`comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space and `<` is escaped in everything the model or the repository wrote.
+
+Errors (400, the same as posting): not a pull request review; not finished; failed; already posted.
+
+### `POST /api/reviews/{id}/post`
+
+Posts a finished pull request review to its pull request now, as one GitHub review that only comments (never approves or requests changes). A review is posted at most once. Answers `200` with the review, `posted_url` set.
+
+The body is optional. Empty, the draft is posted as it is. Otherwise:
+
+```json
+{"body": "The summary, as the person wrote it",
+ "comments": [{"finding_id": "f-2", "body": "The comment, as the person wrote it"}]}
+```
+
+- `body`, when given, replaces the summary: not empty, at most 60,000 characters.
+- `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
+- The text is posted as written (it is the person's own words).
+- If GitHub refuses the line comments (a line it does not show), the review is posted once more with every comment in the summary under its `path:line`.
+
+Errors: 400 for any of the preview's reasons, a bad edit (each a sentence naming the comment), or a post already under way; 502 with the sentence when GitHub refused or could not be reached (the sentence is also stored as `post_error`, and the review can be posted again).
+
+## Code reviewer: settings
+
+### `GET /api/settings`
+
+How many reviews may run at the same time, and the queue now:
+
+```json
+{"max_concurrent_reviews": 3, "running": 2, "queued": 5}
+```
+
+More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
+
+### `PUT /api/settings`
+
+Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16. Answers the same as `GET`. It applies to the next review that starts; reviews already running are never stopped. Errors: 400 with a sentence for anything else.
+
+## Code reviewer: GitHub repositories
+
+### `GET /api/github`
+
+Whether the server can reach GitHub, and how it got its token (never the token):
+
+```json
+{"configured": true, "source": "gh"}
+```
+
+`source` is `environment` (one of the variables), `gh` (the GitHub CLI's login on the server's machine) or null. When `configured` is false, connecting repositories and reviewing pull requests do not work: log in on the server's machine with `gh auth login`, or set `REVIEWER_GITHUB_TOKEN`, then restart the server.
+
+### `POST /api/repositories`
+
+Connects a repository after checking the server's token can see it.
+
+Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (a trailing `.git` or `/` is fine). Answers `201` with the repository:
+
+```json
+{"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
+ "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0}
+```
+
+Errors: 400 for an address that is not a GitHub repository, GitHub not connected, or a repository GitHub does not have or the token cannot see (GitHub's own reason in the sentence: bad token, no access, rate limit); 409 when it is connected already (names compare without case).
+
+### `GET /api/repositories`
+
+`{"repositories": [Repository]}`, by name.
+
+### `GET /api/repositories/{id}`
+
+One repository. 404 when there is none.
+
+### `PUT /api/repositories/{id}`
+
+Changes its settings; only the keys given change.
+
+```json
+{"auto_review": true, "auto_post": false}
+```
+
+- `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before are left alone; new commits to a reviewed pull request are not reviewed again by themselves. Off clears `auto_since`.
+- `auto_post` (on by default): each review of its pull requests, asked for or automatic, is posted when it finishes. Off: a finished review waits to be posted with `POST /api/reviews/{id}/post`. A review takes the setting as it is when the review is queued.
+
+Answers `200` with the repository. Errors: 400 when neither key is given; 404.
+
+### `DELETE /api/repositories/{id}`
+
+Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). 404 when there is none.
+
+### `GET /api/repositories/{id}/pulls`
+
+Its open pull requests from GitHub now, drafts left out, newest first, each with its newest review here:
+
+```json
+{"repository": Repository,
+ "pulls": [{"number": 12, "title": "Add search", "author": "ann", "draft": false, "head_sha": "9f2c…", "base_ref": "main", "head_ref": "feature/search",
+            "html_url": "https://github.com/ann/shop/pull/12", "created_at": "…", "updated_at": "…",
+            "review": {"id": "…", "status": "done", "headline": "…", "head_sha": "9f2c…", "trigger": "auto", "post": true,
+                       "posted_at": "…", "posted_url": "…", "post_error": null, "error": null, "stale": false}}]}
+```
+
+`review` is null when the pull request has none. `stale` is true when the pull request has new commits since that review.
+
+Errors: 404; 502 with the sentence when GitHub refused or could not be reached.
+
+### `POST /api/repositories/{id}/pulls/{number}/reviews`
+
+Queues a review of the pull request now (the Review button), whether or not it was reviewed before. Whether it is posted when it finishes is the repository's `auto_post` at this moment.
+
+Request (all optional): `{"guidelines": "text that wins over the repository's own", "checks": true}`. Answers `201` with the review (`trigger: "manual"`).
+
+Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see.
+
+## How a pull request review runs
+
+1. Queued (by the button, the API, or automatic review) with the pull request's current head.
+2. A worker fetches the pull request's diff from GitHub, reads `.reviewer/guidelines.md` and `package.json` at its base branch (never its head), redacts secrets, reviews and checks, as for any review.
+3. When it is `done` and `post` is true, it is posted, and only then is it marked done, with `posted_url` or `post_error`. A failed review posts nothing; posting failing never fails the review.

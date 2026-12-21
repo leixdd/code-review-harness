@@ -12,21 +12,24 @@ src/
     prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
     usage.rs          counting what calls used; prices and cost
   shared/          1  plain data and running git
-    types.rs          Material, Severity, Stack, the parsed diff, Finding, Check, Review
+    types.rs          Material, Severity, Stack, the parsed diff, Finding, Check, Review (and its headline),
+                      a git host's RepoInfo, PullRequest, ReviewPost
     git.rs            git as a program: checked revisions, no shell
+    github.rs         the GitHost trait and GitHub's REST API; the token (environment, else `gh auth token`)
   tools/           2  one job each, one folder each (docs/tools.md); closed
     mod.rs            the registry: TOOLS, MODEL_TOOLS
     fetch_diff/ split_diff/ detect_stack/ scan_secrets/
     review_changes/ check_finding/   (each with instructions.rs and prompts/)
     estimate/ report/
+    list_pull_requests/ fetch_pull_request/ post_review/   (a git host's pull requests)
   config/          2  (open) the run's configuration, built on the tools
     guidelines.rs     which guidelines a review uses; guidelines/<stack>.md, the defaults
     run_prompts.rs    the run's instructions: every model tool's files and the guidelines
-  pipeline.rs      3  a review: the tools in order, usage, the result
+  pipeline.rs      3  a review: the tools in order, usage, the result; drafting and posting it to its pull request
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs migrations/ ui/web/ README.md
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs migrations/ ui/web/ README.md
   server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs
 web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom)
 ```
@@ -45,7 +48,7 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 
 ## A review, stage by stage (`pipeline::run`)
 
-1. **Fetching.** `fetch_diff` (a checkout) or the pasted text.
+1. **Fetching.** `fetch_diff` (a checkout), the pasted text, or `fetch_pull_request` (a pull request on GitHub: its diff and head commit, and the repository's guidelines and root `package.json` read at its base branch).
 2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
 3. **Reviewing.** `review_changes` per batch, three at a time. A batch with no usable answer after three attempts is listed as not reviewed.
 4. **Checking.** `check_finding` per finding, four at a time. Labels only.
@@ -53,6 +56,14 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 
 `pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 and stop: no model is called.
 
+After the run, and never inside it: `pipeline::draft` turns a finished review of a pull request into the words of one GitHub review (`post_review::draft`), and `pipeline::post` sends it (`post_review::send`): it only comments. The CLI posts with `--post`; the code reviewer posts as each repository's setting says, or when a person presses Post after previewing and editing the draft.
+
+## The API and its front ends
+
+The server is a REST API (`/api`, [api.md](api.md)); every behaviour is there. The page is one front end: plain files that show answers and send requests, with no logic of their own. `REVIEWER_WEB_DIR=none` serves the API alone, for a front end deployed elsewhere or a desktop app. A module keeps each front end in `ui/<platform>/`.
+
 ## What is trusted
+
+GitHub is reached with one token held by the server (from the environment, else the machine's `gh` login); it is sent only in a request's header and never logged or answered. A pull request's title and the repository's files are untrusted like the diff. Text posted to a pull request is neutralised: mentions are broken and `<` escaped, so nothing the model or repository wrote notifies anyone or becomes HTML; a review only ever comments.
 
 The diff and everything in it is data from the repository under review: it is sent inside a marked block with an instruction that it is not instructions, findings must point at a line the diff shows, and nothing in a reply is ever executed. The repository's own guidelines are read from the base revision, so a change cannot rewrite the rules it is reviewed by. The API names a checkout only by a plain folder name inside the repos folder, and a revision is checked so it can never be read as a git option. In the page, model and repository text is only ever set as text.

@@ -93,10 +93,14 @@ pub struct Settings {
     /// The folder that holds the checkouts a review may name.
     pub repos_dir: PathBuf,
     pub bind: String,
-    /// Reviews run at once.
-    pub workers: usize,
-    /// Served at `/`. It need not exist.
-    pub web_dir: PathBuf,
+    /// Served at `/`. It need not exist. `None` (`REVIEWER_WEB_DIR=none`):
+    /// only `/api` is served, for a front end deployed on its own.
+    pub web_dir: Option<PathBuf>,
+    /// Seconds between the code reviewer's looks at repositories with
+    /// automatic review on.
+    pub poll_secs: u64,
+    /// Where the GitHub token in `Config` came from (never the token).
+    pub github_source: Option<crate::shared::github::TokenSource>,
     pub modules: Enabled,
     /// The folder that holds the modules' folders: each module's web files
     /// are in `<dir>/<id>/ui/web/`.
@@ -107,30 +111,32 @@ pub struct Settings {
 pub struct Parts {
     pub enabled: Enabled,
     pub code_reviewer: Option<Arc<code_reviewer::ReviewerState>>,
-    pub web_dir: PathBuf,
+    /// `None`: the API only.
+    pub web_dir: Option<PathBuf>,
     pub modules_dir: PathBuf,
 }
 
 /// `/api` (`/api/modules`, then the routes of each module that is on; an
 /// unknown path, a disabled module's included, is a 404 in the API's
 /// shape), then the web UI: the page paths of the modules that are on get
-/// `index.html`, every other path is a static file.
+/// `index.html`, every other path is a static file. With no web folder
+/// only `/api` is served: the API never depends on the page.
 pub fn router(parts: Parts) -> Router {
     let Parts { enabled, code_reviewer, web_dir, modules_dir } = parts;
     let mut api = Router::new().route("/modules", get(list_modules).with_state(enabled.clone()));
     if let Some(state) = code_reviewer {
         api = api.merge(code_reviewer::router(state));
     }
+    let app = Router::new().nest("/api", api.fallback(|| async { ApiError::new(axum::http::StatusCode::NOT_FOUND, "no such endpoint") }));
+    let Some(web_dir) = web_dir else { return app };
     let page_paths: Vec<&str> = enabled.modules().flat_map(|m| m.pages.iter().copied()).collect();
     let module_webs: Vec<(&str, PathBuf)> = enabled.modules().map(|m| (m.id, pages::module_web_dir(&modules_dir, m.id))).collect();
-    Router::new()
-        .nest("/api", api.fallback(|| async { ApiError::new(axum::http::StatusCode::NOT_FOUND, "no such endpoint") }))
-        .merge(pages::app_routes(&web_dir, &page_paths, &module_webs))
+    app.merge(pages::app_routes(&web_dir, &page_paths, &module_webs))
 }
 
 pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     let pool = PgPoolOptions::new()
-        .max_connections(settings.workers as u32 + 8)
+        .max_connections(24)
         .connect(&settings.database_url)
         .await
         .context("connecting to the database")?;
@@ -138,12 +144,15 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     eprintln!("Modules on: {}", enabled.names());
     migrate::run(&pool, &enabled.modules().collect::<Vec<_>>()).await.context("running migrations")?;
     let code_reviewer = if enabled.has(code_reviewer::MODULE.id) {
-        Some(code_reviewer::start(pool.clone(), config, &settings.data_dir, &settings.repos_dir, settings.workers).await?)
+        Some(code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs).await?)
     } else {
         None
     };
     let listener = tokio::net::TcpListener::bind(&settings.bind).await.with_context(|| format!("binding {}", settings.bind))?;
-    eprintln!("reviewer-server listening on http://{} with {} workers, checkouts in {}", listener.local_addr()?, settings.workers, settings.repos_dir.display());
+    eprintln!("reviewer-server listening on http://{}, checkouts in {}", listener.local_addr()?, settings.repos_dir.display());
+    if settings.web_dir.is_none() {
+        eprintln!("Serving the API only (REVIEWER_WEB_DIR=none): no page");
+    }
     axum::serve(listener, router(Parts { enabled, code_reviewer, web_dir: settings.web_dir, modules_dir: settings.modules_dir }))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -169,7 +178,7 @@ mod tests {
         use tower::ServiceExt;
         let web = std::env::temp_dir().join(format!("reviewer-shell-{}", std::process::id()));
         // Only the shell's own route exists with no module state.
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), code_reviewer: None, web_dir: web.clone(), modules_dir: web });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), code_reviewer: None, web_dir: Some(web.clone()), modules_dir: web });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -182,5 +191,23 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains(r#""id":"code_reviewer""#) && body.contains(r#""category":"code""#), "{body}");
         assert_eq!(get("/api/reviews").await, (404, r#"{"error":"no such endpoint"}"#.to_string()));
+    }
+
+    #[tokio::test]
+    async fn with_no_web_folder_only_the_api_is_served() {
+        use tower::ServiceExt;
+        let web = std::env::temp_dir().join(format!("reviewer-apionly-{}", std::process::id()));
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "INDEX").unwrap();
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), code_reviewer: None, web_dir: None, modules_dir: web.clone() });
+        let status = |path: &'static str| {
+            let app = app.clone();
+            async move { app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status("/api/modules").await, 200);
+        for path in ["/", "/index.html", "/reviews", "/repositories", "/js/modules/code_reviewer/index.js"] {
+            assert_eq!(status(path).await, 404, "{path}");
+        }
+        std::fs::remove_dir_all(web).unwrap();
     }
 }

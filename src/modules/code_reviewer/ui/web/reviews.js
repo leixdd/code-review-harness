@@ -3,7 +3,7 @@
 
 import { get, post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
-import { money, statusBadge, when } from "./parts.js";
+import { money, pullLabel, statusBadge, when } from "./parts.js";
 
 export function drawList(main, go) {
   let source = "repo";
@@ -96,10 +96,12 @@ export function drawList(main, go) {
       clear(list);
       if (!reviews.length) list.append(h("p", { class: "muted" }, "No reviews yet."));
       for (const r of reviews) {
-        const what = r.request.pasted_diff ? "A pasted diff" : `${r.request.repo}: ${r.request.head || "working tree"} against ${r.request.base}`;
+        const what = pullLabel(r) || (r.request.pasted_diff ? "A pasted diff" : `${r.request.repo}: ${r.request.head || "working tree"} against ${r.request.base}`);
         list.append(h("a", { class: "row", href: "/reviews/" + r.id },
           statusBadge(r.status),
-          h("span", { class: "grow" }, h("strong", {}, what), h("span", { class: "muted block" }, r.headline || r.error || (r.stage ? r.stage + "…" : ""))),
+          h("span", { class: "grow" }, h("strong", {}, what), r.trigger === "auto" ? [" ", h("span", { class: "badge" }, "auto")] : null,
+            r.posted_url ? [" ", h("span", { class: "badge status-done" }, "posted")] : null,
+            h("span", { class: "muted block" }, r.headline || r.error || (r.stage ? r.stage + "…" : ""))),
           h("span", { class: "muted" }, r.actual_usd === null ? "" : money(r.actual_usd)),
           h("span", { class: "muted" }, when(r.created_at))));
       }

@@ -1,6 +1,6 @@
 # reviewer
 
-An in-house AI code reviewer. Give it a change (a git checkout and a base, or a diff) and it reports findings by severity, each pointing at a line and each checked a second time. Written in Rust, with the same folder-based layering as the marketing harness: reusable tools, put together by a pipeline, used by modules, switched on by a server shell.
+An in-house AI code reviewer. Give it a change (a git checkout and a base, a diff, or a GitHub pull request) and it reports findings by severity, each pointing at a line and each checked a second time; a pull request's review can be posted back to it as comments, by hand or automatically. Written in Rust, with the same folder-based layering as the marketing harness: reusable tools, put together by a pipeline, used by modules, switched on by a server shell.
 
 ## Run it
 
@@ -20,6 +20,12 @@ export NOVITA_API_KEY=...          # or REVIEWER_API_KEY; never in a committed f
 ./target/release/reviewer path/to/checkout --base main --estimate
 # The first request exactly as it would be sent; no key needed:
 ./target/release/reviewer path/to/checkout --base main --show-prompt
+
+# A GitHub pull request (the token: REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN, GH_TOKEN, or `gh auth login`):
+./target/release/reviewer --pr owner/name#12
+./target/release/reviewer --pr https://github.com/owner/name/pull/12 --estimate   # fetches the diff, calls no model
+# ... and post the review to it: one GitHub review that only comments, never approves or blocks:
+./target/release/reviewer --pr owner/name#12 --post
 ```
 
 The CLI exits 0 only when the review is complete; 2 when part of it could not be reviewed.
@@ -30,7 +36,18 @@ The server (API, queue workers and the page at http://127.0.0.1:8090):
 DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer ./target/release/reviewer-server
 ```
 
-Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`).
+Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`). The server is a REST API first ([docs/api.md](docs/api.md)); the page is one front end of it. `REVIEWER_WEB_DIR=none` serves only `/api`, for a front end deployed on its own (another web page, a desktop app).
+
+## GitHub pull requests (server)
+
+1. Give the server a GitHub token: on its machine, `gh auth login` is enough (the server asks `gh auth token` at startup); or set `REVIEWER_GITHUB_TOKEN` (or `GITHUB_TOKEN`, `GH_TOKEN`). The token needs read access to the repository's contents and pull requests, and write access to pull requests to post. The startup log says where the token came from, never the token.
+2. On the **Repositories** page (or `POST /api/repositories`), connect `owner/name` or its GitHub address.
+3. The repository's page lists its open pull requests (drafts left out) with a **Review** button, and has two switches:
+   - **Review new pull requests automatically:** every `REVIEWER_POLL_SECS` (60) the server looks for pull requests opened since the switch was turned on and reviews each once. New commits to a reviewed pull request are not reviewed again by themselves: press Review.
+   - **Post reviews to the pull request automatically** (on by default): each review, asked for or automatic, is posted when it finishes. Off: a finished review waits, and **Post to pull request** opens a preview of the summary and each line comment, to edit or leave out, before posting.
+4. A posted review is one GitHub review that only comments: a summary (how the review ended, what was not reviewed, the likely false positives) and one comment on the line of each finding, at most 30. Mentions and HTML in the model's or repository's text are neutralised. A review is posted at most once.
+
+Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.
 
 ## Review guidelines
 
@@ -49,9 +66,10 @@ When the defaults are used the review says so and how to override them.
 ## How a review runs
 
 ```text
-you ask for a review  (a checkout + base, or a pasted diff; optionally your own guidelines)
+you ask for a review  (a checkout + base, a pasted diff, or a pull request; optionally your own guidelines)
         |
- 1. Fetch      fetch_diff                    the diff as text
+ 1. Fetch      fetch_diff,                   the diff as text (a pull request's guidelines and
+               fetch_pull_request            package.json read at its base branch)
  2. Prepare    split_diff, scan_secrets,     files and numbered lines; secrets redacted;
                detect_stack, estimate        guidelines chosen; batches; a cost estimate
  3. Review     review_changes   [AI model]   findings: file, line, severity, comment, fix
@@ -59,7 +77,7 @@ you ask for a review  (a checkout + base, or a pasted diff; optionally your own 
  5. Report     report                        the review as JSON, Markdown and on the page
 ```
 
-Only stages 3 and 4 call the model, and only after stage 2 has taken out anything that looks like a secret. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
+Only stages 3 and 4 call the model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
 
 ## The tools
 
@@ -75,6 +93,9 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`check_finding`](src/tools/check_finding/README.md) | Take a second look at one finding and label it. | yes |
 | [`estimate`](src/tools/estimate/README.md) | Say what a review will cost before it runs. | no |
 | [`report`](src/tools/report/README.md) | Write the review up as Markdown. | no |
+| [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
+| [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
+| [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
 
 ## The folders
 
@@ -82,7 +103,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
 | `src/shared/` | Plain data and running git. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The eight tools. | [src/tools](src/tools/README.md) |
+| `src/tools/` | The eleven tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |
@@ -94,7 +115,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 
 ## Settings
 
-Every setting is a flag and an environment variable.
+Every setting is a flag and an environment variable. How many reviews run at the same time is not: it is set on the server's **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16; more wait in the queue and start as others finish.
 
 | Variable | Default | What |
 |---|---|---|
@@ -107,11 +128,15 @@ Every setting is a flag and an environment variable.
 | `DATABASE_URL` | none (server) | Postgres. |
 | `REVIEWER_MODULES` | `code_reviewer` | The modules switched on. |
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
-| `REVIEWER_BIND`, `REVIEWER_WORKERS` | `127.0.0.1:8090`, 1 | Where the server listens; reviews run at once. |
+| `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
+| `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |
+| `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
+| `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
+| `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
 
 ## Status and limits
 
-Tested with unit tests, the architecture check, and real reviews through Novita from both the CLI and the server on a small Next.js change. Not built yet: connecting a repository by URL, listing its pull requests and posting the review back as comments; whole-file context beyond the diff; a page for editing guidelines. The server is for local use: no sign-in, and it reviews only checkouts already in its repos folder.
+Tested with unit tests, the architecture check, and real reviews through Novita from both the CLI and the server on a small Next.js change. GitHub pull requests (connect, list, review, automatic review, posting with a preview) are tested with unit tests and end to end against a stand-in GitHub API and model; not yet against GitHub itself. Not built yet: whole-file context beyond the diff; a page for editing guidelines. The server is for local use: no sign-in; it reviews checkouts already in its repos folder and pull requests of the repositories connected to it.
 
 ## Decisions
 
@@ -119,4 +144,4 @@ Why things are the way they are: [docs/decisions/](docs/decisions/README.md), on
 
 ## Where things are
 
-`docs/architecture.md` (the layers and rules), `docs/tools.md` (the tool map), `docs/modules.md` (the module map), `docs/decisions/` (the decision records), `prompts/README.md` (editing what the models are told). Before committing: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `devtools/arch/check-deps.sh`.
+`docs/architecture.md` (the layers and rules), `docs/api.md` (every route, for building a front end), `docs/tools.md` (the tool map), `docs/modules.md` (the module map), `docs/decisions/` (the decision records), `prompts/README.md` (editing what the models are told). Before committing: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `devtools/arch/check-deps.sh`.

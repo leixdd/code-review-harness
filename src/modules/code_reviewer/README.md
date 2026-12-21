@@ -1,11 +1,13 @@
 # Code reviewer
 
-Ask for a review of a change, watch it run, read its findings.
+Ask for a review of a change, watch it run, read its findings; connect GitHub repositories, review their pull requests by hand or automatically, and post the reviews back to them as comments.
 
-- **What you give it:** a checkout in the server's repos folder with a base (and a head, or the working tree), or a pasted unified diff. Optionally your own guidelines.
-- **What you get:** findings by severity, each pointing at a line, each checked a second time (confirmed, unsure or rejected; rejected ones are set apart, never removed), what was not reviewed and why, the guidelines used, and the actual cost.
+- **What you give it:** a checkout in the server's repos folder with a base (and a head, or the working tree), a pasted unified diff, or a pull request of a connected GitHub repository. Optionally your own guidelines.
+- **What you get:** findings by severity, each pointing at a line, each checked a second time (confirmed, unsure or rejected; rejected ones are set apart, never removed), what was not reviewed and why, the guidelines used, and the actual cost. For a pull request, the review posted to it as one GitHub review that only comments.
 
 ## API (under `/api`)
+
+Every route, with its request and answer shapes and errors: [docs/api.md](../../../docs/api.md). Everything the page does is one of these; another front end can do the same.
 
 | Route | What |
 |---|---|
@@ -13,13 +15,55 @@ Ask for a review of a change, watch it run, read its findings.
 | `POST /estimates` | `{repo, base, head?}` or `{diff}`, with `guidelines?`, `checks?` → `{estimate, guidelines}`. No model is called. `guidelines.notice` is set when the defaults will be used. |
 | `POST /reviews` | The same body → 201 the review, queued. |
 | `GET /reviews` | The newest 50, without findings. |
-| `GET /reviews/{id}` | One review: `status` (queued, running, done, failed), `stage`, `progress`, `headline`, `review`, `usage`, `actual_usd`, `prompts`, `error`. |
+| `GET /reviews/{id}` | One review: `status` (queued, running, done, failed), `stage`, `progress`, `headline`, `review`, `usage`, `actual_usd`, `prompts`, `error`; for a pull request `pull`, `trigger`, `post`, `posted_at`, `posted_url`, `post_error`. |
 | `GET /reviews/{id}/report` | The finished review as Markdown. |
+| `GET /reviews/{id}/post-preview` | The words a finished pull request review would be posted with (`{body, comments, listed_in_body}`). 400 when it is no pull request review, not finished, failed, or already posted. |
+| `POST /reviews/{id}/post` | Posts it now, as drafted or with `{body?, comments?: [{finding_id, body}]}`. At most once; 502 when GitHub refuses. |
+| `GET /settings`, `PUT /settings` | `{max_concurrent_reviews, running, queued}`; `PUT` takes `{max_concurrent_reviews}`, a whole number from 1 to 16. |
+| `GET /github` | `{configured, source}`: whether the server has a GitHub token and where from (`environment`, `gh`). |
+| `POST /repositories` | `{url}` → 201 the repository; 409 when connected already; 400 for a bad address, no access, or GitHub not connected. |
+| `GET /repositories`, `GET /repositories/{id}` | Each with `auto_review`, `auto_since`, `auto_post`, `last_polled_at`, `last_error`, `reviews`. |
+| `PUT /repositories/{id}` | `{auto_review?, auto_post?}`: only the keys given change. Switching automatic review on starts it from now. |
+| `DELETE /repositories/{id}` | 204; its reviews are kept. |
+| `GET /repositories/{id}/pulls` | Its open, non-draft pull requests from GitHub now, each with its newest review here (`stale` when it has new commits since). |
+| `POST /repositories/{id}/pulls/{number}/reviews` | `{guidelines?, checks?}` → 201 a review, queued (the Review button). Posted when it finishes if the repository's `auto_post` is on. |
 
 Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
+
+## Tables (migrations 1000-1999)
+
+| Table | What |
+|---|---|
+| `reviews` (1001, 1002) | One row per review: its request (JSON), status, stage, progress, result, usage, instructions used, error; for a pull request also `repository_id` (null once the repository is removed), `pr_number`, `head_sha` (the head when queued, then the commit reviewed), `trigger` (`manual`, `auto`), `post`, `posted_at`, `posted_url`, `post_error`. |
+| `settings` (1002) | One row: `max_concurrent_reviews` (3 by default, 1 to 16). |
+| `repositories` (1002) | Connected GitHub repositories: `full_name` (unique whatever the case), `auto_review` and `auto_since`, `auto_post` (on by default), `last_polled_at`, `last_error`. |
+
+## How it runs
+
+- **The queue and its limit:** at most `settings.max_concurrent_reviews` reviews run at once (3 by default, 1 to 16, set on the Settings page or `PUT /settings`); the rest wait, oldest first. There are always 16 workers; a worker claims a review only while fewer than the limit are running, and every claim takes the same Postgres advisory lock in its transaction, so the check and the claim cannot interleave and the limit cannot be exceeded (`db::claim`). A new limit applies to the next claim; running reviews are never stopped.
+- **Workers** (`worker.rs`) claim the oldest queued review and run the pipeline. A pull request review with `post` set is posted as it finishes, and marked done with the posted address or the reason it could not be posted, in one update. A failed review posts nothing; posting failing never fails the review.
+- **Automatic review** (`poller.rs`) starts only when GitHub is connected. Every `REVIEWER_POLL_SECS` (60, at least 15) it lists the open, non-draft pull requests of each repository with `auto_review` on and queues those opened at or after `auto_since` that have no review yet (`model::to_auto_review`), with trigger `auto`. Each pull request is reviewed automatically once; new commits are left to the Review button. Each repository's look is recorded (`last_polled_at`, `last_error` as a sentence); one failing never stops the others.
+- **Posting** follows the repository's `auto_post` as it was when the review was queued (`model::queue_pull`). With it off, `post-preview` and `post` let a person read and edit the AI's draft first; the file and line of each comment always come from the stored review.
+
+## The page (`ui/web/`)
+
+| File | What |
+|---|---|
+| `index.js` | Registers three pages: Reviews (`/reviews`), Repositories (`/repositories`) and Settings (`/settings`). |
+| `settings.js` | Reviews running at the same time, and how many run and wait now. |
+| `reviews.js` | Ask for a review of a checkout or a diff; the recent reviews (a pull request one shows `owner/name #12`, an `auto` badge, `posted`). |
+| `review.js` | One review: its place in the queue or its progress, then findings; for a pull request, which one, and whether it was posted (link), why not, or a Post button. |
+| `repositories.js` | Connect a repository; the connected ones with their two switches and Remove (confirmed in the page); one repository's configuration and open pull requests with Review and Post buttons, refreshed every 5 s while a review runs. |
+| `post-preview.js` | The preview before posting: the summary and each line comment as text fields, "Leave this one out", a count, Post and Cancel. |
+| `parts.js` | Small shared pieces: money, times, badges, fields, switches. |
+
+All text from GitHub, a repository or a model is set as text, never as HTML.
 
 ## Limits
 
 - A checkout must already be in the repos folder (`REVIEWER_REPOS_DIR`): this module does not clone or fetch.
 - A pasted diff is kept in a file only until its review ends; guidelines given with a request are stored with it.
-- Local use: no sign-in, one server process per database.
+- GitHub only; one token for the whole server (the environment's, or the server machine's `gh` login), read at startup.
+- Automatic review polls: a new pull request is seen within `REVIEWER_POLL_SECS`. At most 1,000 open pull requests per repository are read.
+- Line comments are capped at 30 per review; the rest go in the summary.
+- Local use: no sign-in, one server process per database (posting by hand is guarded against a double post within the process).

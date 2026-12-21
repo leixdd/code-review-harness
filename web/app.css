@@ -72,3 +72,36 @@ ul { padding-left: 20px; } li { margin: 4px 0; }
   .row { flex-wrap: wrap; }
   .row .grow { flex-basis: 100%; order: 2; }
 }
+/* Repositories and pull requests. */
+.toggles { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.toggle { margin: 6px 0 10px; }
+.switch { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
+.switch input { width: 18px; height: 18px; accent-color: var(--accent); margin: 0; }
+.repo { margin-bottom: 0; overflow-wrap: anywhere; }
+.repo-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.repo p { margin: 4px 0; }
+.repo .actions { align-items: center; margin-top: 8px; }
+button.danger { color: var(--critical); border-color: var(--critical); }
+button.small-button { padding: 4px 10px; font-size: 13px; }
+table.pulls { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.pulls th, .pulls td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: break-word; }
+.pulls th, .pulls button { white-space: nowrap; }
+.pulls td:first-child { overflow-wrap: anywhere; }
+.pulls th { font-size: 13px; color: var(--muted); font-weight: 600; }
+.pulls tr:last-child td { border-bottom: 0; }
+.pulls .badge { margin-right: 4px; }
+.post-panel { margin-top: 20px; }
+.post-panel textarea { font-family: inherit; font-size: 14px; }
+.post-comment label { display: block; font-weight: 600; margin: 8px 0 4px; }
+.post-comment label.check { font-weight: normal; }
+.post-comment.left-out { opacity: 0.6; }
+.pull-card { margin-bottom: 16px; }
+.pull-card p { margin: 6px 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .pulls thead { display: none; }
+  .pulls, .pulls tbody, .pulls tr, .pulls td { display: block; width: 100%; }
+  .pulls tr { border-bottom: 1px solid var(--line); padding: 6px 0; }
+  .pulls td { border: 0; padding: 4px 12px; }
+  .pulls td[data-label]:not([data-label=""])::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted); }
+}
+.field.narrow input { max-width: 120px; }

@@ -1,0 +1,34 @@
+# post_review: post a review to its pull request as comments
+
+**Its one job:** Turn a finished review into one pull request review that only comments, and send it.
+
+| | |
+|---|---|
+| Category | code |
+| In | `draft`: a `Review`. `send`: a `GitHost`, `owner/name`, the number, the reviewed commit, and a `Draft` (as drafted or as a person edited it). |
+| Out | `Draft { body, comments, listed_in_body }`; `Posted { html_url, inline }`. |
+| Model | None. One request to the git host, two when the line comments are refused. |
+| Used by | `src/pipeline.rs` (`draft`, `post`), and through it the CLI (`--post`) and the code reviewer module |
+
+## How it works
+
+- **The summary** (`body`): the review's headline (`Review::headline`, the same sentence the report and the page use, so an incomplete review never reads as clean), what was compared, the guidelines used and the notice when they were the defaults, the counts by severity, the findings over the limit, the likely false positives (findings the check rejected, one line each, not on lines), what was not reviewed and why, and a footer saying the in-house reviewer posted it.
+- **The line comments:** one per finding the check did not reject, most serious first, at most 30 (`MAX_INLINE`): `**SEVERITY**: title`, the comment, `Suggested fix:` with the suggestion in a fenced block, and the check's verdict, confidence and reason. Secrets findings are posted too; their text never holds the secret.
+- **Neutralised:** in everything the model or the repository wrote, `&` and `<` are escaped (no HTML), `@name` and `#12` get a zero-width space after the `@` or `#` (nobody is notified, no other issue is cross-referenced), paths go in code spans, and a suggestion's fence is longer than any run of backticks inside it.
+- **Sending:** one review with event `COMMENT` (never `APPROVE` or `REQUEST_CHANGES`), each comment on the new side (`RIGHT`) against the reviewed commit. When GitHub answers 422 for the line comments (a line it does not show), it is sent once more with no line comments and each comment's text in the summary under its `path:line`; `Posted.inline` is then false.
+- `draft` is pure, so a person can preview and edit it before `send` (the code reviewer's preview step).
+
+## Files
+
+| File | What |
+|---|---|
+| `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
+| `draft.rs` | `draft`, `neutralise`, `Draft`, `DraftComment`, `MAX_INLINE`, and the tests (wording, the limit, neutralising). |
+| `send.rs` | `send`, `Posted`, and the tests (a fake host that records what was posted and can refuse the lines). |
+
+## Limits
+
+- The summary is cut at 60,000 characters in the draft and 65,000 when sent (GitHub takes 65,536).
+- Text a person wrote in the preview is sent as written: it is their own words.
+
+Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).

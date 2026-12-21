@@ -1,12 +1,12 @@
 # The modules
 
-A module is a feature the team uses. Each is one folder you can carry, `src/modules/<module>/`: its routes and handlers (`api.rs`), its JSON and pure logic (`model.rs`), its queries (`db.rs`), its workers, its tables (`migrations/`), its web page (`ui/web/`) and its README. Logic stays behind the API; the page stays thin. A module uses tools (through the pipeline or directly) and never imports another module.
+A module is a feature the team uses. Its behaviour is all behind its API (`/api/...`, listed in [api.md](api.md)); its page in `ui/web/` is one front end of it, and the server runs without any page with `REVIEWER_WEB_DIR=none`. Each is one folder you can carry, `src/modules/<module>/`: its routes and handlers (`api.rs`), its JSON and pure logic (`model.rs`), its queries (`db.rs`), its workers, its tables (`migrations/`), its web page (`ui/web/`) and its README. Logic stays behind the API; the page stays thin. A module uses tools (through the pipeline or directly) and never imports another module.
 
 ## The map
 
 | Module | Category | What it is for | Routes | Tables | Uses |
 |---|---|---|---|---|---|
-| `code_reviewer` | code | Ask for a review of a change, watch it run, read its findings. | `/api/repos`, `/api/estimates`, `/api/reviews`, `/api/reviews/{id}`, `/api/reviews/{id}/report`; page `/reviews` | `reviews` (1000-1999) | `pipeline` (all eight tools), `report` |
+| `code_reviewer` | code | Ask for a review of a change, watch it run, read its findings; connect GitHub repositories, review their pull requests by hand or automatically, post the reviews back as comments. | `/api/repos`, `/api/estimates`, `/api/reviews`, `/api/reviews/{id}`, `/api/reviews/{id}/report`, `/api/reviews/{id}/post-preview`, `/api/reviews/{id}/post`, `/api/settings`, `/api/github`, `/api/repositories`, `/api/repositories/{id}`, `/api/repositories/{id}/pulls`, `/api/repositories/{id}/pulls/{number}/reviews` ([docs/api.md](api.md)); pages `/reviews`, `/repositories`, `/settings` | `reviews`, `repositories`, `settings` (1000-1999) | `pipeline` (all the tools), `report`, `list_pull_requests`, `shared::github` |
 
 ## Switching modules on and off
 

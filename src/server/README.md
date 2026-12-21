@@ -15,6 +15,6 @@ The shell is in two parts because the code needs it that way.
 |---|---|
 | `mod.rs` | `MODULES`, `Enabled` (parsing `REVIEWER_MODULES`), `GET /api/modules`, the router put together from the modules that are on, `serve`. |
 | `migrate.rs` | Runs the migrations of the modules that are on, then the bridges whose two modules are both on. |
-| `pages.rs` | Serves `index.html` for the modules' page paths, each module's web folder at `/js/modules/<id>/`, and the static files of `web/`. |
+| `pages.rs` | Serves `index.html` for the modules' page paths, each module's web folder at `/js/modules/<id>/`, and the static files of `web/`. With `REVIEWER_WEB_DIR=none` none of this is mounted: only `/api` is served. |
 
 The shell is the only place that sees every module, so it is where one module's function is handed to another.

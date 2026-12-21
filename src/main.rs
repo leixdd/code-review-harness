@@ -1,10 +1,12 @@
-//! The `reviewer` CLI: review a git checkout against a base, or a diff
-//! file, and write `review.json` and `review.md`.
+//! The `reviewer` CLI: review a git checkout against a base, a diff file
+//! or a GitHub pull request, and write `review.json` and `review.md`; with
+//! `--post`, post the review to the pull request.
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use reviewer::pipeline::{self, Config, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
+use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::report;
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
@@ -24,6 +26,12 @@ struct Args {
     /// Review a unified diff from this file instead of a checkout ("-" for standard input).
     #[arg(long, conflicts_with_all = ["repo", "head"])]
     diff: Option<PathBuf>,
+    /// Review a GitHub pull request: owner/name#12 or https://github.com/owner/name/pull/12.
+    #[arg(long, conflicts_with_all = ["repo", "head", "diff"])]
+    pr: Option<String>,
+    /// Post the review to the pull request when it finishes (only with --pr): one review that only comments.
+    #[arg(long, requires = "pr")]
+    post: bool,
     /// A file of review guidelines for this run; it wins over the repository's own (.reviewer/guidelines.md) and the defaults.
     #[arg(long)]
     guidelines: Option<PathBuf>,
@@ -68,10 +76,18 @@ pub struct Provider {
     /// The size of one review request's diff, in characters.
     #[arg(long, env = "REVIEWER_BATCH_CHARS", default_value_t = DEFAULT_BATCH_CHARS)]
     batch_chars: usize,
+    /// GitHub's API (GitHub Enterprise's, or a stand-in).
+    #[arg(long, env = "REVIEWER_GITHUB_API_URL", default_value = DEFAULT_API_URL)]
+    github_api_url: String,
+    /// A GitHub token; else GITHUB_TOKEN, GH_TOKEN, then the GitHub CLI's login (gh auth token).
+    #[arg(long, env = "REVIEWER_GITHUB_TOKEN", hide_env_values = true)]
+    github_token: Option<String>,
 }
 
 impl Provider {
-    fn config(self, need_key: bool) -> Result<Config> {
+    /// `need_github`: whether a GitHub token is looked for (only a pull
+    /// request needs one, so `gh` is not asked otherwise).
+    fn config(self, need_key: bool, need_github: bool) -> Result<Config> {
         let api_key = self.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
         if need_key && api_key.is_none() {
             bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
@@ -84,6 +100,12 @@ impl Provider {
             output_price: self.llm_output_price,
             prompts_dir: self.prompts_dir,
             batch_chars: self.batch_chars,
+            github_api_url: self.github_api_url,
+            github_token: match self.github_token.filter(|t| !t.trim().is_empty()) {
+                Some(t) => Some(t),
+                None if need_github => github::resolve_token().map(|(t, _)| t),
+                None => None,
+            },
         })
     }
 }
@@ -97,18 +119,26 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let source = match &args.diff {
-        Some(file) => Source::Diff { text: read(file, "diff")? },
-        None => Source::Repo { path: args.repo.clone().unwrap_or_else(|| PathBuf::from(".")), base: args.base.clone(), head: args.head.clone() },
+    let source = match (&args.diff, &args.pr) {
+        (Some(file), _) => Source::Diff { text: read(file, "diff")? },
+        (None, Some(pr)) => {
+            let (repo, number) = github::parse_pull(pr)?;
+            Source::Pull { repo, number }
+        }
+        (None, None) => Source::Repo { path: args.repo.clone().unwrap_or_else(|| PathBuf::from(".")), base: args.base.clone(), head: args.head.clone() },
     };
+    let is_pull = args.pr.is_some();
     let guidelines = args.guidelines.as_ref().map(|f| read(f, "guidelines")).transpose()?;
     let request = Request { source, guidelines, checks: !args.no_checks };
 
     if args.show_prompt {
-        print!("{}", pipeline::show_prompt(&request, &args.provider.config(false)?)?);
+        print!("{}", pipeline::show_prompt(&request, &args.provider.config(false, is_pull)?)?);
         return Ok(());
     }
-    let config = args.provider.config(!args.estimate)?;
+    let config = args.provider.config(!args.estimate, is_pull)?;
+    if args.post && config.github_token.is_none() {
+        bail!("--post needs a GitHub token: log in with `gh auth login`, or set REVIEWER_GITHUB_TOKEN");
+    }
     let (estimate, guidelines) = pipeline::estimate(&request, &config)?;
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
@@ -169,9 +199,33 @@ fn main() -> Result<()> {
         done.prompts.fingerprint
     );
     eprintln!("Wrote {} and {}", args.out.join("review.md").display(), args.out.join("review.json").display());
+    if args.post {
+        let pull = done.pull.as_ref().context("the review has no pull request to post to")?;
+        let posted = pipeline::post(&pipeline::draft(&done.review), pull, &config).context("posting the review to the pull request")?;
+        if posted.inline {
+            eprintln!("Posted to the pull request: {}", posted.html_url);
+        } else {
+            eprintln!("Posted to the pull request, with the line comments in the summary (GitHub would not take them on lines): {}", posted.html_url);
+        }
+    }
     // A review that is not complete must not look like a pass to a script.
     if done.review.status != Status::Complete {
         std::process::exit(2);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_request_is_reviewed_with_pr_and_posted_only_with_post() {
+        let args = Args::try_parse_from(["reviewer", "--pr", "ann/shop#12", "--post"]).unwrap();
+        assert_eq!((args.pr.as_deref(), args.post), (Some("ann/shop#12"), true));
+        assert!(Args::try_parse_from(["reviewer", "--post"]).is_err(), "--post needs --pr");
+        assert!(Args::try_parse_from(["reviewer", "--pr", "ann/shop#12", "--diff", "x.diff"]).is_err());
+        assert!(Args::try_parse_from(["reviewer", "checkout", "--pr", "ann/shop#12"]).is_err());
+        assert!(!Args::try_parse_from(["reviewer", "--pr", "ann/shop#12"]).unwrap().post);
+    }
 }

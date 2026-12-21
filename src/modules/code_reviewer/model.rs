@@ -1,14 +1,14 @@
 //! The code reviewer's JSON and pure logic: what a request may hold, what
 //! is stored, and how a review is shown. No database, no HTTP.
 
-use super::db::ReviewRow;
+use super::db::{RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
+use crate::pipeline::{Draft, PullInfo};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
-use crate::shared::types::{GuidelinesUsed, Review};
+use crate::shared::types::{GuidelinesUsed, PullRequest, Review};
 use crate::tools::fetch_diff::MAX_DIFF_BYTES;
-use crate::tools::report;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ pub enum Checked {
 }
 
 /// What a review's row stores of its request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredRequest {
     pub repo: Option<String>,
     pub base: Option<String>,
@@ -47,6 +47,13 @@ pub struct StoredRequest {
     pub diff_file: Option<String>,
     pub guidelines: Option<String>,
     pub checks: bool,
+    /// A pull request: `owner/name`, its number and its page.
+    #[serde(default)]
+    pub pull_repo: Option<String>,
+    #[serde(default)]
+    pub pull_number: Option<u64>,
+    #[serde(default)]
+    pub pull_url: Option<String>,
 }
 
 /// What a running review has done so far, for display.
@@ -132,11 +139,44 @@ pub struct ReviewJson {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// The pull request reviewed, when it was one.
+    pub pull: Option<PullJson>,
+    /// The connected repository it came from (null once it is removed).
+    pub repository_id: Option<Uuid>,
+    /// `manual` or `auto`.
+    pub trigger: String,
+    /// Whether it is posted to its pull request when it finishes.
+    pub post: bool,
+    pub posted_at: Option<DateTime<Utc>>,
+    /// The posted review on GitHub.
+    pub posted_url: Option<String>,
+    /// Why posting failed, as a sentence.
+    pub post_error: Option<String>,
+    /// For a queued review shown alone: how many were queued before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_ahead: Option<i64>,
+}
+
+/// A pull request a review was of.
+#[derive(Debug, Serialize)]
+pub struct PullJson {
+    pub repo: String,
+    pub number: u64,
+    /// Its head when queued; the commit reviewed once done.
+    pub head_sha: Option<String>,
+    pub html_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PullRequestRef {
+    pub repo: String,
+    pub number: u64,
 }
 
 /// What was asked, without the diff's text or the guidelines' text.
 #[derive(Debug, Serialize)]
 pub struct RequestJson {
+    pub pull: Option<PullRequestRef>,
     pub repo: Option<String>,
     pub base: Option<String>,
     pub head: Option<String>,
@@ -156,8 +196,27 @@ impl ReviewJson {
             status: row.status,
             stage: row.stage,
             progress: row.progress.map(|j| j.0),
-            request: RequestJson { pasted_diff: r.repo.is_none(), repo: r.repo, base: r.base, head: r.head, own_guidelines: r.guidelines.is_some(), checks: r.checks },
-            headline: review.as_ref().map(report::headline),
+            pull: match (&r.pull_repo, r.pull_number) {
+                (Some(repo), Some(number)) => Some(PullJson { repo: repo.clone(), number, head_sha: row.head_sha.clone(), html_url: r.pull_url.clone() }),
+                _ => None,
+            },
+            request: RequestJson {
+                pasted_diff: r.diff_file.is_some(),
+                pull: r.pull_repo.clone().zip(r.pull_number).map(|(repo, number)| PullRequestRef { repo, number }),
+                repo: r.repo,
+                base: r.base,
+                head: r.head,
+                own_guidelines: r.guidelines.is_some(),
+                checks: r.checks,
+            },
+            repository_id: row.repository_id,
+            trigger: row.trigger,
+            post: row.post,
+            posted_at: row.posted_at,
+            posted_url: row.posted_url,
+            post_error: row.post_error,
+            queued_ahead: None,
+            headline: review.as_ref().map(Review::headline),
             actual_usd: usage.as_ref().and_then(|u| u.cost_usd),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
@@ -168,6 +227,256 @@ impl ReviewJson {
             finished_at: row.finished_at,
         }
     }
+}
+
+/// What `POST /api/repositories` takes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewRepository {
+    pub url: Option<String>,
+}
+
+/// `owner/name` from the address given. Each error is a sentence.
+pub fn check_repository(new: &NewRepository) -> Result<String, String> {
+    let Some(url) = given(&new.url) else { return Err("Give the repository's address: owner/name or https://github.com/owner/name.".into()) };
+    crate::shared::github::parse_repo(url).map_err(|e| e.to_string())
+}
+
+/// What `PUT /api/repositories/{id}` takes: only the keys given change.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RepositorySettings {
+    pub auto_review: Option<bool>,
+    pub auto_post: Option<bool>,
+}
+
+pub fn check_settings(s: &RepositorySettings) -> Result<(), String> {
+    if s.auto_review.is_none() && s.auto_post.is_none() {
+        return Err("Say what to change: auto_review, auto_post or both (true or false).".into());
+    }
+    Ok(())
+}
+
+/// A connected repository as the API shows it.
+#[derive(Debug, Serialize)]
+pub struct RepositoryJson {
+    pub id: Uuid,
+    pub full_name: String,
+    pub auto_review: bool,
+    /// Pull requests opened from this moment on are reviewed automatically.
+    pub auto_since: Option<DateTime<Utc>>,
+    pub auto_post: bool,
+    pub last_polled_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// Reviews of its pull requests kept.
+    pub reviews: i64,
+}
+
+impl From<RepositoryRow> for RepositoryJson {
+    fn from(r: RepositoryRow) -> Self {
+        RepositoryJson {
+            id: r.id,
+            full_name: r.full_name,
+            auto_review: r.auto_review,
+            auto_since: r.auto_since,
+            auto_post: r.auto_post,
+            last_polled_at: r.last_polled_at,
+            last_error: r.last_error,
+            created_at: r.created_at,
+            reviews: r.reviews,
+        }
+    }
+}
+
+/// What `POST /api/repositories/{id}/pulls/{number}/reviews` takes. Whether
+/// the review is posted is the repository's setting, not the request's.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewPullReview {
+    pub guidelines: Option<String>,
+    pub checks: Option<bool>,
+}
+
+pub fn check_pull_review(new: &NewPullReview) -> Result<(Option<String>, bool), String> {
+    let guidelines = given(&new.guidelines).map(str::to_owned);
+    if guidelines.as_ref().is_some_and(|g| g.chars().count() > MAX_GUIDELINES_CHARS) {
+        return Err(format!("The guidelines are longer than {MAX_GUIDELINES_CHARS} characters."));
+    }
+    Ok((guidelines, new.checks.unwrap_or(true)))
+}
+
+/// Who asked for a review of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Someone pressed Review.
+    Manual,
+    /// The poller found a new pull request.
+    Auto,
+}
+
+impl Trigger {
+    pub fn name(self) -> &'static str {
+        match self {
+            Trigger::Manual => "manual",
+            Trigger::Auto => "auto",
+        }
+    }
+}
+
+/// A review of a pull request, ready to queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedPull {
+    pub stored: StoredRequest,
+    pub repository_id: Uuid,
+    pub number: i32,
+    pub head_sha: String,
+    pub trigger: Trigger,
+    /// Posted when it finishes: the repository's `auto_post` now.
+    pub post: bool,
+}
+
+/// The review to queue for `pull` of a connected repository. Whether it is
+/// posted when it finishes follows the repository's `auto_post` at this
+/// moment, whoever asked for it.
+pub fn queue_pull(repository: &RepositoryRow, pull: &PullRequest, trigger: Trigger, guidelines: Option<String>, checks: bool) -> QueuedPull {
+    QueuedPull {
+        stored: StoredRequest {
+            guidelines,
+            checks,
+            pull_repo: Some(repository.full_name.clone()),
+            pull_number: Some(pull.number),
+            pull_url: Some(pull.html_url.clone()),
+            ..StoredRequest::default()
+        },
+        repository_id: repository.id,
+        number: pull.number.min(i32::MAX as u64) as i32,
+        head_sha: pull.head_sha.clone(),
+        trigger,
+        post: repository.auto_post,
+    }
+}
+
+/// The pull requests automatic review should queue now: those opened at or
+/// after `auto_since` that have no review yet. Each is reviewed once; new
+/// commits to one already reviewed are left to the Review button.
+pub fn to_auto_review<'a>(pulls: &'a [PullRequest], reviewed: &[i32], auto_since: DateTime<Utc>) -> Vec<&'a PullRequest> {
+    pulls.iter().filter(|p| p.created_at >= auto_since && !reviewed.iter().any(|&n| n as u64 == p.number)).collect()
+}
+
+/// Whether a review can be posted (or previewed for posting) now: a
+/// finished review of a pull request that has not been posted. A review is
+/// posted at most once. Each error is a sentence.
+pub fn can_post(status: &str, is_pull: bool, posted_url: Option<&str>, posted: bool) -> Result<(), String> {
+    if !is_pull {
+        return Err("This review is not of a pull request, so there is nowhere to post it.".into());
+    }
+    match status {
+        "queued" | "running" => return Err("This review has not finished yet: post it once it is done.".into()),
+        "failed" => return Err("This review failed, so there is nothing to post.".into()),
+        _ => {}
+    }
+    if posted {
+        return Err(match posted_url {
+            Some(url) => format!("This review was already posted to the pull request ({url}); a review is posted once."),
+            None => "This review was already posted to the pull request; a review is posted once.".into(),
+        });
+    }
+    Ok(())
+}
+
+/// The finished review and its pull request, when it can be posted.
+pub fn postable(row: &ReviewRow) -> Result<(Review, PullInfo), String> {
+    let r = &row.request.0;
+    can_post(&row.status, r.pull_repo.is_some() && r.pull_number.is_some(), row.posted_url.as_deref(), row.posted_at.is_some())?;
+    let review = row.result.as_ref().map(|j| j.0.clone()).ok_or("This review has no result to post.")?;
+    let pull = PullInfo {
+        repo: r.pull_repo.clone().unwrap_or_default(),
+        number: r.pull_number.unwrap_or_default(),
+        head_sha: row.head_sha.clone().ok_or("This review does not say which commit it was of, so it cannot be posted.")?,
+        html_url: r.pull_url.clone().unwrap_or_default(),
+    };
+    Ok((review, pull))
+}
+
+/// The most reviews that may run at once (and the number of workers).
+pub const MAX_CONCURRENT: i64 = 16;
+
+/// What `PUT /api/settings` takes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewSettings {
+    /// Any JSON value, so a wrong type gets this module's own sentence.
+    pub max_concurrent_reviews: Option<serde_json::Value>,
+}
+
+/// The limit asked for: a whole number from 1 to 16. Each error is a
+/// sentence.
+pub fn check_concurrency(new: &NewSettings) -> Result<i32, String> {
+    let bad = || format!("Reviews running at the same time must be a whole number from 1 to {MAX_CONCURRENT}.");
+    let v = new.max_concurrent_reviews.as_ref().ok_or_else(bad)?;
+    let n = v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)).ok_or_else(bad)?;
+    if !(1..=MAX_CONCURRENT).contains(&n) {
+        return Err(bad());
+    }
+    Ok(n as i32)
+}
+
+/// The longest summary and comment a person may post.
+pub const MAX_EDITED_BODY: usize = 60_000;
+pub const MAX_EDITED_COMMENT: usize = 10_000;
+
+/// What `POST /api/reviews/{id}/post` may take: the draft as a person
+/// edited it. Absent, the draft is posted as it is.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PostEdit {
+    /// Replaces the summary.
+    pub body: Option<String>,
+    /// When given, only these comments are posted, with this text.
+    pub comments: Option<Vec<EditedComment>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EditedComment {
+    pub finding_id: String,
+    pub body: String,
+}
+
+/// The draft with a person's edits. The path and line of each comment
+/// always come from the draft (the stored review), never the request; the
+/// text is the person's own, sent as they wrote it. Each error is a
+/// sentence.
+pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, String> {
+    let Some(edit) = edit else { return Ok(draft) };
+    if let Some(body) = edit.body {
+        if body.trim().is_empty() {
+            return Err("The summary is empty: write one, or post the draft as it is.".into());
+        }
+        if body.chars().count() > MAX_EDITED_BODY {
+            return Err(format!("The summary is longer than {MAX_EDITED_BODY} characters."));
+        }
+        draft.body = body;
+    }
+    if let Some(edited) = edit.comments {
+        let mut kept = Vec::new();
+        for (i, e) in edited.iter().enumerate() {
+            if edited[..i].iter().any(|o| o.finding_id == e.finding_id) {
+                return Err(format!("The comment for {} is given twice.", e.finding_id));
+            }
+            let Some(c) = draft.comments.iter().find(|c| c.finding_id == e.finding_id) else {
+                return Err(format!("This review's draft has no comment for \"{}\".", e.finding_id.chars().take(40).collect::<String>()));
+            };
+            if e.body.trim().is_empty() {
+                return Err(format!("The comment on {}:{} ({}) is empty: write something or leave it out.", c.path, c.line, c.finding_id));
+            }
+            if e.body.chars().count() > MAX_EDITED_COMMENT {
+                return Err(format!("The comment on {}:{} ({}) is longer than {MAX_EDITED_COMMENT} characters.", c.path, c.line, c.finding_id));
+            }
+            let mut c = c.clone();
+            c.body = e.body.clone();
+            kept.push(c);
+        }
+        // In the draft's order (most serious first).
+        kept.sort_by_key(|c| draft.comments.iter().position(|d| d.finding_id == c.finding_id));
+        draft.comments = kept;
+    }
+    Ok(draft)
 }
 
 #[cfg(test)]
@@ -216,5 +525,133 @@ mod tests {
             assert!(repo_path(&repos, bad).is_none(), "{bad}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn repository(auto_post: bool) -> RepositoryRow {
+        RepositoryRow {
+            id: Uuid::nil(),
+            full_name: "Ann/Shop".into(),
+            auto_review: true,
+            auto_since: None,
+            auto_post,
+            last_polled_at: None,
+            last_error: None,
+            created_at: Utc::now(),
+            reviews: 0,
+        }
+    }
+
+    fn pull(number: u64, created: &str) -> PullRequest {
+        let at = DateTime::parse_from_rfc3339(created).unwrap().with_timezone(&Utc);
+        PullRequest {
+            number,
+            title: "t".into(),
+            author: "ann".into(),
+            draft: false,
+            head_sha: format!("sha{number}"),
+            base_ref: "main".into(),
+            head_ref: "f".into(),
+            html_url: format!("https://github.com/Ann/Shop/pull/{number}"),
+            created_at: at,
+            updated_at: at,
+        }
+    }
+
+    #[test]
+    fn automatic_review_takes_only_pull_requests_opened_since_it_was_switched_on_once_each() {
+        let since = DateTime::parse_from_rfc3339("2026-12-21T10:00:00Z").unwrap().with_timezone(&Utc);
+        let pulls = [pull(1, "2026-12-21T09:59:59Z"), pull(2, "2026-12-21T10:00:00Z"), pull(3, "2026-12-21T11:00:00Z"), pull(4, "2026-12-22T08:00:00Z")];
+        let got: Vec<u64> = to_auto_review(&pulls, &[3], since).iter().map(|p| p.number).collect();
+        assert_eq!(got, [2, 4]);
+        assert!(to_auto_review(&pulls, &[2, 3, 4], since).is_empty());
+    }
+
+    #[test]
+    fn a_queued_pull_request_review_is_posted_as_the_repositorys_setting_says_whoever_asked() {
+        for (auto_post, trigger) in [(true, Trigger::Manual), (false, Trigger::Manual), (true, Trigger::Auto), (false, Trigger::Auto)] {
+            let q = queue_pull(&repository(auto_post), &pull(12, "2026-12-21T10:00:00Z"), trigger, None, true);
+            assert_eq!(q.post, auto_post);
+            assert_eq!(q.trigger, trigger);
+            assert_eq!((q.number, q.head_sha.as_str()), (12, "sha12"));
+            assert_eq!((q.stored.pull_repo.as_deref(), q.stored.pull_number, q.stored.pull_url.as_deref()), (Some("Ann/Shop"), Some(12), Some("https://github.com/Ann/Shop/pull/12")));
+            assert!(q.stored.repo.is_none() && q.stored.diff_file.is_none());
+        }
+        // A request stored before pull requests existed still loads.
+        let old: StoredRequest = serde_json::from_str(r#"{"repo": "shop", "base": "main", "head": null, "diff_file": null, "guidelines": null, "checks": true}"#).unwrap();
+        assert_eq!((old.pull_repo, old.pull_number), (None, None));
+    }
+
+    #[test]
+    fn only_a_finished_pull_request_review_not_yet_posted_can_be_posted() {
+        assert!(can_post("done", true, None, false).is_ok());
+        assert!(can_post("done", false, None, false).unwrap_err().contains("not of a pull request"));
+        for status in ["queued", "running"] {
+            assert!(can_post(status, true, None, false).unwrap_err().contains("not finished"));
+        }
+        assert!(can_post("failed", true, None, false).unwrap_err().contains("failed"));
+        let twice = can_post("done", true, Some("https://github.com/a/b/pull/1#pullrequestreview-9"), true).unwrap_err();
+        assert!(twice.contains("already posted") && twice.contains("pullrequestreview-9"), "{twice}");
+    }
+
+    #[test]
+    fn the_new_routes_bodies_are_checked() {
+        assert_eq!(check_repository(&NewRepository { url: Some(" https://github.com/ann/shop.git ".into()) }).unwrap(), "ann/shop");
+        assert!(check_repository(&NewRepository { url: None }).unwrap_err().contains("owner/name"));
+        assert!(check_repository(&NewRepository { url: Some("https://evil.example/ann/shop".into()) }).is_err());
+        assert!(check_settings(&RepositorySettings::default()).is_err());
+        assert!(check_settings(&RepositorySettings { auto_post: Some(false), ..Default::default() }).is_ok());
+        assert_eq!(check_pull_review(&NewPullReview::default()).unwrap(), (None, true));
+        assert!(check_pull_review(&NewPullReview { guidelines: Some("x".repeat(MAX_GUIDELINES_CHARS + 1)), checks: None }).is_err());
+        // An old client's `post` is ignored, not refused: the repository decides.
+        let with_post: NewPullReview = serde_json::from_str(r#"{"post": false, "checks": false}"#).unwrap();
+        assert_eq!(check_pull_review(&with_post).unwrap(), (None, false));
+    }
+
+    #[test]
+    fn the_concurrency_limit_is_a_whole_number_from_1_to_16() {
+        let n = |v: serde_json::Value| check_concurrency(&NewSettings { max_concurrent_reviews: Some(v) });
+        assert_eq!(n(serde_json::json!(3)), Ok(3));
+        assert_eq!(n(serde_json::json!(1)), Ok(1));
+        assert_eq!(n(serde_json::json!(16)), Ok(16));
+        assert_eq!(n(serde_json::json!(4.0)), Ok(4));
+        for bad in [serde_json::json!(0), serde_json::json!(17), serde_json::json!(-1), serde_json::json!(2.5), serde_json::json!("3"), serde_json::json!(null)] {
+            assert!(n(bad.clone()).unwrap_err().contains("whole number from 1 to 16"), "{bad}");
+        }
+        assert!(check_concurrency(&NewSettings::default()).is_err());
+    }
+
+    fn draft() -> Draft {
+        use crate::pipeline::DraftComment;
+        let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}") };
+        Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![] }
+    }
+
+    fn edited(id: &str, body: &str) -> EditedComment {
+        EditedComment { finding_id: id.into(), body: body.into() }
+    }
+
+    #[test]
+    fn an_edited_draft_posts_only_the_comments_kept_with_their_stored_lines() {
+        assert_eq!(apply_edit(draft(), None).unwrap(), draft());
+        let d = apply_edit(draft(), Some(PostEdit { body: Some("My summary, @ann".into()), comments: Some(vec![edited("f-1", "My words"), edited("f-2", "Also mine")]) })).unwrap();
+        assert_eq!(d.body, "My summary, @ann");
+        let got: Vec<(&str, u32, &str)> = d.comments.iter().map(|c| (c.finding_id.as_str(), c.line, c.body.as_str())).collect();
+        assert_eq!(got, [("f-2", 3, "Also mine"), ("f-1", 7, "My words")]);
+        // Leaving one out posts the rest; leaving the body out keeps the draft's.
+        let d = apply_edit(draft(), Some(PostEdit { body: None, comments: Some(vec![edited("f-1", "x")]) })).unwrap();
+        assert_eq!((d.body.as_str(), d.comments.len(), d.comments[0].line), ("Drafted summary.", 1, 7));
+        let d = apply_edit(draft(), Some(PostEdit { body: None, comments: Some(vec![]) })).unwrap();
+        assert!(d.comments.is_empty());
+        for (edit, says) in [
+            (PostEdit { body: Some("  ".into()), comments: None }, "summary is empty"),
+            (PostEdit { body: Some("x".repeat(MAX_EDITED_BODY + 1)), comments: None }, "longer than 60000"),
+            (PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]) }, "no comment for \"f-9\""),
+            (PostEdit { body: None, comments: Some(vec![edited("f-2", " \n")]) }, "comment on app/page.tsx:3 (f-2) is empty"),
+            (PostEdit { body: None, comments: Some(vec![edited("f-2", &"x".repeat(MAX_EDITED_COMMENT + 1))]) }, "longer than 10000"),
+            (PostEdit { body: None, comments: Some(vec![edited("f-2", "a"), edited("f-2", "b")]) }, "given twice"),
+        ] {
+            let e = apply_edit(draft(), Some(edit)).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
     }
 }

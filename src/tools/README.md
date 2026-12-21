@@ -12,5 +12,8 @@ One job each, one folder each. A tool uses only `platform/` and `shared/`; it im
 | [`check_finding`](check_finding/README.md) | Take a second look at one finding and label it. | yes |
 | [`estimate`](estimate/README.md) | Say what a review will cost before it runs. | no |
 | [`report`](report/README.md) | Write the review up as Markdown. | no |
+| [`list_pull_requests`](list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
+| [`fetch_pull_request`](fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
+| [`post_review`](post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
 
 `mod.rs` is the registry: `TOOLS` (every tool with its category and name) and `MODEL_TOOLS` (the ones with instruction files). A test checks that every folder here is listed and matches [docs/tools.md](../../docs/tools.md), which also explains how to add a tool.

@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use clap::Parser;
 use reviewer::pipeline::Config;
 use reviewer::platform::prompts::DEFAULT_DIR;
+use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::path::PathBuf;
@@ -27,11 +28,18 @@ struct Args {
     repos_dir: Option<PathBuf>,
     #[arg(long, env = "REVIEWER_BIND", default_value = "127.0.0.1:8090")]
     bind: String,
-    /// Reviews run at once.
-    #[arg(long, env = "REVIEWER_WORKERS", default_value_t = 1)]
-    workers: usize,
+    /// The web shell's folder; `none` serves only /api (for a front end deployed elsewhere, or a desktop app).
     #[arg(long, env = "REVIEWER_WEB_DIR", default_value = "web")]
     web_dir: PathBuf,
+    /// Seconds between looks at the repositories with automatic review on (at least 15).
+    #[arg(long, env = "REVIEWER_POLL_SECS", default_value_t = 60)]
+    poll_secs: u64,
+    /// GitHub's API (GitHub Enterprise's, or a stand-in).
+    #[arg(long, env = "REVIEWER_GITHUB_API_URL", default_value = DEFAULT_API_URL)]
+    github_api_url: String,
+    /// A GitHub token; else GITHUB_TOKEN, GH_TOKEN, then the GitHub CLI's login on this machine (gh auth token).
+    #[arg(long, env = "REVIEWER_GITHUB_TOKEN", hide_env_values = true)]
+    github_token: Option<String>,
 
     #[arg(long, env = "REVIEWER_MODEL", default_value = "deepseek/deepseek-v4.1-flash")]
     model: String,
@@ -56,6 +64,15 @@ async fn main() -> Result<()> {
     let Some(api_key) = args.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty()) else {
         bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
     };
+    // Read once at startup; the log says where it came from, never what it is.
+    let github = match args.github_token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => Some((t, TokenSource::Environment)),
+        None => github::resolve_token(),
+    };
+    match &github {
+        Some((_, source)) => eprintln!("GitHub: using {}", source.describe()),
+        None => eprintln!("GitHub: not connected (no REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, and no `gh auth login`); pull requests cannot be reviewed or posted"),
+    }
     let config = Config {
         llm_url: args.llm_url,
         api_key,
@@ -64,14 +81,17 @@ async fn main() -> Result<()> {
         output_price: args.llm_output_price,
         prompts_dir: args.prompts_dir,
         batch_chars: args.batch_chars,
+        github_api_url: args.github_api_url,
+        github_token: github.as_ref().map(|(t, _)| t.clone()),
     };
     let settings = Settings {
         database_url: args.database_url,
         repos_dir: args.repos_dir.unwrap_or_else(|| args.data_dir.join("repos")),
         data_dir: args.data_dir,
         bind: args.bind,
-        workers: args.workers.clamp(1, 16),
-        web_dir: args.web_dir,
+        web_dir: (args.web_dir.as_os_str() != "none").then_some(args.web_dir),
+        poll_secs: args.poll_secs.max(15),
+        github_source: github.map(|(_, s)| s),
         modules: Enabled::parse(&args.modules)?,
         modules_dir: args.modules_dir,
     };

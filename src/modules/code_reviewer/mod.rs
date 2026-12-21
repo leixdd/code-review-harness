@@ -4,23 +4,37 @@
 //! Routes (under `/api`): `GET /repos` (the checkouts a review may name),
 //! `POST /estimates` (what a review would cost and which guidelines it
 //! would use, without calling a model), `POST /reviews`, `GET /reviews`,
-//! `GET /reviews/{id}`, `GET /reviews/{id}/report` (Markdown).
-//! Tables: `reviews` (migrations 1000-1999). Page: `/reviews`.
-//! It offers other modules nothing yet, and uses none.
+//! `GET /reviews/{id}`, `GET /reviews/{id}/report` (Markdown),
+//! `GET /reviews/{id}/post-preview`, `POST /reviews/{id}/post`,
+//! `GET|PUT /settings` (reviews running at once); GitHub:
+//! `GET /github`, `POST|GET /repositories`, `GET|PUT|DELETE
+//! /repositories/{id}`, `GET /repositories/{id}/pulls`,
+//! `POST /repositories/{id}/pulls/{number}/reviews`. The whole API is in
+//! docs/api.md. Tables: `reviews`, `repositories`, `settings` (migrations
+//! 1000-1999).
+//! Pages: `/reviews`, `/repositories`, `/settings`. It offers other modules nothing
+//! yet, and uses none.
 //!
 //! The logic is the pipeline's; this module queues reviews in Postgres,
-//! runs them on its workers and answers the API. The page stays thin.
+//! runs them on its workers, looks for new pull requests (the poller) and
+//! answers the API. The page stays thin: anything it does, the API does.
 
 mod api;
 mod db;
 pub mod model;
+mod poller;
 mod worker;
 
 use crate::pipeline::Config;
 use crate::server::module::Module;
+use crate::shared::github::TokenSource;
 use crate::shared::types::Material;
 use anyhow::{Context, Result};
 use axum::routing::{get, post};
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::Duration;
+use uuid::Uuid;
 use axum::Router;
 use sqlx::migrate::Migrator;
 use sqlx::PgPool;
@@ -34,7 +48,7 @@ pub static MODULE: Module = Module {
     material: Material::Code,
     order: 1,
     name: "Code reviewer",
-    pages: &["/reviews", "/reviews/{*rest}"],
+    pages: &["/reviews", "/reviews/{*rest}", "/repositories", "/repositories/{*rest}", "/settings"],
     migrations: &MIGRATIONS,
     bridges: &[],
 };
@@ -52,6 +66,10 @@ pub struct ReviewerState {
     pub diffs_dir: PathBuf,
     /// Wakes a worker when a review is queued.
     pub queued: Notify,
+    /// Where the GitHub token in `config` came from.
+    pub github_source: Option<TokenSource>,
+    /// Reviews being posted by hand right now.
+    pub posting: Mutex<HashSet<Uuid>>,
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
@@ -61,13 +79,26 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/reviews", post(api::create).get(api::list))
         .route("/reviews/{id}", get(api::one))
         .route("/reviews/{id}/report", get(api::report))
+        .route("/reviews/{id}/post-preview", get(api::post_preview))
+        .route("/reviews/{id}/post", post(api::post))
+        .route("/settings", get(api::settings).put(api::update_settings))
+        .route("/github", get(api::github))
+        .route("/repositories", post(api::connect).get(api::repositories))
+        .route("/repositories/{id}", get(api::repository).put(api::update_repository).delete(api::remove_repository))
+        .route("/repositories/{id}/pulls", get(api::pulls))
+        .route("/repositories/{id}/pulls/{number}/reviews", post(api::review_pull))
         .layer(axum::extract::DefaultBodyLimit::max(model::MAX_BODY_BYTES))
         .with_state(state)
 }
 
 /// Makes the module's folders, requeues what a previous process left
-/// running, and starts the workers.
-pub async fn start(pool: PgPool, config: Config, data_dir: &Path, repos_dir: &Path, workers: usize) -> Result<Arc<ReviewerState>> {
+/// running, and starts the workers and, when GitHub is connected, the
+/// poller for automatic review (every `poll_secs`, at least 15).
+///
+/// There are always `model::MAX_CONCURRENT` workers; how many reviews run
+/// at once is the `settings` table's limit, checked where a review is
+/// claimed (`db::claim`), so it can change while the server runs.
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
@@ -75,9 +106,15 @@ pub async fn start(pool: PgPool, config: Config, data_dir: &Path, repos_dir: &Pa
     if requeued > 0 {
         eprintln!("Requeued {requeued} review(s) left running by a previous process");
     }
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new() });
-    for _ in 0..workers.max(1) {
+    let github = config.github_token.is_some();
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Mutex::new(HashSet::new()) });
+    for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
+    }
+    if github {
+        tokio::spawn(poller::run(state.clone(), Duration::from_secs(poll_secs.max(15))));
+    } else {
+        eprintln!("Automatic review is off: GitHub is not connected");
     }
     Ok(state)
 }

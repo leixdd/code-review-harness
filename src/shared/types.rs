@@ -2,6 +2,7 @@
 //! a parsed diff, a finding and its check, and a review as reported. No
 //! logic that belongs to one tool lives here.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// What a tool or module works on: its category in the maps
@@ -272,6 +273,14 @@ pub struct Finding {
     pub check: Option<Check>,
 }
 
+impl Finding {
+    /// Whether the second look thinks it is wrong (a likely false
+    /// positive). It is kept either way.
+    pub fn rejected(&self) -> bool {
+        self.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected)
+    }
+}
+
 /// A file (or part of one) that was not reviewed, and why.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skipped {
@@ -309,6 +318,88 @@ pub struct Review {
     pub dropped: u32,
     pub checked: bool,
     pub guidelines: GuidelinesUsed,
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl Review {
+    /// The review in one sentence: how it ended and what it found. Only a
+    /// complete review with no findings says the code came back clean.
+    pub fn headline(&self) -> String {
+        let kept = self.findings.iter().filter(|f| !f.rejected()).count();
+        let doubtful = self.findings.len() - kept;
+        let files = plural(self.files_reviewed.len(), "file", "files");
+        let found = if self.findings.is_empty() {
+            "no findings".to_string()
+        } else if doubtful == 0 {
+            plural(kept, "finding", "findings")
+        } else {
+            format!("{} and {} the check thinks {} wrong", plural(kept, "finding", "findings"), doubtful, if doubtful == 1 { "is" } else { "are" })
+        };
+        match self.status {
+            Status::Complete if self.findings.is_empty() => format!("Review complete: {files} reviewed, no problems found."),
+            Status::Complete => format!("Review complete: {files} reviewed, {found}."),
+            Status::Incomplete => format!(
+                "Review incomplete: {files} reviewed, {found}; {} could not be reviewed. This is not a clean result.",
+                plural(self.skipped.iter().filter(|s| !s.by_design).count(), "part", "parts")
+            ),
+            Status::NothingToReview if self.findings.is_empty() => "Nothing was reviewed: the diff holds no reviewable changes. This is not a clean result.".to_string(),
+            Status::NothingToReview => format!("Nothing was sent for review (no reviewable changes), but the local checks made {found}. This is not a clean result."),
+        }
+    }
+}
+
+/// A repository on a git host, as connecting one checks it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepoInfo {
+    /// `owner/name`, in the host's own spelling.
+    pub full_name: String,
+    pub default_branch: String,
+    pub private: bool,
+}
+
+/// An open pull request, as the git host lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullRequest {
+    pub number: u64,
+    pub title: String,
+    /// The login of whoever opened it.
+    pub author: String,
+    pub draft: bool,
+    /// The commit at its head now.
+    pub head_sha: String,
+    /// The branch it would merge into, and the branch it comes from.
+    pub base_ref: String,
+    pub head_ref: String,
+    pub html_url: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One comment on a line of a pull request's new side.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InlineComment {
+    pub path: String,
+    pub line: u32,
+    pub body: String,
+}
+
+/// A review to post on a pull request: it only ever comments (it never
+/// approves or requests changes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewPost {
+    /// The commit the comments are about (the head that was reviewed).
+    pub commit_id: String,
+    pub body: String,
+    pub comments: Vec<InlineComment>,
+}
+
+/// A review the host accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostedReview {
+    pub html_url: String,
 }
 
 #[cfg(test)]

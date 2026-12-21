@@ -1,7 +1,9 @@
 //! The code reviewer's workers: each claims the oldest queued review, runs
 //! it through the pipeline off the async runtime, and stores how it ended.
 //! Stage changes and progress travel over a channel to a task that writes
-//! them, so the run never waits on the database.
+//! them, so the run never waits on the database. A pull request review
+//! whose row says `post` is posted as it finishes; posting failing never
+//! fails the review, and a failed review posts nothing.
 
 use super::model::{Progress, StoredRequest};
 use super::{db, model, ReviewerState};
@@ -9,7 +11,6 @@ use crate::pipeline::{self, Request, Source, Stage};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 enum Report {
     Stage(Stage),
@@ -19,7 +20,7 @@ enum Report {
 pub async fn run(state: Arc<ReviewerState>) {
     loop {
         match db::claim(&state.pool).await {
-            Ok(Some(row)) => one(&state, row.id, row.request.0).await,
+            Ok(Some(row)) => one(&state, row).await,
             Ok(None) => {
                 // Woken when a review is queued; the timeout covers a wake
                 // that another worker took and rows requeued elsewhere.
@@ -35,6 +36,9 @@ pub async fn run(state: Arc<ReviewerState>) {
 
 /// The pipeline's request for a stored one, read when the review starts.
 async fn request_of(state: &ReviewerState, stored: &StoredRequest) -> Result<Request, String> {
+    if let (Some(repo), Some(number)) = (&stored.pull_repo, stored.pull_number) {
+        return Ok(Request { source: Source::Pull { repo: repo.clone(), number }, guidelines: stored.guidelines.clone(), checks: stored.checks });
+    }
     let source = match (&stored.repo, &stored.diff_file) {
         (Some(name), _) => {
             let path = model::repo_path(&state.repos_dir, name).ok_or_else(|| format!("The checkout \"{name}\" is no longer there."))?;
@@ -49,7 +53,8 @@ async fn request_of(state: &ReviewerState, stored: &StoredRequest) -> Result<Req
     Ok(Request { source, guidelines: stored.guidelines.clone(), checks: stored.checks })
 }
 
-async fn one(state: &Arc<ReviewerState>, id: Uuid, stored: StoredRequest) {
+async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
+    let (id, stored, post) = (row.id, row.request.0, row.post);
     let request = match request_of(state, &stored).await {
         Ok(r) => r,
         Err(why) => {
@@ -102,7 +107,19 @@ async fn one(state: &Arc<ReviewerState>, id: Uuid, stored: StoredRequest) {
     let _ = writer.await;
 
     let saved = match result {
-        Ok(Ok(done)) => db::finish(&state.pool, id, &done.review, &done.usage, &done.prompts).await,
+        Ok(Ok(done)) => {
+            let head = done.pull.as_ref().map(|p| p.head_sha.clone());
+            let posted = match (&done.pull, post) {
+                (Some(pull), true) => Some(post_now(state, &done.review, pull).await),
+                _ => None,
+            };
+            let posting = match &posted {
+                Some(Ok(url)) => db::Posting { url: Some(url), error: None },
+                Some(Err(e)) => db::Posting { url: None, error: Some(e) },
+                None => db::Posting::default(),
+            };
+            db::finish(&state.pool, id, &done.review, &done.usage, &done.prompts, head.as_deref(), posting).await
+        }
         Ok(Err(failure)) => db::fail(&state.pool, id, &failure.error, Some(&failure.usage), Some(&failure.prompts)).await,
         Err(e) => db::fail(&state.pool, id, &format!("the review stopped unexpectedly: {e}"), None, None).await,
     };
@@ -112,5 +129,21 @@ async fn one(state: &Arc<ReviewerState>, id: Uuid, stored: StoredRequest) {
     // The pasted diff is not kept once its review has ended.
     if let Some(file) = &stored.diff_file {
         let _ = tokio::fs::remove_file(state.diffs_dir.join(file)).await;
+    }
+}
+
+/// Posts a finished review as drafted, off the async runtime. The posted
+/// review's address, or why it could not be posted, as a sentence.
+async fn post_now(state: &ReviewerState, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<String, String> {
+    let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
+    match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
+        Ok(Ok(posted)) => {
+            if !posted.inline {
+                eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+            }
+            Ok(posted.html_url)
+        }
+        Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
+        Err(e) => Err(format!("Posting to the pull request stopped unexpectedly: {e}")),
     }
 }

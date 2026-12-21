@@ -16,9 +16,10 @@ platform/usage 0       # counting what calls used; prices and cost
 platform/provider 0    # the model trait and the cloud model
 platform/prompts 0     # the prompt engine: files, comments, placeholders, fingerprint
 
-# 1. Shared (src/shared/): plain data types and running git.
+# 1. Shared (src/shared/): plain data types, running git, a git host's API.
 shared/types 1         # Material, Severity, Stack, the parsed diff, Finding, Review
 shared/git 1           # running git as a program
+shared/github 1        # a git host's pull requests: the GitHost trait and GitHub's REST API
 
 # 2. Tools (src/tools/<tool>/): one job each.
 closed 2
@@ -30,6 +31,9 @@ tools/review_changes 2   # the chat model reviews a batch
 tools/check_finding 2    # the chat model checks a finding
 tools/estimate 2         # what a review will cost
 tools/report 2           # a review as Markdown
+tools/list_pull_requests 2  # a repository's pull requests open for review
+tools/fetch_pull_request 2  # a pull request's diff and the base's guidelines
+tools/post_review 2      # a review posted to its pull request as comments
 
 # Tool-to-tool imports allowed: none. The pipeline puts the tools together.
 

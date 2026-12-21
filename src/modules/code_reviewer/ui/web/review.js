@@ -3,7 +3,8 @@
 
 import { get } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
-import { money, statusBadge } from "./parts.js";
+import { money, pullLabel, statusBadge } from "./parts.js";
+import { postPanel } from "./post-preview.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 
@@ -29,11 +30,47 @@ function finding(f) {
 
 function running(r) {
   const p = r.progress || {};
-  const lines = [h("p", {}, r.status === "queued" ? "Waiting for a worker…" : `Working: ${r.stage || "starting"}…`)];
+  const waiting = r.queued_ahead === undefined || r.queued_ahead === null
+    ? "Waiting for a free slot…"
+    : `Waiting for a free slot (${r.queued_ahead} ahead).`;
+  const lines = [h("p", {}, r.status === "queued" ? waiting : `Working: ${r.stage || "starting"}…`)];
   if (p.guidelines && p.guidelines.notice) lines.push(h("p", { class: "notice" }, p.guidelines.notice));
   if (p.batches_total) lines.push(h("p", {}, `${p.batches_done} of ${p.batches_total} part${p.batches_total === 1 ? "" : "s"} reviewed.`));
   if (p.checks_total) lines.push(h("p", {}, `${p.checks_done} of ${p.checks_total} finding${p.checks_total === 1 ? "" : "s"} checked.`));
   return h("section", { class: "card", role: "status" }, lines);
+}
+
+// Which pull request the review was of, and whether it was posted there.
+function pullCard(r, reload) {
+  if (!r.pull) return null;
+  const p = r.pull;
+  const area = h("div", {});
+  const lines = [
+    h("p", {}, "Pull request: ", p.html_url ? h("a", { href: p.html_url, target: "_blank", rel: "noopener" }, pullLabel(r)) : pullLabel(r),
+      r.trigger === "auto" ? [" ", h("span", { class: "badge" }, "auto")] : null,
+      p.head_sha ? h("span", { class: "muted" }, ` at ${p.head_sha.slice(0, 7)}`) : null),
+  ];
+  if (r.posted_url) {
+    lines.push(h("p", {}, "Posted to the pull request: ", h("a", { href: r.posted_url, target: "_blank", rel: "noopener" }, r.posted_url)));
+  } else if (r.status === "done") {
+    if (r.post_error) lines.push(h("p", { class: "error" }, r.post_error));
+    else lines.push(h("p", { class: "muted" }, "Not posted: this repository's reviews wait to be posted with the Post button."));
+    const open = h("button", { type: "button", class: "primary" }, "Post to pull request");
+    open.addEventListener("click", () => {
+      open.hidden = true;
+      clear(area).append(postPanel(r.id, () => reload(), () => {
+        clear(area);
+        open.hidden = false;
+        open.focus();
+      }));
+    });
+    lines.push(h("div", { class: "actions" }, open));
+  } else if (r.status === "failed") {
+    lines.push(h("p", { class: "muted" }, "Not posted: the review failed."));
+  } else {
+    lines.push(h("p", { class: "muted" }, r.post ? "It is posted to the pull request when it finishes." : "It waits to be posted when it finishes."));
+  }
+  return h("section", { class: "card pull-card" }, lines, area);
 }
 
 function done(r) {
@@ -76,6 +113,8 @@ export function drawReview(main, id) {
       if (stopped) return;
       clear(title).append("Review ", statusBadge(r.status));
       clear(body);
+      const pull = pullCard(r, load);
+      if (pull) body.append(pull);
       if (r.status === "done") body.append(...done(r));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),

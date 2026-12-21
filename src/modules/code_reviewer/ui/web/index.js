@@ -1,8 +1,11 @@
-// The code reviewer's entry: registers its page with the shell.
+// The code reviewer's entry: registers its pages with the shell: Reviews,
+// Repositories and Settings.
 
 import { page } from "../../shell/registry.js";
 import { drawList } from "./reviews.js";
 import { drawReview } from "./review.js";
+import { drawRepositories, drawRepository } from "./repositories.js";
+import { drawSettings } from "./settings.js";
 
 export default {
   id: "code_reviewer",
@@ -14,6 +17,23 @@ export default {
       draw(main, path, go) {
         const id = path.split("/")[2];
         return id ? drawReview(main, id) : drawList(main, go);
+      },
+    });
+    page({
+      id: module.id + "-repositories",
+      nav: "Repositories",
+      paths: ["/repositories"],
+      draw(main, path, go) {
+        const id = path.split("/")[2];
+        return id ? drawRepository(main, id) : drawRepositories(main, go);
+      },
+    });
+    page({
+      id: module.id + "-settings",
+      nav: "Settings",
+      paths: ["/settings"],
+      draw(main) {
+        return drawSettings(main);
       },
     });
   },

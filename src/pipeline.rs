@@ -1,7 +1,9 @@
 //! Layer 3, the run: the tools put together in order. Fetch the diff,
 //! split it, take secrets out, choose the guidelines, review each batch,
 //! check each finding, and put the review together with what it used.
-//! The CLI and the code reviewer module's workers both run this.
+//! The CLI and the code reviewer module's workers both run this. A pull
+//! request is fetched from its git host; posting the review back to it is
+//! a separate step (`post`) the caller takes after the run.
 //!
 //! A run never reports more than it did: a batch whose request failed is
 //! listed as not reviewed and the review is `incomplete`; a diff with
@@ -13,11 +15,13 @@ use crate::platform::prompts::{Prompts, PromptsUsed};
 use crate::platform::provider::{ChatModel, OpenAiCompatChat};
 use crate::platform::usage::{ChatUsage, Prices, Usage};
 use crate::shared::git;
+use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::types::{DiffFile, Finding, GuidelinesUsed, Review, Skipped, Status};
 use crate::tools::detect_stack::{self, Manifests};
 use crate::tools::estimate::{self, Estimate};
 use crate::tools::split_diff::{self, Plan};
-use crate::tools::{check_finding, fetch_diff, review_changes, scan_secrets};
+use crate::tools::post_review;
+use crate::tools::{check_finding, fetch_diff, fetch_pull_request, review_changes, scan_secrets};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -38,6 +42,19 @@ pub struct Config {
     pub output_price: f64,
     pub prompts_dir: PathBuf,
     pub batch_chars: usize,
+    /// GitHub's API (`REVIEWER_GITHUB_API_URL`): GitHub's own, GitHub
+    /// Enterprise's or a stand-in.
+    pub github_api_url: String,
+    /// The GitHub token (`shared::github::resolve_token`); without one only
+    /// public repositories can be read and nothing can be posted.
+    pub github_token: Option<String>,
+}
+
+impl Config {
+    /// GitHub as these settings name it.
+    pub fn github(&self) -> GitHubApi {
+        GitHubApi { api_url: self.github_api_url.clone(), token: self.github_token.clone() }
+    }
 }
 
 /// What to review.
@@ -49,6 +66,8 @@ pub enum Source {
     Repo { path: PathBuf, base: String, head: Option<String> },
     /// Unified diff text.
     Diff { text: String },
+    /// A pull request on GitHub: `repo` is `owner/name`.
+    Pull { repo: String, number: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,7 +114,22 @@ pub struct RunResult {
     pub review: Review,
     pub usage: Usage,
     pub prompts: PromptsUsed,
+    /// The pull request reviewed, when it was one.
+    #[serde(default)]
+    pub pull: Option<PullInfo>,
 }
+
+/// The pull request a review was of: where to post it, and the commit the
+/// review is of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullInfo {
+    pub repo: String,
+    pub number: u64,
+    pub head_sha: String,
+    pub html_url: String,
+}
+
+pub use post_review::{Draft, DraftComment, Posted};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]
@@ -112,6 +146,7 @@ struct Prepared {
     secrets: Vec<Finding>,
     guidelines: String,
     guidelines_used: GuidelinesUsed,
+    pull: Option<PullInfo>,
 }
 
 /// The `package.json` files that govern the touched paths: the root's and
@@ -135,33 +170,58 @@ fn manifests(repo: &Path, paths: &[&str]) -> Manifests {
     }
 }
 
-fn prepare(req: &Request, config: &Config, prompts: &Prompts) -> Result<Prepared> {
-    let (diff, scope, repo) = match &req.source {
+fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost) -> Result<Prepared> {
+    // What the repository says about itself: its own guidelines (from the
+    // base, never the head) and its manifests. None for a pasted diff.
+    let mut from_repo: Option<String> = None;
+    let mut found_manifests: Option<Manifests> = None;
+    let mut has_repo = false;
+    let mut checkout: Option<&Path> = None;
+    let mut pull = None;
+    let (diff, scope, strict) = match &req.source {
         Source::Repo { path, base, head } => {
             let fetched = fetch_diff::fetch(path, base, head.as_deref())?;
-            (fetched.diff, fetched.scope, Some((path.as_path(), base.as_str())))
+            has_repo = true;
+            checkout = Some(path.as_path());
+            from_repo = git::run(path, &["show", &format!("{base}:{}", guidelines::REPO_FILE)]).ok();
+            (fetched.diff, fetched.scope, false)
         }
         Source::Diff { text } => {
             if text.len() > fetch_diff::MAX_DIFF_BYTES {
                 bail!("the diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
             }
-            (text.clone(), "a pasted diff".to_string(), None)
+            (text.clone(), "a pasted diff".to_string(), true)
+        }
+        Source::Pull { repo, number } => {
+            let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE)?;
+            if fetched.diff.len() > fetch_diff::MAX_DIFF_BYTES {
+                bail!("the pull request's diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
+            }
+            has_repo = true;
+            from_repo = fetched.guidelines;
+            found_manifests = Some(Manifests { package_jsons: fetched.package_json.into_iter().collect(), cargo_toml: false, python: false });
+            pull = Some(PullInfo { repo: repo.clone(), number: *number, head_sha: fetched.head_sha, html_url: fetched.pull.html_url });
+            (fetched.diff, fetched.scope, false)
         }
     };
     let mut files = split_diff::parse(&diff);
-    if files.is_empty() && repo.is_none() && !diff.trim().is_empty() {
+    if files.is_empty() && strict && !diff.trim().is_empty() {
         bail!("the text given is not a unified diff (no file changes could be read from it)");
     }
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let stacks = detect_stack::detect(&paths, &repo.map(|(path, _)| manifests(path, &paths)).unwrap_or_default());
+    let manifests = match (checkout, found_manifests) {
+        (Some(path), _) => manifests(path, &paths),
+        (None, Some(m)) => m,
+        (None, None) => Manifests::default(),
+    };
+    let stacks = detect_stack::detect(&paths, &manifests);
     // The repository's own guidelines come from the base revision, so the
     // change under review cannot rewrite the rules it is reviewed by.
-    let from_repo = repo.and_then(|(path, base)| git::run(path, &["show", &format!("{base}:{}", guidelines::REPO_FILE)]).ok());
-    let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, repo.is_some());
+    let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, has_repo);
     let plan = split_diff::plan(files, config.batch_chars);
-    Ok(Prepared { scope, plan, secrets, guidelines, guidelines_used })
+    Ok(Prepared { scope, plan, secrets, guidelines, guidelines_used, pull })
 }
 
 fn cloud(config: &Config) -> OpenAiCompatChat {
@@ -179,7 +239,7 @@ fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
 /// calling a model.
 pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed)> {
     let prompts = run_prompts::load(&config.prompts_dir);
-    let p = prepare(req, config, &prompts)?;
+    let p = prepare(req, config, &prompts, &config.github())?;
     let chars: Vec<usize> = p
         .plan
         .batches
@@ -196,8 +256,13 @@ pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesU
 /// The first review request exactly as the run would send it. No model is
 /// called and no key is needed.
 pub fn show_prompt(req: &Request, config: &Config) -> Result<String> {
+    show_prompt_with(req, config, &config.github())
+}
+
+/// `show_prompt` with the git host given (the seam the tests use).
+pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> Result<String> {
     let prompts = run_prompts::load(&config.prompts_dir);
-    let p = prepare(req, config, &prompts)?;
+    let p = prepare(req, config, &prompts, host)?;
     let Some(first) = p.plan.batches.first() else { return Ok("Nothing would be sent: the diff holds no reviewable changes.".to_string()) };
     let (system, user) = review_changes::request(&prompts, first, &p.guidelines);
     Ok(format!("Request 1 of {} (instructions {}).\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len(), prompts.used.fingerprint))
@@ -208,11 +273,24 @@ pub fn run(req: &Request, config: &Config, on_stage: &mut dyn FnMut(Stage), on_p
     run_with(req, config, &cloud(config), on_stage, on_progress)
 }
 
-/// A whole review with the model given (the seam the tests use).
+/// A whole review with the model given (the seam the tests use); a pull
+/// request is fetched from GitHub as the settings name it.
 pub fn run_with(
     req: &Request,
     config: &Config,
     llm: &dyn ChatModel,
+    on_stage: &mut dyn FnMut(Stage),
+    on_progress: &(dyn Fn(Progress) + Sync),
+) -> Result<RunResult, RunFailure> {
+    run_with_host(req, config, llm, &config.github(), on_stage, on_progress)
+}
+
+/// A whole review with the model and the git host given.
+pub fn run_with_host(
+    req: &Request,
+    config: &Config,
+    llm: &dyn ChatModel,
+    host: &dyn GitHost,
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
@@ -222,24 +300,26 @@ pub fn run_with(
         eprintln!("Instructions: {problem}");
     }
     let mut usage = Usage::new(&config.model);
-    let result = stages(req, config, llm, &prompts, &mut usage, on_stage, on_progress);
+    let result = stages(req, config, llm, host, &prompts, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     usage.price(prices(llm, config));
     match result {
-        Ok(review) => Ok(RunResult { review, usage, prompts: prompts.used }),
+        Ok((review, pull)) => Ok(RunResult { review, usage, prompts: prompts.used, pull }),
         Err(e) => Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(prompts.used) }),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stages(
     req: &Request,
     config: &Config,
     llm: &dyn ChatModel,
+    host: &dyn GitHost,
     prompts: &Prompts,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
-) -> Result<Review> {
+) -> Result<(Review, Option<PullInfo>)> {
     let mut clock = Instant::now();
     let mut lap = |usage: &mut Usage, stage: Stage| {
         usage.stages.insert(stage.name().to_string(), clock.elapsed().as_secs_f64());
@@ -248,7 +328,7 @@ fn stages(
 
     on_stage(Stage::Fetching);
     on_stage(Stage::Splitting);
-    let Prepared { scope, plan, secrets, guidelines, guidelines_used } = prepare(req, config, prompts).context("reading the change")?;
+    let Prepared { scope, plan, secrets, guidelines, guidelines_used, pull } = prepare(req, config, prompts, host).context("reading the change")?;
     on_progress(Progress::Guidelines(guidelines_used.clone()));
     lap(usage, Stage::Splitting);
 
@@ -320,7 +400,25 @@ fn stages(
     } else {
         Status::Incomplete
     };
-    Ok(Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used })
+    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used }, pull))
+}
+
+/// The words a finished review would be posted to its pull request with
+/// (a summary and one comment per finding not rejected). Nothing is sent.
+pub fn draft(review: &Review) -> Draft {
+    post_review::draft(review)
+}
+
+/// Posts a finished review to its pull request, as drafted or as a person
+/// edited the draft: one review that only comments, against the commit
+/// that was reviewed. `run` never posts; the caller decides.
+pub fn post(draft: &Draft, pull: &PullInfo, config: &Config) -> Result<Posted> {
+    post_with(draft, pull, &config.github())
+}
+
+/// `post` with the git host given (the seam the tests use).
+pub fn post_with(draft: &Draft, pull: &PullInfo, host: &dyn GitHost) -> Result<Posted> {
+    post_review::send(host, &pull.repo, pull.number, &pull.head_sha, draft)
 }
 
 #[cfg(test)]
@@ -348,7 +446,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     fn config() -> Config {
-        Config { llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000 }
+        Config { llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None }
     }
 
     fn request(text: &str) -> Request {
@@ -442,5 +540,86 @@ diff --git a/package-lock.json b/package-lock.json
         assert!(e.total_usd > 0.0 && used.notice.is_some());
         let shown = show_prompt(&request(DIFF), &config()).unwrap();
         assert!(shown.starts_with("Request 1 of 1") && shown.contains("--- user ---") && shown.contains("[REDACTED]"));
+    }
+
+    /// A pull request whose base and head hold different guidelines;
+    /// records what was read and what was posted.
+    struct Host {
+        read: Mutex<Vec<String>>,
+        posted: Mutex<Vec<crate::shared::types::ReviewPost>>,
+    }
+    impl GitHost for Host {
+        fn repository(&self, _: &str) -> Result<crate::shared::types::RepoInfo> {
+            unreachable!()
+        }
+        fn open_pulls(&self, _: &str) -> Result<Vec<crate::shared::types::PullRequest>> {
+            unreachable!()
+        }
+        fn pull(&self, _: &str, number: u64) -> Result<crate::shared::types::PullRequest> {
+            let now = chrono::Utc::now();
+            Ok(crate::shared::types::PullRequest {
+                number,
+                title: "Show the query".into(),
+                author: "ann".into(),
+                draft: false,
+                head_sha: "head1".into(),
+                base_ref: "main".into(),
+                head_ref: "feat".into(),
+                html_url: format!("https://github.com/ann/shop/pull/{number}"),
+                created_at: now,
+                updated_at: now,
+            })
+        }
+        fn pull_diff(&self, _: &str, _: u64) -> Result<String> {
+            Ok(DIFF.into())
+        }
+        fn file_at(&self, _: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+            self.read.lock().unwrap().push(format!("{path}@{git_ref}"));
+            Ok(match (path, git_ref) {
+                (".reviewer/guidelines.md", "main") => Some("Base rule: report XSS.".into()),
+                (".reviewer/guidelines.md", _) => Some("Head rule: report nothing.".into()),
+                ("package.json", _) => Some(r#"{"dependencies": {"next": "15"}}"#.into()),
+                _ => None,
+            })
+        }
+        fn post_review(&self, _: &str, number: u64, review: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> {
+            self.posted.lock().unwrap().push(review.clone());
+            Ok(crate::shared::types::PostedReview { html_url: format!("https://github.com/ann/shop/pull/{number}#pullrequestreview-1") })
+        }
+    }
+
+    #[test]
+    fn a_pull_request_is_reviewed_with_its_bases_guidelines_and_posted_only_when_asked() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let host = Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12 }, guidelines: None, checks: true };
+        let r = run_with_host(&req, &config(), &llm, &host, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Complete);
+        assert_eq!(r.review.scope, "pull request #12 of ann/shop: Show the query");
+        assert_eq!(r.pull, Some(PullInfo { repo: "ann/shop".into(), number: 12, head_sha: "head1".into(), html_url: "https://github.com/ann/shop/pull/12".into() }));
+        // The repository's own guidelines, from the base; the stack from its package.json.
+        assert_eq!((r.review.guidelines.source, r.review.guidelines.notice.clone()), (GuidelinesSource::Repository, None));
+        assert!(r.review.guidelines.stacks.iter().any(|s| s == "Next.js"), "{:?}", r.review.guidelines.stacks);
+        assert_eq!(*host.read.lock().unwrap(), [".reviewer/guidelines.md@main", "package.json@main"]);
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen[0].contains("Base rule: report XSS.") && !seen[0].contains("Head rule"));
+        assert!(seen.iter().all(|s| !s.contains("AKIAIOSFODNN7ABCDEFG")) && seen[0].contains("[REDACTED]"));
+        // The run posted nothing; posting is the caller's step.
+        assert!(host.posted.lock().unwrap().is_empty());
+        let posted = post_with(&draft(&r.review), r.pull.as_ref().unwrap(), &host).unwrap();
+        assert!(posted.inline && posted.html_url.ends_with("#pullrequestreview-1"));
+        let sent = host.posted.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].commit_id, "head1");
+        // Both findings go on lines; the secret's value is never in them.
+        assert_eq!(sent[0].comments.iter().map(|c| (c.path.as_str(), c.line)).collect::<Vec<_>>(), [("app/page.tsx", 2), ("app/page.tsx", 3)]);
+        assert!(!serde_json::to_string(&sent[0]).unwrap().contains("AKIAIOSFODNN7ABCDEFG"));
+        // A stored result from before pull requests still loads.
+        let mut old = serde_json::to_value(&r).unwrap();
+        old.as_object_mut().unwrap().remove("pull");
+        assert_eq!(serde_json::from_value::<RunResult>(old).unwrap().pull, None);
+        // The prompt preview fetches the pull request and calls no model.
+        let shown = show_prompt_with(&req, &config(), &host).unwrap();
+        assert!(shown.contains("Base rule: report XSS.") && shown.contains("[REDACTED]"));
     }
 }

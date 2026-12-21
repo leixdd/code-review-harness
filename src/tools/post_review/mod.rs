@@ -1,0 +1,24 @@
+//! Tool: post a finished review to its pull request as comments.
+//!
+//! Its one job: turn a `Review` into the words of one pull request review
+//! (`draft`: a summary, and one comment on the line of each finding the
+//! check did not reject, at most 30) and send it (`send`: one review that
+//! only comments; never approves or requests changes). Nothing the model
+//! or the repository wrote can mention a person or inject HTML: mentions
+//! are broken and `<` escaped. When the host refuses the line comments
+//! (a line it does not show), it is sent again with every comment in the
+//! summary instead. In: a `Review`; then a `GitHost`, `owner/name`, the
+//! number, the reviewed commit and the draft (as drafted or as a person
+//! edited it). Out: `Draft`; `Posted { html_url, inline }`. It calls no
+//! model; it costs one or two requests to the git host.
+
+mod draft;
+mod send;
+
+pub use draft::{draft, neutralise, Draft, DraftComment, MAX_INLINE};
+pub use send::{send, Posted};
+
+use crate::shared::types::Material;
+
+pub const CATEGORY: Material = Material::Code;
+pub const NAME: &str = "Post a review to its pull request as comments";

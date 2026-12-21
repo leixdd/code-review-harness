@@ -2,7 +2,7 @@
 
 One record per decision, in [MADR](https://adr.github.io/madr/) format. A decision that changes gets a new record; the old one is marked superseded, not deleted. New records start from [template.md](template.md).
 
-"Decided by" says who made the call. Records marked Implementer were choices made while building; the owner confirmed all of them on 2026-12-21.
+"Decided by" says who made the call. Records marked Implementer were choices made while building; the owner confirmed 0007-0013 on 2026-12-21. 0014-0018 record the owner's decisions of 2026-12-21 and the implementer's choices around them; the implementer's parts are not yet reviewed by the owner.
 
 | No. | Decision | Decided by |
 |---|---|---|
@@ -19,12 +19,16 @@ One record per decision, in [MADR](https://adr.github.io/madr/) format. A decisi
 | [0011](0011-agent-roles-for-development.md) | Agent roles: an orchestrator, a developer and a tester | Owner |
 | [0012](0012-commits-as-the-owner.md) | Make commits as the owner's GitHub account | Owner |
 | [0013](0013-reviews-queued-in-postgres.md) | Queue reviews in Postgres and run them on workers | Implementer, confirmed by the owner |
+| [0014](0014-github-access-with-a-token-from-the-environment-or-gh.md) | GitHub access with a token, taken from the environment or the machine's `gh` login | Owner (reuse the `gh` login); written up by the implementer, not yet reviewed |
+| [0015](0015-auto-review-by-polling-new-pull-requests-once.md) | Auto review by polling, for pull requests opened after it is switched on, once each | Implementer, not yet reviewed by the owner |
+| [0016](0016-post-one-review-that-only-comments.md) | Post one GitHub review that only comments, with inline comments on findings and mentions neutralised; posting is a per-repository toggle with a preview-and-edit step | Owner (the toggle and the preview); the form by the implementer, not yet reviewed |
+| [0017](0017-the-backend-is-a-rest-api-independent-of-its-front-ends.md) | The backend is a REST API independent of its front ends | Owner |
+| [0018](0018-a-queue-with-a-configurable-limit-on-reviews-running-at-once.md) | A queue with a configurable limit on reviews running at once | Owner (3 by default, set in the page); enforcement by the implementer, not yet reviewed |
 
 ## Not decided yet
 
 Raised while building, with no decision recorded:
 
-- Connecting a repository by URL, listing its pull requests, reviewing one with a button and posting the review back as comments.
 - A page for editing each stack's review guidelines.
 - Using a decision model to choose a repository's default review standards.
 - Bringing the page's styles in line with the marketing harness's design tokens and Tailwind build, and adding Japanese.

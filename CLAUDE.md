@@ -17,6 +17,7 @@ cargo clippy --all-targets -- -D warnings
 devtools/arch/check-deps.sh            # before committing
 NOVITA_API_KEY=... ./target/release/reviewer <checkout> --base main [--head <branch>]
 ./target/release/reviewer <checkout> --base main --show-prompt     # no key, no model
+./target/release/reviewer --pr owner/name#12 [--post]              # a GitHub pull request (token: env or `gh auth login`)
 DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... ./target/release/reviewer-server
 ```
 
@@ -47,4 +48,6 @@ Built and tested: 43 unit tests, clippy clean, the layer check clean; the server
 
 Also one real review through the server and page (9 findings, $0.0071). Not yet verified: how the reviewer does on sound code (false positives) and on large changes; whether the check ever rejects a real model's finding.
 
-Not built yet: connecting a repository by URL, listing its pull requests and posting the review back as comments; a page for editing each stack's guidelines; whole-file context beyond the diff; Japanese for the page; a costs module and budget.
+GitHub pull requests (2026-12-21): connecting a repository, listing its open pull requests, reviewing one with a button, automatic review of new pull requests (polling), posting the review as one GitHub review that only comments (a per-repository toggle, with a preview-and-edit step when it is off), the token from the environment or the machine's `gh` login, an API-only server mode (`REVIEWER_WEB_DIR=none`; every route in `docs/api.md`), and a queue with a limit on reviews running at once set on the Settings page (default 3). 64 unit tests; run end to end against a stand-in GitHub API and model (connect, list, manual review posted, auto post off with an edited post from the page, automatic review of pull requests opened after the switch, the 422 fallback, the `gh` token source, no token, API-only, the concurrency limit; the pages at 1280 light and 390 dark). Not yet run against GitHub itself.
+
+Not built yet: a page for editing each stack's guidelines; whole-file context beyond the diff; Japanese for the page; a costs module and budget.

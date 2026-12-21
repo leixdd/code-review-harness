@@ -1,0 +1,415 @@
+//! A git host's pull requests: the `GitHost` trait and GitHub's REST API
+//! behind it. Plain calls and plain data: which pull requests to review,
+//! what a review says and when to post it belong to the tools and the
+//! modules above. Tests use a fake `GitHost`; nothing here is called
+//! without a network.
+//!
+//! The token is sent only in the `Authorization` header and never appears
+//! in an error or a log line.
+
+use super::types::{PostedReview, PullRequest, RepoInfo, ReviewPost};
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// GitHub's API, unless `REVIEWER_GITHUB_API_URL` says otherwise.
+pub const DEFAULT_API_URL: &str = "https://api.github.com";
+
+/// Pages of 100 read at most when listing pull requests.
+const MAX_PAGES: u32 = 10;
+
+/// What the reviewer needs from a git host.
+pub trait GitHost: Sync {
+    /// The repository `owner/name`, when it exists and the token can see it.
+    fn repository(&self, full_name: &str) -> Result<RepoInfo>;
+    /// Its open pull requests, drafts included, in the host's order.
+    fn open_pulls(&self, full_name: &str) -> Result<Vec<PullRequest>>;
+    fn pull(&self, full_name: &str, number: u64) -> Result<PullRequest>;
+    /// The pull request's unified diff (its base's merge base against its head).
+    fn pull_diff(&self, full_name: &str, number: u64) -> Result<String>;
+    /// A file's text at a branch or commit; `None` when it is not there.
+    fn file_at(&self, full_name: &str, path: &str, git_ref: &str) -> Result<Option<String>>;
+    /// Posts one review that only comments. An error the host answered
+    /// carries its status as a `HostError`.
+    fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview>;
+}
+
+/// An answer from the host that was not a success: its HTTP status and a
+/// sentence a user can act on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// The status of a host's answer inside an error, when it was one.
+pub fn host_status(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<HostError>().map(|h| h.status)
+}
+
+/// GitHub's REST API (or GitHub Enterprise's, or a stand-in at `api_url`).
+#[derive(Clone)]
+pub struct GitHubApi {
+    pub api_url: String,
+    /// Without one only public repositories can be read, at a low rate,
+    /// and nothing can be posted.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for GitHubApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubApi").field("api_url", &self.api_url).field("token", &self.token.as_ref().map(|_| "<set>")).finish()
+    }
+}
+
+/// Where the GitHub token came from. The token itself is never shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum TokenSource {
+    /// `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN` or `GH_TOKEN` (or the flag).
+    #[serde(rename = "environment")]
+    Environment,
+    /// The GitHub CLI's login on this machine (`gh auth token`).
+    #[serde(rename = "gh")]
+    GhCli,
+}
+
+impl TokenSource {
+    pub fn describe(self) -> &'static str {
+        match self {
+            TokenSource::Environment => "a token from the environment",
+            TokenSource::GhCli => "the GitHub CLI's login on this machine (gh auth token)",
+        }
+    }
+}
+
+/// The variables read for a token, in order.
+pub const TOKEN_VARS: [&str; 3] = ["REVIEWER_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
+
+/// The GitHub token to use: `REVIEWER_GITHUB_TOKEN`, then `GITHUB_TOKEN`,
+/// then `GH_TOKEN`, then the GitHub CLI's login (`gh auth token`), so a
+/// machine where someone has run `gh auth login` needs nothing else.
+/// `None` when there is none; a missing `gh` is not an error.
+pub fn resolve_token() -> Option<(String, TokenSource)> {
+    resolve_token_with(&|name| std::env::var(name).ok(), &gh_auth_token)
+}
+
+/// `resolve_token` with the environment and `gh` given (the tests' seam).
+pub fn resolve_token_with(env: &dyn Fn(&str) -> Option<String>, gh: &dyn Fn() -> Option<String>) -> Option<(String, TokenSource)> {
+    let clean = |t: Option<String>| t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    TOKEN_VARS
+        .iter()
+        .find_map(|name| clean(env(name)))
+        .map(|t| (t, TokenSource::Environment))
+        .or_else(|| clean(gh()).map(|t| (t, TokenSource::GhCli)))
+}
+
+/// `gh auth token`, run as a program (no shell) for at most 5 seconds.
+/// Any failure (no `gh`, not logged in, too slow) is `None`.
+fn gh_auth_token() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("gh").args(["auth", "token"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).env("GH_PROMPT_DISABLED", "1").spawn().ok()?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if started.elapsed() > Duration::from_secs(5) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(child.stdout.as_mut()?, &mut out).ok()?;
+    Some(out.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// `owner/name` from what a person pastes: `owner/name` or
+/// `https://github.com/owner/name`, with or without `.git` or a trailing
+/// slash. Each part is letters, digits, `.`, `_` and `-` only.
+pub fn parse_repo(input: &str) -> Result<String> {
+    let s = input.trim();
+    let rest = s.strip_prefix("https://github.com/").unwrap_or(s);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let parts: Vec<&str> = rest.split('/').collect();
+    let part_ok = |p: &str| !p.is_empty() && p.len() <= 100 && !p.contains("..") && p != "." && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if parts.len() != 2 || !parts.iter().all(|p| part_ok(p)) {
+        bail!("\"{}\" is not a GitHub repository: give owner/name or https://github.com/owner/name.", s.chars().take(200).collect::<String>());
+    }
+    Ok(format!("{}/{}", parts[0], parts[1]))
+}
+
+/// A pull request from `owner/name#12` or
+/// `https://github.com/owner/name/pull/12` (anything after the number,
+/// such as `/files`, is ignored).
+pub fn parse_pull(input: &str) -> Result<(String, u64)> {
+    let s = input.trim();
+    let bad = || anyhow!("\"{}\" is not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12.", s.chars().take(200).collect::<String>());
+    let (repo, number) = if let Some(rest) = s.strip_prefix("https://github.com/") {
+        let (repo, after) = rest.split_once("/pull/").ok_or_else(bad)?;
+        (repo, after.split(['/', '?', '#']).next().unwrap_or(""))
+    } else if let Some((repo, n)) = s.split_once('#') {
+        (repo, n)
+    } else {
+        return Err(bad());
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let number: u64 = number.parse().map_err(|_| bad())?;
+    if number == 0 {
+        return Err(bad());
+    }
+    Ok((parse_repo(repo).map_err(|_| bad())?, number))
+}
+
+fn str_of(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or_default().to_string()
+}
+
+fn time_of(v: &Value, key: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let s = v[key].as_str().ok_or_else(|| anyhow!("GitHub's answer had no {key}"))?;
+    Ok(chrono::DateTime::parse_from_rfc3339(s).with_context(|| format!("GitHub's {key} \"{s}\" is not a time"))?.with_timezone(&chrono::Utc))
+}
+
+/// A pull request from GitHub's JSON.
+fn pull_of(v: &Value) -> Result<PullRequest> {
+    Ok(PullRequest {
+        number: v["number"].as_u64().ok_or_else(|| anyhow!("GitHub's answer is not a pull request"))?,
+        title: str_of(v, "title"),
+        author: v["user"]["login"].as_str().unwrap_or("someone").to_string(),
+        draft: v["draft"].as_bool().unwrap_or(false),
+        head_sha: str_of(&v["head"], "sha"),
+        base_ref: str_of(&v["base"], "ref"),
+        head_ref: str_of(&v["head"], "ref"),
+        html_url: str_of(v, "html_url"),
+        created_at: time_of(v, "created_at")?,
+        updated_at: time_of(v, "updated_at")?,
+    })
+}
+
+/// Each `/`-separated part of a path, percent-encoded where needed.
+fn encode_path(path: &str) -> String {
+    path.split('/').map(encode).collect::<Vec<_>>().join("/")
+}
+
+fn encode(part: &str) -> String {
+    part.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+impl GitHubApi {
+    fn client() -> Result<Client> {
+        Ok(Client::builder().timeout(Duration::from_secs(60)).build()?)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.api_url.trim_end_matches('/'))
+    }
+
+    fn request(&self, builder: RequestBuilder, accept: &str) -> RequestBuilder {
+        let b = builder.header("User-Agent", "reviewer").header("Accept", accept).header("X-GitHub-Api-Version", "2022-11-28");
+        match &self.token {
+            Some(t) => b.bearer_auth(t),
+            None => b,
+        }
+    }
+
+    /// Sends and turns a failure into a sentence; `what` names the thing
+    /// asked for ("owner/name", "pull request #3 of owner/name").
+    fn send(&self, builder: RequestBuilder, accept: &str, what: &str) -> Result<Response> {
+        let resp = self.request(builder, accept).send().map_err(|e| anyhow!("GitHub could not be reached ({}): {}", self.api_url, e.without_url()))?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status().as_u16();
+        let remaining = resp.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let reset = resp.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
+        let text = resp.text().unwrap_or_default();
+        let said: String = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().map(str::to_owned)).unwrap_or_default().chars().take(300).collect();
+        let message = match status {
+            401 => "GitHub refused the token (401): it may be wrong or expired; check REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, or log in again with `gh auth login`.".to_string(),
+            403 | 429 if remaining.as_deref() == Some("0") || status == 429 || said.to_ascii_lowercase().contains("rate limit") => {
+                let when = reset.and_then(|r| chrono::DateTime::from_timestamp(r, 0)).map(|t| format!(" after {}", t.format("%H:%M UTC"))).unwrap_or_default();
+                format!("GitHub's rate limit was reached ({status}); try again{when}.")
+            }
+            403 => format!("GitHub refused access to {what} (403): the token needs read access to its contents and pull requests (and write access to pull requests to post). {said}"),
+            404 => format!("GitHub has no {what}, or the token cannot see it (404)."),
+            406 => format!("GitHub would not produce the diff of {what} (406), usually because it is too large: review a smaller change. {said}"),
+            422 => format!("GitHub would not accept this for {what} (422): {said}"),
+            _ => format!("GitHub answered {status} for {what}. {said}"),
+        };
+        Err(HostError { status, message: message.trim().to_string() }.into())
+    }
+
+    fn json(&self, path: &str, what: &str) -> Result<Value> {
+        let resp = self.send(Self::client()?.get(self.url(path)), "application/vnd.github+json", what)?;
+        resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))
+    }
+}
+
+impl GitHost for GitHubApi {
+    fn repository(&self, full_name: &str) -> Result<RepoInfo> {
+        let v = self.json(&format!("/repos/{full_name}"), &format!("repository {full_name}"))?;
+        Ok(RepoInfo {
+            full_name: v["full_name"].as_str().unwrap_or(full_name).to_string(),
+            default_branch: v["default_branch"].as_str().unwrap_or("main").to_string(),
+            private: v["private"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn open_pulls(&self, full_name: &str) -> Result<Vec<PullRequest>> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let v = self.json(&format!("/repos/{full_name}/pulls?state=open&per_page=100&page={page}"), &format!("repository {full_name}"))?;
+            let items = v.as_array().ok_or_else(|| anyhow!("GitHub's list of pull requests could not be read"))?;
+            for item in items {
+                out.push(pull_of(item)?);
+            }
+            if items.len() < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn pull(&self, full_name: &str, number: u64) -> Result<PullRequest> {
+        pull_of(&self.json(&format!("/repos/{full_name}/pulls/{number}"), &format!("pull request #{number} of {full_name}"))?)
+    }
+
+    fn pull_diff(&self, full_name: &str, number: u64) -> Result<String> {
+        let what = format!("pull request #{number} of {full_name}");
+        let resp = self.send(Self::client()?.get(self.url(&format!("/repos/{full_name}/pulls/{number}"))), "application/vnd.github.v3.diff", &what)?;
+        resp.text().with_context(|| format!("reading the diff of {what}"))
+    }
+
+    fn file_at(&self, full_name: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+        let url = self.url(&format!("/repos/{full_name}/contents/{}?ref={}", encode_path(path), encode(git_ref)));
+        match self.send(Self::client()?.get(url), "application/vnd.github.raw+json", &format!("{path} at {git_ref} in {full_name}")) {
+            Ok(resp) => Ok(Some(resp.text()?)),
+            Err(e) if host_status(&e) == Some(404) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
+        if self.token.is_none() {
+            bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+        }
+        let comments: Vec<Value> = review.comments.iter().map(|c| json!({"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body})).collect();
+        let body = json!({"commit_id": review.commit_id, "body": review.body, "event": "COMMENT", "comments": comments});
+        let what = format!("pull request #{number} of {full_name}");
+        let resp = self.send(Self::client()?.post(self.url(&format!("/repos/{full_name}/pulls/{number}/reviews"))).json(&body), "application/vnd.github+json", &what)?;
+        let v: Value = resp.json().context("GitHub's answer to the posted review could not be read")?;
+        Ok(PostedReview { html_url: str_of(&v, "html_url") })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repository_is_owner_slash_name_or_its_github_address_and_nothing_else() {
+        for (input, want) in [
+            ("leixdd/code-review-harness", "leixdd/code-review-harness"),
+            (" https://github.com/leixdd/code-review-harness ", "leixdd/code-review-harness"),
+            ("https://github.com/leixdd/code-review-harness/", "leixdd/code-review-harness"),
+            ("https://github.com/leixdd/code-review-harness.git", "leixdd/code-review-harness"),
+            ("a_b/c.d-e", "a_b/c.d-e"),
+        ] {
+            assert_eq!(parse_repo(input).unwrap(), want, "{input}");
+        }
+        for bad in [
+            "",
+            "leixdd",
+            "leixdd/",
+            "/x",
+            "a/b/c",
+            "../etc",
+            "a/..",
+            "a/.",
+            "a/b..c",
+            "http://github.com/a/b",
+            "https://gitlab.com/a/b",
+            "https://github.com/a/b/pull/1",
+            "a b/c",
+            "a/b?x=1",
+            "a/b#1",
+            "a/%2e%2e",
+            "git@github.com:a/b.git",
+        ] {
+            assert!(parse_repo(bad).is_err(), "{bad}");
+        }
+        assert!(parse_repo("x").unwrap_err().to_string().contains("owner/name"));
+    }
+
+    #[test]
+    fn a_pull_request_is_owner_slash_name_hash_number_or_its_address() {
+        for (input, want) in [
+            ("leixdd/code-review-harness#12", ("leixdd/code-review-harness", 12)),
+            ("https://github.com/leixdd/code-review-harness/pull/12", ("leixdd/code-review-harness", 12)),
+            ("https://github.com/leixdd/code-review-harness/pull/12/files", ("leixdd/code-review-harness", 12)),
+            ("https://github.com/a/b/pull/7#discussion_r1", ("a/b", 7)),
+        ] {
+            let (repo, n) = parse_pull(input).unwrap();
+            assert_eq!((repo.as_str(), n), want, "{input}");
+        }
+        for bad in ["a/b", "a/b#", "a/b#0", "a/b#-1", "a/b#1x", "a/b#+1", "#3", "../x#3", "https://github.com/a/b/issues/3", "https://github.com/a/b/pull/", "a/b/c#1"] {
+            assert!(parse_pull(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_token_comes_from_the_environment_first_then_the_gh_login() {
+        let env = |vars: &'static [(&'static str, &'static str)]| move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let gh_called = std::cell::Cell::new(false);
+        let gh = || {
+            gh_called.set(true);
+            Some("gho_cli\n".to_string())
+        };
+        let no_gh = || None;
+        let all = env(&[("REVIEWER_GITHUB_TOKEN", "r"), ("GITHUB_TOKEN", "g"), ("GH_TOKEN", "h")]);
+        assert_eq!(resolve_token_with(&all, &no_gh), Some(("r".into(), TokenSource::Environment)));
+        assert_eq!(resolve_token_with(&env(&[("REVIEWER_GITHUB_TOKEN", "  "), ("GITHUB_TOKEN", "g"), ("GH_TOKEN", "h")]), &no_gh), Some(("g".into(), TokenSource::Environment)));
+        assert_eq!(resolve_token_with(&env(&[("GH_TOKEN", "h")]), &no_gh), Some(("h".into(), TokenSource::Environment)));
+        assert_eq!(resolve_token_with(&env(&[]), &gh), Some(("gho_cli".into(), TokenSource::GhCli)));
+        assert_eq!(resolve_token_with(&env(&[]), &no_gh), None);
+        assert_eq!(resolve_token_with(&env(&[]), &|| Some(" \n".into())), None);
+        // gh is asked only when no variable is set.
+        gh_called.set(false);
+        let _ = resolve_token_with(&env(&[("GITHUB_TOKEN", "g")]), &gh);
+        assert!(!gh_called.get());
+        assert_eq!(serde_json::to_string(&TokenSource::GhCli).unwrap(), "\"gh\"");
+    }
+
+    #[test]
+    fn a_pull_request_is_read_from_githubs_json_and_paths_are_encoded() {
+        let v: Value = serde_json::from_str(
+            r#"{"number": 5, "title": "Add x", "user": {"login": "ann"}, "draft": true, "html_url": "https://github.com/a/b/pull/5",
+                "head": {"sha": "abc", "ref": "feat"}, "base": {"ref": "main"}, "created_at": "2026-12-20T10:00:00Z", "updated_at": "2026-12-21T09:30:00Z"}"#,
+        )
+        .unwrap();
+        let p = pull_of(&v).unwrap();
+        assert_eq!((p.number, p.author.as_str(), p.draft, p.head_sha.as_str(), p.base_ref.as_str(), p.head_ref.as_str()), (5, "ann", true, "abc", "main", "feat"));
+        assert_eq!(p.created_at.to_rfc3339(), "2026-12-20T10:00:00+00:00");
+        assert_eq!(encode_path(".reviewer/guidelines.md"), ".reviewer/guidelines.md");
+        assert_eq!(encode("release/1.0 x"), "release%2F1.0%20x");
+        let api = GitHubApi { api_url: DEFAULT_API_URL.into(), token: Some("ghp_secret".into()) };
+        assert!(!format!("{api:?}").contains("ghp_secret"));
+    }
+}

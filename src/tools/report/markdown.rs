@@ -1,36 +1,17 @@
-use crate::shared::types::{Finding, GuidelinesSource, Review, Severity, Status, Verdict};
+use crate::shared::types::{Finding, GuidelinesSource, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
-    f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected)
+    f.rejected()
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The review in one sentence: how it ended and what it found. Only a
-/// complete review with no findings says the code came back clean.
+/// The review in one sentence (`Review::headline`, kept here so the
+/// report's callers need not change).
 pub fn headline(review: &Review) -> String {
-    let kept = review.findings.iter().filter(|f| !rejected(f)).count();
-    let doubtful = review.findings.len() - kept;
-    let files = plural(review.files_reviewed.len(), "file", "files");
-    let found = if review.findings.is_empty() {
-        "no findings".to_string()
-    } else if doubtful == 0 {
-        plural(kept, "finding", "findings")
-    } else {
-        format!("{} and {} the check thinks {} wrong", plural(kept, "finding", "findings"), doubtful, if doubtful == 1 { "is" } else { "are" })
-    };
-    match review.status {
-        Status::Complete if review.findings.is_empty() => format!("Review complete: {files} reviewed, no problems found."),
-        Status::Complete => format!("Review complete: {files} reviewed, {found}."),
-        Status::Incomplete => format!(
-            "Review incomplete: {files} reviewed, {found}; {} could not be reviewed. This is not a clean result.",
-            plural(review.skipped.iter().filter(|s| !s.by_design).count(), "part", "parts")
-        ),
-        Status::NothingToReview if review.findings.is_empty() => "Nothing was reviewed: the diff holds no reviewable changes. This is not a clean result.".to_string(),
-        Status::NothingToReview => format!("Nothing was sent for review (no reviewable changes), but the local checks made {found}. This is not a clean result."),
-    }
+    review.headline()
 }
 
 /// A model's or a repository's words as report text: `<` and `&` written
@@ -112,7 +93,7 @@ pub fn markdown(review: &Review) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{Check, GuidelinesUsed, Skipped};
+    use crate::shared::types::{Check, GuidelinesUsed, Skipped, Status, Verdict};
 
     fn review(status: Status, findings: Vec<Finding>, skipped: usize) -> Review {
         Review {

@@ -16,6 +16,9 @@ Read this first when adding a feature: what you need may be here already. `cargo
 | `scan_secrets` | code | Find and redact secrets in added lines | Report what looks like a credential on an added line and replace its value before anything else sees the diff. | parsed files → findings; files redacted in place | none |
 | `review_changes` | code | Review a batch of changes with the chat model | Put one batch and the guidelines to the chat model; bring back findings that point at lines the diff shows. | batch, guidelines → findings, dropped count | chat (`tools/review-changes/`) |
 | `check_finding` | code | Check a finding against the code it points at | A second, sceptical look at one finding: confirmed, unsure or rejected, with a reason. Labels only. | finding, its hunk → check | chat (`tools/check-finding/`) |
+| `list_pull_requests` | code | List a repository's pull requests open for review | Say which pull requests a reviewer should see: the open ones that are not drafts, newest first. | git host, `owner/name` → pull requests | none (git host requests) |
+| `fetch_pull_request` | code | Fetch a pull request from a git host | A pull request's diff, its head commit, what was compared in words, and the repository's guidelines and root `package.json` read at the base branch. | git host, `owner/name`, number, guidelines file → fetched pull request | none (git host requests) |
+| `post_review` | code | Post a review to its pull request as comments | Draft a finished review as one pull request review (a summary and a comment per finding not rejected, at most 30, mentions and markup neutralised) and send it; it only comments. | review → draft; git host, pull request, commit, draft → posted | none (git host requests) |
 | `estimate` | general | Estimate what a review will cost before it runs | Expected and worst-case cost from the request sizes and the prices. | characters per request, prices → estimate | none |
 | `report` | text | Write a review up as Markdown | Turn a finished review into a report a person reads. | review → Markdown | none |
 
@@ -23,7 +26,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 
 | Category | Tools today | Missing today |
 |---|---|---|
-| code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `review_changes`, `check_finding` | fetching a pull request from a git host; posting findings back as comments; reading whole files for context |
+| code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `review_changes`, `check_finding`, `list_pull_requests`, `fetch_pull_request`, `post_review` | reading whole files for context; git hosts other than GitHub |
 | text | `report` | a summary of a change for a pull request description |
 | general | `estimate` | — |
 
