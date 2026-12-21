@@ -31,6 +31,24 @@ pub struct ChatUsage {
     /// subscription).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_usd: Option<f64>,
+    /// Requests asked again after an attempt brought no usable answer
+    /// (`provider::complete_parsed`); none in usage stored before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retries: u64,
+    /// Replies that used all the output tokens the model may use before
+    /// they answered (asked no more: the same request would end the same
+    /// way); none in usage stored before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub out_of_tokens: u64,
+    /// Replies that came back but could not be used (no text, or text the
+    /// parser could not read), out of tokens apart; none in usage stored
+    /// before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unusable_replies: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ChatUsage {
@@ -59,6 +77,9 @@ impl ChatUsage {
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
         self.add_reported_cost(other.reported_cost_usd);
+        self.retries += other.retries;
+        self.out_of_tokens += other.out_of_tokens;
+        self.unusable_replies += other.unusable_replies;
     }
 }
 
@@ -78,6 +99,10 @@ pub struct ClassifierUsage {
     /// Output tokens (the model's thinking, when it thought): not billed.
     #[serde(default)]
     pub completion_tokens: u64,
+    /// Requests asked again after an attempt brought no usable answer
+    /// (`check_finding`'s decision attempts); none in usage stored before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retries: u64,
 }
 
 impl ClassifierUsage {
@@ -96,6 +121,7 @@ impl ClassifierUsage {
         self.calls_without_usage += other.calls_without_usage;
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
+        self.retries += other.retries;
     }
 }
 
@@ -356,6 +382,27 @@ mod tests {
         assert_eq!(api["provider"], "api");
         assert!(api.get("reported_cost_usd").is_none());
         assert!(api["by_tool"]["review-changes"].get("reported_cost_usd").is_none());
+    }
+
+    #[test]
+    fn retries_and_unanswered_replies_are_counted_and_old_usage_still_loads() {
+        // Stored before the counts existed: they read as 0.
+        let old = r#"{"calls":2,"failed_calls":1,"calls_without_usage":0,"prompt_tokens":5,"completion_tokens":7}"#;
+        let c: ChatUsage = serde_json::from_str(old).unwrap();
+        assert_eq!((c.retries, c.out_of_tokens, c.unusable_replies), (0, 0, 0));
+        let d: ClassifierUsage = serde_json::from_str(r#"{"calls":1,"failed_calls":0,"prompt_tokens":5}"#).unwrap();
+        assert_eq!(d.retries, 0);
+        // At 0 they are left out, so usage written today reads as before.
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v.get("retries").is_none() && v.get("out_of_tokens").is_none() && v.get("unusable_replies").is_none(), "{v}");
+        let mut a = ChatUsage { retries: 2, out_of_tokens: 1, unusable_replies: 1, ..ChatUsage::default() };
+        a.add(&ChatUsage { retries: 1, out_of_tokens: 0, unusable_replies: 2, ..ChatUsage::default() });
+        assert_eq!((a.retries, a.out_of_tokens, a.unusable_replies), (3, 1, 3));
+        let back: ChatUsage = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        let mut b = ClassifierUsage { retries: 1, ..ClassifierUsage::default() };
+        b.add(&ClassifierUsage { retries: 2, ..ClassifierUsage::default() });
+        assert_eq!(b.retries, 3);
     }
 
     fn with_decisions() -> Usage {

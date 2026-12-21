@@ -5,6 +5,7 @@ The features people use. Each module is one folder you can carry: its routes (`a
 | Module | What it is for |
 |---|---|
 | [`code_reviewer`](code_reviewer/README.md) | Ask for a review, watch it run, read its findings. |
+| [`insights`](insights/README.md) | See how the reviewer is doing: review records added up, marks on findings, the server's health. |
 
 ## Rules
 

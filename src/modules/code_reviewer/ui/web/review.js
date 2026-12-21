@@ -3,8 +3,11 @@
 // and progress events update the running card in place; its start and end
 // refetch it once. It asks every two seconds only while the live
 // connection is down. An open post preview is never redrawn by an event.
+// When the insights module is on, each finding of a done review gets its
+// mark buttons from the registry's "insights.feedback" hook.
 
 import { get } from "../../shell/api.js";
+import { hook } from "../../shell/registry.js";
 import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
@@ -63,7 +66,8 @@ function howSure(c) {
   return " ";
 }
 
-function finding(f) {
+// `marks`: the insights module's mark buttons for this review, if it is on.
+function finding(f, marks) {
   const check = f.check
     ? h("p", { class: "check-line" },
         h("span", { class: "badge verdict-" + f.check.verdict }, f.check.verdict.replace("_", " ")),
@@ -76,7 +80,8 @@ function finding(f) {
     h("p", {}, f.comment),
     f.suggestion ? h("div", { class: "suggestion" }, h("span", { class: "muted" }, "Suggested fix"), h("pre", {}, f.suggestion)) : null,
     check,
-    h("p", { class: "muted small" }, `${f.id} · ${f.source}`));
+    h("p", { class: "muted small" }, `${f.id} · ${f.source}`),
+    marks ? marks.node(f.id) : null);
 }
 
 function running(r) {
@@ -138,7 +143,7 @@ function contextLine(c) {
   return line + ".";
 }
 
-function done(r) {
+function done(r, marks) {
   const review = r.review;
   const kept = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
   const doubtful = review.findings.filter(rejected);
@@ -158,7 +163,7 @@ function done(r) {
   const follow = review.follow_up || null;
   const card = followsCard(r);
   if (card) out.push(card);
-  const findingOf = (f) => labelFinding(finding(f), f, follow);
+  const findingOf = (f) => labelFinding(finding(f, marks), f, follow);
   const security = byOwasp(kept);
   if (security.length) {
     out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),
@@ -187,6 +192,8 @@ export function drawReview(main, id) {
   main.append(h("p", {}, h("a", { href: "/reviews" }, "← All reviews")), title, body);
   let stopped = false;
   let r = null;
+  const feedbackFor = hook("insights.feedback");
+  const marks = feedbackFor ? feedbackFor(id) : null;
   let card = null;
   const under = () => r && (r.status === "queued" || r.status === "running");
   // The post preview is open: what the person is writing stays.
@@ -202,7 +209,7 @@ export function drawReview(main, id) {
       clear(body);
       const pull = pullCard(r, load);
       if (pull) body.append(pull);
-      if (r.status === "done") body.append(...done(r));
+      if (r.status === "done") body.append(...done(r, marks));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)
@@ -249,5 +256,6 @@ export function drawReview(main, id) {
     poll.stop();
     refresh.cancel();
     unlisten();
+    if (marks) marks.stop();
   };
 }

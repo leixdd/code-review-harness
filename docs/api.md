@@ -16,7 +16,8 @@ The shell's routes: `GET /api/modules` below, and `GET /api/events`, the live ev
 What any front end builds its navigation from.
 
 ```json
-{"modules": [{"id": "code_reviewer", "enabled": true, "category": "code", "order": 1, "name": "Code reviewer"}]}
+{"modules": [{"id": "code_reviewer", "enabled": true, "category": "code", "order": 1, "name": "Code reviewer"},
+             {"id": "insights", "enabled": true, "category": "general", "order": 2, "name": "Insights"}]}
 ```
 
 ## Code reviewer: reviews
@@ -321,6 +322,84 @@ Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "do
 
 `{"label": "real" | "false" | "unlabelled"}` → 200 the run's `calibration` worked out again. A person labels or relabels one point of a finished run (`relabelled: true` from then on); this is how unlabelled findings become evidence. The label is kept with the run, not written back to the case. **404** for an unknown or unfinished run (`"finished calibration run not found"`) or point (`"point not found"`); **400** for another label. Publishes `calibration.changed`.
 
+## Insights
+
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to `code_reviewer,insights`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+
+### `GET /api/insights?days=30`
+
+The dashboard over the reviews that **finished** (done or failed) in the last `days` calendar days in UTC, today included (`since` is midnight of the first day). `days` is a whole number from 1 to 365, default 30 (the page offers 7, 30 and 90); anything else is a 400.
+
+```json
+{"days": 7, "since": "2026-12-15T00:00:00Z", "until": "2026-12-21T12:00:00Z", "reviews_available": true, "truncated": false,
+ "totals": {"key": null, "finding_level": false, "reviews": 3, "done": 2, "failed": 1, "incomplete": 1, "findings": 3,
+            "feedback": {"useful": 2, "wrong": 1, "marked": 3},
+            "verdicts": {"confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
+            "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
+            "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3},
+ "by": {"repository": [{"key": "o/a", ...}, {"key": null, ...}], "stack": [...], "severity": [...], "tool": [...], "model": [...], "instructions": [...]},
+ "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": null, "cost_known": 0}, {"day": "2026-12-16", "reviews": 2, "cost_usd": 0.01, "cost_known": 2}, ...]}
+```
+
+- A group has the shape of `totals`, with `key` its name: `by.repository` the pull request's `owner/name` or the checkout's folder (`null`: a pasted diff), `by.stack` each stack detected (a review of two counts under each; `null`: none), `by.severity` and `by.tool` (`review-changes`, `scan-secrets`, `scan-dependencies`) per finding, `by.model` `"<provider> · <chat model>"` with `" · decision: <model>"` when the decision model checked (`null`: no model used), `by.instructions` the instructions' fingerprint. Groups come most reviews first; severities most serious first.
+- `finding_level` is true for severity and tool: `reviews` counts the reviews with such a finding, and the review-level figures (`cost_*`, `median_secs`, `timed`, the request counts, `dropped`) are `null` or 0, as cost and time are not shared out between findings.
+- `incomplete`: done reviews that ended `incomplete`. `feedback.marked`: findings with a mark; `useful` and `wrong` are of those. `verdicts`: the second look's labels; `unchecked` were never sent to it (secrets, dependencies, checks off).
+- `cost_usd`: what the reviews were billed, summed over the `cost_known` reviews whose cost is known (on a command-line agent's login only the decision model's calls are billed; with none, the cost is unknown); `null` with none known. `cost_per_useful_usd`: `cost_usd` over `feedback.useful`, `null` with none.
+- `median_secs`: the median run time of the `timed` done reviews.
+- `requests`: chat requests that got a reply; `no_answer`: those that got none (provider errors); `out_of_tokens`, `unusable` (a reply that could not be used) and `retries` (asked again) were counted from this change on: reviews stored before read 0. `dropped`: proposals pointing at no line of the diff.
+- `daily`: one entry per day of the period, oldest first, by the day a review finished; `cost_usd` as in a group: summed over the day's `cost_known` reviews, `null` when none is known.
+- `truncated`: more than 10,000 reviews finished in the period; only the newest 10,000 are counted.
+
+### `GET /api/insights/reviews?days=30`
+
+`{"days", "reviews_available", "truncated", "reviews": [record, ...]}`: each review finished in the period, newest first, as its record. A record holds no model text (no title, comment or reason):
+
+```json
+{"id": "6f1c...", "status": "done", "outcome": "incomplete", "created_at": "...", "started_at": "...", "finished_at": "...",
+ "wait_secs": 5.0, "duration_secs": 38.5, "stages": {"fetching": 0.4, "splitting": 0.01, "reviewing": 30.0, "checking": 6.1},
+ "source": "pull", "repository": "o/n", "pull_number": 3, "trigger": "auto",
+ "provider": "api", "chat_model": "m", "decision_model": "jev", "instructions": "a1b2c3d4", "guidelines": "default",
+ "guideline_files": ["general", "owasp", "rust"], "stacks": ["Rust"], "cost_usd": 0.01,
+ "requests": {"chat_calls": 4, "no_answer": 1, "out_of_tokens": 0, "unusable": 0, "retries": 1, "decision_calls": 3, "decision_no_answer": 0, "decision_retries": 0},
+ "dropped": 2, "not_reviewed": 1,
+ "second_look": {"by": "decision", "lines": {"confirm_at": 0.95, "reject_at": 0.3, "source": "profile"}, "confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
+ "severities": {"critical": 1, "major": 1, "minor": 1, "trivial": 0, "info": 0},
+ "findings": [{"id": "f-1", "severity": "major", "tool": "review-changes", "verdict": "confirmed", "probability": 0.97, "confidence": null, "owasp": "A05:2025"}],
+ "feedback": [{"finding_id": "f-1", "mark": "useful", "marked_at": "..."}]}
+```
+
+`second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `lines` is set when the decision model checked.
+
+### `GET /api/insights/reviews/{id}`
+
+One finished review's record with its marks. 404 `"finished review not found"` when it is not there, not finished, or the code reviewer is off.
+
+### `GET /api/insights/reviews/{id}/feedback`
+
+`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "..."}]}`: the marks on a review's findings (one per finding).
+
+### `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
+
+`{"mark": "useful"}` or `{"mark": "wrong"}`: a person marks a finding of a finished review; a mark replaces the one given before. Answers the mark as stored (`{review_id, finding_id, mark, marked_at}`) and publishes `insights.feedback`. 400 for another mark; 404 when the review is not there or not finished, or it has no such finding (`f-` and a number).
+
+### `DELETE /api/insights/reviews/{id}/findings/{finding}/feedback`
+
+Takes the mark back (undo): 204 whether or not there was one; `insights.feedback` with `mark: null` when there was.
+
+### `GET /api/metrics`
+
+The server's health now, as JSON; there in API-only mode too.
+
+```json
+{"at": "2026-12-21T12:00:00Z", "reviews_available": true,
+ "queue": {"queued": 2, "running": 3, "limit": 3, "oldest_wait_secs": 41.2},
+ "last_hour": {"done": 4, "failed": 0, "incomplete": 1, "requests": 20, "no_answer": 2, "out_of_tokens": 0, "unusable": 1, "retries": 3, "decision_requests": 9, "decision_no_answer": 0},
+ "last_day": {...}, "truncated": false,
+ "github": {"rate_limit": {"remaining": 4321, "limit": 5000, "resets_at": "2026-12-21T12:40:00Z", "seen_at": "2026-12-21T11:59:02Z"}}}
+```
+
+`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did.
+
 ## Events
 
 ### `GET /api/events` (WebSocket)
@@ -354,6 +433,7 @@ Every frame from the server is one JSON text message:
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued). |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings`. |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
+| `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
 
 New kinds may be added; a client ignores kinds it does not know.
 

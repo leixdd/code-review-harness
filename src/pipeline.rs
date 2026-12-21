@@ -12,6 +12,7 @@
 
 pub mod evaluate;
 mod follow_up;
+pub mod record;
 
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};
