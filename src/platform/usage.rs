@@ -62,6 +62,43 @@ impl ChatUsage {
     }
 }
 
+/// Every call to the decision model made for one purpose (a `Classifier`
+/// in `provider.rs`): retries and replies that could not be used included.
+/// Only input tokens are billed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClassifierUsage {
+    /// Calls that got a reply, usable or not.
+    pub calls: u64,
+    /// Calls that got no reply (network or HTTP error): not priced.
+    pub failed_calls: u64,
+    /// Replies that did not say what they used.
+    #[serde(default)]
+    pub calls_without_usage: u64,
+    pub prompt_tokens: u64,
+    /// Output tokens (the model's thinking, when it thought): not billed.
+    #[serde(default)]
+    pub completion_tokens: u64,
+}
+
+impl ClassifierUsage {
+    pub fn add_reply(&mut self, prompt_tokens: Option<u64>, completion_tokens: Option<u64>) {
+        self.calls += 1;
+        match prompt_tokens {
+            Some(t) => self.prompt_tokens += t,
+            None => self.calls_without_usage += 1,
+        }
+        self.completion_tokens += completion_tokens.unwrap_or(0);
+    }
+
+    pub fn add(&mut self, other: &ClassifierUsage) {
+        self.calls += other.calls;
+        self.failed_calls += other.failed_calls;
+        self.calls_without_usage += other.calls_without_usage;
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+    }
+}
+
 /// US dollars per million tokens, and where the figures came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Prices {
@@ -102,6 +139,21 @@ pub struct Usage {
     /// which is the tool's figure and not a charge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_cost_usd: Option<f64>,
+    /// The decision model asked, when the run used it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub classifier_model: String,
+    /// The decision model's calls per tool (`check-finding`); empty in
+    /// usage from before it, and in a run that did not use it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub classifier_by_tool: BTreeMap<String, ClassifierUsage>,
+    /// The decision model's price in US dollars per million input tokens
+    /// (its output is not billed), when the run used it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_price_per_m: Option<f64>,
+    /// What the decision model's calls cost (input tokens at its price).
+    /// On the API it is also part of `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_cost_usd: Option<f64>,
 }
 
 fn api() -> String {
@@ -122,6 +174,10 @@ impl Default for Usage {
             prices: None,
             cost_usd: None,
             reported_cost_usd: None,
+            classifier_model: String::new(),
+            classifier_by_tool: BTreeMap::new(),
+            classifier_price_per_m: None,
+            classifier_cost_usd: None,
         }
     }
 }
@@ -143,19 +199,58 @@ impl Usage {
         all
     }
 
-    /// Sets the prices and works the cost out from the usage so far.
-    pub fn price(&mut self, prices: Prices) {
-        let all = self.total();
-        self.cost_usd = Some(prices.cost(all.prompt_tokens, all.completion_tokens));
-        self.prices = Some(prices);
+    /// The decision model's calls for `tool`.
+    pub fn classifier_tool(&mut self, tool: &str) -> &mut ClassifierUsage {
+        self.classifier_by_tool.entry(tool.to_string()).or_default()
     }
 
-    /// A run on a subscription's login: no per-call price and no cost; the
-    /// figures the tool reported are summed apart.
+    /// Every decision-model call of the run.
+    pub fn classifier_total(&self) -> ClassifierUsage {
+        let mut all = ClassifierUsage::default();
+        for u in self.classifier_by_tool.values() {
+            all.add(u);
+        }
+        all
+    }
+
+    /// Sets the decision model's price, in US dollars per million input
+    /// tokens, and works the costs out again. Calling it again with the same
+    /// price changes nothing.
+    pub fn price_classifier(&mut self, per_m: f64) {
+        self.classifier_price_per_m = Some(per_m);
+        self.work_out_costs();
+    }
+
+    /// Sets the chat model's prices and works the costs out again: the
+    /// decision model's cost, if priced, stays in.
+    pub fn price(&mut self, prices: Prices) {
+        self.prices = Some(prices);
+        self.work_out_costs();
+    }
+
+    /// A run on a subscription's login: no per-call price and no cost for
+    /// the chat calls; the figures the tool reported are summed apart. The
+    /// decision model's calls, billed per call even then, keep their cost
+    /// in `classifier_cost_usd`.
     pub fn on_login(&mut self) {
         self.prices = Some(Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() });
-        self.cost_usd = None;
         self.reported_cost_usd = self.total().reported_cost_usd;
+        self.work_out_costs();
+    }
+
+    /// The one place the costs are worked out, from the usage and the
+    /// prices set so far, whatever order they were set in and however many
+    /// times: the decision model's calls at its price (when it has calls and
+    /// a price), and `cost_usd`, the chat calls at their prices plus the
+    /// decision model's cost (none on a login, or before any chat price).
+    fn work_out_costs(&mut self) {
+        self.classifier_cost_usd = match self.classifier_price_per_m {
+            Some(per_m) if !self.classifier_by_tool.is_empty() => Some(self.classifier_total().prompt_tokens as f64 * per_m / 1_000_000.0),
+            _ => None,
+        };
+        let all = self.total();
+        let chat = self.prices.as_ref().filter(|p| p.from != "subscription").map(|p| p.cost(all.prompt_tokens, all.completion_tokens));
+        self.cost_usd = chat.map(|c| c + self.classifier_cost_usd.unwrap_or(0.0));
     }
 }
 
@@ -211,5 +306,87 @@ mod tests {
         assert_eq!(api["provider"], "api");
         assert!(api.get("reported_cost_usd").is_none());
         assert!(api["by_tool"]["review-changes"].get("reported_cost_usd").is_none());
+    }
+
+    fn with_decisions() -> Usage {
+        let mut usage = Usage::new("m");
+        usage.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        let d = usage.classifier_tool("check-finding");
+        d.add_reply(Some(600), Some(1));
+        d.add_reply(Some(400), Some(300));
+        d.add_reply(None, None);
+        d.failed_calls += 1;
+        usage
+    }
+
+    fn settings_prices() -> Prices {
+        Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() }
+    }
+
+    #[test]
+    fn decision_calls_are_counted_per_tool_and_priced_on_input_only() {
+        let mut usage = with_decisions();
+        let all = usage.classifier_total();
+        assert_eq!((all.calls, all.failed_calls, all.calls_without_usage, all.prompt_tokens, all.completion_tokens), (3, 1, 1, 1000, 301));
+        // The chat totals are the chat model's only.
+        assert_eq!(usage.total().calls, 1);
+        usage.price(settings_prices());
+        usage.price_classifier(0.03);
+        let decisions = 1000.0 * 0.03 / 1e6;
+        assert!((usage.classifier_cost_usd.unwrap() - decisions).abs() < 1e-15);
+        assert!((usage.cost_usd.unwrap() - (0.3 + decisions)).abs() < 1e-12);
+        assert_eq!(usage.classifier_price_per_m, Some(0.03));
+        let back: Usage = serde_json::from_str(&serde_json::to_string(&usage).unwrap()).unwrap();
+        assert_eq!(back, usage);
+        // A run that asked the decision model nothing has no trace of it.
+        let mut chat_only = Usage::new("m");
+        chat_only.price(settings_prices());
+        chat_only.price_classifier(0.03);
+        assert_eq!(chat_only.classifier_cost_usd, None);
+        let v = serde_json::to_value(&chat_only).unwrap();
+        assert!(v.get("classifier_by_tool").is_none() && v.get("classifier_cost_usd").is_none());
+    }
+
+    #[test]
+    fn pricing_gives_the_same_costs_in_any_order_and_when_repeated() {
+        let decisions = 1000.0 * 0.03 / 1e6;
+        let costs = |u: &Usage| (u.cost_usd, u.classifier_cost_usd);
+        let mut a = with_decisions();
+        a.price(settings_prices());
+        a.price_classifier(0.03);
+        let mut b = with_decisions();
+        b.price_classifier(0.03);
+        b.price(settings_prices());
+        assert_eq!(costs(&a), costs(&b));
+        assert!((a.cost_usd.unwrap() - (0.3 + decisions)).abs() < 1e-12);
+        // A later chat price keeps the decision cost; a repeat adds nothing.
+        a.price(settings_prices());
+        a.price_classifier(0.03);
+        a.price_classifier(0.03);
+        assert_eq!(costs(&a), costs(&b));
+        // On a login, in either order and repeated: no cost for the chat
+        // calls, the decision calls' cost kept.
+        let mut c = with_decisions();
+        c.on_login();
+        c.price_classifier(0.03);
+        let mut d = with_decisions();
+        d.price_classifier(0.03);
+        d.on_login();
+        d.on_login();
+        d.price_classifier(0.03);
+        for u in [&c, &d] {
+            assert_eq!(u.cost_usd, None);
+            assert!((u.classifier_cost_usd.unwrap() - decisions).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn usage_stored_before_the_decision_model_still_loads() {
+        let old = r#"{"version":1,"provider":"api","chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":{"input_per_m":0.3,"output_per_m":1.2,"from":"settings"},"cost_usd":0.001}"#;
+        let u: Usage = serde_json::from_str(old).unwrap();
+        assert!(u.classifier_by_tool.is_empty() && u.classifier_model.is_empty() && u.classifier_cost_usd.is_none() && u.classifier_price_per_m.is_none());
+        // A classifier entry without the later counts loads too.
+        let c: ClassifierUsage = serde_json::from_str(r#"{"calls":2,"failed_calls":0,"prompt_tokens":900}"#).unwrap();
+        assert_eq!((c.calls, c.completion_tokens, c.calls_without_usage), (2, 0, 0));
     }
 }

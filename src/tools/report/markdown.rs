@@ -35,7 +35,7 @@ fn one(f: &Finding) -> String {
         }
     }
     if let Some(c) = &f.check {
-        let sure = c.confidence.map(|x| format!(" ({:.0}% sure)", x * 100.0)).unwrap_or_default();
+        let sure = c.how_sure();
         out.push_str(&format!("\nCheck: {}{sure}. {}\n", c.verdict.name().replace('_', " "), plain(&c.reason)));
     }
     out.push_str(&format!("\n<sub>{} · {}</sub>\n", f.id, f.source));
@@ -105,7 +105,7 @@ pub fn markdown(review: &Review) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{Check, GuidelinesUsed, Skipped, Status, Verdict};
+    use crate::shared::types::{Check, CheckedBy, GuidelinesUsed, Skipped, Status, Verdict};
 
     fn review(status: Status, findings: Vec<Finding>, skipped: usize) -> Review {
         Review {
@@ -121,7 +121,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: Severity, verdict: Verdict) -> Finding {
-        Finding { id: id.into(), file: "a.ts".into(), line: 3, severity, title: format!("title {id}"), comment: "why".into(), suggestion: Some("fix".into()), source: "review-changes".into(), check: Some(Check { verdict, confidence: Some(0.8), reason: "because".into() }), owasp: None, cwe: None }
+        Finding { id: id.into(), file: "a.ts".into(), line: 3, severity, title: format!("title {id}"), comment: "why".into(), suggestion: Some("fix".into()), source: "review-changes".into(), check: Some(Check { verdict, confidence: Some(0.8), reason: "because".into(), probability: None, by: CheckedBy::Chat }), owasp: None, cwe: None }
     }
 
     #[test]
@@ -152,6 +152,10 @@ mod tests {
         assert!(at("title f-2") < at("title f-1"));
         assert!(at("## Likely false positives") < at("title f-3"));
         assert!(md.contains("Check: unsure (80% sure). because"));
+        // The decision model's check shows its chance, not a confidence.
+        let mut f = finding("f-9", Severity::Minor, Verdict::Confirmed);
+        f.check = Some(Check { verdict: Verdict::Confirmed, confidence: None, reason: "The decision model put it at 91%.".into(), probability: Some(0.91), by: CheckedBy::Decision });
+        assert!(one(&f).contains("Check: confirmed (91% likely real · decision model). The decision model put it at 91%."), "{}", one(&f));
         assert!(md.contains("> No guidelines of its own."));
         assert!(md.contains("Suggested fix: `fix`"));
         let mut risky = finding("f-9", Severity::Major, Verdict::Confirmed);

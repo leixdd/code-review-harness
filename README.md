@@ -78,7 +78,7 @@ What the dependency check cannot see, since it reads only the diff: a lock file 
 
 ### Claude Code or OpenCode headless, on this machine's login
 
-`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format json`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed. It is meant for your own use on your own machine, not for a server others share.
+`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format json`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed for the review; with `NOVITA_API_KEY` (or `REVIEWER_CLASSIFIER_KEY`) set, the second look still uses the decision model, billed per call, and the finding and the lines it points at are sent to `api.novita.ai` (see "The second look"; `REVIEWER_CHECK_WITH=chat` keeps everything on the login). Claude Code is asked for `opus` at `medium` effort unless `REVIEWER_MODEL` or `REVIEWER_CLI_EFFORT` say otherwise. It is meant for your own use on your own machine, not for a server others share.
 
 ```bash
 REVIEWER_PROVIDER=claude-cli ./target/release/reviewer <checkout> --base main
@@ -93,7 +93,7 @@ REVIEWER_PROVIDER=opencode-cli REVIEWER_OPENCODE_AGENT=review ./target/release/r
   ```
 
   (Check the exact keys against your OpenCode version's documentation; the empty folder is the other safeguard.)
-- **Cost.** A subscription has no per-call price, so no cost is worked out and the configured prices do not apply. The tokens each call used are recorded, with the dollar figure the tool itself reports, labelled as the tool's and never as a charge. The estimate gives the tokens and says it runs on the login.
+- **Cost.** A subscription has no per-call price, so no cost is worked out for the review and the configured prices do not apply; only the decision model's checks, if used, are a charge. The tokens each call used are recorded, with the dollar figure the tool itself reports, labelled as the tool's and never as a charge. The estimate gives the tokens and says it runs on the login.
 - **Limits.** A subscription's usage limits can throttle automatic reviews when many pull requests arrive. The control is the limit on reviews running at once on the **Settings** page; lower it to spread the calls out. A call that takes longer than `REVIEWER_CLI_TIMEOUT_SECS` (600 s) is stopped and counts as a failed attempt.
 - **Not built yet:** showing the subscription's remaining limits and when they reset, switching the provider from the page while the server runs, and a provider per tool.
 
@@ -108,11 +108,16 @@ you ask for a review  (a checkout + base, a pasted diff, or a pull request; opti
                detect_stack, estimate        guidelines chosen; batches; a cost estimate
     Deps       scan_dependencies             known vulnerabilities in the packages the change adds (no model)
  3. Review     review_changes   [AI model]   findings: file, line, severity, comment, fix
- 4. Check      check_finding    [AI model]   each finding labelled confirmed / unsure / rejected
+ 4. Check      check_finding    [decision    each finding labelled confirmed / unsure / rejected
+                                 model]
  5. Report     report                        the review as JSON, Markdown and on the page
 ```
 
-Only stages 3 and 4 call the model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
+Only stages 3 and 4 call a model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
+
+### The second look
+
+**Whenever there is a key for it, the second look sends each finding and the lines it points at to Novita's decision model at `api.novita.ai`, also when the reviews run on Claude Code or OpenCode; set `REVIEWER_CHECK_WITH=chat` to keep everything on the chat model's provider (on a login: on the machine's login).** Both binaries say where it goes when they start ("second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)"), and so do `GET /api/settings` (`check_with`, `check_sent_to`) and the Settings page. Each finding the reviewer reports is checked once more, and only labelled: nothing is removed. The decision model (JEV, `autotrust/jev-27b-vl`) is a different model from the one that reviewed: it is asked one yes/no question ("Is this finding a real problem in the code shown?") about the finding and the lines it points at, and answers with the chance that the finding is real. At 70% or more the finding is `confirmed`, at 30% or less `rejected`, between the two `unsure`; when its answer falls between the two it reasons first, and its reasoning becomes the check's reason. **These lines are provisional**: they will be calibrated on an evaluation set (backlog B-01, B-28); they live in `src/tools/check_finding/prompts/settings.md`. A check costs about $0.00002 (input tokens only), against about $0.0006 with the chat model, and the second opinion comes from a different model. Under Claude Code or OpenCode its calls are the only per-call charge of the review. With no key for it, or with `--check-with chat`, the chat model checks as before; `--check-with decision` with no key is refused at startup. Which key it uses, in this order: `REVIEWER_CLASSIFIER_KEY`; else `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the decision endpoint is on the same host as `REVIEWER_LLM_URL` (never under `claude-cli` or `opencode-cli`, where that key has no stated owner, and never to another host). The report and the page show "91% likely real · decision model" for its checks, "80% sure" for the chat model's. Decision 0023.
 
 ## The tools
 
@@ -159,11 +164,17 @@ Every setting is a flag and an environment variable. Two are not, on the server:
 | `REVIEWER_PROVIDER` | `api` | Where model calls go: `api` (an OpenAI-compatible API, paid per call), `claude-cli` or `opencode-cli` (Claude Code or OpenCode headless on this machine's login). |
 | `REVIEWER_API_KEY` (else `NOVITA_API_KEY`) | none | The model provider's key (only for `api`). |
 | `REVIEWER_LLM_URL` | `https://api.novita.ai/openai/v1` | Any OpenAI-compatible API. |
-| `REVIEWER_MODEL` | `deepseek/deepseek-v4.1-flash` for `api`; none for the others | The chat model. For `claude-cli` and `opencode-cli`, passed only when set. |
+| `REVIEWER_MODEL` | `deepseek/deepseek-v4.1-flash` for `api`; `opus` for `claude-cli`; none for `opencode-cli` | The chat model. For `opencode-cli`, passed only when set. |
+| `REVIEWER_CLI_EFFORT` | `medium` | Claude Code's `--effort`: `low`, `medium`, `high`, `xhigh`, `max`, or `default` for no flag. Not passed to OpenCode. |
 | `REVIEWER_CLAUDE_BIN`, `REVIEWER_OPENCODE_BIN` | `claude`, `opencode` | The programs for `claude-cli` and `opencode-cli`. |
 | `REVIEWER_OPENCODE_AGENT` | none | The OpenCode agent to answer as: one defined with every tool denied. |
 | `REVIEWER_CLI_TIMEOUT_SECS` | 600 | How long one call to Claude Code or OpenCode may take before it is stopped. |
 | `REVIEWER_LLM_INPUT_PRICE`, `REVIEWER_LLM_OUTPUT_PRICE` | 0.30, 1.20 | Dollars per million tokens, when the provider lists no price. |
+| `REVIEWER_CHECK_WITH` | `auto` | Which model takes the second look: `decision` (the finding and its lines are sent to the decision endpoint), `chat`, or `auto` (`decision` whenever there is a key for it, whatever the provider; else `chat`). `decision` with no key is refused at startup. `chat` keeps everything on the chat model's provider. |
+| `REVIEWER_CLASSIFIER_KEY` | none | The decision model's key. Without it: `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the endpoint is on `REVIEWER_LLM_URL`'s host (never under `claude-cli` or `opencode-cli`). |
+| `REVIEWER_CLASSIFIER_URL` | `https://api.novita.ai/v3/autotrust/v1/decide` | The decision endpoint. |
+| `REVIEWER_CLASSIFIER_MODEL` | `autotrust/jev-27b-vl` | The decision model. |
+| `REVIEWER_CLASSIFIER_PRICE` | 0.03 | Dollars per million input tokens of the decision model (its output is not billed); the price the marketing harness measured. |
 | `REVIEWER_PROMPTS_DIR` | `prompts` | A copy of the instructions to use instead of the committed ones. |
 | `REVIEWER_BATCH_CHARS` | 24000 | The size of one review request's diff. |
 | `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |

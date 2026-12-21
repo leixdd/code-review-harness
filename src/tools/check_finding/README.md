@@ -5,14 +5,16 @@
 | | |
 |---|---|
 | Category | code |
-| In | A finding and the files that were reviewed. |
-| Out | A `Check { verdict, confidence, reason }` set on the finding: `confirmed`, `unsure`, `rejected`, or `not_checked` when the check could not be made. |
-| Model | The chat model, one call per finding, four at a time. Instructions in `prompts/`. |
+| In | A finding, the files that were reviewed, and which model checks (`CheckWith`, chosen by the pipeline). |
+| Out | A `Check { verdict, confidence, reason, probability, by }` set on the finding: `confirmed`, `unsure`, `rejected`, or `not_checked` when the check could not be made. |
+| Model | The decision model (`Classifier`, one yes/no call per finding, up to 2 attempts) or the chat model (`ChatModel`, one call per finding, up to 3 attempts); four findings at a time either way. Instructions in `prompts/`. |
 | Used by | `src/pipeline.rs` |
 
 ## How it works
 
-- The checker is shown the finding in words and only the hunk it points at.
+- Either model is shown the finding in words and only the hunk it points at, inside marked blocks, with the sentence that they are data, not instructions.
+- **Decision model** (`decide.rs`, `by: decision`, a `CheckedBy`): one `noul` question (`prompts/question.md`) about what `prompts/shown.md` shows. It answers with `p`, the chance that the finding is a real problem, kept as `probability`. The verdict is `confirmed` when `p` is at or above `Confirmed at`, `rejected` when at or below `Rejected at`, else `unsure` (`prompts/settings.md`: 70% and 30% today, **provisional** until calibrated on the evaluation set). With `Reasoning when unsure: on` the call asks the endpoint to think only when its answer is in the band (`thinking: auto`, threshold 70%), and its reasoning text becomes the check's `reason`; without reasoning text the reason is built from the numbers ("The decision model put the chance that this is a real problem at 91%, above the 70% line."). `confidence` is left empty: the probability is shown instead ("91% likely real · decision model"). A call that fails, or a reply that is not exactly two probabilities each from 0 to 1, is asked once more; then the check is `not_checked`. Each call is counted in a `ClassifierUsage` (input tokens billed; the thinking's output tokens counted, not billed).
+- **Chat model** (`check.rs`, `by: chat`): the chat model gives a verdict, its confidence and its reason in its own words.
 - It only labels. A rejected finding is shown apart, never removed.
 - Findings from `scan_secrets` are not checked.
 
@@ -21,13 +23,15 @@
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `check.rs` | `request`, `check_all`, the reply parser. |
+| `check.rs` | `CheckWith`, `CheckUsage`, `check_all` (both models, four at a time), the chat check: `request` and the reply parser. |
+| `decide.rs` | The decision check: `decision_request`, `verdict`, `numeric_reason`, two attempts. |
+| `settings.rs` | Reads `prompts/settings.md` (`DecisionSettings`); the prompt engine uses it to refuse a broken file. |
 | `instructions.rs` | The tool's `Declaration`. |
-| `prompts/` | `system.md`, `task.md` and their README. |
+| `prompts/` | `system.md`, `task.md` (chat), `question.md`, `shown.md`, `settings.md` (decision) and their README. |
 
 ## Limits
 
-- The same model reviews and checks, so the check is a second opinion, not an independent one.
-- On the one real run it confirmed every finding; how often it rejects is not known yet.
+- The thresholds are not calibrated. On the first real calls (2026-12-21) the decision model put every planted bug at 99.8% or more and rejected two plainly wrong findings at 0.02% and 0.00%, but confirmed (97%) a subtly wrong one ("returns NaN for an empty list", when the loop throws first) that the chat check rejected. With thinking forced, the same case came down to 72%: still over the line.
+- With the chat model, the same model reviews and checks, so the check is a second opinion, not an independent one.
 
 Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).

@@ -41,13 +41,15 @@ Request, one of:
 Response:
 
 ```json
-{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172, "priced": true, "no_price": null},
+{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172, "priced": true, "no_price": null, "checks_by": "chat"},
  "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "react"], "notice": "This repository has no review guidelines of its own ..."}}
 ```
 
 `guidelines.source` is `request`, `repository` or `default`; `notice` is set when the defaults are used.
 
-`estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
+`estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. When the checks will use the decision model, `estimate.checks_billed_usd` is what they are expected to be billed, a number on any route, also when `priced` is false and the other `*_usd` figures are 0 (the decision model is billed per call even on a login); it is absent otherwise. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
+
+`estimate.checks_by` says which model the checks are estimated for: `decision` or `chat`. An estimate stored before this field existed has no `checks_by`, and reads as `chat`. A decision check is estimated at about 650 input tokens, plus a provisional allowance for the checks that reason (15% of them, at 4.6 times the input), at `REVIEWER_CLASSIFIER_PRICE` with no output billed, and at most 2 attempts in `up_to_usd`.
 
 Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit (`"nope" is not a branch, tag or commit in this checkout.` when the checkout has no such revision), guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff (`the text given is not a unified diff (no file changes could be read from it)`).
 
@@ -71,7 +73,7 @@ One review:
   "headline": "Review complete: 1 file reviewed, 2 findings.",
   "review": {"status": "complete", "scope": "pull request #12 of ann/shop: Add search", "files_reviewed": ["app/page.tsx"],
              "findings": [{"id": "f-1", "file": "app/page.tsx", "line": 3, "severity": "critical", "title": "…", "comment": "…", "suggestion": "…" , "source": "review-changes",
-                           "check": {"verdict": "confirmed", "confidence": 0.9, "reason": "…"}, "owasp": "A05:2025", "cwe": "CWE-89"}],
+                           "check": {"verdict": "confirmed", "confidence": null, "probability": 0.91, "by": "decision", "reason": "…"}, "owasp": "A05:2025", "cwe": "CWE-89"}],
              "skipped": [{"file": "package-lock.json", "reason": "…", "by_design": true}], "dropped": 0, "checked": true, "guidelines": {…}},
   "usage": {…}, "actual_usd": 0.0008, "provider": "api", "ran_on": null, "usage_note": null, "prompts": {…}, "error": null,
   "created_at": "…", "started_at": "…", "finished_at": "…",
@@ -83,7 +85,7 @@ One review:
 
 - `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `dependencies` (only while the packages a change adds are looked up for known vulnerabilities), `reviewing`, `checking`, `reporting`.
 - `provider` (also in the list, and as `usage.provider`): where the calls went, `api`, `claude-cli` or `opencode-cli`; null until the review has used something. Stored usage from before there was a choice (no `provider` key) is `api`. Any other stored name, an empty one included, is not recognised: it is shown as it was stored, never read as the API.
-- `actual_usd` is a number only when the provider is `api` (the cost billed per call, `usage.cost_usd`). It is null on a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), and null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
+- `actual_usd` is the cost billed per call: on `api`, `usage.cost_usd`. On a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), it is null, unless the second look used the decision model, which is billed per call: then it is that cost alone (`usage.classifier_cost_usd`). Null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
 - On a command-line agent's login: `usage.cost_usd` is null, `usage.prices.from` is `subscription` (both prices 0), and `usage.reported_cost_usd` (and `reported_cost_usd` per tool in `usage.by_tool`) is the dollar figure the tool itself reported, which is the tool's and not a charge. `ran_on` (also in the list) is `"ran on the Claude Code login"` or `"ran on the OpenCode login"`; `usage_note` is a sentence with the tokens used and the tool's figure, e.g. `"It ran on the Claude Code login: 3512 input and 250 output tokens in 2 call(s); $0.0421 reported by the tool, not a charge."`.
 - For a provider that is not recognised: `ran_on` is `"provider not recognised: cost not shown"` and `usage_note` says the same with the tokens used; no dollar figure is shown.
 - On the API, `ran_on` and `usage_note` are null.
@@ -91,6 +93,8 @@ One review:
 - A finding whose `check.verdict` is `rejected` is a likely false positive: it is kept, never removed. Severities are `critical`, `major`, `minor`, `trivial`, `info`.
 - A finding's `source` is the tool that made it: `review-changes` (the model), `scan-secrets` or `scan-dependencies` (a known vulnerability in a package the change adds; never checked a second time). `owasp` is the OWASP Top 10 category of a security finding with its edition, `A01:2025` to `A10:2025` (the 2025 edition), and `cwe` its CWE (`CWE-` and a number); both are null for any other finding and for reviews stored before they existed. The ids are validated when stored and again before a report or a post prints them; the category's name is the front end's to show (the ten names are in `src/shared/types.rs`, `OWASP_TOP_10`). A tag of another form or edition is not shown.
 - When a source of known vulnerabilities cannot be reached, answers only in part, or the setting could not be read, the dependency file is in `skipped` with `by_design: false` and a reason starting `known vulnerabilities could not be checked`, and the review is `incomplete`. A `Cargo.lock` package whose source line the diff does not show is listed with `by_design: true` (not looked up).
+- `check.by` says which model took the second look: `decision` (the decision model) or `chat` (the chat model; also every check stored before there was a choice). For `decision`, `probability` is the model's chance that the finding is a real problem (0 to 1) and `confidence` is null; the verdict follows from the probability and the tool's lines (today, provisionally: `confirmed` at 0.7 or more, `rejected` at 0.3 or less, `unsure` between). `reason` is the model's own reasoning when it gave some (only in the unsure band), else a sentence built from the numbers. For `chat`, `confidence` is the chat model's own confidence in its verdict and `probability` is absent. A front end shows "91% likely real · decision model" or "90% sure".
+- `usage.classifier_by_tool` (present only when the decision model was used) has its calls per tool: `{"check-finding": {"calls", "failed_calls", "calls_without_usage", "prompt_tokens", "completion_tokens"}}` (input tokens are billed; `completion_tokens` is its thinking, not billed); `usage.classifier_model` the model, `usage.classifier_price_per_m` its price (dollars per million input tokens), `usage.classifier_cost_usd` what its calls cost. On the API that cost is also part of `usage.cost_usd` and `actual_usd`. On a command-line agent's login, `usage.cost_usd` stays null and `actual_usd` is the decision model's cost alone (it is billed per call there too), and `usage_note` ends with "The second look used the decision model: $0.0001."; a login review checked with the chat model still has `actual_usd` null. `usage.by_tool` has no `check-finding` entry when the decision model checked.
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
 - `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed.
 
@@ -149,12 +153,14 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
    {"id": "osv", "name": "OSV.dev", "about": "OSV.dev: gathers the GitHub Advisory Database, RustSec, PyPA and npm advisories", "covers": "crates.io, npm and PyPI packages: ..."},
    {"id": "kev", "name": "CISA KEV", "about": "CISA KEV: marks vulnerabilities known to be exploited", "covers": "marks a vulnerability another source found as exploited in the wild, ..."}],
  "provider": "api", "model": "deepseek/deepseek-v4.1-flash",
- "model_source": "deepseek/deepseek-v4.1-flash through the OpenAI-compatible API, paid per call"}
+ "model_source": "deepseek/deepseek-v4.1-flash through the OpenAI-compatible API, paid per call",
+ "check_with": "decision", "check_sent_to": "api.novita.ai",
+ "check_source": "second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)"}
 ```
 
 `vulnerability_sources` are the sources the packages a change adds are looked up in for known vulnerabilities (empty: the check is off); `known_vulnerability_sources` lists every source this server knows, with a line on what it is and what it covers. A review uses the list as it is when the review starts.
 
-`provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. They are set when the server starts (`REVIEWER_PROVIDER`, `REVIEWER_MODEL`) and cannot be changed here.
+`provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. `check_with` is the model that takes the second look at each finding, `decision` or `chat`; `check_sent_to` is the host the finding and the lines it points at are sent to for it (the decision endpoint's), or null when the chat model checks on the provider the reviews already use; `check_source` says it in words. They are set when the server starts (`REVIEWER_PROVIDER`, `REVIEWER_MODEL`, `REVIEWER_CHECK_WITH` and the decision model's key) and cannot be changed here.
 
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 

@@ -249,10 +249,45 @@ impl Verdict {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
     pub verdict: Verdict,
-    /// The checker's own confidence in its verdict, 0 to 1.
+    /// The chat model's own confidence in its verdict, 0 to 1. `None` for
+    /// the decision model, which gives `probability` instead.
     pub confidence: Option<f64>,
-    /// The checker's reason, in its own words.
+    /// The checker's reason: the chat model's or the decision model's own
+    /// words when it gave some, else a sentence built from the numbers.
     pub reason: String,
+    /// The decision model's chance that the finding is a real problem, 0
+    /// to 1 (the verdict follows from it and the lines in the tool's
+    /// settings). `None` for the chat model and in checks stored before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability: Option<f64>,
+    /// Which model checked. Checks stored before there was a choice were
+    /// the chat model's.
+    #[serde(default)]
+    pub by: CheckedBy,
+}
+
+/// Which model took the second look at a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckedBy {
+    /// The decision model: a probability, no prose unless it reasoned.
+    Decision,
+    /// The chat model: a verdict, a confidence and a reason in words.
+    #[default]
+    Chat,
+}
+
+impl Check {
+    /// How sure the check was, in words for a report or a comment:
+    /// " (91% likely real · decision model)" for the decision model,
+    /// " (80% sure)" for the chat model's own confidence, else nothing.
+    pub fn how_sure(&self) -> String {
+        match (self.probability, self.confidence) {
+            (Some(p), _) => format!(" ({:.0}% likely real · decision model)", p * 100.0),
+            (None, Some(c)) => format!(" ({:.0}% sure)", c * 100.0),
+            (None, None) => String::new(),
+        }
+    }
 }
 
 /// One thing the review found, pointing at a line the diff shows.
@@ -601,5 +636,19 @@ mod tests {
         }
         f.cwe = Some("CWE-79".into());
         assert_eq!(security_tag(&f).as_deref(), Some("CWE-79"));
+    }
+
+    #[test]
+    fn a_check_stored_before_the_decision_model_loads_as_the_chat_models() {
+        let old: Check = serde_json::from_str(r#"{"verdict":"confirmed","confidence":0.9,"reason":"r"}"#).unwrap();
+        assert_eq!((old.by, old.probability, old.confidence), (CheckedBy::Chat, None, Some(0.9)));
+        assert_eq!(serde_json::to_value(CheckedBy::Decision).unwrap(), "decision");
+        assert!(serde_json::from_str::<Check>(r#"{"verdict":"unsure","confidence":null,"reason":"r","by":"oracle"}"#).is_err());
+        let new = Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.5), by: CheckedBy::Decision };
+        let back: Check = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+        assert_eq!(Check { probability: Some(0.913), ..new.clone() }.how_sure(), " (91% likely real · decision model)");
+        assert_eq!(old.how_sure(), " (90% sure)");
+        assert_eq!(Check { confidence: None, ..old }.how_sure(), "");
     }
 }

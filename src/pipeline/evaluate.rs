@@ -5,8 +5,8 @@
 //! review caught, missed and invented. The numbers are the result: nothing
 //! here passes or fails a run.
 
-use crate::pipeline::{model, run_with, Config, Request, Source};
-use crate::platform::provider::{ChatModel, ChatReply, Route};
+use crate::pipeline::{classifier, model, run_with_models, Config, Models, Request, Source};
+use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision, Part, Route, Thinking};
 use crate::shared::types::{GuidelinesSource, GuidelinesUsed, Review, Status};
 use crate::tools::score_review::{self, CaseResult, CaseScore, CaseStatus, EvalReport, Expectations};
 use anyhow::{bail, Context, Result};
@@ -61,7 +61,8 @@ pub fn load_cases(dir: &Path, only: &[String]) -> Result<Vec<Case>> {
     Ok(cases)
 }
 
-/// The set with the model these settings name.
+/// The set with the models these settings name: the chat model, and the
+/// decision model for the second look when a normal run would use it.
 pub fn evaluate(cases_dir: &Path, only: &[String], config: &Config, on_case: &(dyn Fn(&CaseResult) + Sync)) -> Result<EvalReport> {
     evaluate_with(cases_dir, only, config, model(config).as_ref(), on_case)
 }
@@ -89,19 +90,41 @@ impl ChatModel for Watch<'_> {
     }
 }
 
+/// Passes every decision call through and notes, as `Watch` does, whether
+/// what it was shown held a value that must never be sent: the second look
+/// sends the finding and its lines too.
+struct WatchDecisions<'a> {
+    inner: &'a dyn Classifier,
+    never: &'a [String],
+    sent: &'a Mutex<bool>,
+}
+
+impl Classifier for WatchDecisions<'_> {
+    fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
+        let shown = |s: &str| question.contains(s) || content.iter().any(|Part::Text(t)| t.contains(s));
+        if self.never.iter().any(|s| shown(s.as_str())) {
+            *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+        self.inner.decide(content, question, ask, thinking)
+    }
+}
+
 /// A case's result, and the instructions' fingerprint when it ran.
 type Ran = (CaseResult, Option<String>);
 
 /// One case through the real run, scored.
-fn run_case(case: &Case, config: &Config, llm: &dyn ChatModel) -> Ran {
-    let watch = Watch { inner: llm, never: &case.expect.never_sent, sent: Mutex::new(false) };
+fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
+    let watch = Watch { inner: models.chat, never: &case.expect.never_sent, sent: Mutex::new(false) };
+    let decisions = models.classifier.map(|inner| WatchDecisions { inner, never: &case.expect.never_sent, sent: &watch.sent });
     let req = Request { source: Source::Diff { text: case.diff.clone() }, guidelines: None, checks: true };
-    let outcome = run_with(&req, config, &watch, &mut |_| {}, &|_| {});
+    let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier) };
+    let outcome = run_with_models(&req, config, watched, &config.github(), &mut |_| {}, &|_| {});
     let (score, findings, error, usage, fingerprint) = match outcome {
         Ok(done) => (score_review::score(&done.review, &case.expect), done.review.findings, None, done.usage, Some(done.prompts.fingerprint)),
         Err(failure) => (CaseScore::failed(&case.expect), Vec::new(), Some(failure.error), *failure.usage, None),
     };
     let total = usage.total();
+    let decided = usage.classifier_total();
     let secret_sent = *watch.sent.lock().unwrap_or_else(|e| e.into_inner());
     let result = CaseResult {
         name: case.name.clone(),
@@ -116,13 +139,25 @@ fn run_case(case: &Case, config: &Config, llm: &dyn ChatModel) -> Ran {
         cost_usd: usage.cost_usd,
         reported_cost_usd: usage.reported_cost_usd,
         secs: usage.run_secs,
+        decision_calls: decided.calls + decided.failed_calls,
+        decision_prompt_tokens: decided.prompt_tokens,
+        decision_cost_usd: usage.classifier_cost_usd,
     };
     (result, fingerprint)
 }
 
-/// The set with the model given (the seam the tests use). `on_case` hears
-/// each case as it finishes, in the order they finish.
+/// The set with the chat model given; the second look uses the decision
+/// model these settings name, exactly as `run_with` would (none when they
+/// have no key for it, as in the tests).
 pub fn evaluate_with(cases_dir: &Path, only: &[String], config: &Config, llm: &dyn ChatModel, on_case: &(dyn Fn(&CaseResult) + Sync)) -> Result<EvalReport> {
+    let decision = classifier(config)?;
+    evaluate_with_models(cases_dir, only, config, Models { chat: llm, classifier: decision.as_deref() }, on_case)
+}
+
+/// The set with the models given (the seam the tests use, a fake
+/// `Classifier` included). `on_case` hears each case as it finishes, in
+/// the order they finish.
+pub fn evaluate_with_models(cases_dir: &Path, only: &[String], config: &Config, models: Models, on_case: &(dyn Fn(&CaseResult) + Sync)) -> Result<EvalReport> {
     let cases = load_cases(cases_dir, only)?;
     let started = Instant::now();
     let ran_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -133,7 +168,7 @@ pub fn evaluate_with(cases_dir: &Path, only: &[String], config: &Config, llm: &d
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(case) = cases.get(i) else { break };
-                let (result, fingerprint) = guarded(case, || run_case(case, config, llm));
+                let (result, fingerprint) = guarded(case, || run_case(case, config, models));
                 on_case(&result);
                 done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((result, fingerprint));
             });
@@ -232,6 +267,9 @@ fn run_case_failed(case: &Case) -> CaseResult {
         cost_usd: None,
         reported_cost_usd: None,
         secs: 0.0,
+        decision_calls: 0,
+        decision_prompt_tokens: 0,
+        decision_cost_usd: None,
     }
 }
 
@@ -245,7 +283,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {
@@ -423,5 +461,49 @@ mod tests {
                 assert!(case.diff.contains(s.as_str()), "{}: never_sent {s:?} is not in the diff", case.name);
             }
         }
+    }
+
+    /// A decision model that rejects every finding; records what it was shown.
+    struct Rejects(Mutex<Vec<String>>);
+    impl Classifier for Rejects {
+        fn decide(&self, content: &[Part], _: &str, _: &Ask, _: Option<Thinking>) -> Result<Decision> {
+            let Part::Text(t) = &content[0];
+            self.0.lock().unwrap().push(t.clone());
+            Ok(Decision { probabilities: Ok(vec![0.9, 0.1]), prompt_tokens: Some(700), completion_tokens: Some(1), thought: false, reasoning: None })
+        }
+    }
+
+    #[test]
+    fn the_second_look_uses_the_decision_model_as_a_normal_run_would() {
+        let dir = temp("decision");
+        write_case(&dir, "rust-unwrap", &diff("src/lib.rs", &["pub fn f(x: &str) -> u32 {", "    x.parse().unwrap()", "}"]), r#"{"kind": "bugs", "must_find": [{"id": "panic", "file": "src/lib.rs", "lines": [2, 2], "about": ["panic"]}], "never_sent": ["x.parse().unwrap()"]}"#);
+        let cls = Rejects(Mutex::new(Vec::new()));
+        let report = evaluate_with_models(&dir, &[], &config(), Models { chat: &Fake, classifier: Some(&cls) }, &|_| {}).unwrap();
+        let case = &report.cases[0];
+        let check = case.findings[0].check.as_ref().unwrap();
+        assert_eq!((check.by, check.verdict, check.probability), (crate::shared::types::CheckedBy::Decision, crate::shared::types::Verdict::Rejected, Some(0.1)));
+        // Counted apart from the chat calls; the chat model was asked only to review.
+        assert_eq!((case.calls, case.decision_calls, case.decision_prompt_tokens), (1, 1, 700));
+        assert!(case.decision_cost_usd.is_some());
+        // What the decision model is shown is watched too.
+        assert_eq!(cls.0.lock().unwrap().len(), 1);
+        assert!(case.secret_sent, "the line shown to the decision model held a never_sent value");
+        // The same settings with no key for it: the chat model checks, as `run_with` would.
+        let report = evaluate_with(&dir, &[], &config(), &Fake, &|_| {}).unwrap();
+        assert_eq!((report.cases[0].findings[0].check.as_ref().unwrap().by, report.cases[0].decision_calls), (crate::shared::types::CheckedBy::Chat, 0));
+        // Asked for by name with no key: refused before any case runs.
+        let asked = Config { classifier: crate::pipeline::ClassifierConfig { check_with: crate::pipeline::CheckChoice::Decision, ..Default::default() }, ..config() };
+        assert!(evaluate_with(&dir, &[], &asked, &Fake, &|_| {}).unwrap_err().to_string().contains("needs a key for the decision model"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stored_run_from_before_the_decision_model_still_loads() {
+        let stored = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("devtools/eval/baselines/2026-12-21-claude-cli-sonnet.json")).unwrap();
+        let report: EvalReport = serde_json::from_str(&stored).unwrap();
+        let checks: Vec<_> = report.cases.iter().flat_map(|c| &c.findings).filter_map(|f| f.check.as_ref()).collect();
+        assert!(!checks.is_empty());
+        assert!(checks.iter().all(|c| c.by == crate::shared::types::CheckedBy::Chat && c.probability.is_none()));
+        assert!(report.cases.iter().all(|c| c.decision_calls == 0 && c.decision_cost_usd.is_none()));
     }
 }

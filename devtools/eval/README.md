@@ -76,7 +76,7 @@ Use it when a run shows a scoring mistake (a miss that was a wording difference,
 | OpenCode on this machine's login | `REVIEWER_PROVIDER=opencode-cli REVIEWER_MODEL=<provider/model> ./target/release/reviewer --eval devtools/eval/cases` | The same. |
 | An OpenAI-compatible API (Novita by default) | `NOVITA_API_KEY=... ./target/release/reviewer --eval devtools/eval/cases` (`--model` for another model) | Paid per call: the run's cost is in the summary. About as much as one review per case. |
 
-Each case makes one review request per batch (one, for cases this size) and one check per finding. A run of 15 cases is about 60 to 100 model calls.
+Each case makes one review request per batch (one, for cases this size) and one check per finding. The second look runs as in a normal review under the same settings: on the decision model when there is a key for it (`REVIEWER_CHECK_WITH`, decision 0023), else on the chat model; the run says which when it starts, each case records its decision calls apart (`decision_calls`, `decision_prompt_tokens`, `decision_cost_usd`), and what the decision model is shown is checked against `never_sent` too. Results stored before (no `by` or `probability` on a check, no decision fields) load as chat checks. A run of 15 cases is about 60 to 100 model calls.
 
 ## Reading the report
 

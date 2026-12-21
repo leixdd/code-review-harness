@@ -182,17 +182,22 @@ pub fn usage_note(usage: &Usage) -> Option<String> {
         StoredProvider::Known(p) => {
             let ran_on = p.ran_on()?;
             let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
-            Some(format!("It {ran_on}: {tokens}{reported}."))
+            // The decision model is billed per call even on a login.
+            let second = usage.classifier_cost_usd.map(|c| format!(" The second look used the decision model: ${c:.4}.")).unwrap_or_default();
+            Some(format!("It {ran_on}: {tokens}{reported}.{second}"))
         }
         StoredProvider::Unknown(name) => Some(format!("Provider not recognised: cost not shown (stored as {name:?}; {tokens}).")),
     }
 }
 
-/// The cost billed per call: only on the API.
+/// The cost billed per call: on the API, all of it (the decision model's
+/// calls included); on a login, only the decision model's calls, which are
+/// billed per call even there (none: `None`).
 pub fn actual_usd(usage: &Usage) -> Option<f64> {
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(Provider::Api) => usage.cost_usd,
-        _ => None,
+        StoredProvider::Known(_) => usage.classifier_cost_usd,
+        StoredProvider::Unknown(_) => None,
     }
 }
 
@@ -829,5 +834,39 @@ mod tests {
         // Usage stored before providers (no name) is the API.
         let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
         assert_eq!(actual_usd(&old), Some(0.25));
+    }
+
+    #[test]
+    fn the_decision_models_cost_is_shown_on_the_api_and_on_a_login_and_nothing_else_of_a_login() {
+        use crate::platform::usage::{Prices, TokenUsage};
+        let used = |provider: &str, decisions: bool| {
+            let mut usage = Usage::new("m");
+            usage.provider = provider.into();
+            usage.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+            if decisions {
+                usage.classifier_tool("check-finding").add_reply(Some(3_000), Some(1));
+            }
+            usage
+        };
+        let decisions = 3_000.0 * 0.03 / 1e6;
+        // The API with the decision model: one cost, both parts in it.
+        let mut api = used("api", true);
+        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+        api.price_classifier(0.03);
+        assert!((actual_usd(&api).unwrap() - (0.3 + decisions)).abs() < 1e-12);
+        assert_eq!(usage_note(&api), None);
+        // A login with the decision model: only the decision calls are a charge.
+        let mut login = used("claude-cli", true);
+        login.on_login();
+        login.price_classifier(0.03);
+        assert!((actual_usd(&login).unwrap() - decisions).abs() < 1e-15);
+        assert_eq!(login.cost_usd, None);
+        assert_eq!(usage_note(&login).unwrap(), "It ran on the Claude Code login: 1000000 input and 0 output tokens in 1 call(s). The second look used the decision model: $0.0001.");
+        // A login checking with the chat model: no charge at all.
+        let mut chat = used("claude-cli", false);
+        chat.on_login();
+        chat.price_classifier(0.03);
+        assert_eq!(actual_usd(&chat), None);
+        assert_eq!(usage_note(&chat).unwrap(), "It ran on the Claude Code login: 1000000 input and 0 output tokens in 1 call(s).");
     }
 }

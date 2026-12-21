@@ -23,6 +23,16 @@ pub struct CaseResult {
     /// The command-line agent's own figure, not a charge.
     pub reported_cost_usd: Option<f64>,
     pub secs: f64,
+    /// The decision model's calls for the second look (0 when the chat
+    /// model checked, and in results stored before it).
+    #[serde(default)]
+    pub decision_calls: u64,
+    #[serde(default)]
+    pub decision_prompt_tokens: u64,
+    /// What they cost, billed per call on any route; on the API it is also
+    /// part of `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_cost_usd: Option<f64>,
 }
 
 /// The run's numbers over every case.
@@ -343,6 +353,9 @@ mod tests {
             prompt_tokens: 100,
             completion_tokens: 10,
             cost_usd: Some(0.01),
+            decision_calls: 0,
+            decision_prompt_tokens: 0,
+            decision_cost_usd: None,
             reported_cost_usd: None,
             secs: 5.0,
         }

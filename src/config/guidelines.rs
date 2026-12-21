@@ -3,7 +3,7 @@
 //! built-in defaults for the stacks detected. When the defaults are used
 //! the run says so, and how to override them.
 
-use crate::platform::prompts::{Declaration, InstructionFile, Prompts};
+use crate::platform::prompts::{Declaration, FileKind, InstructionFile, Prompts};
 use crate::shared::types::{GuidelinesSource, GuidelinesUsed, Stack, OWASP_EDITION};
 
 /// Where a repository keeps its own guidelines. It is read from the base
@@ -16,7 +16,7 @@ pub const MAX_CHARS: usize = 20_000;
 
 macro_rules! file {
     ($name:literal) => {
-        InstructionFile { name: concat!($name, ".md"), placeholders: &[], built_in: include_str!(concat!("guidelines/", $name, ".md")) }
+        InstructionFile { name: concat!($name, ".md"), placeholders: &[], built_in: include_str!(concat!("guidelines/", $name, ".md")), kind: FileKind::Sent }
     };
 }
 

@@ -30,7 +30,7 @@ tools/detect_stack 2     # the stacks a change is built on
 tools/scan_secrets 2     # find and redact secrets in added lines
 tools/scan_dependencies 2  # known vulnerabilities in the dependencies a change adds
 tools/review_changes 2   # the chat model reviews a batch
-tools/check_finding 2    # the chat model checks a finding
+tools/check_finding 2    # the decision model (or the chat model) checks a finding
 tools/estimate 2         # what a review will cost
 tools/report 2           # a review as Markdown
 tools/list_pull_requests 2  # a repository's pull requests open for review

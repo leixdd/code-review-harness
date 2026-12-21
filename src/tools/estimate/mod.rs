@@ -9,7 +9,7 @@
 
 mod cost;
 
-pub use cost::{estimate, Estimate};
+pub use cost::{decision_check_input_tokens, estimate, estimate_with, Estimate};
 
 use crate::shared::types::Material;
 

@@ -92,12 +92,20 @@ export function drawSettings(main) {
     }
   }
   const model = h("p", {}, "Loading…");
+  // Where the second look goes: shown so that it cannot be missed when
+  // reviews run on a login and the checks leave the machine.
+  const check = h("p", { id: "check-source" }, "");
 
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
     // A queue event carries the counts only: the model line keeps what the
     // settings answer said.
     if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`);
+    if (s.check_with) {
+      clear(check).append(s.check_sent_to
+        ? `The second look at each finding uses the decision model at ${s.check_sent_to}: the finding and the lines it points at are sent there. Set REVIEWER_CHECK_WITH=chat to keep everything on the chat model's provider.`
+        : "The second look at each finding uses the chat model, on the same provider as the reviews.");
+    }
   }
 
   async function save(event) {
@@ -161,7 +169,8 @@ export function drawSettings(main) {
     h("section", { class: "card" },
       h("h2", {}, "Model"),
       model,
-      h("p", { class: "help" }, "Set when the server starts (REVIEWER_PROVIDER, REVIEWER_MODEL). On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")));
+      check,
+      h("p", { class: "help" }, "Set when the server starts (REVIEWER_PROVIDER, REVIEWER_MODEL, REVIEWER_CHECK_WITH). On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")));
   load();
   return () => {
     stopped = true;

@@ -256,7 +256,7 @@ fn comment(f: &Finding) -> String {
         out.push_str(&format!("\n\nSuggested fix:\n\n{}", fenced(s)));
     }
     if let Some(c) = &f.check {
-        let sure = c.confidence.map(|x| format!(" ({:.0}% sure)", x * 100.0)).unwrap_or_default();
+        let sure = c.how_sure();
         out.push_str(&format!("\n\nCheck: {}{sure}. {}", c.verdict.name().replace('_', " "), neutralise(&closed(c.reason.trim()))));
     }
     out
@@ -349,7 +349,7 @@ pub fn draft(review: &Review) -> Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{Check, GuidelinesUsed, Skipped, Status, Verdict};
+    use crate::shared::types::{Check, CheckedBy, GuidelinesUsed, Skipped, Status, Verdict};
 
     pub fn finding(id: &str, severity: Severity, verdict: Option<Verdict>) -> Finding {
         Finding {
@@ -361,7 +361,7 @@ mod tests {
             comment: "why".into(),
             suggestion: None,
             source: "review-changes".into(),
-            check: verdict.map(|verdict| Check { verdict, confidence: Some(0.9), reason: "because".into() }),
+            check: verdict.map(|verdict| Check { verdict, confidence: Some(0.9), reason: "because".into(), probability: None, by: CheckedBy::Chat }),
             owasp: None,
             cwe: None,
         }
@@ -394,6 +394,9 @@ mod tests {
         let ids: Vec<&str> = d.comments.iter().map(|c| c.finding_id.as_str()).collect();
         assert_eq!(ids, ["f-2", "f-1"]);
         assert_eq!(d.comments[0].body, "**CRITICAL**: title f-2\n\nwhy\n\nCheck: unsure (90% sure). because");
+        let mut decided = finding("f-4", Severity::Minor, None);
+        decided.check = Some(Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.55), by: CheckedBy::Decision });
+        assert!(comment(&decided).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided));
         assert!(d.listed_in_body.is_empty());
     }
 

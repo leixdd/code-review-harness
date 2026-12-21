@@ -2,9 +2,9 @@
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use reviewer::pipeline::Config;
+use reviewer::pipeline::{self, CheckChoice, ClassifierConfig, Config, KeySources};
 use reviewer::platform::prompts::DEFAULT_DIR;
-use reviewer::platform::provider::{CliSettings, Provider, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
@@ -56,12 +56,15 @@ struct Args {
     /// The OpenCode agent to answer as: define one with every tool denied.
     #[arg(long, env = "REVIEWER_OPENCODE_AGENT")]
     opencode_agent: Option<String>,
+    /// Claude Code's --effort (default medium; `default` for none).
+    #[arg(long, env = "REVIEWER_CLI_EFFORT", value_parser = parse_cli_effort)]
+    cli_effort: Option<String>,
     #[arg(long, env = "REVIEWER_CLI_TIMEOUT_SECS", default_value_t = DEFAULT_CLI_TIMEOUT_SECS)]
     cli_timeout_secs: u64,
     #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
     llm_url: String,
-    /// The API key (REVIEWER_API_KEY, else NOVITA_API_KEY).
-    #[arg(long, env = "REVIEWER_API_KEY", hide_env_values = true)]
+    /// The API key; else REVIEWER_API_KEY, else NOVITA_API_KEY (read through `KeySources`).
+    #[arg(long)]
     api_key: Option<String>,
     #[arg(long, env = "REVIEWER_LLM_INPUT_PRICE", default_value_t = 0.30)]
     llm_input_price: f64,
@@ -77,12 +80,27 @@ struct Args {
     /// CISA's catalogue of known exploited vulnerabilities, as JSON (a mirror, or a stand-in).
     #[arg(long, env = "REVIEWER_KEV_URL", default_value = vulns::DEFAULT_KEV_URL)]
     kev_url: String,
+    /// decision, chat or auto (see the CLI's --check-with).
+    #[arg(long, env = "REVIEWER_CHECK_WITH", default_value = "auto")]
+    check_with: CheckChoice,
+    #[arg(long, env = "REVIEWER_CLASSIFIER_URL")]
+    classifier_url: Option<String>,
+    /// The decision model's key; else REVIEWER_CLASSIFIER_KEY (see `KeySources::classifier_key` for the order).
+    #[arg(long)]
+    classifier_key: Option<String>,
+    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL", default_value = DEFAULT_CLASSIFIER_MODEL)]
+    classifier_model: String,
+    #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
+    classifier_price: f64,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let api_key = args.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+    let keys = KeySources::read(args.api_key, args.classifier_key, &|name| std::env::var(name).ok());
+    let classifier_url = args.classifier_url.filter(|u| !u.trim().is_empty());
+    let classifier_key = keys.classifier_key(args.provider, &args.llm_url, classifier_url.as_deref().unwrap_or(DEFAULT_CLASSIFIER_URL));
+    let api_key = keys.chat_key();
     if args.provider == Provider::Api && api_key.is_none() {
         bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
     }
@@ -99,7 +117,7 @@ async fn main() -> Result<()> {
     }
     let config = Config {
         provider: args.provider,
-        cli: CliSettings::new(args.claude_bin, args.opencode_bin, args.opencode_agent, args.cli_timeout_secs),
+        cli: CliSettings::new(args.claude_bin, args.opencode_bin, args.opencode_agent, args.cli_timeout_secs, args.cli_effort),
         llm_url: args.llm_url,
         api_key: api_key.unwrap_or_default(),
         model,
@@ -114,7 +132,16 @@ async fn main() -> Result<()> {
         osv_url: args.osv_url,
         kev_url: args.kev_url,
         vuln_sources_unreadable: None,
+        classifier: ClassifierConfig {
+            check_with: args.check_with,
+            url: classifier_url,
+            api_key: classifier_key,
+            model: args.classifier_model,
+            price: args.classifier_price,
+        },
     };
+    pipeline::check_settings(&config)?;
+    eprintln!("{}", pipeline::describe_checks(&config));
     let settings = Settings {
         database_url: args.database_url,
         repos_dir: args.repos_dir.unwrap_or_else(|| args.data_dir.join("repos")),

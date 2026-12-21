@@ -225,7 +225,7 @@ fn alarm(f: &Finding, why: String) -> FalseAlarm {
 mod tests {
     use super::super::expect::parse;
     use super::*;
-    use crate::shared::types::{Check, GuidelinesSource, GuidelinesUsed};
+    use crate::shared::types::{Check, CheckedBy, GuidelinesSource, GuidelinesUsed};
 
     fn finding(id: &str, file: &str, line: u32, severity: Severity, title: &str, verdict: Option<Verdict>) -> Finding {
         Finding {
@@ -237,7 +237,7 @@ mod tests {
             comment: "See the line.".into(),
             suggestion: None,
             source: "review-changes".into(),
-            check: verdict.map(|v| Check { verdict: v, confidence: Some(0.9), reason: "r".into() }),
+            check: verdict.map(|v| Check { verdict: v, confidence: Some(0.9), reason: "r".into(), probability: None, by: CheckedBy::Chat }),
             owasp: None,
             cwe: None,
         }

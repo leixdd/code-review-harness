@@ -5,7 +5,7 @@ Every instruction a model is given is a Markdown file that lives with its owner:
 | What | Where | Used for |
 |---|---|---|
 | The reviewer | `src/tools/review_changes/prompts/` (`system.md`, `task.md`) | Each batch of a diff |
-| The checker | `src/tools/check_finding/prompts/` (`system.md`, `task.md`) | The second look at each finding |
+| The checker | `src/tools/check_finding/prompts/` (`system.md`, `task.md` for the chat model; `question.md`, `shown.md` for the decision model; `settings.md`, its lines, never sent) | The second look at each finding |
 | The default guidelines | `src/config/guidelines/` (`general.md`, `owasp.md` and one per stack) | A review with no guidelines of its own |
 
 They are read at the start of every review, so an edit applies to the next one without a rebuild or a restart. `<!-- comments -->` are never sent. A `{{placeholder}}` a file needs must stay; a file that is empty or broken is replaced by the built-in text for that review, and the review's record says so (`prompts.problems`). Each owner's folder has a README with the details.

@@ -1,18 +1,24 @@
 //! Tool: check a finding against the code it points at.
 //!
-//! Its one job: take a second, sceptical look at one finding with the chat
-//! model and label it confirmed, unsure or rejected, with the checker's
-//! confidence and its reason in its own words. In: a finding and the file
-//! part it points at. Out: a `Check`. One chat call per finding, four at a
-//! time. It only labels: a finding is never removed because of it, and a
-//! check that cannot be made is `not_checked`. Its instructions are in
-//! `prompts/`.
+//! Its one job: take a second, sceptical look at one finding and label it
+//! confirmed, unsure or rejected. Two ways, chosen by the pipeline
+//! (`CheckWith`): the decision model (one yes/no question, the chance that
+//! the finding is real, the verdict from the lines in `prompts/settings.md`,
+//! its reasoning when it was unsure) or the chat model (a verdict, its
+//! confidence and its reason in its own words). In: a finding and the file
+//! part it points at. Out: a `Check`. Four at a time. It only labels: a
+//! finding is never removed because of it, and a check that cannot be made
+//! is `not_checked`. Its instructions are in `prompts/`.
 
 mod check;
+mod decide;
 mod instructions;
+mod settings;
 
-pub use check::{check_all, request, AT_ONCE};
-pub use instructions::{DECLARATION, SYSTEM, TASK};
+pub use check::{check_all, request, CheckUsage, CheckWith, AT_ONCE};
+pub use decide::{decision_request, numeric_reason, verdict, DecisionRequest, DECISION_ATTEMPTS};
+pub use instructions::{DECLARATION, QUESTION, SETTINGS, SHOWN, SYSTEM, TASK};
+pub use settings::{settings, DecisionSettings};
 
 use crate::shared::types::Material;
 

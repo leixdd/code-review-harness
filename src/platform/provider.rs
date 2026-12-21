@@ -152,8 +152,18 @@ pub fn complete_parsed<T>(
     }
 }
 
-fn http() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder().timeout(Duration::from_secs(600)).build()?)
+/// The longest a chat call may take.
+const CHAT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// One HTTP client for every call to an API, chat and decision alike, built
+/// the first time it is needed (it keeps its connections for the next
+/// call). Each request sets its own timeout.
+fn http() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::blocking::Client::builder().build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| anyhow!("the HTTP client could not be built: {e}"))
 }
 
 /// Any server that speaks the OpenAI chat-completions API.
@@ -181,7 +191,7 @@ impl ChatModel for OpenAiCompatChat {
             body["reasoning_effort"] = json!(effort);
         }
         let send = |body: &serde_json::Value| -> Result<(reqwest::StatusCode, String)> {
-            let resp = http()?.post(&url).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
+            let resp = http()?.post(&url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
             Ok((resp.status(), resp.text()?))
         };
         let (mut status, mut text) = send(&body)?;
@@ -212,7 +222,7 @@ impl ChatModel for OpenAiCompatChat {
 
     fn token_prices(&self) -> Option<(f64, f64)> {
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        let list: serde_json::Value = http().ok()?.get(url).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
+        let list: serde_json::Value = http().ok()?.get(url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
         let model = list["data"].as_array()?.iter().find(|m| m["id"] == self.model.as_str())?;
         let price = |key: &str| Some(model[key].as_f64()? / 10_000.0);
         Some((price("input_token_price_per_m")?, price("output_token_price_per_m")?))
@@ -286,13 +296,17 @@ impl Provider {
         }
     }
 
-    /// The model to ask for: the one given, else the API's default. A
-    /// command-line agent with none given uses its own default (empty).
+    /// The model to ask for: the one given, else the API's default, or
+    /// Claude Code's (`opus`, the owner's choice of 2026-12-21). OpenCode
+    /// with none given uses its own default (empty).
     pub fn model(self, given: Option<&str>) -> String {
         match given.map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
-            None if self == Provider::Api => DEFAULT_API_MODEL.to_string(),
-            None => String::new(),
+            None => match self {
+                Provider::Api => DEFAULT_API_MODEL.to_string(),
+                Provider::ClaudeCli => DEFAULT_CLAUDE_MODEL.to_string(),
+                Provider::OpenCodeCli => String::new(),
+            },
         }
     }
 
@@ -364,23 +378,62 @@ pub struct CliSettings {
     pub opencode_agent: Option<String>,
     /// How long one call may take before the program is stopped.
     pub timeout: Duration,
+    /// How hard Claude Code thinks (`REVIEWER_CLI_EFFORT`, one of
+    /// `CLI_EFFORTS`, passed as its `--effort`); `None`: the default,
+    /// `medium`; `default`: no flag, the session's own. OpenCode's `run`
+    /// has no such flag, so it is not passed there.
+    pub effort: Option<String>,
 }
 
 /// Seconds one command-line call may take by default.
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 600;
 
+/// The model Claude Code is asked for when none is set (the owner's
+/// choice for reviews, 2026-12-21: Opus at medium effort).
+pub const DEFAULT_CLAUDE_MODEL: &str = "opus";
+/// Claude Code's effort when none is set.
+pub const DEFAULT_CLAUDE_EFFORT: &str = "medium";
+/// What `REVIEWER_CLI_EFFORT` takes: Claude Code's levels (`claude --help`
+/// 2.1.353), and `default` for no flag.
+pub const CLI_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "default"];
+
 impl CliSettings {
     /// The settings from the flags or the environment, as both programs
     /// read them. A timeout of 0 would stop every call at once, so it is
     /// at least one second.
-    pub fn new(claude_bin: String, opencode_bin: String, opencode_agent: Option<String>, timeout_secs: u64) -> CliSettings {
-        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)) }
+    pub fn new(claude_bin: String, opencode_bin: String, opencode_agent: Option<String>, timeout_secs: u64, effort: Option<String>) -> CliSettings {
+        let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
+        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)), effort }
+    }
+
+    /// The effort passed to an agent of this flavour: Claude Code's, its
+    /// default `medium` when none is set, none for `default`; never for
+    /// OpenCode.
+    pub fn effort_for(&self, flavour: CliFlavour) -> Option<String> {
+        match flavour {
+            CliFlavour::OpenCode => None,
+            CliFlavour::ClaudeCode => match self.effort.as_deref() {
+                None => Some(DEFAULT_CLAUDE_EFFORT.to_string()),
+                Some("default") => None,
+                Some(e) => Some(e.to_string()),
+            },
+        }
+    }
+}
+
+/// Reads an effort level for the flags: one of `CLI_EFFORTS`.
+pub fn parse_cli_effort(s: &str) -> Result<String, String> {
+    let e = s.trim().to_ascii_lowercase();
+    if CLI_EFFORTS.contains(&e.as_str()) {
+        Ok(e)
+    } else {
+        Err(format!("`{s}` is not an effort level: use one of {}", CLI_EFFORTS.join(", ")))
     }
 }
 
 impl Default for CliSettings {
     fn default() -> CliSettings {
-        CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS) }
+        CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS), effort: None }
     }
 }
 
@@ -610,6 +663,8 @@ pub struct CliChat {
     pub model: Option<String>,
     /// OpenCode only: the agent to answer as.
     pub agent: Option<String>,
+    /// Claude Code only: its `--effort`.
+    pub effort: Option<String>,
     pub timeout: Duration,
     pub runner: Box<dyn RunProgram>,
 }
@@ -630,6 +685,7 @@ impl CliChat {
             program,
             model: Some(model.trim()).filter(|m| !m.is_empty()).map(str::to_owned),
             agent: settings.opencode_agent.clone().filter(|a| !a.trim().is_empty()),
+            effort: settings.effort_for(flavour),
             timeout: settings.timeout,
             runner: Box::new(SystemPrograms::default()),
         }
@@ -653,6 +709,10 @@ impl CliChat {
                 if let Some(m) = &self.model {
                     push("--model");
                     push(m);
+                }
+                if let Some(e) = &self.effort {
+                    push("--effort");
+                    push(e);
                 }
                 (args, user.to_string())
             }
@@ -797,6 +857,207 @@ pub fn json_object(text: &str) -> Result<serde_json::Value> {
     serde_json::from_str(&text[start..=end]).context("the reply's JSON could not be read")
 }
 
+// ---------- The decision model ----------
+//
+// The request and reply shapes are the marketing harness's (artisan's
+// `NovitaClassifier`), which uses the same endpoint; only text is sent
+// here, so its image parts are left out.
+
+/// One piece of what a `Classifier` reads. Only text is needed here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    Text(String),
+}
+
+/// How a decision is asked: one option of several, yes or no, or a score
+/// from 0 to 5.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    Choice(Vec<String>),
+    /// The options are `false` and `true`, in that order.
+    YesNo,
+    /// The options are `0` to `5`, in that order.
+    Score,
+}
+
+impl Ask {
+    /// The kind as the decision endpoint names it. `noul` is the endpoint's
+    /// own name for a yes/no question (options `false`, `true`), not a typo.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Ask::Choice(_) => "choice",
+            Ask::YesNo => "noul",
+            Ask::Score => "score",
+        }
+    }
+
+    /// The options the reply's probabilities follow, in order.
+    pub fn options(&self) -> Vec<String> {
+        match self {
+            Ask::Choice(o) => o.clone(),
+            Ask::YesNo => vec!["false".into(), "true".into()],
+            Ask::Score => (0..=5).map(|i| i.to_string()).collect(),
+        }
+    }
+}
+
+/// Lets the model reason before it answers when it is unsure: it thinks
+/// only when its most likely option is under `below`, and the reasoning
+/// comes back with the answer. Only for `YesNo` and `Choice`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thinking {
+    pub below: f64,
+}
+
+/// A classifier's reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    /// One per option, in the options' order; an error when the reply does
+    /// not answer the options asked (the call was still made and may be
+    /// billed).
+    pub probabilities: std::result::Result<Vec<f64>, String>,
+    /// Input tokens the call was billed for, when the reply says.
+    pub prompt_tokens: Option<u64>,
+    /// Output tokens (1 without thinking; not billed).
+    pub completion_tokens: Option<u64>,
+    /// The model reasoned before answering.
+    pub thought: bool,
+    /// The model's own reasoning text, when it reasoned and returned it.
+    pub reasoning: Option<String>,
+}
+
+/// A decision model: one question with fixed options, answered with a
+/// probability per option and no prose. `Sync`, so that several questions
+/// can be asked at once from threads.
+pub trait Classifier: Sync {
+    /// How likely each of `ask.options()` is as the answer to `question`
+    /// about `content`, optionally with thinking. An error means no reply
+    /// came back (network or HTTP error).
+    fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision>;
+}
+
+/// Novita's decision endpoint.
+pub const DEFAULT_CLASSIFIER_URL: &str = "https://api.novita.ai/v3/autotrust/v1/decide";
+/// AutoTrust JEV-27B-VL, the decision model the marketing harness uses.
+pub const DEFAULT_CLASSIFIER_MODEL: &str = "autotrust/jev-27b-vl";
+/// US dollars per million input tokens (only input is billed): the price
+/// the marketing harness measured.
+pub const DEFAULT_CLASSIFIER_PRICE: f64 = 0.03;
+
+/// Novita's API host, where the decision endpoint is.
+pub const NOVITA_HOST: &str = "api.novita.ai";
+
+/// The host of an address, lower case, without scheme, port or path
+/// (`https://API.novita.ai:443/v3` → `api.novita.ai`); empty if none.
+pub fn host_of(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    host.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether an API address is Novita's.
+pub fn is_novita(url: &str) -> bool {
+    host_of(url) == NOVITA_HOST
+}
+
+/// Novita's decision endpoint (or one that answers the same way): one
+/// question about text, answered with a probability per option. Billed by
+/// input tokens only. Thinking is off unless asked for.
+pub struct NovitaClassifier {
+    /// The endpoint itself (`.../v3/autotrust/v1/decide`), not a base.
+    pub url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DecideResponse {
+    options: Vec<String>,
+    probabilities: Vec<f64>,
+}
+
+/// Thinking effort and the most tokens it may use (as the marketing
+/// harness measured them).
+const THINK_EFFORT: &str = "low";
+const THINK_BUDGET: u32 = 1024;
+
+/// The request body. Thinking, when asked for, is `auto` (only when the
+/// answer is unsure), at low effort and a bounded budget, with the
+/// reasoning text returned.
+fn decide_body(model: &str, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<serde_json::Value> {
+    let state: Vec<serde_json::Value> = content.iter().map(|p| match p {
+        Part::Text(t) => json!(t),
+    }).collect();
+    let mut body = json!({
+        "model": model,
+        "kind": ask.kind(),
+        "state": state,
+        "question": question,
+    });
+    if let Ask::Choice(options) = ask {
+        body["options"] = json!(options);
+    }
+    if let Some(t) = thinking {
+        if matches!(ask, Ask::Score) {
+            bail!("the decision model cannot think about a score");
+        }
+        body["thinking"] = json!("auto");
+        body["threshold"] = json!(t.below);
+        body["reasoning_effort"] = json!(THINK_EFFORT);
+        body["think_budget"] = json!(THINK_BUDGET);
+        body["return_reasoning"] = json!(true);
+    }
+    Ok(body)
+}
+
+/// Checks that the reply answers the options that were asked, in order.
+/// The token counts and the reasoning are read even from a reply that does
+/// not.
+fn read_decision(text: &str, options: &[String]) -> Decision {
+    let v = serde_json::from_str::<serde_json::Value>(text).ok();
+    let field = |f: &dyn Fn(&serde_json::Value) -> Option<u64>| v.as_ref().and_then(f);
+    let prompt_tokens = field(&|v| v["usage"]["prompt_tokens"].as_u64());
+    let completion_tokens = field(&|v| v["usage"]["completion_tokens"].as_u64());
+    let thinking = v.as_ref().map(|v| v["thinking"].clone()).unwrap_or_default();
+    let reasoning = thinking["reasoning"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned);
+    let thought = thinking["used"].as_bool().unwrap_or(false)
+        || v.as_ref().and_then(|v| v["num_model_requests"].as_u64()).is_some_and(|n| n > 1)
+        || reasoning.is_some();
+    let probabilities = match serde_json::from_str::<DecideResponse>(text) {
+        Ok(r) if r.options == options && r.probabilities.len() == options.len() && r.probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)) => Ok(r.probabilities),
+        Ok(_) => Err(format!("the decision reply does not match the options asked: {}", short(text))),
+        Err(e) => Err(format!("unexpected decision reply ({e}): {}", short(text))),
+    };
+    Decision { probabilities, prompt_tokens, completion_tokens, thought, reasoning }
+}
+
+/// The start of a reply, for an error message.
+fn short(text: &str) -> String {
+    text.chars().take(300).collect()
+}
+
+impl Classifier for NovitaClassifier {
+    fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
+        let body = decide_body(&self.model, content, question, ask, thinking)?;
+        let timeout = if thinking.is_some() { 180 } else { 60 };
+        let resp = http()?
+            .post(&self.url)
+            .timeout(Duration::from_secs(timeout))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .with_context(|| format!("calling the decision endpoint {}", self.url))?;
+        let status = resp.status();
+        let text = resp.text()?;
+        if !status.is_success() {
+            bail!("decision request failed ({status}): {}", short(&text));
+        }
+        Ok(read_decision(&text, &ask.options()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,6 +1174,7 @@ mod tests {
             program: program.into(),
             model: model.map(str::to_owned),
             agent: None,
+            effort: None,
             timeout: Duration::from_secs(600),
             runner: Box::new(FakeRunner { answer, seen: seen.clone() }),
         };
@@ -939,6 +1201,12 @@ mod tests {
         let (chat, seen) = recording(CliFlavour::ClaudeCode, Some("sonnet"), ok(r#"{"result":"{}"}"#));
         chat.complete_json("s", PROMPT).unwrap();
         assert!(seen.lock().unwrap()[0].1.ends_with(&["--model".to_string(), "sonnet".to_string()]));
+        // As built for a run with nothing set: Opus at medium effort.
+        let (mut chat, seen) = recording(CliFlavour::ClaudeCode, Some(&Provider::ClaudeCli.model(None)), ok(r#"{"result":"{}"}"#));
+        chat.effort = CliSettings::default().effort_for(CliFlavour::ClaudeCode);
+        chat.complete_json("s", PROMPT).unwrap();
+        let args = seen.lock().unwrap()[0].1.clone();
+        assert!(args.ends_with(&["--model".to_string(), "opus".to_string(), "--effort".to_string(), "medium".to_string()]), "{args:?}");
     }
 
     #[test]
@@ -1059,23 +1327,33 @@ mod tests {
         // A flag or the environment still refuses an unknown name.
         assert!("".parse::<Provider>().unwrap_err().contains("api, claude-cli, opencode-cli"));
         assert_eq!(Provider::Api.model(None), DEFAULT_API_MODEL);
-        assert_eq!(Provider::ClaudeCli.model(None), "");
+        assert_eq!(Provider::ClaudeCli.model(None), "opus");
+        assert_eq!(Provider::OpenCodeCli.model(None), "");
         assert_eq!(Provider::ClaudeCli.model(Some(" opus ")), "opus");
         assert_eq!(Provider::Api.route(), Route::Api);
         assert_eq!(Provider::ClaudeCli.route(), Route::Login(CliFlavour::ClaudeCode));
         assert_eq!(Provider::OpenCodeCli.route(), Route::Login(CliFlavour::OpenCode));
         let chat = CliChat::new(CliFlavour::OpenCode, &CliSettings { opencode_agent: Some("review".into()), ..CliSettings::default() }, "");
         assert_eq!((chat.program.as_str(), chat.model.as_deref(), chat.agent.as_deref()), ("opencode", None, Some("review")));
-        let chat = CliChat::new(CliFlavour::ClaudeCode, &CliSettings::new("/opt/claude".into(), "oc".into(), Some(" ".into()), 30), " opus ");
+        let chat = CliChat::new(CliFlavour::ClaudeCode, &CliSettings::new("/opt/claude".into(), "oc".into(), Some(" ".into()), 30, None), " opus ");
         assert_eq!((chat.program.as_str(), chat.model.as_deref(), chat.agent, chat.timeout), ("/opt/claude", Some("opus"), None, Duration::from_secs(30)));
+        assert_eq!(chat.effort.as_deref(), Some("medium"));
         assert!(Provider::ClaudeCli.describe("").contains("Claude Code login") && Provider::Api.describe("m").contains("paid per call"));
     }
 
     #[test]
     fn the_cli_settings_are_built_in_one_place_and_the_timeout_is_at_least_a_second() {
-        let s = CliSettings::new("c".into(), "o".into(), Some("review".into()), 0);
-        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1) });
-        assert_eq!(CliSettings::new("claude".into(), "opencode".into(), None, DEFAULT_CLI_TIMEOUT_SECS), CliSettings::default());
+        let s = CliSettings::new("c".into(), "o".into(), Some("review".into()), 0, Some(" HIGH ".into()));
+        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1), effort: Some("high".into()) });
+        assert_eq!(CliSettings::new("claude".into(), "opencode".into(), None, DEFAULT_CLI_TIMEOUT_SECS, None), CliSettings::default());
+        // Claude Code thinks at medium unless set; `default` passes no flag; OpenCode never gets one.
+        assert_eq!(CliSettings::default().effort_for(CliFlavour::ClaudeCode).as_deref(), Some("medium"));
+        assert_eq!(s.effort_for(CliFlavour::ClaudeCode).as_deref(), Some("high"));
+        assert_eq!(s.effort_for(CliFlavour::OpenCode), None);
+        let none = CliSettings { effort: Some("default".into()), ..CliSettings::default() };
+        assert_eq!(none.effort_for(CliFlavour::ClaudeCode), None);
+        assert_eq!(parse_cli_effort(" XHigh"), Ok("xhigh".to_string()));
+        assert!(parse_cli_effort("extreme").unwrap_err().contains("low, medium, high, xhigh, max, default"));
     }
 
     // The runner itself, with harmless programs (never a model). They need
@@ -1156,5 +1434,151 @@ mod tests {
         let args = ["-c".to_string(), "echo hi".to_string()];
         let out = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20) }).unwrap();
         assert_eq!(out.stdout, "hi\n");
+    }
+
+    // The decision endpoint's shapes, as the marketing harness tests them
+    // (adapted: text only, the model from the settings).
+
+    #[test]
+    fn decision_replies_must_answer_the_options_asked() {
+        let opts = vec!["x".to_string(), "y".to_string()];
+        let ok = r#"{"options":["x","y"],"probabilities":[0.25,0.75],"choice":"y","usage":{"prompt_tokens":49}}"#;
+        let d = read_decision(ok, &opts);
+        assert_eq!((d.probabilities, d.prompt_tokens, d.thought, d.reasoning), (Ok(vec![0.25, 0.75]), Some(49), false, None));
+        let no_usage = r#"{"options":["x","y"],"probabilities":[0.25,0.75]}"#;
+        assert_eq!(read_decision(no_usage, &opts).prompt_tokens, None);
+        for bad in [
+            r#"{"options":["y","x"],"probabilities":[0.25,0.75]}"#,
+            r#"{"options":["x","y"],"probabilities":[1.0]}"#,
+            r#"{"options":["x","y"],"probabilities":[-0.5,1.5]}"#,
+            r#"{"code":400,"reason":"INVALID_REQUEST_BODY"}"#,
+            "",
+        ] {
+            assert!(read_decision(bad, &opts).probabilities.is_err(), "{bad} was accepted");
+        }
+        // A reply that does not answer the options still says what it used.
+        let wrong = r#"{"options":["y","x"],"probabilities":[0.25,0.75],"usage":{"prompt_tokens":40}}"#;
+        assert_eq!(read_decision(wrong, &opts).prompt_tokens, Some(40));
+    }
+
+    #[test]
+    fn each_kind_of_question_is_asked_as_the_endpoint_names_it() {
+        let c = [Part::Text("a".into())];
+        let b = decide_body("m/x", &c, "Q?", &Ask::YesNo, None).unwrap();
+        assert_eq!((b["kind"].as_str(), b.get("options"), b.get("thinking")), (Some("noul"), None, None));
+        assert_eq!((b["model"].as_str(), b["state"].clone(), b["question"].as_str()), (Some("m/x"), json!(["a"]), Some("Q?")));
+        let b = decide_body("m/x", &c, "Q?", &Ask::Score, None).unwrap();
+        assert_eq!(b["kind"], "score");
+        let b = decide_body("m/x", &c, "Q?", &Ask::Choice(vec!["x".into(), "y".into()]), None).unwrap();
+        assert_eq!((b["kind"].as_str(), b["options"].clone()), (Some("choice"), json!(["x", "y"])));
+        let b = decide_body("m/x", &c, "Q?", &Ask::YesNo, Some(Thinking { below: 0.8 })).unwrap();
+        assert_eq!(
+            (b["thinking"].clone(), b["threshold"].clone(), b["return_reasoning"].clone(), b["reasoning_effort"].clone(), b["think_budget"].clone()),
+            (json!("auto"), json!(0.8), json!(true), json!("low"), json!(1024))
+        );
+        // The endpoint refuses thinking about a score.
+        assert!(decide_body("m/x", &c, "Q?", &Ask::Score, Some(Thinking { below: 0.8 })).is_err());
+        assert_eq!(Ask::YesNo.options(), vec!["false", "true"]);
+        assert_eq!(Ask::Score.options().len(), 6);
+    }
+
+    #[test]
+    fn a_reply_that_thought_carries_its_reasoning_and_tokens() {
+        let opts = Ask::YesNo.options();
+        let thought = r#"{"options":["false","true"],"probabilities":[0.2,0.8],"num_model_requests":2,
+            "usage":{"prompt_tokens":2033,"completion_tokens":327},
+            "thinking":{"mode":"auto","used":true,"reasoning":"  The query is built from input.  "}}"#;
+        let d = read_decision(thought, &opts);
+        assert_eq!(d.probabilities, Ok(vec![0.2, 0.8]));
+        assert_eq!((d.prompt_tokens, d.completion_tokens, d.thought), (Some(2033), Some(327), true));
+        assert_eq!(d.reasoning.as_deref(), Some("The query is built from input."));
+        // As the real endpoint answered on 2026-12-21, thinking asked for and not used.
+        let plain = r#"{"kind":"noul","effective_kind":"noul","options":["false","true"],"probabilities":[0.0047,0.9953],"choice_index":1,"choice":"true","usage":{"prompt_tokens":70,"completion_tokens":1,"total_tokens":71},"num_model_requests":1,"thinking":{"mode":"auto","threshold":0.7,"used":false}}"#;
+        let d = read_decision(plain, &opts);
+        assert_eq!((d.thought, d.reasoning, d.completion_tokens, d.prompt_tokens), (false, None, Some(1), Some(70)));
+        // A score reply must have the six scores in order.
+        assert!(read_decision(plain, &Ask::Score.options()).probabilities.is_err());
+    }
+
+    #[test]
+    fn novitas_address_is_recognised_by_its_host() {
+        assert!(is_novita("https://api.novita.ai/openai/v1"));
+        assert!(is_novita("https://API.novita.ai:443/v3"));
+        assert!(!is_novita("https://openrouter.ai/api/v1"));
+        assert!(!is_novita("https://api.novita.ai.evil.example/v1"));
+        assert!(!is_novita("http://127.0.0.1:9/openai"));
+        assert!(!is_novita(""));
+        assert_eq!(host_of("https://user@Example.com:8443/a?b"), "example.com");
+        assert_eq!(host_of("http://127.0.0.1:9/decide"), "127.0.0.1");
+    }
+
+    /// Serves one HTTP request on 127.0.0.1 with the status and body given,
+    /// and hands back the request as received (head and body).
+    fn serve_once(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v3/autotrust/v1/decide", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            conn.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&got).to_string()
+        });
+        (url, handle)
+    }
+
+    fn classifier_at(url: String) -> NovitaClassifier {
+        NovitaClassifier { url, api_key: "k-test".into(), model: "autotrust/jev-27b-vl".into() }
+    }
+
+    #[test]
+    fn the_decision_endpoint_is_asked_as_built_and_its_reasoning_comes_back() {
+        let reply = r#"{"options":["false","true"],"probabilities":[0.45,0.55],"num_model_requests":2,"usage":{"prompt_tokens":3300,"completion_tokens":400},"thinking":{"mode":"auto","used":true,"reasoning":"It depends on the caller."}}"#;
+        let (url, seen) = serve_once("200 OK", reply);
+        let d = classifier_at(url).decide(&[Part::Text("shown".into())], "Q?", &Ask::YesNo, Some(Thinking { below: 0.7 })).unwrap();
+        assert_eq!((d.probabilities, d.prompt_tokens, d.completion_tokens, d.thought), (Ok(vec![0.45, 0.55]), Some(3300), Some(400), true));
+        assert_eq!(d.reasoning.as_deref(), Some("It depends on the caller."));
+        let request = seen.join().unwrap();
+        assert!(request.starts_with("POST /v3/autotrust/v1/decide "), "{request}");
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer k-test"));
+        let body: serde_json::Value = serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body, json!({"model": "autotrust/jev-27b-vl", "kind": "noul", "state": ["shown"], "question": "Q?", "thinking": "auto", "threshold": 0.7, "reasoning_effort": "low", "think_budget": 1024, "return_reasoning": true}));
+    }
+
+    #[test]
+    fn a_decision_endpoint_that_fails_or_answers_other_options_says_so() {
+        // An HTTP error: no reply, an error with the status.
+        let (url, seen) = serve_once("500 Internal Server Error", r#"{"code":500,"reason":"busy"}"#);
+        let e = classifier_at(url).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap_err();
+        assert!(format!("{e:#}").contains("decision request failed (500 Internal Server Error)"), "{e:#}");
+        seen.join().unwrap();
+        // A reply for other options: a reply (it may be billed), unusable.
+        let (url, seen) = serve_once("200 OK", r#"{"options":["true","false"],"probabilities":[0.9,0.1],"usage":{"prompt_tokens":70}}"#);
+        let d = classifier_at(url).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap();
+        assert!(d.probabilities.unwrap_err().contains("does not match the options asked"));
+        assert_eq!(d.prompt_tokens, Some(70));
+        seen.join().unwrap();
+        // Nobody there: an error that names the endpoint.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = classifier_at(format!("http://{closed}/decide")).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap_err();
+        assert!(format!("{e:#}").contains("calling the decision endpoint"), "{e:#}");
+        // Thinking about a score is refused before anything is sent.
+        assert!(classifier_at(format!("http://{closed}/decide")).decide(&[], "Q?", &Ask::Score, Some(Thinking { below: 0.7 })).is_err());
     }
 }

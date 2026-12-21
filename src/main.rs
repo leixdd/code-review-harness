@@ -4,10 +4,12 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, evaluate, Config, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, evaluate, CheckChoice, ClassifierConfig, Config, KeySources, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
-use reviewer::platform::provider::{CliSettings, Provider, StoredProvider, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::platform::provider::{
+    parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS,
+};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::shared::types::{Status, Verdict};
@@ -73,7 +75,7 @@ pub struct ModelArgs {
     /// Where the model calls go: api (an OpenAI-compatible API, paid per call), claude-cli (Claude Code headless on this machine's login) or opencode-cli (OpenCode headless on this machine's login).
     #[arg(long, env = "REVIEWER_PROVIDER", default_value = "api")]
     provider: Provider,
-    /// The chat model. With api: any model the server at --llm-url offers (default deepseek/deepseek-v4.1-flash). With a command-line agent: passed as its --model only when set.
+    /// The chat model. With api: any model the server at --llm-url offers (default deepseek/deepseek-v4.1-flash). With claude-cli: passed as its --model (default opus). With opencode-cli: passed as its --model only when set.
     #[arg(long, env = "REVIEWER_MODEL")]
     model: Option<String>,
     /// The Claude Code program (for --provider claude-cli).
@@ -88,11 +90,14 @@ pub struct ModelArgs {
     /// Seconds one call to a command-line agent may take before it is stopped.
     #[arg(long, env = "REVIEWER_CLI_TIMEOUT_SECS", default_value_t = DEFAULT_CLI_TIMEOUT_SECS)]
     cli_timeout_secs: u64,
+    /// Claude Code's effort (its --effort): low, medium, high, xhigh, max, or default for none (default medium). Not passed to OpenCode.
+    #[arg(long, env = "REVIEWER_CLI_EFFORT", value_parser = parse_cli_effort)]
+    cli_effort: Option<String>,
     /// An OpenAI-compatible API: Novita by default; OpenRouter, Gemini's OpenAI endpoint or a local server work the same way.
     #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
     llm_url: String,
-    /// The API key (REVIEWER_API_KEY, else NOVITA_API_KEY). Never put it in a committed file.
-    #[arg(long, env = "REVIEWER_API_KEY", hide_env_values = true)]
+    /// The API key; else REVIEWER_API_KEY, else NOVITA_API_KEY (read through `KeySources`, not by the flag parser). Never put it in a committed file.
+    #[arg(long)]
     api_key: Option<String>,
     /// US dollars per million input tokens, when the provider's model list gives no price.
     #[arg(long, env = "REVIEWER_LLM_INPUT_PRICE", default_value_t = 0.30)]
@@ -112,15 +117,30 @@ pub struct ModelArgs {
     /// A GitHub token; else GITHUB_TOKEN, GH_TOKEN, then the GitHub CLI's login (gh auth token).
     #[arg(long, env = "REVIEWER_GITHUB_TOKEN", hide_env_values = true)]
     github_token: Option<String>,
-    /// Where the packages a change adds are looked up for known vulnerabilities: a comma list of osv (OSV.dev) and kev (CISA's list of vulnerabilities exploited in the wild), or none to turn the check off.
-    #[arg(long, env = "REVIEWER_VULN_SOURCES", default_value = "osv,kev")]
-    vuln_sources: String,
-    /// OSV.dev's API (a mirror, or a stand-in).
-    #[arg(long, env = "REVIEWER_OSV_URL", default_value = vulns::DEFAULT_OSV_URL)]
-    osv_url: String,
-    /// CISA's catalogue of known exploited vulnerabilities, as JSON (a mirror, or a stand-in).
-    #[arg(long, env = "REVIEWER_KEV_URL", default_value = vulns::DEFAULT_KEV_URL)]
-    kev_url: String,
+    /// Where the packages a change adds are looked up for known vulnerabilities: a comma list of osv (OSV.dev) and kev (CISA's list of vulnerabilities exploited in the wild), or none to turn the check off; else REVIEWER_VULN_SOURCES; else osv,kev.
+    #[arg(long)]
+    vuln_sources: Option<String>,
+    /// OSV.dev's API (a mirror, or a stand-in); else REVIEWER_OSV_URL; else OSV.dev's own.
+    #[arg(long)]
+    osv_url: Option<String>,
+    /// CISA's catalogue of known exploited vulnerabilities, as JSON (a mirror, or a stand-in); else REVIEWER_KEV_URL; else CISA's own.
+    #[arg(long)]
+    kev_url: Option<String>,
+    /// Which model takes the second look at each finding: decision (Novita's decision model: a yes/no and a probability, far cheaper), chat (the chat model) or auto (decision whenever there is a key for it, whatever the provider; else chat).
+    #[arg(long, env = "REVIEWER_CHECK_WITH", default_value = "auto")]
+    check_with: CheckChoice,
+    /// The decision endpoint (default Novita's).
+    #[arg(long, env = "REVIEWER_CLASSIFIER_URL")]
+    classifier_url: Option<String>,
+    /// The decision model's key; else REVIEWER_CLASSIFIER_KEY; else NOVITA_API_KEY when the decision endpoint is on api.novita.ai; else the API key when the provider is api and the endpoint is on --llm-url's host.
+    #[arg(long)]
+    classifier_key: Option<String>,
+    /// The decision model.
+    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL", default_value = DEFAULT_CLASSIFIER_MODEL)]
+    classifier_model: String,
+    /// US dollars per million input tokens of the decision model (its output is not billed).
+    #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
+    classifier_price: f64,
 }
 
 impl ModelArgs {
@@ -128,13 +148,33 @@ impl ModelArgs {
     /// `need_github`: whether a GitHub token is looked for (only a pull
     /// request needs one, so `gh` is not asked otherwise).
     fn config(self, need_key: bool, need_github: bool) -> Result<Config> {
-        let api_key = self.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+        self.config_in(need_key, need_github, &|name| std::env::var(name).ok())
+    }
+
+    /// `config`, with the keys' environment read through `env`.
+    fn config_in(self, need_key: bool, need_github: bool, env: &dyn Fn(&str) -> Option<String>) -> Result<Config> {
+        let keys = KeySources::read(self.api_key, self.classifier_key, env);
+        let classifier_url = self.classifier_url.filter(|u| !u.trim().is_empty());
+        let classifier_key = keys.classifier_key(self.provider, &self.llm_url, classifier_url.as_deref().unwrap_or(DEFAULT_CLASSIFIER_URL));
+        let api_key = keys.chat_key();
         if need_key && self.provider == Provider::Api && api_key.is_none() {
             bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
         }
-        Ok(Config {
+        // The vulnerability lookups: the flag, else the environment given.
+        let from = |flag: Option<String>, name: &str, default: &str| flag.or_else(|| env(name)).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string());
+        let vuln_sources = from(self.vuln_sources, "REVIEWER_VULN_SOURCES", "osv,kev");
+        let osv_url = from(self.osv_url, "REVIEWER_OSV_URL", vulns::DEFAULT_OSV_URL);
+        let kev_url = from(self.kev_url, "REVIEWER_KEV_URL", vulns::DEFAULT_KEV_URL);
+        let classifier = ClassifierConfig {
+            check_with: self.check_with,
+            url: classifier_url,
+            api_key: classifier_key,
+            model: self.classifier_model,
+            price: self.classifier_price,
+        };
+        let config = Config {
             provider: self.provider,
-            cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs),
+            cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs, self.cli_effort),
             llm_url: self.llm_url,
             api_key: api_key.unwrap_or_default(),
             model: self.provider.model(self.model.as_deref()),
@@ -148,11 +188,16 @@ impl ModelArgs {
                 None if need_github => github::resolve_token().map(|(t, _)| t),
                 None => None,
             },
-            vuln_sources: vulns::parse_sources(&self.vuln_sources).map_err(|e| anyhow::anyhow!("--vuln-sources: {e}"))?,
-            osv_url: self.osv_url,
-            kev_url: self.kev_url,
+            classifier,
+            vuln_sources: vulns::parse_sources(&vuln_sources).map_err(|e| anyhow::anyhow!("--vuln-sources: {e}"))?,
+            osv_url,
+            kev_url,
             vuln_sources_unreadable: None,
-        })
+        };
+        if need_key {
+            pipeline::check_settings(&config)?;
+        }
+        Ok(config)
     }
 }
 
@@ -168,16 +213,27 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
 /// name this build does not know, no cost at all.
 fn spent(usage: &Usage) -> String {
     let u = usage.total();
+    let d = usage.classifier_total();
     let tokens = format!("{} call(s), {} input and {} output tokens", u.calls, u.prompt_tokens, u.completion_tokens);
+    // The decision model's calls, with their cost: said once, whatever the route.
+    let decisions = match d.calls + d.failed_calls {
+        0 => String::new(),
+        n => format!(
+            "; the second look used the decision model: {n} call(s), {} input tokens{}",
+            d.prompt_tokens,
+            usage.classifier_cost_usd.map(|c| format!(", ${c:.5}")).unwrap_or_default()
+        ),
+    };
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(p) => match p.tool() {
             Some(tool) => {
                 let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
-                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).")
+                let billed = if usage.classifier_cost_usd.is_some() { ", billed" } else { "" };
+                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}){decisions}{billed}.")
             }
-            None => format!("Actual cost: ${:.4} ({tokens}).", usage.cost_usd.unwrap_or(0.0)),
+            None => format!("Actual cost: ${:.4} ({tokens}{decisions}).", usage.cost_usd.unwrap_or(0.0)),
         },
-        StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens})."),
+        StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens}{decisions})."),
     }
 }
 
@@ -209,6 +265,7 @@ fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path
 
 fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review::EvalReport> {
     eprintln!("Evaluating the cases in {} on {}...", dir.display(), config.provider.name());
+    eprintln!("{}.", pipeline::describe_checks(config));
     evaluate::evaluate(dir, only, config, &|c| {
         let s = &c.score;
         let total = s.found.len() + s.missed.len();
@@ -247,6 +304,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let config = args.provider.config(!args.estimate, is_pull)?;
+    // Asked for the decision model by name with no key: refused at once,
+    // for an estimate too.
+    pipeline::check_settings(&config)?;
     if args.post && config.github_token.is_none() {
         bail!("--post needs a GitHub token: log in with `gh auth login`, or set REVIEWER_GITHUB_TOKEN");
     }
@@ -254,10 +314,15 @@ fn main() -> Result<()> {
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
     }
+    eprintln!("{}.", pipeline::describe_checks(&config));
     match config.provider.tool() {
         Some(tool) => eprintln!(
-            "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).",
-            estimate.batches, estimate.review_input_tokens, estimate.check_tokens
+            "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).{}",
+            estimate.batches,
+            estimate.review_input_tokens,
+            estimate.check_tokens,
+            // The decision model's checks are billed even on a login.
+            estimate.checks_billed_usd.map(|b| format!(" The second look uses the decision model, billed per call: about ${b:.5}.")).unwrap_or_default()
         ),
         None => eprintln!(
             "Estimate: ${:.4} ({} request(s), about {} input tokens; checks ${:.4}); up to ${:.4} if every request has to be asked again.",
@@ -351,12 +416,12 @@ mod tests {
     }
 
     #[test]
-    fn a_command_line_agent_needs_no_key_and_gets_no_default_model() {
-        let args = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--estimate"]).unwrap();
-        let config = args.provider.config(true, false).unwrap();
-        assert_eq!((config.provider, config.model.as_str(), config.cli.claude_bin.as_str()), (Provider::ClaudeCli, "", "claude"));
-        let args = Args::try_parse_from(["reviewer", "--provider", "opencode-cli", "--model", "anthropic/claude-x", "--opencode-agent", "review", "--cli-timeout-secs", "30"]).unwrap();
-        let config = args.provider.config(true, false).unwrap();
+    fn a_command_line_agent_needs_no_key_and_claude_code_defaults_to_opus() {
+        let args = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--estimate", "--model", "", "--check-with", "auto"]).unwrap();
+        let config = args.provider.config_in(true, false, &|_| None).unwrap();
+        assert_eq!((config.provider, config.model.as_str(), config.cli.claude_bin.as_str()), (Provider::ClaudeCli, "opus", "claude"));
+        let args = Args::try_parse_from(["reviewer", "--provider", "opencode-cli", "--model", "anthropic/claude-x", "--opencode-agent", "review", "--cli-timeout-secs", "30", "--check-with", "auto"]).unwrap();
+        let config = args.provider.config_in(true, false, &|_| None).unwrap();
         assert_eq!((config.model.as_str(), config.cli.opencode_agent.as_deref(), config.cli.timeout.as_secs()), ("anthropic/claude-x", Some("review"), 30));
         assert!(Args::try_parse_from(["reviewer", "--provider", "gpt-cli"]).is_err());
         let usage = Usage { provider: "claude-cli".into(), reported_cost_usd: Some(0.5), ..Usage::new("") };
@@ -373,18 +438,78 @@ mod tests {
         assert_eq!(spent(&old), "Actual cost: $0.2500 (0 call(s), 0 input and 0 output tokens).");
     }
 
+    /// The flags given and nothing from the shell for the keys: every
+    /// setting the test depends on is named on the command line or in
+    /// `env`, so it passes the same in any shell.
+    fn config_with(args: &[&str], env: &[(&str, &str)]) -> Result<Config> {
+        let mut all = vec!["reviewer", "--estimate"];
+        for (flag, value) in [("--provider", "api"), ("--llm-url", "https://api.novita.ai/openai/v1"), ("--check-with", "auto"), ("--model", "")] {
+            if !args.contains(&flag) {
+                all.extend([flag, value]);
+            }
+        }
+        all.extend_from_slice(args);
+        let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let lookup = move |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        Args::try_parse_from(all).unwrap().provider.config_in(true, false, &lookup)
+    }
+
+    #[test]
+    fn the_check_is_chosen_with_check_with_and_auto_follows_the_key() {
+        use reviewer::pipeline::Checker;
+        let checker = |args: &[&str], env: &[(&str, &str)]| pipeline::checker(&config_with(args, env).unwrap());
+        // On Novita's API its key serves the decision model too.
+        let c = config_with(&["--api-key", "k"], &[]).unwrap();
+        assert_eq!((pipeline::checker(&c), c.classifier.url(), c.classifier.model.as_str(), c.classifier.price), (Checker::Decision, "https://api.novita.ai/v3/autotrust/v1/decide", "autotrust/jev-27b-vl", 0.03));
+        assert_eq!(c.classifier.api_key.as_deref(), Some("k"));
+        assert_eq!(config_with(&[], &[("REVIEWER_API_KEY", "env-k")]).unwrap().classifier.api_key.as_deref(), Some("env-k"));
+        // Another API server's key never goes to Novita; NOVITA_API_KEY does.
+        let openrouter = ["--api-key", "k", "--llm-url", "https://openrouter.ai/api/v1"];
+        assert_eq!(checker(&openrouter, &[]), Checker::Chat);
+        assert_eq!(config_with(&openrouter, &[("NOVITA_API_KEY", "n")]).unwrap().classifier.api_key.as_deref(), Some("n"));
+        assert_eq!(config_with(&[&openrouter[..], &["--classifier-key", "c"]].concat(), &[]).unwrap().classifier.api_key.as_deref(), Some("c"));
+        assert_eq!(config_with(&openrouter, &[("REVIEWER_CLASSIFIER_KEY", "c-env")]).unwrap().classifier.api_key.as_deref(), Some("c-env"));
+        // Claude Code: REVIEWER_API_KEY has no stated owner there; NOVITA_API_KEY is used.
+        assert_eq!(checker(&["--provider", "claude-cli"], &[("REVIEWER_API_KEY", "k")]), Checker::Chat);
+        let c = config_with(&["--provider", "claude-cli", "--cli-effort", "medium"], &[("NOVITA_API_KEY", "n")]).unwrap();
+        assert_eq!((pipeline::checker(&c), c.model.as_str(), c.cli.effort.as_deref()), (Checker::Decision, "opus", Some("medium")));
+        assert_eq!(checker(&["--provider", "opencode-cli", "--classifier-key", "c"], &[]), Checker::Decision);
+        assert_eq!(checker(&["--api-key", "k", "--check-with", "chat"], &[]), Checker::Chat);
+        // An explicit decision with no usable key is refused, also on a login.
+        let e = config_with(&["--provider", "claude-cli", "--check-with", "decision"], &[("REVIEWER_API_KEY", "k")]).unwrap_err();
+        assert!(e.to_string().contains("needs a key for the decision model"), "{e}");
+        assert!(Args::try_parse_from(["reviewer", "--check-with", "maybe"]).is_err());
+        assert!(Args::try_parse_from(["reviewer", "--cli-effort", "extreme"]).is_err());
+        assert_eq!(config_with(&["--provider", "claude-cli", "--cli-effort", "high", "--model", "sonnet"], &[]).unwrap().model, "sonnet");
+    }
+
+    #[test]
+    fn the_decision_models_cost_is_said_once() {
+        let mut api = Usage::new("m");
+        api.classifier_tool("check-finding").add_reply(Some(650), Some(1));
+        api.price(reviewer::platform::usage::Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+        api.price_classifier(0.03);
+        assert_eq!(spent(&api), "Actual cost: $0.0000 (0 call(s), 0 input and 0 output tokens; the second look used the decision model: 1 call(s), 650 input tokens, $0.00002).");
+        let mut login = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
+        login.classifier_tool("check-finding").add_reply(Some(4000), None);
+        login.on_login();
+        login.price_classifier(0.03);
+        let line = spent(&login);
+        assert_eq!(line, "Ran on the Claude Code login: no per-call price (0 call(s), 0 input and 0 output tokens); the second look used the decision model: 1 call(s), 4000 input tokens, $0.00012, billed.");
+        assert_eq!(line.matches('$').count(), 1);
+    }
+
     #[test]
     fn the_vulnerability_sources_default_to_both_and_none_turns_them_off() {
-        let config = |extra: &[&str]| {
-            let mut argv = vec!["reviewer", "--provider", "claude-cli"];
-            argv.extend_from_slice(extra);
-            Args::try_parse_from(argv).unwrap().provider.config(false, false)
-        };
-        assert_eq!(config(&[]).unwrap().vuln_sources, ["osv", "kev"]);
-        assert_eq!(config(&["--vuln-sources", "osv"]).unwrap().vuln_sources, ["osv"]);
-        assert!(config(&["--vuln-sources", "none"]).unwrap().vuln_sources.is_empty());
-        let e = config(&["--vuln-sources", "osv,nvd"]).unwrap_err().to_string();
+        let sources = |args: &[&str], env: &[(&str, &str)]| config_with(&[&["--api-key", "k"][..], args].concat(), env).map(|c| c.vuln_sources);
+        assert_eq!(sources(&[], &[]).unwrap(), ["osv", "kev"]);
+        assert_eq!(sources(&["--vuln-sources", "osv"], &[]).unwrap(), ["osv"]);
+        assert_eq!(sources(&[], &[("REVIEWER_VULN_SOURCES", "kev")]).unwrap(), ["kev"]);
+        assert_eq!(sources(&["--vuln-sources", "osv"], &[("REVIEWER_VULN_SOURCES", "none")]).unwrap(), ["osv"]);
+        assert!(sources(&["--vuln-sources", "none"], &[]).unwrap().is_empty());
+        let e = sources(&["--vuln-sources", "osv,nvd"], &[]).unwrap_err().to_string();
         assert!(e.contains("\"nvd\" is not a known vulnerability source; the known ones are osv, kev."), "{e}");
-        assert_eq!(config(&[]).unwrap().osv_url, "https://api.osv.dev");
+        let c = config_with(&["--api-key", "k"], &[("REVIEWER_KEV_URL", "http://mirror/kev.json")]).unwrap();
+        assert_eq!((c.osv_url.as_str(), c.kev_url.as_str()), ("https://api.osv.dev", "http://mirror/kev.json"));
     }
 }

@@ -8,7 +8,8 @@ The layering is the same as the marketing harness (artisan), whose checker this 
 src/
   lib.rs, main.rs (the CLI), bin/server.rs
   platform/        0  knows no code, no diff, no finding, no tool by name
-    provider.rs       the ChatModel trait; the OpenAI-compatible API; Claude Code and OpenCode headless
+    provider.rs       the ChatModel trait; the OpenAI-compatible API; Claude Code and OpenCode headless;
+                      the Classifier trait (the decision model: Novita's decision endpoint)
     prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
     usage.rs          counting what calls used; prices and cost
   shared/          1  plain data and running git
@@ -44,7 +45,7 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 - Layer 2 is closed: a tool imports no other tool unless the pair is on the allow list in `layers.txt` (empty today). Plain data two tools need goes in `shared/types`.
 - The configuration and the registry are in layer 2 but open: they may use the tools; a tool may not use them. The run hands each tool the values it needs.
 - The platform knows no tool by name. A tool that talks to a model declares its instruction files next to its code (`instructions.rs`); the registry gives the prompt engine the list.
-- Every AI call goes through `ChatModel` in `platform/provider.rs`, and every call is counted. Nothing outside that file names a provider or a model.
+- Every AI call goes through `ChatModel` or `Classifier` in `platform/provider.rs`, and every call is counted. Nothing outside that file names a provider or a model.
 - What a model is told lives in Markdown files with their owner, never as a string in the code. The only wording kept in code is what the code depends on (the reply formats).
 - Layer 5 is closed and sealed: a module imports no other module, and is imported only through its `mod.rs`. The shell hands one module's function to another as a plain function.
 - In the page the same: the shell imports no module; a module imports only the shell and itself (`devtools/arch/jsdeps.py`).
@@ -58,7 +59,7 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `scan_dependencies::extract` reads the packages the change adds from the dependency files (lock files stay out of the model's batches); `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
    Then, when the change adds a package and a source is on, the stage `dependencies` is reported and `scan_dependencies::scan` looks them up in the sources of known vulnerabilities (OSV.dev, CISA KEV; no model, `usage.stages["dependencies"]`); a source not reached lists the dependency file as not checked (decision 0025).
 3. **Reviewing.** `review_changes` per batch, three at a time. A batch with no usable answer after three attempts is listed as not reviewed.
-4. **Checking.** `check_finding` per finding, four at a time. Labels only.
+4. **Checking.** `check_finding` per finding, four at a time, on the decision model when there is a key for it (`pipeline::checker`; decision 0023), else on the chat model. Labels only.
 5. **Reporting.** The `Review` is put together: `complete`, `incomplete` (anything that should have been looked at and was not) or `nothing_to_review`. Only `complete` with no findings means clean.
 
 `pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 and stop: no model is called.
