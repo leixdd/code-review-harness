@@ -121,7 +121,17 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
 async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>, ApiError> {
     let (limit, running, queued) = db::settings(&state.pool).await?;
     let sources = db::vulnerability_sources(&state.pool).await?;
-    let (provider, model) = (state.config.provider, &state.config.model);
+    // As a review started now would have them: the stored models per job
+    // under the environment's. A key missing is a job's `problem`, not an error.
+    let (shown, jobs) = match super::job_models::config_with_saved(state, false).await {
+        Ok(c) => {
+            let j = super::job_models::json(&c.jobs, &c);
+            (c, j)
+        }
+        Err(why) => (state.config.clone(), json!({ "error": why })),
+    };
+    let (provider, model) = (shown.provider, &shown.model);
+    let state_config = &shown;
     Ok(Json(json!({
         "max_concurrent_reviews": limit,
         "vulnerability_sources": sources,
@@ -132,9 +142,11 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
         "model": (!model.is_empty()).then_some(model),
         "model_source": provider.describe(model),
         // The second look: which model, and where the finding and its lines go.
-        "check_with": pipeline::checker(&state.config).name(),
-        "check_sent_to": pipeline::check_sent_to(&state.config),
-        "check_source": pipeline::describe_checks(&state.config),
+        "check_with": pipeline::checker(state_config).name(),
+        "check_sent_to": pipeline::check_sent_to(state_config),
+        "check_source": pipeline::describe_checks(state_config),
+        "models": pipeline::combination(state_config),
+        "job_models": jobs,
     })))
 }
 
@@ -143,15 +155,25 @@ pub async fn settings(State(state): AppState) -> Result<Json<serde_json::Value>,
     settings_json(&state).await
 }
 
-/// `PUT /api/settings`: `{max_concurrent_reviews, vulnerability_sources}`;
+/// `PUT /api/settings`: `{max_concurrent_reviews, vulnerability_sources,
+/// job_models}`; the models per job apply to reviews started afterwards;
 /// only the keys given change, and all are checked before any is written.
 /// The limit applies to the next review claimed (running reviews are never
 /// stopped); the sources to the next review that starts.
 pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model::NewSettings>) -> Result<Json<serde_json::Value>, ApiError> {
     let change = model::check_settings_change(&new).map_err(ApiError::bad_request)?;
+    // The models per job, checked against the server's environment and the
+    // other jobs as saved now; never a key. Checked before anything is written.
+    let jobs = match &new.job_models {
+        Some(v) => {
+            let now = super::job_models::settings_now(&state).await.map_err(ApiError::bad_request)?;
+            Some(model::check_job_models(v, &now, &super::job_models::found(&state.config)).map_err(ApiError::bad_request)?)
+        }
+        None => None,
+    };
     // One statement: the change is applied whole or not at all, and the
     // values published are the ones it wrote.
-    let (limit, sources) = db::change_settings(&state.pool, change.max_concurrent_reviews, change.vulnerability_sources.as_deref()).await?;
+    let (limit, sources) = db::change_settings(&state.pool, change.max_concurrent_reviews, change.vulnerability_sources.as_deref(), jobs.as_ref()).await?;
     if change.max_concurrent_reviews.is_some() {
         // Idle workers look again now, in case the limit went up.
         state.queued.notify_waiters();

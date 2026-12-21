@@ -78,7 +78,7 @@ What the dependency check cannot see, since it reads only the diff: a lock file 
 
 ### Claude Code or OpenCode headless, on this machine's login
 
-`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format json`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed for the review; with `NOVITA_API_KEY` (or `REVIEWER_CLASSIFIER_KEY`) set, the second look still uses the decision model, billed per call, and the finding and the lines it points at are sent to `api.novita.ai` (see "The second look"; `REVIEWER_CHECK_WITH=chat` keeps everything on the login). Claude Code is asked for `opus` at `medium` effort unless `REVIEWER_MODEL` or `REVIEWER_CLI_EFFORT` say otherwise. It is meant for your own use on your own machine, not for a server others share.
+`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format json`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed for the review; with `NOVITA_API_KEY` (or `REVIEWER_CLASSIFIER_KEY`) set, the second look still uses the decision model, billed per call, and the finding and the lines it points at are sent to `api.novita.ai` (see "The second look"; `REVIEWER_CHECK_WITH=chat` keeps everything on the login). Claude Code is asked for `opus` at `medium` effort unless `REVIEWER_MODEL` or `REVIEWER_CLI_EFFORT` (or the review job's own settings: "Models per job" below) say otherwise. It is meant for your own use on your own machine, not for a server others share.
 
 ```bash
 REVIEWER_PROVIDER=claude-cli ./target/release/reviewer <checkout> --base main
@@ -174,7 +174,32 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 
 ## Settings
 
-Every setting is a flag and an environment variable. Two are not, on the server: how many reviews run at the same time, set on the **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16 (more wait in the queue and start as others finish); and the sources of known vulnerabilities, on the same page, OSV.dev and CISA KEV by default (a review uses the list as it is when it starts). The Settings page also shows which model the server uses.
+Every setting is a flag and an environment variable. Two are not, on the server: how many reviews run at the same time, set on the **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16 (more wait in the queue and start as others finish); and the sources of known vulnerabilities, on the same page, OSV.dev and CISA KEV by default (a review uses the list as it is when it starts). The Settings page also shows which model the server uses; and a third is both: the **models per job** (below).
+
+### Models per job
+
+Each model job has its own provider, model, effort and base URL (decision 0032): `review` (the review of each batch: `api`, `claude-cli` or `opencode-cli`) and `check` (the second look: `auto`, `decision`, `chat`, `api`, `claude-cli` or `opencode-cli`; `chat` is the review's own model, `auto` the decision model when there is a key for it, else `chat`). Each value comes, in this order, from the job's own flag or variable, the older global one where it applied before (`REVIEWER_PROVIDER`, `REVIEWER_MODEL`, `REVIEWER_LLM_URL`, `REVIEWER_CLI_EFFORT`, `REVIEWER_REASONING_EFFORT`, `REVIEWER_CHECK_WITH`, `REVIEWER_CLASSIFIER_URL`, `REVIEWER_CLASSIFIER_MODEL`), on the server the **Models per job** card of the Settings page (stored; a review uses it as it is when it starts), and the default. With nothing set, nothing changes: Novita's `deepseek/deepseek-v4.1-flash` at `low` effort for the review, `opus` at `medium` under `claude-cli`, the check `auto`.
+
+```bash
+# The review on Claude Code with Sonnet at high effort, the second look on the decision model
+REVIEWER_REVIEW_PROVIDER=claude-cli REVIEWER_REVIEW_MODEL=sonnet REVIEWER_REVIEW_EFFORT=high NOVITA_API_KEY=... \
+  ./target/release/reviewer <checkout> --base main --check-provider decision
+# The second look on another OpenAI-compatible server, with its own key
+REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
+  --check-provider api --check-base-url https://openrouter.ai/api/v1 --check-model anthropic/claude-haiku
+# Compare combinations on the evaluation set: eval.json and eval.md record each job's model
+./target/release/reviewer --eval devtools/eval/cases --review-provider claude-cli --review-model opus --check-provider decision
+```
+
+**Keys are never stored and only go where they were given for.** A key comes only from the environment, and is sent only to the host and port it was given for: `REVIEWER_REVIEW_API_KEY` and `REVIEWER_CHECK_API_KEY` to the job's own `..._BASE_URL` in the environment (else `REVIEWER_LLM_URL`); `REVIEWER_API_KEY` (else `NOVITA_API_KEY`) to `REVIEWER_LLM_URL`; `NOVITA_API_KEY` to `api.novita.ai`; `REVIEWER_CLASSIFIER_KEY` to the decision endpoint the environment names. A job whose base URL has no key given for it fails with a sentence naming what to set; a base URL saved on the page can use only a key given for that place. A base URL given per job or saved must be `https` (`http` only to `127.0.0.1` or `localhost`), and receives the redacted diff and the findings.
+
+| Variable (flag) | Default | What |
+|---|---|---|
+| `REVIEWER_REVIEW_PROVIDER` (`--review-provider`), `REVIEWER_CHECK_PROVIDER` (`--check-provider`) | `REVIEWER_PROVIDER`, `REVIEWER_CHECK_WITH` | The job's provider. |
+| `REVIEWER_REVIEW_MODEL`, `REVIEWER_CHECK_MODEL` (`--review-model`, `--check-model`) | the provider's default | The job's model. |
+| `REVIEWER_REVIEW_EFFORT`, `REVIEWER_CHECK_EFFORT` (`--review-effort`, `--check-effort`) | `low` on `api`, `medium` on `claude-cli` | On `api`: `minimal`, `low`, `medium`, `high`, `default` (none sent); on `claude-cli`: `low`, `medium`, `high`, `xhigh`, `max`, `default`. `opencode-cli` and `decision` take none. |
+| `REVIEWER_REVIEW_BASE_URL`, `REVIEWER_CHECK_BASE_URL` (`--review-base-url`, `--check-base-url`) | `REVIEWER_LLM_URL`, `REVIEWER_CLASSIFIER_URL` | For `api` and `decision` only. |
+| `REVIEWER_REVIEW_API_KEY`, `REVIEWER_CHECK_API_KEY` | none | The job's own key (environment only), sent only to the job's base URL given in the environment. |
 
 | Variable | Default | What |
 |---|---|---|

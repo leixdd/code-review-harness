@@ -119,7 +119,25 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // The vulnerability sources as the Settings page has them now. If they
     // cannot be read the check does not run and the review says so; the
     // server's defaults could switch on a check someone switched off.
-    let mut config = state.config.clone();
+    // The models per job as the Settings page has them now, under the
+    // environment's (decision 0032); a job that cannot run fails the review
+    // with its sentence rather than run on other models than set.
+    let mut config = match super::job_models::config_for_review(state).await {
+        Ok(c) => c,
+        Err(why) => {
+            drop(tx);
+            let _ = writer.await;
+            match db::fail(&state.pool, id, &why, None, None).await {
+                Ok(()) => state.events.publish("review.failed", notify::failed(id)),
+                Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
+            }
+            notify::queue_changed(&state.pool, &state.events).await;
+            if let Some(file) = &stored.diff_file {
+                let _ = tokio::fs::remove_file(state.diffs_dir.join(file)).await;
+            }
+            return;
+        }
+    };
     match db::vulnerability_sources(&state.pool).await {
         Ok(sources) => config.vuln_sources = sources,
         Err(e) => {
@@ -128,9 +146,9 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             config.vuln_sources_unreadable = Some("the settings could not be read".into());
         }
     }
-    // The decision check's lines: the server's flag, else the decision
-    // model's profile as it is now, else the instruction file's.
-    config.check_lines = super::calibration::lines_for_review(state).await;
+    // The decision check's lines (the server's flag, else the profile of
+    // the decision model in force, else the instruction file's) were read
+    // with the models per job.
     let result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();
         pipeline::run(

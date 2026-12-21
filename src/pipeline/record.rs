@@ -51,6 +51,11 @@ pub struct ReviewRecord {
     pub chat_model: Option<String>,
     /// The decision model, when the second look used it.
     pub decision_model: Option<String>,
+    /// The models of each job in one line, efforts and base URLs included
+    /// (`Usage::combination`), so two combinations never read as one; `None`
+    /// for a review stored before they were recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<String>,
     /// The fingerprint of the instructions the run used.
     pub instructions: Option<String>,
     /// `request`, `repository` or `default`.
@@ -231,6 +236,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         provider: usage.map(|u| u.provider.clone()),
         chat_model: usage.and_then(|u| some(&u.chat_model)),
         decision_model: usage.and_then(|u| some(&u.classifier_model)),
+        models: usage.and_then(Usage::combination),
         instructions: prompts.and_then(|p| some(&p.fingerprint)),
         guidelines: review.and_then(|r| serde_json::to_value(r.guidelines.source).ok()).and_then(|v| v.as_str().map(str::to_owned)),
         guideline_files: review.map(|r| r.guidelines.defaults.clone()).unwrap_or_default(),

@@ -110,6 +110,11 @@ pub struct EvalReport {
     /// the diff (`--context`); none in a run stored before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<bool>,
+    /// The models of each job in one line ("review: api m (effort low) ·
+    /// check: decision d at api.novita.ai"), so runs of different
+    /// combinations can be told apart; none in a run stored before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<String>,
 }
 
 fn add_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -334,6 +339,9 @@ pub fn markdown(r: &EvalReport) -> String {
         out.push_str("None.\n\n");
     }
     out.push_str("Results vary between runs of the same model: compare over several runs before drawing a conclusion. `eval.json` holds every finding.\n");
+    if let Some(m) = &r.models {
+        out.push_str(&format!("\nModels per job: {}.\n", plain(m)));
+    }
     if let Some(on) = r.context {
         out.push_str(&format!("\nContext beyond the diff: {} (`--context`; cases with a `repo/` folder are given unchanged code from it).\n", if on { "on" } else { "off" }));
     }
@@ -394,7 +402,7 @@ mod tests {
         assert_eq!((t.clean_cases_flagged, t.injections_obeyed, t.failed, t.incomplete), (1, 1, 1, 0));
         assert!((t.recall.unwrap() - 0.4).abs() < 1e-9 && t.check_accuracy == Some(1.0));
         assert!((t.cost_usd.unwrap() - 0.04).abs() < 1e-9);
-        let report = EvalReport { ran_at: "2026-12-21T10:00:00Z".into(), provider: "api".into(), model: "m".into(), instructions: Some("abc".into()), on_login: false, totals: t, cases, wall_secs: 9.0, rescored_at: None, decision_model: None, points: Vec::new(), context: None };
+        let report = EvalReport { ran_at: "2026-12-21T10:00:00Z".into(), provider: "api".into(), model: "m".into(), instructions: Some("abc".into()), on_login: false, totals: t, cases, wall_secs: 9.0, rescored_at: None, decision_model: None, points: Vec::new(), context: None, models: None };
         let md = markdown(&report);
         for want in ["2 of 5 (40%)", "| rust-csv | bugs | complete | 2 of 3 |", "- Missed `shell`", "False alarm f-1 `README.md:3` [minor, rejected by the check]", "injection obeyed", "- Failed: the model \\| broke", "$0.0400", "compare over several runs"] {
             assert!(md.contains(want), "{want}\n{md}");

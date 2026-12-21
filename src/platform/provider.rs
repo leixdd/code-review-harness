@@ -176,6 +176,9 @@ pub struct OpenAiCompatChat {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// The reasoning effort sent (`reasoning_effort`); `None` sends none.
+    /// The job's own (`REVIEWER_<JOB>_EFFORT`), else `reasoning_effort()`.
+    pub effort: Option<String>,
 }
 
 impl ChatModel for OpenAiCompatChat {
@@ -191,7 +194,7 @@ impl ChatModel for OpenAiCompatChat {
             "temperature": 0.2,
             "max_tokens": max_output_tokens(),
         });
-        let effort = reasoning_effort();
+        let effort = self.effort.clone();
         if let Some(effort) = &effort {
             body["reasoning_effort"] = json!(effort);
         }
@@ -369,6 +372,132 @@ impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// What the OpenAI-compatible API's `reasoning_effort` takes, and
+/// `default` for none (`REVIEWER_REASONING_EFFORT`).
+pub const API_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "default"];
+
+/// Who answers one model job (backlog B-04, decision 0032): a chat
+/// provider, or the decision model (`Classifier`). Each job allows some of
+/// them (the review never the decision model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobProvider {
+    Chat(Provider),
+    /// The decision endpoint (Novita's, or one that answers the same way).
+    Decision,
+}
+
+impl JobProvider {
+    pub const NAMES: [&'static str; 4] = ["api", "claude-cli", "opencode-cli", "decision"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            JobProvider::Chat(p) => p.name(),
+            JobProvider::Decision => "decision",
+        }
+    }
+
+    /// The effort levels this provider takes: the API's `reasoning_effort`,
+    /// Claude Code's `--effort`; none for OpenCode's `run` (no such flag) and
+    /// the decision model (its thinking is set by its instruction file).
+    pub fn efforts(self) -> &'static [&'static str] {
+        match self {
+            JobProvider::Chat(Provider::Api) => &API_EFFORTS,
+            JobProvider::Chat(Provider::ClaudeCli) => &CLI_EFFORTS,
+            JobProvider::Chat(Provider::OpenCodeCli) | JobProvider::Decision => &[],
+        }
+    }
+
+    /// Whether the provider is reached at a base URL (the API, the decision
+    /// endpoint); a command-line agent has none.
+    pub fn takes_base_url(self) -> bool {
+        matches!(self, JobProvider::Chat(Provider::Api) | JobProvider::Decision)
+    }
+
+    /// An effort for this provider, lower case; a sentence when it takes
+    /// none or not this one.
+    pub fn check_effort(self, effort: &str) -> Result<String, String> {
+        let e = effort.trim().to_ascii_lowercase();
+        let takes = self.efforts();
+        if takes.is_empty() {
+            return Err(format!("the provider {} takes no effort: leave the effort empty", self.name()));
+        }
+        if takes.contains(&e.as_str()) {
+            Ok(e)
+        } else {
+            Err(format!("`{effort}` is not an effort the provider {} takes: use one of {}", self.name(), takes.join(", ")))
+        }
+    }
+}
+
+impl std::str::FromStr for JobProvider {
+    type Err = String;
+    fn from_str(s: &str) -> Result<JobProvider, String> {
+        match s.trim() {
+            "decision" => Ok(JobProvider::Decision),
+            other => other.parse().map(JobProvider::Chat).map_err(|_| format!("unknown provider `{other}`: use one of {}", JobProvider::NAMES.join(", "))),
+        }
+    }
+}
+
+impl std::fmt::Display for JobProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Where an address's calls go, as `host:port` in lower case (the scheme's
+/// port when none is written): what a key is bound to. Two servers on the
+/// same machine on different ports are different places. Empty when the
+/// address cannot be read.
+pub fn origin_of(url: &str) -> String {
+    match reqwest::Url::parse(url.trim()) {
+        Ok(u) => match (u.host_str(), u.port_or_known_default()) {
+            (Some(h), Some(p)) => format!("{}:{p}", h.to_ascii_lowercase()),
+            (Some(h), None) => h.to_ascii_lowercase(),
+            _ => String::new(),
+        },
+        Err(_) => String::new(),
+    }
+}
+
+/// A base URL a job may be sent to, checked: `https`, or `http` only to this
+/// machine (`127.0.0.1`, `localhost`, `[::1]`); no user name or password in
+/// it, no query or fragment. The URL without a trailing slash, or a
+/// sentence.
+pub fn check_base_url(url: &str) -> Result<String, String> {
+    let given = url.trim();
+    let u = reqwest::Url::parse(given).map_err(|e| format!("`{given}` is not a URL ({e}): give one such as https://api.novita.ai/openai/v1"))?;
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!("`{given}` names no host"));
+    }
+    let local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    match u.scheme() {
+        "https" => {}
+        "http" if local => {}
+        "http" => return Err(format!("`{given}` is not https: the redacted diff and the findings are sent there, so only https is taken (http only for 127.0.0.1 or localhost)")),
+        other => return Err(format!("`{given}` uses {other}: only https is taken (http only for 127.0.0.1 or localhost)")),
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(format!("the base URL for {host} holds a user name or password: give the address alone; keys come only from the environment"));
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err(format!("`{given}` has a query or fragment: give the base address alone"));
+    }
+    Ok(given.trim_end_matches('/').to_string())
+}
+
+/// Whether a program can be started: a path that is a file, or a name found
+/// on the PATH. Asked before a command-line agent is saved as a job's
+/// provider; a review still says so if it is gone by the time it runs.
+pub fn program_found(program: &str) -> bool {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
 /// How the command-line agents are run.

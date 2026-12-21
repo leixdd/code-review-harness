@@ -260,18 +260,30 @@ pub async fn vulnerability_sources(pool: &PgPool) -> sqlx::Result<Vec<String>> {
 }
 
 /// Changes the settings given (`None` keeps a value) in one statement, and
-/// answers the values now: (limit, vulnerability sources).
-pub async fn change_settings(pool: &PgPool, limit: Option<i32>, sources: Option<&[String]>) -> sqlx::Result<(i32, Vec<String>)> {
+/// answers the values now: (limit, vulnerability sources). `jobs` changes
+/// the stored models per job given (a job's `null` removes it; the others
+/// are kept), merged in the same statement.
+pub async fn change_settings(pool: &PgPool, limit: Option<i32>, sources: Option<&[String]>, jobs: Option<&serde_json::Value>) -> sqlx::Result<(i32, Vec<String>)> {
     sqlx::query_as(
         "UPDATE settings SET max_concurrent_reviews = COALESCE($1, max_concurrent_reviews),
                              vulnerability_sources = COALESCE($2, vulnerability_sources),
+                             job_models = CASE WHEN $3::jsonb IS NULL THEN job_models
+                                               ELSE jsonb_strip_nulls(job_models || $3::jsonb) END,
                              updated_at = now()
          WHERE id RETURNING max_concurrent_reviews, vulnerability_sources",
     )
     .bind(limit)
     .bind(sources)
+    .bind(jobs.map(|j| sqlx::types::Json(j.clone())))
     .fetch_one(pool)
     .await
+}
+
+/// The models per job saved on the Settings page (migration 1007): a JSON
+/// object keyed by the job's name. Read when each review starts.
+pub async fn job_models(pool: &PgPool) -> sqlx::Result<serde_json::Value> {
+    let v: sqlx::types::Json<serde_json::Value> = sqlx::query_scalar("SELECT job_models FROM settings WHERE id").fetch_one(pool).await?;
+    Ok(v.0)
 }
 
 /// How many queued reviews were queued before this one.

@@ -3,7 +3,7 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{CheckLines, Draft, LinesSource, PullInfo};
+use crate::pipeline::{CheckLines, Draft, Job, JobChoice, JobSettings, LinesSource, PullInfo};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
@@ -15,6 +15,7 @@ use crate::shared::vulns;
 use crate::tools::fetch_diff::MAX_DIFF_BYTES;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -156,6 +157,11 @@ pub struct ReviewJson {
     /// words ("Second look: decision model autotrust/jev-27b-vl, confirmed
     /// at 95%, rejected at 30% (profile)"); null when it did not check.
     pub second_look: Option<String>,
+    /// The models each job used, in one line ("review: api m (effort low) ·
+    /// check: decision d at api.novita.ai"); null for a review stored
+    /// before they were recorded. `usage.jobs` has where each value came
+    /// from.
+    pub models: Option<String>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -194,19 +200,25 @@ pub fn usage_note(usage: &Usage) -> Option<String> {
             let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
             // The decision model is billed per call even on a login.
             let second = usage.classifier_cost_usd.map(|c| format!(" The second look used the decision model: ${c:.4}.")).unwrap_or_default();
-            Some(format!("It {ran_on}: {tokens}{reported}.{second}"))
+            // A second look on a chat model of its own, billed per call.
+            let other = usage.other_billed_usd.map(|c| format!(" The second look's own chat model, billed per call: ${c:.4}.")).unwrap_or_default();
+            Some(format!("It {ran_on}: {tokens}{reported}.{second}{other}"))
         }
         StoredProvider::Unknown(name) => Some(format!("Provider not recognised: cost not shown (stored as {name:?}; {tokens}).")),
     }
 }
 
 /// The cost billed per call: on the API, all of it (the decision model's
-/// calls included); on a login, only the decision model's calls, which are
-/// billed per call even there (none: `None`).
+/// calls included); on a login, only the calls billed per call even there:
+/// the decision model's, and a second look's own chat model on the API
+/// (none: `None`).
 pub fn actual_usd(usage: &Usage) -> Option<f64> {
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(Provider::Api) => usage.cost_usd,
-        StoredProvider::Known(_) => usage.classifier_cost_usd,
+        StoredProvider::Known(_) => match (usage.classifier_cost_usd, usage.other_billed_usd) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+        },
         StoredProvider::Unknown(_) => None,
     }
 }
@@ -286,6 +298,7 @@ impl ReviewJson {
             ran_on: usage.as_ref().and_then(ran_on),
             usage_note: usage.as_ref().and_then(usage_note),
             second_look: usage.as_ref().and_then(crate::pipeline::second_look),
+            models: usage.as_ref().and_then(Usage::combination),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -628,6 +641,11 @@ pub struct NewSettings {
     /// The ids of the sources of known vulnerabilities to use (a list;
     /// empty turns the check off).
     pub vulnerability_sources: Option<serde_json::Value>,
+    /// The models per job to store: `{"review": {provider, model, effort,
+    /// base_url} | null, ...}`; only the jobs given change, `null` goes
+    /// back to the environment's values and the defaults. Checked by
+    /// `check_job_models` against the server's environment.
+    pub job_models: Option<serde_json::Value>,
 }
 
 /// What a `PUT /api/settings` changes: only the keys given.
@@ -635,6 +653,66 @@ pub struct NewSettings {
 pub struct SettingsChange {
     pub max_concurrent_reviews: Option<i32>,
     pub vulnerability_sources: Option<Vec<String>>,
+}
+
+/// The stored models per job (`settings.job_models`) as the pipeline takes
+/// them. A job this build does not know is left out (a newer build's).
+pub fn saved_jobs(v: &serde_json::Value) -> Result<BTreeMap<Job, JobChoice>, String> {
+    let obj = v.as_object().ok_or("the stored models per job are not an object")?;
+    let mut out = BTreeMap::new();
+    for (name, choice) in obj {
+        if let Some(job) = Job::parse(name) {
+            let c: JobChoice = serde_json::from_value(choice.clone()).map_err(|e| format!("the stored model of the {name} job cannot be read: {e}"))?;
+            out.insert(job, c);
+        }
+    }
+    Ok(out)
+}
+
+/// The models per job a `PUT /api/settings` stores, each checked as a run
+/// would use it with the server's environment (`JobSettings::check_saved`),
+/// in job order so the check's `chat` sees the review as it will be: the
+/// object to merge into the stored one (a job's `null` removes it). Each
+/// error is a sentence. Keys are never taken here.
+pub fn check_job_models(v: &serde_json::Value, settings: &JobSettings, found: &dyn Fn(Provider) -> bool) -> Result<serde_json::Value, String> {
+    let names: Vec<&str> = Job::ALL.iter().map(|j| j.name()).collect();
+    let obj = v.as_object().ok_or_else(|| format!("job_models must be an object keyed by job ({}).", names.join(", ")))?;
+    let mut s = settings.clone();
+    let mut out = serde_json::Map::new();
+    for name in obj.keys() {
+        if Job::parse(name).is_none() {
+            return Err(format!("There is no job \"{name}\": the jobs are {}.", names.join(", ")));
+        }
+    }
+    for job in Job::ALL {
+        let Some(given) = obj.get(job.name()) else { continue };
+        if given.is_null() {
+            s.saved.remove(&job);
+            out.insert(job.name().into(), serde_json::Value::Null);
+            continue;
+        }
+        let fields = given.as_object().ok_or_else(|| format!("The {} job's model must be an object with provider, model, effort and base_url.", job.name()))?;
+        for (k, v) in fields {
+            if !matches!(k.as_str(), "provider" | "model" | "effort" | "base_url") {
+                return Err(if k.contains("key") {
+                    format!("Keys are never stored: set the {} job's key in the server's environment ({}_API_KEY).", job.name(), job.env_prefix())
+                } else {
+                    format!("The {} job's model takes provider, model, effort and base_url, not \"{k}\".", job.name())
+                });
+            }
+            if !(v.is_null() || v.is_string()) {
+                return Err(format!("The {} job's {k} must be text.", job.name()));
+            }
+        }
+        let text = |k: &str| fields.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let choice = JobChoice::new(text("provider"), text("model"), text("effort"), text("base_url"));
+        let clean = s.check_saved(job, &choice, found)?;
+        s.saved.insert(job, clean.clone());
+        out.insert(job.name().into(), serde_json::to_value(&clean).map_err(|e| e.to_string())?);
+    }
+    // The jobs together, as a run would resolve them.
+    s.resolve().map_err(|e| format!("{e}."))?;
+    Ok(serde_json::Value::Object(out))
 }
 
 /// The vulnerability sources asked for: a list of known ids (in the known
@@ -649,8 +727,8 @@ pub fn check_vulnerability_sources(v: &serde_json::Value) -> Result<Vec<String>,
 
 /// A settings change: each key given is checked; at least one is needed.
 pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String> {
-    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() {
-        return Err("Give max_concurrent_reviews or vulnerability_sources to change.".into());
+    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() && new.job_models.is_none() {
+        return Err("Give max_concurrent_reviews, vulnerability_sources or job_models to change.".into());
     }
     Ok(SettingsChange {
         max_concurrent_reviews: new.max_concurrent_reviews.as_ref().map(|_| check_concurrency(new)).transpose()?,
@@ -870,6 +948,27 @@ mod tests {
 
     fn new(repo: Option<&str>, base: Option<&str>, head: Option<&str>, diff: Option<&str>) -> NewReview {
         NewReview { repo: repo.map(Into::into), base: base.map(Into::into), head: head.map(Into::into), diff: diff.map(Into::into), ..NewReview::default() }
+    }
+
+    #[test]
+    fn models_per_job_are_stored_without_keys_and_checked_against_the_environment() {
+        use crate::pipeline::{Globals, KeySources};
+        let keys = KeySources { novita_key: Some("n".into()), ..KeySources::default() };
+        let s = JobSettings { globals: Globals::default(), keys, ..JobSettings::default() };
+        let all = |_: Provider| true;
+        let ok = check_job_models(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": {"provider": "decision"}}), &s, &all).unwrap();
+        assert_eq!(ok, serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": {"provider": "decision"}}));
+        assert_eq!(check_job_models(&serde_json::json!({"check": null}), &s, &all).unwrap(), serde_json::json!({"check": null}));
+        let e = |v: serde_json::Value| check_job_models(&v, &s, &all).unwrap_err();
+        assert!(e(serde_json::json!({"review": {"provider": "api", "api_key": "sk-x"}})).starts_with("Keys are never stored: set the review job's key in the server's environment (REVIEWER_REVIEW_API_KEY)"));
+        assert!(e(serde_json::json!({"summary": {"provider": "api"}})).starts_with("There is no job \"summary\""));
+        assert!(e(serde_json::json!({"review": {"provider": "decision"}})).contains("cannot write findings"));
+        assert!(e(serde_json::json!({"check": {"provider": "api", "base_url": "http://example.com/v1"}})).contains("only https is taken"));
+        assert!(check_job_models(&serde_json::json!({"review": {"provider": "claude-cli"}}), &s, &|_| false).unwrap_err().contains("needs Claude Code installed"));
+        // As stored, read back; a job this build does not know is left out.
+        let saved = saved_jobs(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "summary": {"provider": "api"}})).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[&Job::Review].model.as_deref(), Some("sonnet"));
     }
 
     #[test]
@@ -1176,7 +1275,7 @@ mod tests {
             assert!(change(json!({ "vulnerability_sources": bad })).unwrap_err().starts_with("Vulnerability sources must be a list of source ids (osv, kev)"), "{bad}");
         }
         assert!(change(json!({"max_concurrent_reviews": 0, "vulnerability_sources": ["osv"]})).unwrap_err().contains("1 to 16"));
-        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews or vulnerability_sources to change.");
+        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews, vulnerability_sources or job_models to change.");
     }
 
     fn draft() -> Draft {

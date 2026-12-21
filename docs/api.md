@@ -122,6 +122,8 @@ Errors: 404 for an id that is not a review.
 
 For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it.
 
+`models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
+
 `second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
 
 ### `GET /api/reviews/{id}/report`
@@ -186,13 +188,47 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
 
 `vulnerability_sources` are the sources the packages a change adds are looked up in for known vulnerabilities (empty: the check is off); `known_vulnerability_sources` lists every source this server knows, with a line on what it is and what it covers. A review uses the list as it is when the review starts.
 
-`provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. `check_with` is the model that takes the second look at each finding, `decision` or `chat`; `check_sent_to` is the host the finding and the lines it points at are sent to for it (the decision endpoint's), or null when the chat model checks on the provider the reviews already use; `check_source` says it in words. They are set when the server starts (`REVIEWER_PROVIDER`, `REVIEWER_MODEL`, `REVIEWER_CHECK_WITH` and the decision model's key) and cannot be changed here.
+`provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. `check_with` is the model that takes the second look at each finding, `decision` or `chat`; `check_sent_to` is the host the finding and the lines it points at are sent to for it (the decision endpoint's, or the check's own API's when it is elsewhere), or null when the chat model checks on the provider the reviews already use; `check_source` says it in words. All of these are as a review started now would have them: the server's environment, the stored models per job, the defaults.
+
+`models` is every job's model in one line (`"review: api deepseek/deepseek-v4.1-flash (effort low) at api.novita.ai · check: decision autotrust/jev-27b-vl at api.novita.ai"`), and `job_models` says, per job, what is in force and where each value comes from (decision 0032):
+
+```json
+"job_models": {
+  "jobs": [
+    {"job": "review", "about": "Reviews each batch of the diff …", "env_prefix": "REVIEWER_REVIEW",
+     "providers": ["api", "claude-cli", "opencode-cli"], "default_provider": "api",
+     "in_force": {"asked": "api", "provider": "api", "model": "deepseek/deepseek-v4.1-flash", "effort": "low",
+                  "base_url": "https://api.novita.ai/openai/v1",
+                  "from": {"provider": "default", "model": "default", "effort": "default", "base_url": "default"},
+                  "line": "api deepseek/deepseek-v4.1-flash (effort low) at api.novita.ai"},
+     "saved": null, "fixed": [], "fixed_by_provider": {"api": [], "claude-cli": [], "opencode-cli": []}, "problem": null},
+    {"job": "check", "providers": ["auto", "decision", "chat", "api", "claude-cli", "opencode-cli"], "default_provider": "auto", "…": "…"}],
+  "providers": [
+    {"name": "api", "efforts": ["minimal", "low", "medium", "high", "default"], "takes_base_url": true,
+     "default_model": "deepseek/deepseek-v4.1-flash", "default_base_url": "https://api.novita.ai/openai/v1", "installed": null},
+    {"name": "claude-cli", "efforts": ["low", "medium", "high", "xhigh", "max", "default"], "takes_base_url": false,
+     "default_model": "opus", "default_base_url": null, "installed": true},
+    {"name": "opencode-cli", "efforts": [], "…": "…", "installed": false},
+    {"name": "decision", "efforts": [], "takes_base_url": true, "default_model": "autotrust/jev-27b-vl", "…": "…"}]}
+```
+
+- `in_force.asked` is what was asked for (`auto` and `chat` are the check's old choices: `auto` is the decision model when there is a key for it, else the review's model; `chat` the review's model); `provider` what it resolves to. `effort` is null when none is sent. `from` says where each value comes from: `env` (a flag or environment variable, the job's own such as `REVIEWER_REVIEW_MODEL` or an older one such as `REVIEWER_MODEL`), `saved` (stored here) or `default`.
+- `saved` is the stored choice (`{provider, model, effort, base_url}`, each optional) or null. `fixed` lists the values the server's environment sets, which cannot be changed here; `fixed_by_provider` the same for each provider a person may choose.
+- `problem` is why the job cannot run, as a sentence (most often: no key in the environment for its base URL); null when it can. A review that needs it fails with that sentence.
+- `installed` is whether a command-line agent's program was found on the server's machine (null for the others).
+- Never a key: keys come only from the server's environment.
+
+When the stored choice cannot be read, `job_models` is `{"error": "<sentence>"}`.
 
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 
 ### `PUT /api/settings`
 
-Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off); only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources to the next review that starts. Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; neither key given).
+Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`; only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources and the models per job to the next review that starts (a running review keeps what it started with).
+
+`job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` only to `127.0.0.1` or `localhost`), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for: `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, the check takes no model, effort or base URL. A changed base URL receives the redacted diff and the findings.
+
+Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; none of the keys given).
 
 ## Code reviewer: GitHub repositories
 
@@ -368,7 +404,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
  "feedback": [{"finding_id": "f-1", "mark": "useful", "marked_at": "..."}]}
 ```
 
-`second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `lines` is set when the decision model checked.
+`second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `models` is the models of each job in one line (null for a review stored before; the `model` breakdown groups by it, so two combinations never read as one); `lines` is set when the decision model checked.
 
 ### `GET /api/insights/reviews/{id}`
 
@@ -431,7 +467,7 @@ Every frame from the server is one JSON text message:
 | `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued). |
-| `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings`. |
+| `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
 

@@ -4,11 +4,11 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, evaluate, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, KeySources, LinesSource, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, evaluate, jobs, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, Globals, Job, JobChoice, JobSettings, KeySources, LinesSource, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{
-    parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS,
+    parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS,
 };
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
@@ -77,8 +77,8 @@ struct Args {
 #[derive(clap::Args, Debug, Clone)]
 pub struct ModelArgs {
     /// Where the model calls go: api (an OpenAI-compatible API, paid per call), claude-cli (Claude Code headless on this machine's login) or opencode-cli (OpenCode headless on this machine's login).
-    #[arg(long, env = "REVIEWER_PROVIDER", default_value = "api")]
-    provider: Provider,
+    #[arg(long, env = "REVIEWER_PROVIDER")]
+    provider: Option<Provider>,
     /// The chat model. With api: any model the server at --llm-url offers (default deepseek/deepseek-v4.1-flash). With claude-cli: passed as its --model (default opus). With opencode-cli: passed as its --model only when set.
     #[arg(long, env = "REVIEWER_MODEL")]
     model: Option<String>,
@@ -98,8 +98,8 @@ pub struct ModelArgs {
     #[arg(long, env = "REVIEWER_CLI_EFFORT", value_parser = parse_cli_effort)]
     cli_effort: Option<String>,
     /// An OpenAI-compatible API: Novita by default; OpenRouter, Gemini's OpenAI endpoint or a local server work the same way.
-    #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
-    llm_url: String,
+    #[arg(long, env = "REVIEWER_LLM_URL")]
+    llm_url: Option<String>,
     /// The API key; else REVIEWER_API_KEY, else NOVITA_API_KEY (read through `KeySources`, not by the flag parser). Never put it in a committed file.
     #[arg(long)]
     api_key: Option<String>,
@@ -131,8 +131,8 @@ pub struct ModelArgs {
     #[arg(long)]
     kev_url: Option<String>,
     /// Which model takes the second look at each finding: decision (Novita's decision model: a yes/no and a probability, far cheaper), chat (the chat model) or auto (decision whenever there is a key for it, whatever the provider; else chat).
-    #[arg(long, env = "REVIEWER_CHECK_WITH", default_value = "auto")]
-    check_with: CheckChoice,
+    #[arg(long, env = "REVIEWER_CHECK_WITH")]
+    check_with: Option<CheckChoice>,
     /// The decision endpoint (default Novita's).
     #[arg(long, env = "REVIEWER_CLASSIFIER_URL")]
     classifier_url: Option<String>,
@@ -140,8 +140,8 @@ pub struct ModelArgs {
     #[arg(long)]
     classifier_key: Option<String>,
     /// The decision model.
-    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL", default_value = DEFAULT_CLASSIFIER_MODEL)]
-    classifier_model: String,
+    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL")]
+    classifier_model: Option<String>,
     /// US dollars per million input tokens of the decision model (its output is not billed).
     #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
     classifier_price: f64,
@@ -157,6 +157,53 @@ pub struct ModelArgs {
     /// The decision check's reject line, below the confirm line: 30% or 0.3; else REVIEWER_REJECT_AT. Give --confirm-at with it.
     #[arg(long)]
     reject_at: Option<String>,
+
+    #[command(flatten)]
+    jobs: JobArgs,
+}
+
+/// Each model job's own provider, model, effort and base URL (decision
+/// 0032). Each flag, else its variable (`REVIEWER_REVIEW_MODEL`), wins over
+/// the old global one (`--model`, `REVIEWER_MODEL`); unset, the global one
+/// applies where it applied before. A job's key comes only from the
+/// environment (`REVIEWER_REVIEW_API_KEY`, `REVIEWER_CHECK_API_KEY`) and is
+/// only sent to the base URL the environment gives the job.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct JobArgs {
+    /// The review job's provider: api, claude-cli or opencode-cli; else REVIEWER_REVIEW_PROVIDER; else --provider.
+    #[arg(long)]
+    review_provider: Option<String>,
+    /// The review job's model; else REVIEWER_REVIEW_MODEL; else --model where it applies; else the provider's default.
+    #[arg(long)]
+    review_model: Option<String>,
+    /// The review job's effort: on api minimal, low, medium, high or default; on claude-cli low, medium, high, xhigh, max or default; else REVIEWER_REVIEW_EFFORT.
+    #[arg(long)]
+    review_effort: Option<String>,
+    /// The review job's base URL (api only; https, or http to 127.0.0.1/localhost); else REVIEWER_REVIEW_BASE_URL; else --llm-url.
+    #[arg(long)]
+    review_base_url: Option<String>,
+    /// The check job's provider: auto, decision, chat (the review's model), api, claude-cli or opencode-cli; else REVIEWER_CHECK_PROVIDER; else --check-with.
+    #[arg(long)]
+    check_provider: Option<String>,
+    /// The check job's model; else REVIEWER_CHECK_MODEL.
+    #[arg(long)]
+    check_model: Option<String>,
+    /// The check job's effort (as --review-effort; none for decision or opencode-cli); else REVIEWER_CHECK_EFFORT.
+    #[arg(long)]
+    check_effort: Option<String>,
+    /// The check job's base URL (api or decision); else REVIEWER_CHECK_BASE_URL.
+    #[arg(long)]
+    check_base_url: Option<String>,
+}
+
+impl JobArgs {
+    /// The jobs' own layer: each flag, else its variable read through `env`.
+    pub fn read(self, env: &dyn Fn(&str) -> Option<String>) -> std::collections::BTreeMap<Job, JobChoice> {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(Job::Review, jobs::job_from_env(Job::Review, JobChoice::new(self.review_provider, self.review_model, self.review_effort, self.review_base_url), env));
+        m.insert(Job::Check, jobs::job_from_env(Job::Check, JobChoice::new(self.check_provider, self.check_model, self.check_effort, self.check_base_url), env));
+        m
+    }
 }
 
 impl ModelArgs {
@@ -170,12 +217,17 @@ impl ModelArgs {
     /// `config`, with the keys' environment read through `env`.
     fn config_in(self, need_key: bool, need_github: bool, env: &dyn Fn(&str) -> Option<String>) -> Result<Config> {
         let keys = KeySources::read(self.api_key, self.classifier_key, env);
-        let classifier_url = self.classifier_url.filter(|u| !u.trim().is_empty());
-        let classifier_key = keys.classifier_key(self.provider, &self.llm_url, classifier_url.as_deref().unwrap_or(DEFAULT_CLASSIFIER_URL));
-        let api_key = keys.chat_key();
-        if need_key && self.provider == Provider::Api && api_key.is_none() {
-            bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
-        }
+        let given = |v: Option<String>| v.filter(|u| !u.trim().is_empty());
+        let globals = Globals {
+            provider: self.provider,
+            model: given(self.model),
+            llm_url: given(self.llm_url),
+            cli_effort: self.cli_effort.clone(),
+            api_effort: given(env("REVIEWER_REASONING_EFFORT")),
+            check_with: self.check_with,
+            classifier_url: given(self.classifier_url),
+            classifier_model: given(self.classifier_model),
+        };
         // The vulnerability lookups: the flag, else the environment given.
         let from = |flag: Option<String>, name: &str, default: &str| flag.or_else(|| env(name)).filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string());
         let vuln_sources = from(self.vuln_sources, "REVIEWER_VULN_SOURCES", "osv,kev");
@@ -183,18 +235,18 @@ impl ModelArgs {
         let kev_url = from(self.kev_url, "REVIEWER_KEV_URL", vulns::DEFAULT_KEV_URL);
         let check_lines = check_lines(self.confirm_at, self.reject_at, env)?;
         let classifier = ClassifierConfig {
-            check_with: self.check_with,
-            url: classifier_url,
-            api_key: classifier_key,
-            model: self.classifier_model,
+            check_with: CheckChoice::Auto,
+            url: None,
+            api_key: None,
+            model: DEFAULT_CLASSIFIER_MODEL.to_string(),
             price: self.classifier_price,
         };
-        let config = Config {
-            provider: self.provider,
+        let mut config = Config {
+            provider: Provider::Api,
             cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs, self.cli_effort),
-            llm_url: self.llm_url,
-            api_key: api_key.unwrap_or_default(),
-            model: self.provider.model(self.model.as_deref()),
+            llm_url: globals.llm_url().to_string(),
+            api_key: String::new(),
+            model: String::new(),
             input_price: self.llm_input_price,
             output_price: self.llm_output_price,
             prompts_dir: self.prompts_dir,
@@ -212,7 +264,10 @@ impl ModelArgs {
             vuln_sources_unreadable: None,
             context: ContextSetting { on: self.context, budget_chars: self.context_chars, cache: None },
             check_lines,
+            jobs: JobSettings { globals, env: self.jobs.read(env), saved: Default::default(), keys, resolved: Vec::new() },
         };
+        // Each job resolved: its provider, model, effort, base URL and key.
+        pipeline::apply_jobs(&mut config, need_key)?;
         if need_key {
             pipeline::check_settings(&config)?;
         }
@@ -249,12 +304,14 @@ fn spent(usage: &Usage) -> String {
             usage.classifier_cost_usd.map(|c| format!(", ${c:.5}")).unwrap_or_default()
         ),
     };
+    // A check on a chat model of its own, billed per call.
+    let other = usage.other_billed_usd.map(|c| format!("; the second look's own chat model: ${c:.5}, billed")).unwrap_or_default();
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(p) => match p.tool() {
             Some(tool) => {
                 let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
                 let billed = if usage.classifier_cost_usd.is_some() { ", billed" } else { "" };
-                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}){decisions}{billed}.")
+                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}){decisions}{billed}{other}.")
             }
             None => format!("Actual cost: ${:.4} ({tokens}{decisions}).", usage.cost_usd.unwrap_or(0.0)),
         },
@@ -336,6 +393,9 @@ fn calibration_of(stored: &Path, config: &Config) -> Result<String> {
 
 fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review::EvalReport> {
     eprintln!("Evaluating the cases in {} on {}...", dir.display(), config.provider.name());
+    if let Some(m) = pipeline::combination(config) {
+        eprintln!("Models per job: {m}.");
+    }
     eprintln!("Context beyond the diff: {} (cases with a repo/ folder).", if config.context.on { "on" } else { "off" });
     eprintln!("{}.", pipeline::describe_checks(config));
     evaluate::evaluate(dir, only, config, &|c| {
@@ -394,6 +454,9 @@ fn main() -> Result<()> {
         Some(c) => eprintln!("{}", c.line()),
         None if !config.context.on => eprintln!("Context: off."),
         None => {}
+    }
+    if let Some(m) = pipeline::combination(&config) {
+        eprintln!("Models per job: {m}.");
     }
     eprintln!("{}.", pipeline::describe_checks(&config));
     match config.provider.tool() {
@@ -568,6 +631,34 @@ mod tests {
         assert!(Args::try_parse_from(["reviewer", "--check-with", "maybe"]).is_err());
         assert!(Args::try_parse_from(["reviewer", "--cli-effort", "extreme"]).is_err());
         assert_eq!(config_with(&["--provider", "claude-cli", "--cli-effort", "high", "--model", "sonnet"], &[]).unwrap().model, "sonnet");
+    }
+
+    #[test]
+    fn each_job_takes_its_own_flags_over_its_variables_over_the_old_names() {
+        // The defaults, pinned: Novita's flash model for the review, auto for the check.
+        let c = config_with(&["--api-key", "k"], &[]).unwrap();
+        assert_eq!(pipeline::combination(&c).unwrap(), "review: api deepseek/deepseek-v4.1-flash (effort low) at api.novita.ai · check: decision autotrust/jev-27b-vl at api.novita.ai");
+        // The job's variable over the old name, its flag over its variable.
+        let env = [("REVIEWER_REVIEW_MODEL", "env-model"), ("REVIEWER_CHECK_PROVIDER", "chat")];
+        let c = config_with(&["--api-key", "k", "--model", "old"], &env).unwrap();
+        assert_eq!((c.model.as_str(), pipeline::checker(&c)), ("env-model", pipeline::Checker::Chat));
+        let c = config_with(&["--api-key", "k", "--model", "old", "--review-model", "flag-model", "--review-effort", "high"], &env).unwrap();
+        assert_eq!((c.model.as_str(), c.jobs.get(Job::Review).unwrap().effort.value.as_deref()), ("flag-model", Some("high")));
+        // Under Claude Code: opus at medium; the review's own effort goes to Claude Code.
+        let c = config_with(&["--review-provider", "claude-cli", "--review-effort", "xhigh"], &[]).unwrap();
+        assert_eq!((c.provider, c.model.as_str(), c.cli.effort.as_deref()), (Provider::ClaudeCli, "opus", Some("xhigh")));
+        // The check on another API with its own key; the review's key is not sent there.
+        let args = ["--api-key", "ka", "--llm-url", "http://127.0.0.1:9001/v1", "--check-provider", "api", "--check-base-url", "http://127.0.0.1:9002/v1"];
+        let e = config_with(&args, &[]).unwrap_err().to_string();
+        assert!(e.contains("Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9002/v1 and REVIEWER_CHECK_API_KEY"), "{e}");
+        let c = config_with(&args, &[("REVIEWER_CHECK_API_KEY", "kb")]).unwrap();
+        assert_eq!((c.api_key.as_str(), pipeline::own_check_chat(&c).unwrap().key.as_deref()), ("ka", Some("kb")));
+        // Refusals, each a sentence; the estimate needs no key.
+        assert!(config_with(&["--review-provider", "decision"], &[]).unwrap_err().to_string().contains("cannot write findings"));
+        assert!(config_with(&["--api-key", "k", "--check-provider", "opencode-cli", "--check-effort", "high"], &[]).unwrap_err().to_string().contains("takes no effort"));
+        assert!(config_with(&["--llm-url", "https://openrouter.ai/api/v1"], &[]).unwrap_err().to_string().starts_with("no API key for openrouter.ai:443 (the review job): set REVIEWER_API_KEY"));
+        let estimate = Args::try_parse_from(["reviewer", "--estimate", "--provider", "api"]).unwrap().provider.config_in(false, false, &|_| None).unwrap();
+        assert_eq!(estimate.api_key, "");
     }
 
     #[test]

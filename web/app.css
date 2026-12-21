@@ -224,3 +224,9 @@ table.ins-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 @media (max-width: 600px) {
   .ins-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Settings: models per job. */
+form.job + form.job { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
+form.job h3 { margin: 0 0 4px; font-size: 15px; }
+.job-in-force { overflow-wrap: anywhere; margin: 6px 0; }
+input:disabled, select:disabled { opacity: .65; cursor: not-allowed; }

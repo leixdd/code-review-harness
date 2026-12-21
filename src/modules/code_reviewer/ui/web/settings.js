@@ -7,11 +7,13 @@
 // field follows "settings.changed" only while the person is not editing
 // it. Leaving the field with the server's value in it ends the editing;
 // leaving it with another value keeps the person's text and says it is not
-// saved. The model is read-only: it is set where the server is started.
+// saved. The models per job are their own card (models-per-job.js): set in
+// the server's environment, or saved here where the environment sets nothing.
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { fallback, listen } from "./live.js";
+import { modelsPerJob } from "./models-per-job.js";
 
 export function drawSettings(main) {
   const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-unsaved max-concurrent-error" });
@@ -96,15 +98,18 @@ export function drawSettings(main) {
   // reviews run on a login and the checks leave the machine.
   const check = h("p", { id: "check-source" }, "");
 
+  const jobs = modelsPerJob((s) => show(s));
+
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
+    if (s.job_models) jobs.show(s.job_models);
     // A queue event carries the counts only: the model line keeps what the
     // settings answer said.
-    if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`);
+    if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`, s.models ? h("span", { class: "block muted" }, `Per job: ${s.models}.`) : "");
     if (s.check_with) {
       clear(check).append(s.check_sent_to
-        ? `The second look at each finding uses the decision model at ${s.check_sent_to}: the finding and the lines it points at are sent there. Set REVIEWER_CHECK_WITH=chat to keep everything on the chat model's provider.`
-        : "The second look at each finding uses the chat model, on the same provider as the reviews.");
+        ? `The second look at each finding is sent to ${s.check_sent_to} (${s.check_source.replace(/^second look: /, "")}): the finding and the lines it points at go there. Choose chat for the second look below (or set REVIEWER_CHECK_WITH=chat) to keep everything on the review's provider.`
+        : `The second look at each finding uses ${s.check_source.replace(/^second look: /, "")}.`);
     }
   }
 
@@ -142,6 +147,8 @@ export function drawSettings(main) {
     ["settings.changed", (d) => {
       fromServer(d.max_concurrent_reviews);
       sourcesFromServer(null, d.vulnerability_sources);
+      // The models per job are not in the event: read them again.
+      get("/settings").then((s) => { if (!stopped) show(s); }, () => {});
     }],
     ["live.resync", () => load()],
     ["live.state", poll.state],
@@ -170,7 +177,8 @@ export function drawSettings(main) {
       h("h2", {}, "Model"),
       model,
       check,
-      h("p", { class: "help" }, "Set when the server starts (REVIEWER_PROVIDER, REVIEWER_MODEL, REVIEWER_CHECK_WITH). On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")));
+      h("p", { class: "help" }, "What reviews started now use, as set in the server's environment and in Models per job below. On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")),
+    jobs.el);
   load();
   return () => {
     stopped = true;

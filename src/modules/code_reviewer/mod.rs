@@ -6,7 +6,8 @@
 //! would use, without calling a model), `POST /reviews`, `GET /reviews`,
 //! `GET /reviews/{id}`, `GET /reviews/{id}/report` (Markdown),
 //! `GET /reviews/{id}/post-preview`, `POST /reviews/{id}/post`,
-//! `GET|PUT /settings` (reviews running at once); GitHub:
+//! `GET|PUT /settings` (reviews running at once, the sources of known
+//! vulnerabilities, the models per job: `job_models.rs`); GitHub:
 //! `GET /github`, `POST|GET /repositories`, `GET|PUT|DELETE
 //! /repositories/{id}`, `GET /repositories/{id}/pulls`,
 //! `GET|POST /repositories/{id}/pulls/{number}/reviews` (a pull request's
@@ -33,6 +34,7 @@
 mod api;
 mod calibration;
 mod db;
+mod job_models;
 pub mod model;
 mod notify;
 mod poller;

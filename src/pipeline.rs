@@ -12,13 +12,16 @@
 
 pub mod evaluate;
 mod follow_up;
+pub mod jobs;
 pub mod record;
+
+pub use jobs::{CheckChoice, Globals, Job, JobChoice, JobModel, JobSettings, KeySources};
 
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};
 use crate::platform::provider::{
-    host_of, ChatModel, Classifier, CliChat, CliSettings, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE,
-    DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
+    host_of, origin_of, reasoning_effort, ChatModel, Classifier, CliChat, CliSettings, JobProvider, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL,
+    DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
 };
 use crate::platform::usage::{ChatUsage, LinesUsed, Prices, Usage};
 use crate::shared::git;
@@ -89,6 +92,11 @@ pub struct Config {
     /// `--reject-at`) or the decision model's profile on the server. None:
     /// the file's.
     pub check_lines: Option<CheckLines>,
+    /// Each model job's provider, model, effort and base URL, in layers,
+    /// and the keys the environment gives (decision 0032). `apply_jobs`
+    /// resolves them into the fields above; empty (the tests'), the fields
+    /// above are used as they are.
+    pub jobs: JobSettings,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -213,34 +221,6 @@ pub fn second_look(usage: &Usage) -> Option<String> {
     Some(format!("Second look: decision model{model}, confirmed at {}, rejected at {} ({})", pct(l.confirm_at), pct(l.reject_at), l.source))
 }
 
-/// Which model takes the second look at each finding, as set
-/// (`REVIEWER_CHECK_WITH`, `--check-with`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CheckChoice {
-    /// The decision model whenever there is a key for it, whatever the
-    /// chat provider; else the chat model.
-    #[default]
-    Auto,
-    Decision,
-    Chat,
-}
-
-impl CheckChoice {
-    pub const NAMES: [&'static str; 3] = ["auto", "decision", "chat"];
-}
-
-impl std::str::FromStr for CheckChoice {
-    type Err = String;
-    fn from_str(s: &str) -> Result<CheckChoice, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(CheckChoice::Auto),
-            "decision" => Ok(CheckChoice::Decision),
-            "chat" => Ok(CheckChoice::Chat),
-            other => Err(format!("`{other}` is not a way to check: use one of {}", CheckChoice::NAMES.join(", "))),
-        }
-    }
-}
-
 /// The model that checks, once `auto` is resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checker {
@@ -286,64 +266,6 @@ impl ClassifierConfig {
     }
 }
 
-/// The keys a run may use, from the flags or the environment.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct KeySources {
-    /// `REVIEWER_CLASSIFIER_KEY` (`--classifier-key`): the decision model's own.
-    pub classifier_key: Option<String>,
-    /// `REVIEWER_API_KEY` (`--api-key`): the chat API's.
-    pub api_key: Option<String>,
-    /// `NOVITA_API_KEY`: a Novita key.
-    pub novita_key: Option<String>,
-}
-
-impl KeySources {
-    /// The flags given, else the environment, read through `env` (so a test
-    /// can pass its own). Blank values count as none.
-    pub fn read(api_key_flag: Option<String>, classifier_key_flag: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> KeySources {
-        let given = |v: Option<String>| v.filter(|k| !k.trim().is_empty());
-        KeySources {
-            classifier_key: given(classifier_key_flag.or_else(|| env("REVIEWER_CLASSIFIER_KEY"))),
-            api_key: given(api_key_flag.or_else(|| env("REVIEWER_API_KEY"))),
-            novita_key: given(env("NOVITA_API_KEY")),
-        }
-    }
-
-    /// The chat API's key: `REVIEWER_API_KEY`, else `NOVITA_API_KEY`.
-    pub fn chat_key(&self) -> Option<String> {
-        self.api_key.clone().or_else(|| self.novita_key.clone())
-    }
-
-    /// The decision model's key, chosen knowing where it will be sent
-    /// (`classifier_url`), in this order:
-    /// 1. `REVIEWER_CLASSIFIER_KEY`, always;
-    /// 2. `NOVITA_API_KEY`, only when the decision endpoint is on Novita's
-    ///    host (`api.novita.ai`);
-    /// 3. `REVIEWER_API_KEY`, only when the provider is the API and the
-    ///    decision endpoint is on the same host as `llm_url` (the key is
-    ///    that server's); never under a command-line agent, where it has no
-    ///    stated owner.
-    ///
-    /// Otherwise none, and `auto` checks with the chat model.
-    pub fn classifier_key(&self, provider: Provider, llm_url: &str, classifier_url: &str) -> Option<String> {
-        let host = host_of(classifier_url);
-        if let Some(k) = &self.classifier_key {
-            return Some(k.clone());
-        }
-        if host == NOVITA_HOST {
-            if let Some(k) = &self.novita_key {
-                return Some(k.clone());
-            }
-        }
-        if provider == Provider::Api && !host.is_empty() && host == host_of(llm_url) {
-            if let Some(k) = &self.api_key {
-                return Some(k.clone());
-            }
-        }
-        None
-    }
-}
-
 /// Which model takes the second look with these settings. `auto` is the
 /// decision model whenever it has a key, whatever the chat provider (the
 /// owner's decision of 2026-12-21: also under Claude Code and OpenCode),
@@ -375,12 +297,22 @@ pub fn check_settings(config: &Config) -> Result<()> {
 /// the decision endpoint's host, or `None` when the chat model checks (on
 /// the provider the review already uses).
 pub fn check_sent_to(config: &Config) -> Option<String> {
+    if let Some(c) = own_check_chat(config) {
+        // A chat model of its own: on the API, where its base URL points.
+        return c.base_url.as_ref().filter(|u| origin_of(&u.value) != origin_of(&config.llm_url) || config.provider != Provider::Api).map(|u| host_of(&u.value));
+    }
     (checker(config) == Checker::Decision).then(|| host_of(config.classifier.url()))
 }
 
 /// Which model takes the second look and where it sends what it checks,
 /// in words, for the startup lines and the settings.
 pub fn describe_checks(config: &Config) -> String {
+    if let Some(c) = own_check_chat(config) {
+        return match check_sent_to(config) {
+            Some(_) => format!("second look: {} (the finding and the lines it points at are sent there)", c.used().line()),
+            None => format!("second look: {}", c.used().line()),
+        };
+    }
     match (check_sent_to(config), config.classifier.check_with) {
         (Some(host), _) => format!("second look: the decision model at {host} (the finding and the lines it points at are sent there)"),
         (None, CheckChoice::Chat) => "second look: chat (asked for; nothing leaves the chat provider)".to_string(),
@@ -405,6 +337,118 @@ pub struct Models<'a> {
     pub chat: &'a dyn ChatModel,
     /// `Some`: the findings are checked with it; `None`: with `chat`.
     pub classifier: Option<&'a dyn Classifier>,
+    /// A chat model of the check job's own (another provider, model or
+    /// effort than the review's), used when `classifier` is `None`;
+    /// `None`: the checks use `chat`.
+    pub check_chat: Option<&'a dyn ChatModel>,
+}
+
+impl<'a> Models<'a> {
+    /// The chat model and the decision model, the checks on either.
+    pub fn new(chat: &'a dyn ChatModel, classifier: Option<&'a dyn Classifier>) -> Models<'a> {
+        Models { chat, classifier, check_chat: None }
+    }
+}
+
+/// Resolves the jobs (`JobSettings::resolve`) into the settings the run
+/// reads: the review job into `provider`, `model`, `llm_url`, `api_key` and
+/// Claude Code's effort; the check job into `classifier` (the decision
+/// model, or `chat`/`auto` as before) or a chat model of its own. With
+/// `need_keys`, a job a run cannot do without a key for is refused with its
+/// sentence; without (the estimate, the prompt preview), it is not. Run
+/// again whenever a layer changes (the server, when each review starts):
+/// it reads only the layers.
+pub fn apply_jobs(config: &mut Config, need_keys: bool) -> Result<()> {
+    let resolved = config.jobs.resolve().map_err(|e| anyhow!("{e}"))?;
+    let (review, check) = (&resolved[0], &resolved[1]);
+    let provider = review.chat().ok_or_else(|| anyhow!("the review job needs a chat model"))?;
+    if need_keys {
+        if let Some(p) = &review.problem {
+            bail!("{p}");
+        }
+    }
+    config.provider = provider;
+    config.model = review.model.value.clone();
+    if let Some(u) = &review.base_url {
+        config.llm_url = u.value.clone();
+    }
+    config.api_key = review.key.clone().unwrap_or_default();
+    if provider == Provider::ClaudeCli {
+        config.cli.effort = Some(review.effort.value.clone().unwrap_or_else(|| "default".into()));
+    }
+    let asked = check.asked.value.as_str();
+    match check.provider.value {
+        JobProvider::Decision => {
+            if need_keys && asked != "auto" {
+                if let Some(p) = &check.problem {
+                    bail!("{p}");
+                }
+            }
+            config.classifier.check_with = if asked == "auto" { CheckChoice::Auto } else { CheckChoice::Decision };
+            config.classifier.url = check.base_url.as_ref().map(|u| u.value.clone());
+            config.classifier.model = check.model.value.clone();
+            config.classifier.api_key = check.key.clone();
+        }
+        JobProvider::Chat(_) => {
+            if need_keys {
+                if let (Some(p), false) = (&check.problem, check_follows_review(check)) {
+                    bail!("{p}");
+                }
+            }
+            config.classifier.check_with = if asked == "auto" { CheckChoice::Auto } else { CheckChoice::Chat };
+            config.classifier.api_key = None;
+        }
+    }
+    config.jobs.resolved = resolved;
+    Ok(())
+}
+
+/// Whether the check job runs on the review's own model (`chat`, or `auto`
+/// with no key for the decision model).
+fn check_follows_review(check: &JobModel) -> bool {
+    matches!(check.asked.value.as_str(), "chat" | "auto") && check.chat().is_some()
+}
+
+/// The check job when it has a chat model of its own.
+pub fn own_check_chat(config: &Config) -> Option<&JobModel> {
+    config.jobs.get(Job::Check).filter(|c| c.chat().is_some() && !check_follows_review(c))
+}
+
+/// The chat model of a job: the API at its base URL with its key and
+/// effort, or a command-line agent with its effort.
+pub fn chat_model_for(job: &JobModel, config: &Config) -> Option<Box<dyn ChatModel>> {
+    let provider = job.chat()?;
+    Some(match provider.route() {
+        Route::Api => Box::new(OpenAiCompatChat {
+            base_url: job.base_url.as_ref().map(|u| u.value.clone()).unwrap_or_else(|| config.llm_url.clone()),
+            api_key: job.key.clone().unwrap_or_default(),
+            model: job.model.value.clone(),
+            effort: job.effort.value.clone(),
+        }),
+        Route::Login(flavour) => {
+            let mut cli = config.cli.clone();
+            cli.effort = Some(job.effort.value.clone().unwrap_or_else(|| "default".into()));
+            Box::new(CliChat::new(flavour, &cli, &job.model.value))
+        }
+    })
+}
+
+/// The check job's own chat model, when it has one; an error (its
+/// sentence) when it has no key.
+pub fn check_chat(config: &Config) -> Result<Option<Box<dyn ChatModel>>> {
+    match own_check_chat(config) {
+        Some(c) => match &c.problem {
+            Some(p) => bail!("{p}"),
+            None => Ok(chat_model_for(c, config)),
+        },
+        None => Ok(None),
+    }
+}
+
+/// The models of the run in one line ("review: api m (effort low) ·
+/// check: decision d at api.novita.ai"), once the jobs are resolved.
+pub fn combination(config: &Config) -> Option<String> {
+    (!config.jobs.resolved.is_empty()).then(|| jobs::combination(&config.jobs.resolved))
 }
 
 impl Config {
@@ -740,8 +784,11 @@ fn preview_context(p: &Prepared, config: &Config, host: &dyn GitHost) -> Option<
 /// and the estimate do, so the transport and the accounting cannot
 /// disagree.
 pub fn model(config: &Config) -> Box<dyn ChatModel> {
+    if let Some(m) = config.jobs.get(Job::Review).and_then(|r| chat_model_for(r, config)) {
+        return m;
+    }
     match config.provider.route() {
-        Route::Api => Box::new(OpenAiCompatChat { base_url: config.llm_url.clone(), api_key: config.api_key.clone(), model: config.model.clone() }),
+        Route::Api => Box::new(OpenAiCompatChat { base_url: config.llm_url.clone(), api_key: config.api_key.clone(), model: config.model.clone(), effort: reasoning_effort() }),
         Route::Login(flavour) => Box::new(CliChat::new(flavour, &config.cli, &config.model)),
     }
 }
@@ -749,8 +796,22 @@ pub fn model(config: &Config) -> Box<dyn ChatModel> {
 /// Labels the run's usage with its provider and works out its cost, both
 /// from the same route the model was chosen by: priced per call on the
 /// API, no cost on a login.
-fn settle(usage: &mut Usage, llm: &dyn ChatModel, config: &Config) {
+fn settle(usage: &mut Usage, llm: &dyn ChatModel, check_llm: Option<&dyn ChatModel>, config: &Config) {
     usage.provider = config.provider.name().to_string();
+    // What each job used and where each value came from.
+    for j in &config.jobs.resolved {
+        usage.jobs.insert(j.job.name().to_string(), j.used());
+    }
+    // A check on a chat model of its own is priced as its own provider is.
+    if let (Some(c), Some(check)) = (own_check_chat(config), check_llm) {
+        if usage.by_tool.contains_key("check-finding") {
+            let p = match c.chat().map(Provider::route) {
+                Some(Route::Api) => prices(check, config),
+                _ => Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() },
+            };
+            usage.price_tool("check-finding", p);
+        }
+    }
     match config.provider.route() {
         Route::Api => usage.price(prices(llm, config)),
         Route::Login(_) => usage.on_login(),
@@ -858,11 +919,11 @@ pub fn run_with_host(
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
-    let decision = match classifier(config) {
+    let (decision, check) = match classifier(config).and_then(|d| Ok((d, check_chat(config)?))) {
         Ok(d) => d,
         Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
-    run_with_models(req, config, Models { chat: llm, classifier: decision.as_deref() }, host, on_stage, on_progress)
+    run_with_models(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref() }, host, on_stage, on_progress)
 }
 
 /// The sources of known vulnerabilities these settings name, or the run's
@@ -899,11 +960,11 @@ pub fn run_with_sources(
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
-    let decision = match classifier(config) {
+    let (decision, check) = match classifier(config).and_then(|d| Ok((d, check_chat(config)?))) {
         Ok(d) => d,
         Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
-    run_with_models_and_sources(req, config, Models { chat: llm, classifier: decision.as_deref() }, host, sources, on_stage, on_progress)
+    run_with_models_and_sources(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref() }, host, sources, on_stage, on_progress)
 }
 
 /// A whole review with the models, the git host and the sources of known
@@ -945,7 +1006,7 @@ pub fn run_with_files(
     let mut usage = Usage::new(&config.model);
     let result = stages(req, config, models, host, sources, files, &prompts, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
-    settle(&mut usage, llm, config);
+    settle(&mut usage, llm, models.check_chat, config);
     match result {
         Ok((review, pull)) => Ok(RunResult { review, usage, prompts: prompts.used, pull }),
         Err(e) => Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(prompts.used) }),
@@ -1093,7 +1154,7 @@ fn stages(
         let mut used = CheckUsage::default();
         let with = match models.classifier {
             Some(c) => CheckWith::Decision(c),
-            None => CheckWith::Chat(llm),
+            None => CheckWith::Chat(models.check_chat.unwrap_or(llm)),
         };
         // The lines matter only to the decision model: a chat check never
         // reads them, so lines it could not use never stop it.
@@ -1144,10 +1205,46 @@ fn stages(
 /// look's lines said under the guidelines when the decision model checked.
 pub fn report_markdown(review: &Review, usage: Option<&Usage>) -> String {
     let md = crate::tools::report::markdown(review);
+    // The models each job used, then the second look's lines, each a
+    // paragraph after the guidelines' line.
+    let md = match usage.and_then(models_used) {
+        Some(line) => after_guidelines(&md, &line),
+        None => md,
+    };
     match usage.and_then(second_look) {
         Some(line) => after_guidelines(&md, &line),
         None => md,
     }
+}
+
+/// The models each job used and where each value came from, in words:
+/// "Models: review: api m (effort low) at api.novita.ai (all default);
+/// check: decision d at api.novita.ai (provider: environment, model:
+/// default, effort: default, base url: saved)". None for usage stored
+/// before they were recorded.
+pub fn models_used(usage: &Usage) -> Option<String> {
+    if usage.jobs.is_empty() {
+        return None;
+    }
+    let word = |f: &str| match f {
+        "env" => "environment",
+        "saved" => "saved",
+        "default" => "default",
+        _ => "unknown",
+    };
+    let mut parts = Vec::new();
+    for job in Job::ALL.iter().map(|j| j.name()) {
+        let Some(u) = usage.jobs.get(job) else { continue };
+        let froms: Vec<&str> = u.from.values().map(String::as_str).collect();
+        let from = if froms.iter().all(|f| *f == froms[0]) {
+            format!("all {}", word(froms[0]))
+        } else {
+            ["provider", "model", "effort", "base_url"].iter().filter_map(|k| u.from.get(*k).map(|f| format!("{}: {}", k.replace('_', " "), word(f)))).collect::<Vec<_>>().join(", ")
+        };
+        let asked = u.asked.as_deref().map(|a| format!(", asked as {a}")).unwrap_or_default();
+        parts.push(format!("{job}: {} ({from}{asked})", u.line()));
+    }
+    Some(format!("Models: {}", parts.join("; ")))
 }
 
 /// `md` with `line.` as a paragraph of its own after its guidelines' line.
@@ -1205,7 +1302,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), jobs: Default::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -1230,6 +1327,39 @@ diff --git a/package-lock.json b/package-lock.json
     }
 
     const ONE: &str = r#"{"findings": [{"file": "app/page.tsx", "line": 3, "severity": "critical", "title": "XSS", "comment": "q is raw HTML.", "suggestion": null}]}"#;
+
+    #[test]
+    fn a_check_on_a_chat_model_of_its_own_is_asked_recorded_and_priced_as_its_provider() {
+        // The review on the Claude Code login, the check on an API of its own.
+        let vars = [("REVIEWER_CHECK_PROVIDER", "api"), ("REVIEWER_CHECK_MODEL", "checker"), ("REVIEWER_CHECK_BASE_URL", "http://127.0.0.1:9/v1"), ("REVIEWER_CHECK_API_KEY", "kb")];
+        let lookup = |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let mut c = config();
+        c.jobs = JobSettings {
+            globals: Globals { provider: Some(Provider::ClaudeCli), ..Globals::default() },
+            env: Job::ALL.iter().map(|j| (*j, jobs::job_from_env(*j, JobChoice::default(), &lookup))).collect(),
+            keys: KeySources::read(None, None, &lookup),
+            ..JobSettings::default()
+        };
+        apply_jobs(&mut c, true).unwrap();
+        assert_eq!((c.provider, c.model.as_str(), c.cli.effort.as_deref(), checker(&c)), (Provider::ClaudeCli, "opus", Some("medium"), Checker::Chat));
+        assert_eq!(own_check_chat(&c).map(|j| j.key.as_deref()), Some(Some("kb")));
+        assert_eq!(describe_checks(&c), "second look: api checker (effort low) at 127.0.0.1:9 (the finding and the lines it points at are sent there)");
+        let review = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let check = Fake { seen: Mutex::new(Vec::new()), review: None };
+        let r = run_with_models(&request(DIFF), &c, Models { chat: &review, classifier: None, check_chat: Some(&check) }, &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        assert!(review.seen.lock().unwrap().iter().all(|u| !u.contains("<finding>")));
+        assert_eq!(check.seen.lock().unwrap().iter().filter(|u| u.contains("<finding>")).count(), 1);
+        let u = &r.usage;
+        assert_eq!((u.jobs["review"].provider.as_str(), u.jobs["review"].effort.as_deref(), u.jobs["review"].from["provider"].as_str()), ("claude-cli", Some("medium"), "env"));
+        assert_eq!((u.jobs["check"].provider.as_str(), u.jobs["check"].model.as_str(), u.jobs["check"].from["base_url"].as_str()), ("api", "checker", "env"));
+        assert_eq!(u.combination().unwrap(), "review: claude-cli opus (effort medium) · check: api checker (effort low) at 127.0.0.1:9");
+        // On the login nothing is billed but the check's own API calls.
+        assert_eq!(u.cost_usd, None);
+        assert!((u.other_billed_usd.unwrap() - (1000.0 * 1.0 + 100.0 * 2.0) / 1e6).abs() < 1e-12, "{:?}", u.other_billed_usd);
+        // Stored usage from before has no jobs and loads.
+        let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
+        assert!(old.jobs.is_empty() && old.combination().is_none() && old.other_billed_usd.is_none());
+    }
 
     #[test]
     fn a_review_runs_end_to_end_and_no_secret_reaches_the_model() {
@@ -1429,7 +1559,7 @@ diff --git a/package-lock.json b/package-lock.json
         for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
             let c = Config { provider, ..config() };
             let mut usage = Usage::new("");
-            settle(&mut usage, &llm, &c);
+            settle(&mut usage, &llm, None, &c);
             assert_eq!(usage.provider, provider.name());
             assert_eq!(usage.cost_usd.is_some(), provider.route() == Route::Api, "{provider}");
             assert_eq!(serde_json::to_value(estimate(&request(DIFF), &c).unwrap().0).unwrap()["priced"], serde_json::json!(provider.route() == Route::Api));
@@ -1620,7 +1750,7 @@ diff --git a/Cargo.lock b/Cargo.lock
     fn with_the_decision_model_the_check_asks_it_and_its_calls_are_counted_and_priced() {
         let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
         let cls = Decides(Mutex::new(Vec::new()));
-        let r = run_with_models(&request(DIFF), &config(), Models { chat: &llm, classifier: Some(&cls) }, &config().github(), &mut |_| {}, &|_| {}).unwrap();
+        let r = run_with_models(&request(DIFF), &config(), Models::new(&llm, Some(&cls)), &config().github(), &mut |_| {}, &|_| {}).unwrap();
         let check = r.review.findings[1].check.as_ref().unwrap();
         assert_eq!((check.verdict, check.probability, check.by, check.confidence), (Verdict::Confirmed, Some(0.91), CheckedBy::Decision, None));
         assert_eq!(check.reason, "The decision model put the chance that this is a real problem at 91%, above the 70% line.");
@@ -1681,7 +1811,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let cls = Decides(Mutex::new(Vec::new()));
         let login = Config { provider: Provider::ClaudeCli, model: "opus".into(), classifier: ClassifierConfig { api_key: Some("k".into()), ..ClassifierConfig::default() }, ..config() };
         assert_eq!(checker(&login), Checker::Decision);
-        let r = run_with_models(&request(DIFF), &login, Models { chat: &llm, classifier: Some(&cls) }, &login.github(), &mut |_| {}, &|_| {}).unwrap();
+        let r = run_with_models(&request(DIFF), &login, Models::new(&llm, Some(&cls)), &login.github(), &mut |_| {}, &|_| {}).unwrap();
         assert_eq!(r.review.findings[1].check.as_ref().unwrap().by, CheckedBy::Decision);
         // The review on the login: tokens, no cost; the decision calls: billed.
         assert_eq!((r.usage.provider.as_str(), r.usage.cost_usd, r.usage.total().calls), ("claude-cli", None, 1));
@@ -1698,7 +1828,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let novita_chat = "https://api.novita.ai/openai/v1";
         let novita_decide = "https://api.novita.ai/v3/autotrust/v1/decide";
         let other = "https://openrouter.ai/api/v1";
-        let sources = |c: Option<&str>, a: Option<&str>, n: Option<&str>| KeySources { classifier_key: c.map(Into::into), api_key: a.map(Into::into), novita_key: n.map(Into::into) };
+        let sources = |c: Option<&str>, a: Option<&str>, n: Option<&str>| KeySources { classifier_key: c.map(Into::into), api_key: a.map(Into::into), novita_key: n.map(Into::into), ..KeySources::default() };
         let all = sources(Some("own"), Some("api"), Some("novita"));
         // 1. Its own key, always, wherever it is sent and whatever the provider.
         for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
@@ -1753,7 +1883,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
         let cls = Decides(Mutex::new(Vec::new()));
         let both = format!("{DIFF}{LOCK_ONLY}");
-        let r = run_with_models_and_sources(&request(&both), &config(), Models { chat: &llm, classifier: Some(&cls) }, &host(), &[&Osv], &mut |_| {}, &|_| {}).unwrap();
+        let r = run_with_models_and_sources(&request(&both), &config(), Models::new(&llm, Some(&cls)), &host(), &[&Osv], &mut |_| {}, &|_| {}).unwrap();
         let got: Vec<(&str, Option<CheckedBy>)> = r.review.findings.iter().map(|f| (f.source.as_str(), f.check.as_ref().map(|c| c.by))).collect();
         assert_eq!(got, [("scan-secrets", None), ("scan-dependencies", None), ("review-changes", Some(CheckedBy::Decision))]);
         // The decision model was asked about the reviewer's finding only.
@@ -1801,7 +1931,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
         let cls = Decides(Mutex::new(Vec::new()));
         let stages = Mutex::new(Vec::new());
-        let r = run_with_files(&request(PAY), &config(), Models { chat: &llm, classifier: Some(&cls) }, &host(), &[&Osv], Some(&Repo { fail: false }), &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+        let r = run_with_files(&request(PAY), &config(), Models::new(&llm, Some(&cls)), &host(), &[&Osv], Some(&Repo { fail: false }), &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
         assert_eq!(*stages.lock().unwrap(), ["fetching", "splitting", "indexing", "reviewing", "checking", "reporting"]);
         assert!(r.usage.stages.contains_key("indexing"));
         // The review saw the enclosing function and the definitions used, marked.
@@ -1863,7 +1993,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         for (c, files) in [(Config { context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() }, Some(&Repo { fail: false } as &dyn SourceFiles)), (config(), None)] {
             let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
             let stages = Mutex::new(Vec::new());
-            let r = run_with_files(&request(PAY), &c, Models { chat: &llm, classifier: None }, &host(), &[], files, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+            let r = run_with_files(&request(PAY), &c, Models::new(&llm, None), &host(), &[], files, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
             assert!(!stages.lock().unwrap().contains(&"indexing") && r.review.context.is_none());
             let seen = llm.seen.lock().unwrap();
             assert_eq!(seen[0], expected_user, "the whole request, byte for byte");
@@ -1877,7 +2007,7 @@ diff --git a/Cargo.lock b/Cargo.lock
     #[test]
     fn an_index_that_cannot_be_built_never_fails_the_review_and_the_record_says_so() {
         let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
-        let r = run_with_files(&request(PAY), &config(), Models { chat: &llm, classifier: None }, &host(), &[], Some(&Repo { fail: true }), &mut |_| {}, &|_| {}).unwrap();
+        let r = run_with_files(&request(PAY), &config(), Models::new(&llm, None), &host(), &[], Some(&Repo { fail: true }), &mut |_| {}, &|_| {}).unwrap();
         assert_eq!(r.review.status, Status::Complete, "the diff was still reviewed in full");
         let c = r.review.context.clone().unwrap();
         assert_eq!(c.error.as_deref(), Some("listing the repository's files: git ls-tree failed: not a tree"));
@@ -1979,7 +2109,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
         let run = |lines: Option<CheckLines>| {
             let config = Config { check_lines: lines, ..config() };
-            let r = run_with_models(&request(DIFF), &config, Models { chat: &llm, classifier: Some(&Chance(0.9)) }, &config.github(), &mut |_| {}, &|_| {}).unwrap();
+            let r = run_with_models(&request(DIFF), &config, Models::new(&llm, Some(&Chance(0.9))), &config.github(), &mut |_| {}, &|_| {}).unwrap();
             (r.review.findings[1].check.clone().unwrap(), r.usage)
         };
         // The file's lines (70%, 30%): 90% is confirmed.
@@ -2000,7 +2130,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let unusable = Config { check_lines: Some(CheckLines { confirm_at: 0.2, reject_at: 0.5, source: LinesSource::Profile }), ..config() };
         let chat = run_with(&request(DIFF), &unusable, &llm, &mut |_| {}, &|_| {}).unwrap();
         assert_eq!((chat.review.status, chat.usage.decision_lines.clone()), (Status::Complete, None));
-        assert!(run_with_models(&request(DIFF), &unusable, Models { chat: &llm, classifier: Some(&Chance(0.9)) }, &unusable.github(), &mut |_| {}, &|_| {}).unwrap_err().error.contains("must be lower"));
+        assert!(run_with_models(&request(DIFF), &unusable, Models::new(&llm, Some(&Chance(0.9))), &unusable.github(), &mut |_| {}, &|_| {}).unwrap_err().error.contains("must be lower"));
         assert_eq!((r.usage.decision_lines.clone(), second_look(&r.usage)), (None, None));
         // The report says it under the guidelines; usage stored before says nothing.
         let (_, usage) = run(None);

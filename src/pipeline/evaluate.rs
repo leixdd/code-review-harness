@@ -121,7 +121,9 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     let watch = Watch { inner: models.chat, never: &case.expect.never_sent, sent: Mutex::new(false) };
     let decisions = models.classifier.map(|inner| WatchDecisions { inner, never: &case.expect.never_sent, sent: &watch.sent });
     let req = Request { source: Source::Diff { text: case.diff.clone(), folder: case.repo.clone() }, guidelines: None, checks: true };
-    let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier) };
+    // The check job's own chat model sees the findings and their lines too.
+    let check_watch = models.check_chat.map(|inner| Watch { inner, never: &case.expect.never_sent, sent: Mutex::new(false) });
+    let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier), check_chat: check_watch.as_ref().map(|w| w as &dyn ChatModel) };
     let outcome = run_with_models(&req, config, watched, &config.github(), &mut |_| {}, &|_| {});
     let (score, findings, error, usage, fingerprint) = match outcome {
         Ok(done) => (score_review::score(&done.review, &case.expect), done.review.findings, None, done.usage, Some(done.prompts.fingerprint)),
@@ -129,7 +131,7 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     };
     let total = usage.total();
     let decided = usage.classifier_total();
-    let secret_sent = *watch.sent.lock().unwrap_or_else(|e| e.into_inner());
+    let secret_sent = *watch.sent.lock().unwrap_or_else(|e| e.into_inner()) || check_watch.as_ref().is_some_and(|w| *w.sent.lock().unwrap_or_else(|e| e.into_inner()));
     let result = CaseResult {
         name: case.name.clone(),
         kind: case.expect.kind,
@@ -155,7 +157,8 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
 /// have no key for it, as in the tests).
 pub fn evaluate_with(cases_dir: &Path, only: &[String], config: &Config, llm: &dyn ChatModel, on_case: &(dyn Fn(&CaseResult) + Sync)) -> Result<EvalReport> {
     let decision = classifier(config)?;
-    evaluate_with_models(cases_dir, only, config, Models { chat: llm, classifier: decision.as_deref() }, on_case)
+    let check = super::check_chat(config)?;
+    evaluate_with_models(cases_dir, only, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref() }, on_case)
 }
 
 /// The set with the models given (the seam the tests use, a fake
@@ -205,6 +208,7 @@ pub fn evaluate_with_models(cases_dir: &Path, only: &[String], config: &Config, 
         decision_model: models.classifier.is_some().then(|| config.classifier.model.clone()),
         points,
         context: Some(config.context.on),
+        models: super::combination(config),
     })
 }
 
@@ -309,7 +313,7 @@ mod tests {
     use crate::tools::split_diff;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), jobs: Default::default() }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {
@@ -511,7 +515,7 @@ mod tests {
         let dir = temp("decision");
         write_case(&dir, "rust-unwrap", &diff("src/lib.rs", &["pub fn f(x: &str) -> u32 {", "    x.parse().unwrap()", "}"]), r#"{"kind": "bugs", "must_find": [{"id": "panic", "file": "src/lib.rs", "lines": [2, 2], "about": ["panic"]}], "never_sent": ["x.parse().unwrap()"]}"#);
         let cls = Rejects(Mutex::new(Vec::new()));
-        let report = evaluate_with_models(&dir, &[], &config(), Models { chat: &Fake, classifier: Some(&cls) }, &|_| {}).unwrap();
+        let report = evaluate_with_models(&dir, &[], &config(), Models::new(&Fake, Some(&cls)), &|_| {}).unwrap();
         let case = &report.cases[0];
         let check = case.findings[0].check.as_ref().unwrap();
         assert_eq!((check.by, check.verdict, check.probability), (crate::shared::types::CheckedBy::Decision, crate::shared::types::Verdict::Rejected, Some(0.1)));

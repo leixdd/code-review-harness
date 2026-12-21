@@ -184,6 +184,60 @@ pub struct Usage {
     /// came from, when the run used it; none in usage stored before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_lines: Option<LinesUsed>,
+    /// What each model job used and where each value came from (`review`,
+    /// `check`; decision 0032); empty in usage stored before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<String, JobUsed>,
+    /// A tool's chat calls priced apart from `prices`, when its job ran on
+    /// another provider than the review (a check on the API under a login,
+    /// or on a login under the API); empty when every chat call had the
+    /// review's prices.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_prices: BTreeMap<String, Prices>,
+    /// What the chat calls priced in `tool_prices` cost, billed per call
+    /// (none on a login); also part of `cost_usd` when that is worked out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_billed_usd: Option<f64>,
+}
+
+/// One model job as a run used it: the provider (`api`, `claude-cli`,
+/// `opencode-cli`, `decision`), the model (empty: the agent's own
+/// default), the effort sent (none: none sent), the base URL (only for a
+/// provider reached at one; never a key), what was asked for when it is
+/// not the provider itself (`auto`, `chat`), and where each of
+/// `provider`, `model`, `effort`, `base_url` came from (`env`, `saved`,
+/// `default`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct JobUsed {
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    #[serde(default)]
+    pub from: BTreeMap<String, String>,
+}
+
+impl JobUsed {
+    /// "claude-cli opus (effort medium)", "decision autotrust/jev-27b-vl at
+    /// api.novita.ai": one line, the same for the same combination.
+    pub fn line(&self) -> String {
+        let mut s = self.provider.clone();
+        s.push(' ');
+        s.push_str(if self.model.is_empty() { "(its default model)" } else { &self.model });
+        if let Some(e) = &self.effort {
+            s.push_str(&format!(" (effort {e})"));
+        }
+        if let Some(u) = &self.base_url {
+            let host = u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("");
+            s.push_str(&format!(" at {host}"));
+        }
+        s
+    }
 }
 
 /// The lines a run's decision checks used: confirmed at or above
@@ -254,6 +308,9 @@ impl Default for Usage {
             classifier_price_per_m: None,
             classifier_cost_usd: None,
             decision_lines: None,
+            jobs: BTreeMap::new(),
+            tool_prices: BTreeMap::new(),
+            other_billed_usd: None,
         }
     }
 }
@@ -304,13 +361,40 @@ impl Usage {
         self.work_out_costs();
     }
 
+    /// Prices one tool's chat calls apart from the review's (its job ran on
+    /// another provider); a subscription's prices make them unbilled.
+    pub fn price_tool(&mut self, tool: &str, prices: Prices) {
+        self.tool_prices.insert(tool.to_string(), prices);
+        self.work_out_costs();
+    }
+
+    /// The models of a run, one line per job, in job order: what tells one
+    /// combination from another ("review: api m · check: decision d").
+    pub fn combination(&self) -> Option<String> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        Some(self.jobs.iter().rev().map(|(job, u)| format!("{job}: {}", u.line())).collect::<Vec<_>>().join(" · "))
+    }
+
+    /// The chat calls of the tools priced with the review's prices.
+    fn review_priced(&self) -> ChatUsage {
+        let mut all = ChatUsage::default();
+        for (tool, u) in &self.by_tool {
+            if !self.tool_prices.contains_key(tool) {
+                all.add(u);
+            }
+        }
+        all
+    }
+
     /// A run on a subscription's login: no per-call price and no cost for
     /// the chat calls; the figures the tool reported are summed apart. The
     /// decision model's calls, billed per call even then, keep their cost
     /// in `classifier_cost_usd`.
     pub fn on_login(&mut self) {
         self.prices = Some(Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() });
-        self.reported_cost_usd = self.total().reported_cost_usd;
+        self.reported_cost_usd = self.review_priced().reported_cost_usd;
         self.work_out_costs();
     }
 
@@ -324,9 +408,18 @@ impl Usage {
             Some(per_m) if !self.classifier_by_tool.is_empty() => Some(self.classifier_total().prompt_tokens as f64 * per_m / 1_000_000.0),
             _ => None,
         };
-        let all = self.total();
+        // Tools whose job ran on another provider, at their own prices
+        // (a login's are not billed).
+        let mut other: Option<f64> = None;
+        for (tool, p) in &self.tool_prices {
+            if let (Some(u), true) = (self.by_tool.get(tool), p.from != "subscription") {
+                *other.get_or_insert(0.0) += p.cost(u.prompt_tokens, u.completion_tokens);
+            }
+        }
+        self.other_billed_usd = other;
+        let all = self.review_priced();
         let chat = self.prices.as_ref().filter(|p| p.from != "subscription").map(|p| p.cost(all.prompt_tokens, all.completion_tokens));
-        self.cost_usd = chat.map(|c| c + self.classifier_cost_usd.unwrap_or(0.0));
+        self.cost_usd = chat.map(|c| c + self.classifier_cost_usd.unwrap_or(0.0) + other.unwrap_or(0.0));
     }
 }
 

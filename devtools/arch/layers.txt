@@ -61,6 +61,7 @@ pipeline 3       # a review: the stages in order, usage, the result
 pipeline/evaluate 3  # the evaluation set run through the review, scored
 pipeline/follow_up 3  # a follow-up review: the earlier findings matched, what changed said
 pipeline/record 3    # one review's record: counts, times, labels, no model text
+pipeline/jobs 3      # a model choice per job: provider, model, effort, base URL; the keys by where they are sent
 
 # 4. What the modules stand on: the API's error answer and JSON extractor
 # (src/server/http.rs); what a module says about itself (src/server/module.rs);

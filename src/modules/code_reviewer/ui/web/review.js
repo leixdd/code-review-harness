@@ -155,6 +155,8 @@ function done(r, marks) {
       h("p", { class: "muted" }, `Compared: ${review.scope}. Guidelines: ${source}.` + (g.stacks.length ? ` Stack detected: ${g.stacks.join(", ")}.` : "")),
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
+      // The models each job used, and where each value came from.
+      modelsLine(r),
       // Which decision model labelled the findings, at which lines, and where they came from.
       r.second_look ? h("p", { class: "muted second-look" }, r.second_look + ". ", h("a", { href: "/calibration" }, "Calibration")) : null,
       h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
@@ -258,4 +260,25 @@ export function drawReview(main, id) {
     unlisten();
     if (marks) marks.stop();
   };
+}
+
+// "Models: review: api m (effort low) at api.novita.ai, all default;
+// check: decision d (provider from the environment)." From usage.jobs.
+const FROM_WORDS = { env: "environment", saved: "saved", default: "default" };
+function modelsLine(r) {
+  const jobs = r.usage && r.usage.jobs;
+  if (!jobs || !Object.keys(jobs).length) return r.models ? h("p", { class: "muted models-used" }, `Models: ${r.models}.`) : null;
+  const names = ["review", "check"].filter((n) => jobs[n]).concat(Object.keys(jobs).filter((n) => n !== "review" && n !== "check"));
+  const parts = names.map((name) => {
+    const u = jobs[name];
+    const from = Object.entries(u.from || {});
+    const same = from.length && from.every(([, f]) => f === from[0][1]);
+    const order = ["provider", "model", "effort", "base_url"];
+    from.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
+    const said = same ? `all ${FROM_WORDS[from[0][1]] || from[0][1]}` : from.map(([k, f]) => `${k.replace("_", " ")}: ${FROM_WORDS[f] || f}`).join(", ");
+    const asked = u.asked ? `, asked as ${u.asked}` : "";
+    const what = `${u.provider} ${u.model || "(its default model)"}${u.effort ? ` (effort ${u.effort})` : ""}${u.base_url ? ` at ${u.base_url.replace(/^[a-z]+:\/\//, "").split("/")[0]}` : ""}`;
+    return `${name}: ${what} (${said}${asked})`;
+  });
+  return h("p", { class: "muted models-used" }, `Models: ${parts.join("; ")}.`);
 }

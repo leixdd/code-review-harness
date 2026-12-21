@@ -29,6 +29,10 @@ It returns `RunResult { review, usage, prompts, pull }` (`review.context`: what 
 
 The rules and how they are checked: [docs/architecture.md](../docs/architecture.md).
 
+## pipeline/jobs.rs
+
+A model choice per job (decision 0032). `Job` (`review`, `check`; `Job::ALL`: a later job is one more entry), `JobChoice` (one layer's provider, model, effort, base URL), `Globals` (the older variables, each unset unless given), `JobSettings` (the layers: each job's own flags and variables, the globals, the server's stored setting, and the keys, `KeySources`). `resolve` gives each job's `JobModel`: the provider (`auto` and `chat` resolved for the check), model, effort, base URL, each with where it came from (`env`, `saved`, `default`), the key chosen knowing where it is sent (`key_for`: each key only to the host and port it was given for), and the sentence when it cannot run. `check_saved` checks a choice to store as a run would use it; `fixed` / `fixed_for` say which values the environment sets. `pipeline::apply_jobs` puts the resolved jobs into `Config` (the review into the fields the run already reads, the check into `classifier` or a chat model of its own, `Models.check_chat`), and the run records them in `usage.jobs`.
+
 ## pipeline/follow_up.rs
 
 A follow-up review of a pull request (decision 0029). `Pending::new` when the pull request is fetched with an earlier head (`Source::Pull { since: Some(Since { head, earlier }) }`), `keep` once the diff is parsed (the diff between the heads, not kept when the whole pull request was reviewed), `finish` when the review is put together: `match_findings` gives which findings were reported before, which earlier lines the new commits changed, and where each earlier finding is now; the earlier findings not found again whose lines were left as they were are carried for the next follow-up (none after a whole review). The result is `Review.follow_up` (`FollowUp`).

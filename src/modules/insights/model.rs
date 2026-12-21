@@ -179,9 +179,14 @@ pub fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
 }
 
-/// The model a review used, as one name: provider, chat model and, when
-/// it checked, the decision model.
+/// The model a review used, as one name: the models of each job (with
+/// their efforts and base URLs) when the review recorded them; else, for a
+/// review stored before, provider, chat model and, when it checked, the
+/// decision model.
 pub fn model_key(r: &ReviewRecord) -> Option<String> {
+    if let Some(m) = &r.models {
+        return Some(m.clone());
+    }
     let provider = r.provider.as_deref()?;
     let mut key = format!("{provider} · {}", r.chat_model.as_deref().unwrap_or("its default model"));
     if let Some(d) = &r.decision_model {
@@ -402,6 +407,7 @@ mod tests {
             provider: Some("api".into()),
             chat_model: Some("m".into()),
             decision_model: None,
+            models: None,
             instructions: Some("abc".into()),
             guidelines: Some("default".into()),
             guideline_files: vec![],

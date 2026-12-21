@@ -2,14 +2,15 @@
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, KeySources};
+use reviewer::pipeline::{self, jobs, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, Globals, Job, JobChoice, JobSettings, KeySources};
 use reviewer::platform::prompts::DEFAULT_DIR;
-use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -45,8 +46,8 @@ struct Args {
     github_token: Option<String>,
 
     /// Where the model calls go: api (the default), claude-cli or opencode-cli (a command-line agent on this machine's login).
-    #[arg(long, env = "REVIEWER_PROVIDER", default_value = "api")]
-    provider: Provider,
+    #[arg(long, env = "REVIEWER_PROVIDER")]
+    provider: Option<Provider>,
     /// The model. With api, deepseek/deepseek-v4.1-flash by default; with a command-line agent, passed only when set.
     #[arg(long, env = "REVIEWER_MODEL")]
     model: Option<String>,
@@ -62,8 +63,8 @@ struct Args {
     cli_effort: Option<String>,
     #[arg(long, env = "REVIEWER_CLI_TIMEOUT_SECS", default_value_t = DEFAULT_CLI_TIMEOUT_SECS)]
     cli_timeout_secs: u64,
-    #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
-    llm_url: String,
+    #[arg(long, env = "REVIEWER_LLM_URL")]
+    llm_url: Option<String>,
     /// The API key; else REVIEWER_API_KEY, else NOVITA_API_KEY (read through `KeySources`).
     #[arg(long)]
     api_key: Option<String>,
@@ -82,15 +83,15 @@ struct Args {
     #[arg(long, env = "REVIEWER_KEV_URL", default_value = vulns::DEFAULT_KEV_URL)]
     kev_url: String,
     /// decision, chat or auto (see the CLI's --check-with).
-    #[arg(long, env = "REVIEWER_CHECK_WITH", default_value = "auto")]
-    check_with: CheckChoice,
+    #[arg(long, env = "REVIEWER_CHECK_WITH")]
+    check_with: Option<CheckChoice>,
     #[arg(long, env = "REVIEWER_CLASSIFIER_URL")]
     classifier_url: Option<String>,
     /// The decision model's key; else REVIEWER_CLASSIFIER_KEY (see `KeySources::classifier_key` for the order).
     #[arg(long)]
     classifier_key: Option<String>,
-    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL", default_value = DEFAULT_CLASSIFIER_MODEL)]
-    classifier_model: String,
+    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL")]
+    classifier_model: Option<String>,
     #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
     classifier_price: f64,
     /// Give the reviewer unchanged code from the repository beside the diff (the definitions the change is in and uses): on or off.
@@ -110,20 +111,47 @@ struct Args {
     /// The evaluation set a calibration run reviews (the Calibration page's "Run the evaluation set now").
     #[arg(long, env = "REVIEWER_EVAL_DIR", default_value = "devtools/eval/cases")]
     eval_dir: PathBuf,
+
+    /// Each job's own provider, model, effort and base URL (see the CLI's
+    /// --review-provider): over the old global ones and the Settings page's
+    /// stored "Models per job". Else REVIEWER_REVIEW_PROVIDER and so on.
+    #[arg(long)]
+    review_provider: Option<String>,
+    #[arg(long)]
+    review_model: Option<String>,
+    #[arg(long)]
+    review_effort: Option<String>,
+    #[arg(long)]
+    review_base_url: Option<String>,
+    #[arg(long)]
+    check_provider: Option<String>,
+    #[arg(long)]
+    check_model: Option<String>,
+    #[arg(long)]
+    check_effort: Option<String>,
+    #[arg(long)]
+    check_base_url: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let keys = KeySources::read(args.api_key, args.classifier_key, &|name| std::env::var(name).ok());
-    let classifier_url = args.classifier_url.filter(|u| !u.trim().is_empty());
-    let classifier_key = keys.classifier_key(args.provider, &args.llm_url, classifier_url.as_deref().unwrap_or(DEFAULT_CLASSIFIER_URL));
-    let api_key = keys.chat_key();
-    if args.provider == Provider::Api && api_key.is_none() {
-        bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
-    }
-    let model = args.provider.model(args.model.as_deref());
-    eprintln!("Model: {}", args.provider.describe(&model));
+    let env = |name: &str| std::env::var(name).ok();
+    let keys = KeySources::read(args.api_key, args.classifier_key, &env);
+    let given = |v: Option<String>| v.filter(|u| !u.trim().is_empty());
+    let globals = Globals {
+        provider: args.provider,
+        model: given(args.model),
+        llm_url: given(args.llm_url),
+        cli_effort: args.cli_effort.clone(),
+        api_effort: given(env("REVIEWER_REASONING_EFFORT")),
+        check_with: args.check_with,
+        classifier_url: given(args.classifier_url),
+        classifier_model: given(args.classifier_model),
+    };
+    let mut job_env = BTreeMap::new();
+    job_env.insert(Job::Review, jobs::job_from_env(Job::Review, JobChoice::new(args.review_provider, args.review_model, args.review_effort, args.review_base_url), &env));
+    job_env.insert(Job::Check, jobs::job_from_env(Job::Check, JobChoice::new(args.check_provider, args.check_model, args.check_effort, args.check_base_url), &env));
     // Read once at startup; the log says where it came from, never what it is.
     let github = match args.github_token.filter(|t| !t.trim().is_empty()) {
         Some(t) => Some((t, TokenSource::Environment)),
@@ -133,12 +161,12 @@ async fn main() -> Result<()> {
         Some((_, source)) => eprintln!("GitHub: using {}", source.describe()),
         None => eprintln!("GitHub: not connected (no REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, and no `gh auth login`); pull requests cannot be reviewed or posted"),
     }
-    let config = Config {
-        provider: args.provider,
+    let mut config = Config {
+        provider: Provider::Api,
         cli: CliSettings::new(args.claude_bin, args.opencode_bin, args.opencode_agent, args.cli_timeout_secs, args.cli_effort),
-        llm_url: args.llm_url,
-        api_key: api_key.unwrap_or_default(),
-        model,
+        llm_url: globals.llm_url().to_string(),
+        api_key: String::new(),
+        model: String::new(),
         input_price: args.llm_input_price,
         output_price: args.llm_output_price,
         prompts_dir: args.prompts_dir,
@@ -150,17 +178,35 @@ async fn main() -> Result<()> {
         osv_url: args.osv_url,
         kev_url: args.kev_url,
         vuln_sources_unreadable: None,
-        classifier: ClassifierConfig {
-            check_with: args.check_with,
-            url: classifier_url,
-            api_key: classifier_key,
-            model: args.classifier_model,
-            price: args.classifier_price,
-        },
+        classifier: ClassifierConfig { check_with: CheckChoice::Auto, url: None, api_key: None, model: DEFAULT_CLASSIFIER_MODEL.to_string(), price: args.classifier_price },
         // The code reviewer module keeps each file's symbols in its table.
         context: ContextSetting { on: args.context, budget_chars: args.context_chars, cache: None },
-        check_lines: CheckLines::from_flags_or_env(args.confirm_at, args.reject_at, &|name| std::env::var(name).ok()).map_err(|e| anyhow::anyhow!("{e}"))?,
+        check_lines: CheckLines::from_flags_or_env(args.confirm_at, args.reject_at, &env).map_err(|e| anyhow::anyhow!("{e}"))?,
+        jobs: JobSettings { globals, env: job_env, saved: BTreeMap::new(), keys, resolved: Vec::new() },
     };
+    // The jobs as the environment and the defaults set them. Each review
+    // resolves them again with the Settings page's stored "Models per job",
+    // when it starts. A value the environment gives that cannot be used
+    // stops the server here; a key missing for a default is said, and the
+    // reviews that need it fail with the sentence until a key is set or
+    // another model is saved.
+    pipeline::apply_jobs(&mut config, false)?;
+    for j in &config.jobs.resolved {
+        if let Some(problem) = &j.problem {
+            let fixed = j.base_url.as_ref().is_some_and(|b| b.from == jobs::From::Env) || (j.provider.from == jobs::From::Env && j.job == Job::Review);
+            let needed = j.job == Job::Review || j.asked.value != "auto";
+            if fixed && needed {
+                bail!("{problem}");
+            }
+            if needed {
+                eprintln!("Warning: {problem}. Reviews that use it fail with this sentence until it is set, or another model is saved on the Settings page.");
+            }
+        }
+    }
+    eprintln!("Model: {}", config.provider.describe(&config.model));
+    if let Some(m) = pipeline::combination(&config) {
+        eprintln!("Models per job: {m} (the Settings page's stored choice applies where the environment sets nothing)");
+    }
     pipeline::check_settings(&config)?;
     eprintln!("{}", pipeline::describe_checks(&config));
     eprintln!("Context beyond the diff: {}", if config.context.on { format!("on, up to {} characters per batch", config.context.budget_chars) } else { "off".to_string() });
