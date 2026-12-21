@@ -1240,6 +1240,16 @@ mod tests {
     }
 
     #[test]
+    fn auto_paused_is_said_only_for_a_repository_with_automatic_review_on() {
+        let now = Utc::now();
+        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true };
+        let why = Some("Automatic review is paused: over budget.".to_string());
+        assert_eq!(RepositoryJson::from(row(true)).paused(why.clone()).auto_paused, why);
+        assert_eq!(RepositoryJson::from(row(false)).paused(why).auto_paused, None);
+        assert_eq!(RepositoryJson::from(row(true)).paused(None).auto_paused, None);
+    }
+
+    #[test]
     fn actual_usd_is_a_number_only_on_the_api() {
         use crate::platform::usage::{Prices, TokenUsage};
         let used = |provider: &str| {

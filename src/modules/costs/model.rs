@@ -173,7 +173,8 @@ pub struct MonthCosts {
     pub timezone: &'static str,
     /// False with the code reviewer off: there are no reviews.
     pub reviews_available: bool,
-    /// More reviews than are read at once: only the newest are counted.
+    /// The month could not be read whole (far more reviews than the
+    /// module reads): the sums are a lower bound.
     pub truncated: bool,
     pub totals: Sums,
     /// Most billed first; ties by name.
@@ -220,12 +221,15 @@ pub fn month_costs(records: &[ReviewRecord], month: Month, reviews_available: bo
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MonthRow {
     pub month: String,
+    /// This month could not be read whole: its sums are a lower bound.
+    pub truncated: bool,
     #[serde(flatten)]
     pub sums: Sums,
 }
 
-/// The last `MONTHS` months, oldest first, the current one last.
-pub fn months(records: &[ReviewRecord], now: DateTime<Utc>) -> Vec<MonthRow> {
+/// The last `MONTHS` months, oldest first, the current one last; the months
+/// named in `cut` are marked as not read whole.
+pub fn months(records: &[ReviewRecord], now: DateTime<Utc>, cut: &[Month]) -> Vec<MonthRow> {
     let current = Month::of(now);
     let list: Vec<Month> = (0..MONTHS).rev().map(|n| current.back(n)).collect();
     let mut sums: BTreeMap<Month, Sums> = list.iter().map(|m| (*m, Sums::default())).collect();
@@ -234,7 +238,7 @@ pub fn months(records: &[ReviewRecord], now: DateTime<Utc>) -> Vec<MonthRow> {
             s.add(r);
         }
     }
-    list.into_iter().map(|m| MonthRow { month: m.name(), sums: sums.remove(&m).unwrap_or_default() }).collect()
+    list.into_iter().map(|m| MonthRow { month: m.name(), truncated: cut.contains(&m), sums: sums.remove(&m).unwrap_or_default() }).collect()
 }
 
 /// What happens over the budget.
@@ -291,6 +295,9 @@ pub enum Level {
     Warning,
     /// At or above the budget.
     Over,
+    /// The month's spend could not be read, so how it stands is not known.
+    /// Never compared or stored as a crossing.
+    Unknown,
 }
 
 impl Level {
@@ -300,6 +307,7 @@ impl Level {
             Level::Ok => "ok",
             Level::Warning => "warning",
             Level::Over => "over",
+            Level::Unknown => "unknown",
         }
     }
 
@@ -394,84 +402,128 @@ pub struct BudgetJson {
     /// The current month, UTC.
     pub month: String,
     pub timezone: &'static str,
-    /// Billed this month, over the reviews whose bill is known.
-    pub spent_usd: f64,
+    /// Billed this month, over the reviews whose bill is known; `null` when
+    /// the month's spend could not be read (`problem` says why).
+    pub spent_usd: Option<f64>,
     /// Reviews this month whose bill is not known: not in `spent_usd`.
     pub unknown_reviews: u32,
-    /// `null` without a budget.
+    /// `null` without a budget or without a spend.
     pub percent_used: Option<f64>,
-    /// `null` without a budget; negative when over.
+    /// `null` without a budget or without a spend; negative when over.
     pub remaining_usd: Option<f64>,
-    /// `none` (no budget), `ok`, `warning`, `over`.
+    /// `none` (no budget), `ok`, `warning`, `over`; `unknown` when the
+    /// spend could not be read.
     pub state: Level,
-    /// `null` in the first 3 days of the month.
+    /// `null` in the first 3 days of the month, and without a spend.
     pub projection_usd: Option<f64>,
     pub projection_note: &'static str,
     /// Whether automatic review is paused now, and why.
     pub auto_paused: bool,
     pub paused_reason: Option<String>,
+    /// Whether every review of the month was read. When false, `spent_usd`
+    /// is a lower bound: `state` may be too low (never too high).
+    pub complete: bool,
+    /// Why the month is not fully known (not read whole, or not read at
+    /// all), as a sentence; `null` when it is.
+    pub problem: Option<String>,
     pub reviews_available: bool,
-    pub truncated: bool,
 }
 
-pub fn budget_json(budget: &Budget, now: DateTime<Utc>, spent: &Sums, reviews_available: bool, truncated: bool) -> BudgetJson {
+/// The month's spend as read: the sums and whether every review was read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spend {
+    Read { sums: Sums, complete: bool },
+    /// It could not be read; the sentence why.
+    Failed(String),
+}
+
+pub const NOT_READ_WHOLE: &str = "This month has more reviews than are read at once, so the spend shown is a lower bound: the month may be over its budget or threshold without it showing here.";
+
+pub fn budget_json(budget: &Budget, now: DateTime<Utc>, spend: &Spend, reviews_available: bool) -> BudgetJson {
     let month = Month::of(now);
-    let (state, percent_used) = level(budget, spent.billed_usd);
-    let paused_reason = pause_reason(budget, month, spent.billed_usd);
+    let (sums, complete, problem) = match spend {
+        Spend::Read { sums, complete } => (Some(sums), *complete, (!complete).then(|| NOT_READ_WHOLE.to_string())),
+        Spend::Failed(why) => (None, false, Some(why.clone())),
+    };
+    let spent = sums.map(|s| s.billed_usd);
+    let (state, percent_used) = match spent {
+        Some(v) => level(budget, v),
+        None => (if budget.monthly_usd.is_some() { Level::Unknown } else { Level::None }, None),
+    };
+    let paused_reason = spent.and_then(|v| pause_reason(budget, month, v));
     BudgetJson {
         budget_usd: budget.monthly_usd,
         warn_at_percent: budget.warn_at_percent,
         on_exceed: budget.on_exceed.name(),
         month: month.name(),
         timezone: "UTC",
-        spent_usd: spent.billed_usd,
-        unknown_reviews: spent.unknown,
+        spent_usd: spent,
+        unknown_reviews: sums.map_or(0, |s| s.unknown),
         percent_used,
-        remaining_usd: budget.monthly_usd.map(|b| b - spent.billed_usd),
+        remaining_usd: budget.monthly_usd.zip(spent).map(|(b, v)| b - v),
         state,
-        projection_usd: projection(spent.billed_usd, month, now),
+        projection_usd: spent.and_then(|v| projection(v, month, now)),
         projection_note: PROJECTION_NOTE,
         auto_paused: paused_reason.is_some(),
         paused_reason,
+        complete,
+        problem,
         reviews_available,
-        truncated,
+    }
+}
+
+/// What a `PUT /api/costs/budget` asks to change: each `None` is left as
+/// it is; `budget_usd: Some(None)` removes the budget. Saved in one
+/// statement, so two updates of different keys never undo each other.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BudgetUpdate {
+    pub budget_usd: Option<Option<f64>>,
+    pub warn_at_percent: Option<i32>,
+    pub on_exceed: Option<OnExceed>,
+}
+
+impl BudgetUpdate {
+    /// The budget after this update (what the database statement does).
+    pub fn apply(&self, current: &Budget) -> Budget {
+        Budget {
+            monthly_usd: self.budget_usd.unwrap_or(current.monthly_usd),
+            warn_at_percent: self.warn_at_percent.unwrap_or(current.warn_at_percent),
+            on_exceed: self.on_exceed.unwrap_or(current.on_exceed),
+        }
     }
 }
 
 /// `PUT /api/costs/budget`: the keys given change, the others stay.
 /// `budget_usd: null` removes the budget.
-pub fn apply_update(current: &Budget, body: &serde_json::Value) -> Result<Budget, String> {
+pub fn parse_update(body: &serde_json::Value) -> Result<BudgetUpdate, String> {
     let serde_json::Value::Object(map) = body else { return Err("Send a JSON object: {budget_usd?, warn_at_percent?, on_exceed?}.".into()) };
     if map.is_empty() {
         return Err("Say what to change: budget_usd (a number or null), warn_at_percent (1 to 99), on_exceed (\"warn\" or \"pause_auto\").".into());
     }
-    let mut next = current.clone();
+    let mut update = BudgetUpdate::default();
     for (key, value) in map {
         match key.as_str() {
             "budget_usd" => {
-                next.monthly_usd = match value {
+                update.budget_usd = Some(match value {
                     serde_json::Value::Null => None,
                     v => match v.as_f64() {
-                        Some(n) if n.is_finite() && n > 0.0 && n <= MAX_BUDGET_USD => Some((n * 100.0).round() / 100.0),
-                        _ => return Err(format!("budget_usd must be a number above 0 and at most {MAX_BUDGET_USD:.0} (US dollars a month), or null for no budget.")),
+                        Some(n) if (0.01..=MAX_BUDGET_USD).contains(&n) => Some((n * 100.0).round() / 100.0),
+                        _ => return Err(format!("budget_usd must be a number from 0.01 to {MAX_BUDGET_USD:.0} (US dollars a month), or null for no budget.")),
                     },
-                };
-                if next.monthly_usd == Some(0.0) {
-                    return Err("budget_usd must be at least $0.01, or null for no budget.".into());
-                }
+                })
             }
             "warn_at_percent" => match value.as_i64() {
-                Some(n) if (1..=99).contains(&n) => next.warn_at_percent = n as i32,
+                Some(n) if (1..=99).contains(&n) => update.warn_at_percent = Some(n as i32),
                 _ => return Err("warn_at_percent must be a whole number from 1 to 99.".into()),
             },
             "on_exceed" => match value.as_str().and_then(OnExceed::parse) {
-                Some(o) => next.on_exceed = o,
+                Some(o) => update.on_exceed = Some(o),
                 None => return Err("on_exceed must be \"warn\" or \"pause_auto\".".into()),
             },
             other => return Err(format!("Unknown key \"{}\": budget_usd, warn_at_percent and on_exceed can be set.", other.chars().take(40).collect::<String>())),
         }
     }
-    Ok(next)
+    Ok(update)
 }
 
 #[cfg(test)]
@@ -546,8 +598,10 @@ mod tests {
     #[test]
     fn twelve_months_end_with_the_current_one() {
         let records = vec![rec(1, "2026-01-15T00:00:00Z", None, api(1.0, 0.0)), rec(2, "2025-12-31T23:00:00Z", None, api(5.0, 0.0)), rec(3, "2026-12-01T00:00:00Z", None, unknown())];
-        let rows = months(&records, t("2026-12-21T00:00:00Z"));
+        let rows = months(&records, t("2026-12-21T00:00:00Z"), &[Month { year: 2026, month: 3 }]);
         assert_eq!((rows.len(), rows[0].month.as_str(), rows[11].month.as_str()), (12, "2026-01", "2026-12"));
+        // Each month says whether it was read whole.
+        assert_eq!(rows.iter().filter(|r| r.truncated).map(|r| r.month.as_str()).collect::<Vec<_>>(), ["2026-03"]);
         assert_eq!((rows[0].sums.billed_usd, rows[11].sums.unknown, rows[5].sums.reviews), (1.0, 1, 0));
     }
 
@@ -603,23 +657,39 @@ mod tests {
     #[test]
     fn an_update_changes_only_what_is_given_and_checks_it() {
         let b = Budget::default();
-        let next = apply_update(&b, &json!({"budget_usd": 25.456, "on_exceed": "pause_auto"})).unwrap();
+        let u = parse_update(&json!({"budget_usd": 25.456, "on_exceed": "pause_auto"})).unwrap();
+        assert_eq!(u, BudgetUpdate { budget_usd: Some(Some(25.46)), warn_at_percent: None, on_exceed: Some(OnExceed::PauseAuto) });
+        let next = u.apply(&b);
         assert_eq!((next.monthly_usd, next.warn_at_percent, next.on_exceed), (Some(25.46), 80, OnExceed::PauseAuto));
-        assert_eq!(apply_update(&next, &json!({"budget_usd": null})).unwrap().monthly_usd, None);
-        assert_eq!(apply_update(&next, &json!({"warn_at_percent": 90})).unwrap().warn_at_percent, 90);
+        assert_eq!(parse_update(&json!({"budget_usd": null})).unwrap().apply(&next).monthly_usd, None);
+        // Only the threshold: the budget and the setting stay.
+        assert_eq!(parse_update(&json!({"warn_at_percent": 90})).unwrap().apply(&next), Budget { warn_at_percent: 90, ..next.clone() });
         for bad in [json!({}), json!([]), json!({"budget_usd": -1}), json!({"budget_usd": 0}), json!({"budget_usd": 0.001}), json!({"budget_usd": "5"}), json!({"budget_usd": 2e6}), json!({"warn_at_percent": 100}), json!({"warn_at_percent": 80.5}), json!({"on_exceed": "stop"}), json!({"limit": 1})] {
-            assert!(apply_update(&b, &bad).is_err(), "{bad}");
+            assert!(parse_update(&bad).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn the_budget_answer_says_paused_and_projection() {
         let b = Budget { monthly_usd: Some(1.0), warn_at_percent: 80, on_exceed: OnExceed::PauseAuto };
-        let spent = Sums { billed_usd: 1.5, known: 2, unknown: 1, reviews: 3, ..Sums::default() };
-        let j = budget_json(&b, t("2026-12-21T00:00:00Z"), &spent, true, false);
-        assert_eq!((j.state, j.auto_paused, j.unknown_reviews, j.remaining_usd), (Level::Over, true, 1, Some(-0.5)));
+        let sums = Sums { billed_usd: 1.5, known: 2, unknown: 1, reviews: 3, ..Sums::default() };
+        let read = Spend::Read { sums: sums.clone(), complete: true };
+        let j = budget_json(&b, t("2026-12-21T00:00:00Z"), &read, true);
+        assert_eq!((j.state, j.auto_paused, j.unknown_reviews, j.remaining_usd, j.complete, j.problem.clone()), (Level::Over, true, 1, Some(-0.5), true, None));
         assert!(j.projection_usd.unwrap() > 1.5);
-        let j = budget_json(&Budget::default(), t("2026-12-02T00:00:00Z"), &spent, true, false);
+        let j = budget_json(&Budget::default(), t("2026-12-02T00:00:00Z"), &read, true);
         assert_eq!((j.state, j.percent_used, j.projection_usd, j.auto_paused), (Level::None, None, None, false));
+        // Not read whole: said, a lower bound; over even so pauses.
+        let j = budget_json(&b, t("2026-12-21T00:00:00Z"), &Spend::Read { sums: sums.clone(), complete: false }, true);
+        assert_eq!((j.state, j.auto_paused, j.complete), (Level::Over, true, false));
+        assert!(j.problem.unwrap().contains("lower bound"));
+        let under = Budget { monthly_usd: Some(100.0), ..b.clone() };
+        let j = budget_json(&under, t("2026-12-21T00:00:00Z"), &Spend::Read { sums, complete: false }, true);
+        assert_eq!((j.state, j.complete), (Level::Ok, false));
+        assert!(j.problem.is_some(), "an incomplete month never reads as plainly under budget");
+        // Not read at all: unknown, never $0, nothing paused.
+        let j = budget_json(&b, t("2026-12-21T00:00:00Z"), &Spend::Failed("The month's spend could not be read.".into()), true);
+        assert_eq!((j.state, j.spent_usd, j.percent_used, j.auto_paused, j.complete), (Level::Unknown, None, None, false, false));
+        assert!(j.problem.unwrap().contains("could not be read"));
     }
 }

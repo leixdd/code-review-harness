@@ -1,7 +1,7 @@
 //! The costs module's queries: the `cost_budget` table, which it owns (one
 //! row). The spend is never stored: it is added up from the records.
 
-use super::model::{Budget, Level, OnExceed};
+use super::model::{Budget, BudgetUpdate, Level, OnExceed};
 use sqlx::PgPool;
 
 #[derive(sqlx::FromRow)]
@@ -34,15 +34,18 @@ pub async fn read(pool: &PgPool) -> sqlx::Result<(Budget, Option<(String, Level)
     Ok((to_budget(&row), alert))
 }
 
-/// Saves the budget's settings in one statement.
-pub async fn save(pool: &PgPool, b: &Budget) -> sqlx::Result<Budget> {
+/// Applies an update in one statement: only the keys given change, so two
+/// updates of different keys at once never undo each other.
+pub async fn update(pool: &PgPool, u: &BudgetUpdate) -> sqlx::Result<Budget> {
     let row: Row = sqlx::query_as(concat!(
-        "UPDATE cost_budget SET monthly_usd = $1::float8::numeric(14, 2), warn_at_percent = $2, on_exceed = $3, updated_at = now() WHERE id RETURNING ",
+        "UPDATE cost_budget SET monthly_usd = CASE WHEN $1 THEN $2::float8::numeric(14, 2) ELSE monthly_usd END,",
+        " warn_at_percent = COALESCE($3, warn_at_percent), on_exceed = COALESCE($4, on_exceed), updated_at = now() WHERE id RETURNING ",
         columns!()
     ))
-    .bind(b.monthly_usd)
-    .bind(b.warn_at_percent)
-    .bind(b.on_exceed.name())
+    .bind(u.budget_usd.is_some())
+    .bind(u.budget_usd.flatten())
+    .bind(u.warn_at_percent)
+    .bind(u.on_exceed.map(|o| o.name()))
     .fetch_one(pool)
     .await?;
     Ok(to_budget(&row))

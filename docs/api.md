@@ -407,7 +407,9 @@ The server's health now, as JSON; there in API-only mode too.
 
 The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to `code_reviewer,insights,costs`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
 
-**What is billed.** `billed_usd` = `chat_usd` + `decision_usd`, over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. At most 10,000 reviews since the month asked are read (the newest kept); `truncated: true` says some were left out.
+**Who can change the budget.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and set it low with `pause_auto` to stop automatic review on every repository. No author or history is kept. Until B-11, the budget is as trustworthy as the network the server is on.
+
+**What is billed.** `billed_usd` = `chat_usd` + `decision_usd`, over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
 
 A **sums** object: `{reviews, billed_usd, chat_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
 
@@ -424,11 +426,11 @@ One month; the current one without `month`. 400 for a month that is not `YYYY-MM
  "reported_note": "Reported by the tool, not a charge: …"}
 ```
 
-`by_repository`: most billed first; `repository` is null for pasted diffs. `top`: the 10 most billed reviews of the month (billed above 0); `billing` is `api`, `login`, `none` (never started) or `unknown`.
+`truncated: true`: the month was not read whole, so its sums are a lower bound. `by_repository`: most billed first; `repository` is null for pasted diffs. `top`: the 10 most billed reviews of the month (billed above 0); `billing` is `api`, `login`, `none` (never started) or `unknown`.
 
 ### `GET /api/costs/months`
 
-The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "reviews_available": true, "truncated": false, "months": [{"month": "2026-01", ...sums}], "reported_note": "…"}`.
+The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "reviews_available": true, "truncated": false, "months": [{"month": "2026-01", "truncated": false, ...sums}], "reported_note": "…"}`. Each month is read on its own; its `truncated` says it was not read whole (its sums are a lower bound), and the top-level `truncated` is true when any month is.
 
 ### `GET /api/costs/budget`
 
@@ -436,14 +438,16 @@ The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "re
 {"budget_usd": 1.1, "warn_at_percent": 80, "on_exceed": "pause_auto", "month": "2026-12", "timezone": "UTC",
  "spent_usd": 0.96, "unknown_reviews": 1, "percent_used": 87.3, "remaining_usd": 0.14, "state": "warning",
  "projection_usd": 1.44, "projection_note": "A straight-line estimate: …", "auto_paused": false, "paused_reason": null,
- "reviews_available": true, "truncated": false}
+ "complete": true, "problem": null, "reviews_available": true}
 ```
 
 `budget_usd` null: no budget (the default); then `percent_used` and `remaining_usd` are null and `state` is `none`. `state`: `ok`, `warning` (at or above `warn_at_percent`), `over` (at or above the budget). `spent_usd` is the month's billed sum; the reviews with an unknown cost are not in it (`unknown_reviews`). `projection_usd` is a straight-line estimate (the spend so far divided by the share of the month gone), null in the first 3 days of the month. `auto_paused` is true when `on_exceed` is `pause_auto` and `state` is `over`: automatic reviews and follow-ups are not queued (manual reviews still run); `paused_reason` is the sentence the repository pages show.
 
+`complete: false` with `problem` (a sentence): the month was not read whole, so `spent_usd` is a lower bound and `state` may be too low, never too high (an `over` it shows is real and pauses). When this month's spend could not be read at all, `spent_usd`, `percent_used`, `remaining_usd` and `projection_usd` are null, `state` is `unknown` (with a budget set), `problem` says so, and automatic review is not held back for it (the reading failure is logged); the page and its header say the budget could not be checked.
+
 ### `PUT /api/costs/budget`
 
-`{"budget_usd": 25, "warn_at_percent": 80, "on_exceed": "warn"}`; only the keys given change. `budget_usd`: above 0 and at most 1,000,000 US dollars a month, rounded to cents, or null to remove the budget. `warn_at_percent`: a whole number from 1 to 99. `on_exceed`: `warn` (reviews go on) or `pause_auto`. Answers as `GET`. 400 for a value out of range, an unknown key or an empty object. Publishes `costs.changed`, then checks the month (which may publish `costs.budget`).
+`{"budget_usd": 25, "warn_at_percent": 80, "on_exceed": "warn"}`; only the keys given change. `budget_usd`: above 0 and at most 1,000,000 US dollars a month, rounded to cents, or null to remove the budget. `warn_at_percent`: a whole number from 1 to 99. `on_exceed`: `warn` (reviews go on) or `pause_auto`. Answers as `GET`, with the settings as saved. 400 for a value out of range, an unknown key or an empty object. The keys given are changed in one statement, so two updates of different keys at once never undo each other. Publishes `costs.changed`, then checks the month (which may publish `costs.budget`); if that check cannot be made the answer still has the saved settings, with `state: "unknown"` and `problem` saying the month could not be checked.
 
 ## Events
 

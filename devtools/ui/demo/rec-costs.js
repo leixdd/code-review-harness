@@ -59,9 +59,14 @@ const CURSOR = () => {
   const before = await (await p.request.get(base + "/api/costs/budget")).json();
   if (!(before.spent_usd > 0)) throw new Error("nothing was billed this month on this server: run some reviews on the API first");
   const repos = (await (await p.request.get(base + "/api/repositories")).json()).repositories;
-  const repo = given ? repos.find((r) => r.id === given) : repos.find((r) => r.auto_review);
+  const repo = given ? repos.find((r) => String(r.id) === given) : repos.find((r) => r.auto_review);
   if (!repo) throw new Error(given ? `no repository ${given}` : "no connected repository with automatic review on");
-  const putBack = () => p.request.put(base + "/api/costs/budget", { data: { budget_usd: before.budget_usd, warn_at_percent: before.warn_at_percent, on_exceed: before.on_exceed } });
+  // Put back as it was; a refused restore is an error, never passed over
+  // (it would leave automatic review paused on that server).
+  const putBack = async () => {
+    const r = await p.request.put(base + "/api/costs/budget", { data: { budget_usd: before.budget_usd, warn_at_percent: before.warn_at_percent, on_exceed: before.on_exceed } });
+    if (!r.ok()) throw new Error(`could not put the budget back (${r.status()} ${await r.text()}): set it by hand to ${JSON.stringify({ budget_usd: before.budget_usd, warn_at_percent: before.warn_at_percent, on_exceed: before.on_exceed })}`);
+  };
   try {
     // Start from no budget, so the warning appears during the recording.
     await p.request.put(base + "/api/costs/budget", { data: { budget_usd: null, on_exceed: "warn", warn_at_percent: 80 } });

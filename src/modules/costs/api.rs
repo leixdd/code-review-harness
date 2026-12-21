@@ -1,10 +1,12 @@
 //! The costs module's handlers. Each checks the request, reads through the
-//! function the shell handed over and the module's own table, and answers
-//! what `model` works out. Saving the budget publishes `costs.changed`,
-//! then checks the month (which may publish `costs.budget`).
+//! function the shell handed over (a month page by page) and the module's
+//! own table, and answers what `model` works out. Saving the budget
+//! publishes `costs.changed`, then checks the month (which may publish
+//! `costs.budget`); the answer is the saved budget even when the check
+//! cannot be made.
 
-use super::model::{self, Month};
-use super::{check, db, forget_pause, this_month, CostsState};
+use super::model::{self, Month, Spend};
+use super::{db, read_month, save_and_check, CostsState};
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Query, State};
 use axum::Json;
@@ -23,44 +25,60 @@ fn upstream(context: &str, e: anyhow::Error) -> ApiError {
 /// `GET /api/costs?month=YYYY-MM`: one month (the current one by default).
 pub async fn month(State(state): AppState, Query(q): Params) -> Result<Json<model::MonthCosts>, ApiError> {
     let month = model::month_asked(q.get("month").map(String::as_str), Utc::now()).map_err(ApiError::bad_request)?;
-    let Some(finished_since) = &state.reviews else { return Ok(Json(model::month_costs(&[], month, false, false))) };
-    let (records, more) = finished_since(month.start()).await.map_err(|e| upstream("reading the reviews", e))?;
-    Ok(Json(model::month_costs(&records, month, true, more)))
+    match read_month(&state, month).await.map_err(|e| upstream("reading the reviews", e))? {
+        Some((records, complete)) => Ok(Json(model::month_costs(&records, month, true, !complete))),
+        None => Ok(Json(model::month_costs(&[], month, false, false))),
+    }
 }
 
-/// `GET /api/costs/months`: the last 12 months, oldest first.
+/// `GET /api/costs/months`: the last 12 months, oldest first, each read
+/// whole or marked as not.
 pub async fn months(State(state): AppState) -> Result<Json<Value>, ApiError> {
     let now = Utc::now();
-    let (records, more) = match &state.reviews {
-        Some(finished_since) => finished_since(Month::of(now).back(model::MONTHS - 1).start()).await.map_err(|e| upstream("reading the reviews", e))?,
-        None => (Vec::new(), false),
-    };
+    let mut records = Vec::new();
+    let mut cut = Vec::new();
+    for n in (0..model::MONTHS).rev() {
+        let m = Month::of(now).back(n);
+        if let Some((list, complete)) = read_month(&state, m).await.map_err(|e| upstream("reading the reviews", e))? {
+            records.extend(list);
+            if !complete {
+                cut.push(m);
+            }
+        }
+    }
     Ok(Json(json!({
         "timezone": "UTC",
         "reviews_available": state.reviews.is_some(),
-        "truncated": more,
-        "months": model::months(&records, now),
+        "truncated": !cut.is_empty(),
+        "months": model::months(&records, now, &cut),
         "reported_note": model::REPORTED_NOTE,
     })))
 }
 
 /// `GET /api/costs/budget`: the budget, this month against it, the
-/// projection and whether automatic review is paused.
+/// projection and whether automatic review is paused. The month's spend not
+/// read is answered as `state: "unknown"` with the reason, never as $0.
 pub async fn budget(State(state): AppState) -> Result<Json<model::BudgetJson>, ApiError> {
     let now = Utc::now();
-    let current = this_month(&state, now).await.map_err(|e| upstream("reading the budget", e))?;
-    Ok(Json(model::budget_json(&current.budget, now, &current.spent, state.reviews.is_some(), current.truncated)))
+    let (budget, _) = db::read(&state.pool).await?;
+    let spend = super::spend(&state, Month::of(now)).await;
+    Ok(Json(model::budget_json(&budget, now, &spend, state.reviews.is_some())))
 }
 
 /// `PUT /api/costs/budget` `{budget_usd?, warn_at_percent?, on_exceed?}`:
-/// the keys given change; `budget_usd: null` removes the budget.
+/// the keys given change, in one statement; `budget_usd: null` removes the
+/// budget.
 pub async fn update_budget(State(state): AppState, ApiJson(body): ApiJson<Value>) -> Result<Json<model::BudgetJson>, ApiError> {
-    let (current, _) = db::read(&state.pool).await?;
-    let next = model::apply_update(&current, &body).map_err(ApiError::bad_request)?;
-    db::save(&state.pool, &next).await?;
-    forget_pause(&state);
+    let update = model::parse_update(&body).map_err(ApiError::bad_request)?;
+    let (saved, checked) = save_and_check(&state, &update).await?;
     let now = Utc::now();
-    state.events.publish("costs.changed", json!({"month": Month::of(now).name()}));
-    let checked = check(&state).await.map_err(|e| upstream("checking the month against the budget", e))?;
-    Ok(Json(model::budget_json(&checked.budget, now, &checked.spent, state.reviews.is_some(), checked.truncated)))
+    let spend = match checked {
+        Ok(current) => current.spend,
+        Err(e) => {
+            eprintln!("costs: the budget was saved, but checking the month failed: {e:#}");
+            Spend::Failed("The budget was saved, but the month could not be checked against it: see the server's log.".into())
+        }
+    };
+    Ok(Json(model::budget_json(&saved, now, &spend, state.reviews.is_some())))
 }
+

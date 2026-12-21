@@ -22,7 +22,7 @@
 //! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
 //! offers other modules, through the shell, each finished review as a
 //! `pipeline::record::ReviewRecord` and the queue now (`records.rs`:
-//! `finished_since`, `finished_one`, `queue_now`), and uses none. It takes
+//! `finished_since`, `finished_between`, `finished_one`, `queue_now`), and uses none. It takes
 //! from the shell one plain function, `AutoGate` ("may automatic reviews
 //! be queued now?", the costs module's budget); without it, yes.
 //!
@@ -42,7 +42,7 @@ mod records;
 mod symbols;
 mod worker;
 
-pub use records::{finished_one, finished_since, queue_now, MAX_RECORDS};
+pub use records::{finished_between, finished_one, finished_since, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;
 use crate::server::events::Events;

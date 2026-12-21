@@ -35,6 +35,14 @@ function svg(tag, attrs, ...children) {
   return el;
 }
 
+// YYYY-MM with a real month, in the years the server accepts.
+function validMonth(m) {
+  const found = /^(\d{4})-(\d{2})$/.exec(m);
+  if (!found) return false;
+  const [y, mo] = [Number(found[1]), Number(found[2])];
+  return y >= 2000 && y <= 2100 && mo >= 1 && mo <= 12;
+}
+
 function monthName(m) {
   const [y, mo] = m.split("-").map(Number);
   return new Date(Date.UTC(y, mo - 1, 1)).toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
@@ -55,10 +63,15 @@ function apart(s) {
 
 // This month against the budget.
 function thisMonth(b) {
-  const box = h("section", { class: "card cost-now" + (b.state === "over" || b.state === "warning" ? " warn" : "") });
+  const box = h("section", { class: "card cost-now" + (["over", "warning", "unknown"].includes(b.state) ? " warn" : "") });
   box.append(h("h2", {}, `This month · ${monthName(b.month)} (UTC)`));
-  const spent = h("p", { class: "cost-big" }, money(b.spent_usd), b.budget_usd !== null ? h("span", { class: "cost-of" }, ` of ${money(b.budget_usd)}`) : null);
+  const spent = h("p", { class: "cost-big" }, b.spent_usd === null ? "Not known" : money(b.spent_usd), b.budget_usd !== null ? h("span", { class: "cost-of" }, ` of ${money(b.budget_usd)}`) : null);
   box.append(spent);
+  // The spend could not be read: said plainly, never shown as $0 or as under budget.
+  if (b.spent_usd === null) {
+    box.append(h("p", { class: "notice" }, b.problem || "This month's spend could not be read, so the budget could not be checked."));
+    return box;
+  }
   if (b.budget_usd !== null) {
     const pct = Math.max(0, b.percent_used || 0);
     const bar = h("div", { class: "cost-bar cost-bar-" + b.state, role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(Math.min(pct, 100))), "aria-label": "Share of the monthly budget spent" },
@@ -66,7 +79,7 @@ function thisMonth(b) {
       h("div", { class: "cost-bar-mark", style: `left:${b.warn_at_percent}%`, title: `Warning at ${b.warn_at_percent}%` }));
     box.append(bar);
     const words = { ok: "Under the warning threshold.", warning: `At or above the warning threshold (${b.warn_at_percent}%).`, over: "Over the monthly budget." }[b.state];
-    box.append(h("p", { class: "cost-state" }, `${Math.round(pct)}% used · `, b.remaining_usd >= 0 ? `${money(b.remaining_usd)} left. ` : `${money(-b.remaining_usd)} over. `, words));
+    box.append(h("p", { class: "cost-state" }, b.complete ? "" : "At least ", `${Math.round(pct)}% used · `, b.remaining_usd >= 0 ? `${money(b.remaining_usd)} left. ` : `${money(-b.remaining_usd)} over. `, words));
   } else {
     box.append(h("p", { class: "muted" }, "No monthly budget is set: nothing warns."));
   }
@@ -78,7 +91,7 @@ function thisMonth(b) {
   if (b.unknown_reviews) box.append(h("p", { class: "small" }, `${plural(b.unknown_reviews, "review", "reviews")} this month with an unknown cost ${b.unknown_reviews === 1 ? "is" : "are"} not in the spend.`));
   if (b.paused_reason) box.append(h("p", { class: "notice" }, b.paused_reason));
   else if (b.state === "over") box.append(h("p", { class: "small" }, "Reviews go on: the setting below is to warn only."));
-  if (b.truncated) box.append(h("p", { class: "notice" }, "More reviews finished this month than are read at once: only the newest are counted."));
+  if (!b.complete && b.problem) box.append(h("p", { class: "notice" }, b.problem));
   return box;
 }
 
@@ -138,7 +151,7 @@ function monthChart(rows, budget, chosen, choose) {
       const yy = y(r.billed_usd);
       g.append(svg("rect", { class: "cost-col-bar", x, y: yy, width: bw, height: Math.max(1, H - bottom - yy), rx: 2 }));
     }
-    g.append(svg("title", {}, `${monthName(r.month)}: ${money(r.billed_usd)} billed over ${plural(r.known, "review", "reviews")}` + (r.unknown ? `; ${r.unknown} with an unknown cost` : "") + (r.login ? `; ${r.login} on a login` : "")));
+    g.append(svg("title", {}, `${monthName(r.month)}: ${r.truncated ? "at least " : ""}${money(r.billed_usd)} billed over ${plural(r.known, "review", "reviews")}` + (r.truncated ? " (not read whole)" : "") + (r.unknown ? `; ${r.unknown} with an unknown cost` : "") + (r.login ? `; ${r.login} on a login` : "")));
     g.addEventListener("click", () => choose(r.month));
     root.append(g);
     // Every month's name when there is room, else every other one, ending with the last.
@@ -161,7 +174,7 @@ function monthsSection(list, budget, chosen, choose) {
     h("thead", {}, h("tr", {}, ["Month", "Billed", "Chat model", "Decision model", "Reviews", "Unknown cost", "On a login"].map((t) => h("th", { scope: "col" }, t)))),
     h("tbody", {}, rows.slice().reverse().map((r) => h("tr", {},
       h("th", { scope: "row" }, h("a", { href: `/costs?month=${r.month}`, onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); choose(r.month); } }, monthName(r.month))),
-      h("td", { "data-label": "Billed" }, money(r.billed_usd)),
+      h("td", { "data-label": "Billed" }, money(r.billed_usd), r.truncated ? h("span", { class: "muted block" }, "at least: not read whole") : null),
       h("td", { "data-label": "Chat model" }, money(r.chat_usd)),
       h("td", { "data-label": "Decision model" }, money(r.decision_usd)),
       h("td", { "data-label": "Reviews" }, String(r.reviews)),
@@ -221,7 +234,7 @@ function topList(m) {
 function monthDetail(m) {
   const box = h("section", { class: "cost-month" });
   box.append(h("h2", {}, monthName(m.month)));
-  if (m.truncated) box.append(h("p", { class: "notice" }, "More reviews finished since this month began than are read at once: only the newest are counted, so this month may be incomplete."));
+  if (m.truncated) box.append(h("p", { class: "notice" }, "This month has more reviews than are read at once: the sums below are a lower bound."));
   box.append(totals(m));
   const notes = apart(m.totals);
   if (notes.length) box.append(h("ul", { class: "small cost-apart" }, notes.map((t) => h("li", {}, t))));
@@ -231,7 +244,10 @@ function monthDetail(m) {
 
 export function drawCosts(main) {
   const asked = new URLSearchParams(location.search).get("month");
-  let chosen = /^\d{4}-\d{2}$/.test(asked || "") ? asked : null;
+  let chosen = asked && validMonth(asked) ? asked : null;
+  // A month in the address the page cannot show: this month instead, said once.
+  let fellBack = asked !== null && !chosen ? asked : null;
+  if (fellBack) history.replaceState(null, "", "/costs");
   let stopped = false;
   let formShown = null;
   const top = h("div", {});
@@ -262,14 +278,29 @@ export function drawCosts(main) {
     const mine = ++seq;
     try {
       const b = await get("/costs/budget");
-      const month = chosen || b.month;
-      const [list, m] = await Promise.all([get("/costs/months"), get(`/costs?month=${month}`)]);
+      const list = await get("/costs/months");
+      let month = chosen || b.month;
+      let m;
+      try {
+        m = await get(`/costs?month=${month}`);
+      } catch {
+        // The month asked could not be shown: this month instead, with a notice.
+        fellBack = month;
+        chosen = null;
+        month = b.month;
+        history.replaceState(null, "", "/costs");
+        m = await get(`/costs?month=${month}`);
+      }
       if (stopped || mine !== seq) return;
       clear(top).append(thisMonth(b));
       // The form is drawn again only when what it shows changed, so typing is never lost to an event.
       const key = JSON.stringify([b.budget_usd, b.warn_at_percent, b.on_exceed]);
       if (formShown !== key && !form.contains(document.activeElement)) drawForm(b);
       clear(body);
+      if (fellBack) {
+        body.append(h("p", { class: "notice" }, `The month "${fellBack.slice(0, 20)}" in the address could not be shown (a month is written YYYY-MM): this month is shown instead.`));
+        fellBack = null;
+      }
       if (!list.reviews_available) {
         body.append(h("p", { class: "notice" }, "The code reviewer is switched off on this server, so there are no reviews to add up. The budget can still be set."));
         return;
@@ -282,7 +313,8 @@ export function drawCosts(main) {
           h("p", {}, h("a", { href: "/reviews" }, "Go to Reviews"))));
         return;
       }
-      if (list.truncated) body.append(h("p", { class: "notice" }, "More reviews finished in these 12 months than are read at once: only the newest are counted."));
+      const cut = list.months.filter((r) => r.truncated).map((r) => monthName(r.month));
+      if (cut.length) body.append(h("p", { class: "notice" }, `Not read whole (more reviews than are read at once), so their sums are a lower bound: ${cut.join(", ")}.`));
       body.append(monthsSection(list, b.budget_usd, month, choose), monthDetail(m));
     } catch (e) {
       if (!stopped && mine === seq) clear(body).append(h("p", { class: "error" }, e.message));

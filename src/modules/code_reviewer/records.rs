@@ -61,19 +61,29 @@ fn to_record(r: RecordRow) -> ReviewRecord {
 /// The reviews that finished (done or failed) at or after `since`, oldest
 /// first; at most `MAX_RECORDS` (the newest), and whether more were left out.
 pub async fn finished_since(pool: &PgPool, since: DateTime<Utc>) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
-    finished_since_at_most(pool, since, MAX_RECORDS).await
+    finished_between_at_most(pool, since, None, MAX_RECORDS).await
 }
 
-/// `finished_since` with its limit given (tests use a small one).
-async fn finished_since_at_most(pool: &PgPool, since: DateTime<Utc>, limit: i64) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
+/// The reviews that finished at or after `since` and, when `until` is
+/// given, at or before it; oldest first; at most `MAX_RECORDS` (the newest
+/// of them), and whether more were left out. A caller that needs them all
+/// asks again with `until` at the oldest one it got (the rows at that
+/// moment come again; tell them apart by id).
+pub async fn finished_between(pool: &PgPool, since: DateTime<Utc>, until: Option<DateTime<Utc>>) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
+    finished_between_at_most(pool, since, until, MAX_RECORDS).await
+}
+
+/// `finished_between` with its limit given (tests use a small one).
+async fn finished_between_at_most(pool: &PgPool, since: DateTime<Utc>, until: Option<DateTime<Utc>>, limit: i64) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
     // The newest `limit + 1`, newest first: one more than kept says whether
     // some were left out; the extra one is the oldest of them.
     let sql = concat!(
         "SELECT ",
         record_columns!(),
-        " FROM reviews WHERE status IN ('done', 'failed') AND finished_at >= $1 ORDER BY finished_at DESC, id LIMIT $2"
+        " FROM reviews WHERE status IN ('done', 'failed') AND finished_at >= $1 AND ($3::timestamptz IS NULL OR finished_at <= $3)",
+        " ORDER BY finished_at DESC, id LIMIT $2"
     );
-    let mut rows: Vec<RecordRow> = sqlx::query_as(sql).bind(since).bind(limit + 1).fetch_all(pool).await?;
+    let mut rows: Vec<RecordRow> = sqlx::query_as(sql).bind(since).bind(limit + 1).bind(until).fetch_all(pool).await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit.max(0) as usize);
     rows.reverse();
@@ -150,11 +160,14 @@ mod tests {
                     .unwrap();
                 ids.push(id);
             }
-            let (two, more) = finished_since_at_most(&pool, base, 2).await.unwrap();
+            let (two, more) = finished_between_at_most(&pool, base, None, 2).await.unwrap();
             // The newest two, oldest first; the oldest left out and said.
             assert_eq!((two.iter().map(|r| r.id).collect::<Vec<_>>(), more), (vec![ids[1], ids[2]], true));
-            let (all, more) = finished_since_at_most(&pool, base, 3).await.unwrap();
+            let (all, more) = finished_between_at_most(&pool, base, None, 3).await.unwrap();
             assert_eq!((all.len(), more, all[0].id), (3, false, ids[0]));
+            // With an upper bound (inclusive): the two oldest.
+            let (early, more) = finished_between_at_most(&pool, base, Some(base + chrono::Duration::minutes(1)), 3).await.unwrap();
+            assert_eq!((early.iter().map(|r| r.id).collect::<Vec<_>>(), more), (vec![ids[0], ids[1]], false));
             assert_eq!(finished_one(&pool, ids[0]).await.unwrap().map(|r| r.source), Some("checkout".to_string()));
             let (queued, running, limit, _) = queue_now(&pool).await.unwrap();
             assert!(queued >= 0 && running >= 0 && (1..=16).contains(&limit));

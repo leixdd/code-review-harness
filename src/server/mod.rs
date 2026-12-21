@@ -166,7 +166,7 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     migrate::run(&pool, &enabled.modules().collect::<Vec<_>>()).await.context("running migrations")?;
     let events = events::Events::new();
     let reviews_on = enabled.has(code_reviewer::MODULE.id);
-    let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_since(pool.clone()))));
+    let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone()))));
     let code_reviewer = if reviews_on {
         let gate = costs.clone().map(auto_gate);
         let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir, gate).await?;
@@ -189,13 +189,21 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     Ok(())
 }
 
-/// The code reviewer's finished reviews since a time, as records: the one
-/// function the insights and costs modules both declare (handed over only
-/// while the code reviewer is on).
+/// The code reviewer's finished reviews since a time, as records, for the
+/// insights module (handed over only while the code reviewer is on).
 fn finished_since(pool: sqlx::PgPool) -> insights::FinishedSince {
     Arc::new(move |since| {
         let pool = pool.clone();
         Box::pin(async move { Ok(code_reviewer::finished_since(&pool, since).await?) })
+    })
+}
+
+/// The same query with an upper bound, as the costs module asks for it to
+/// read a whole month page by page.
+fn finished_between(pool: sqlx::PgPool) -> costs::FinishedBetween {
+    Arc::new(move |since, until| {
+        let pool = pool.clone();
+        Box::pin(async move { Ok(code_reviewer::finished_between(&pool, since, until).await?) })
     })
 }
 
@@ -490,7 +498,7 @@ mod tests {
                 }
                 let events = events::Events::new();
                 let mut heard = events.subscribe();
-                let state = costs::start(pool.clone(), events.clone(), Some(finished_since(pool.clone())));
+                let state = costs::start(pool.clone(), events.clone(), Some(finished_between(pool.clone())));
                 let app = router(Parts { enabled: Enabled::parse("code_reviewer,costs").unwrap(), events, code_reviewer: None, insights: None, costs: Some(state.clone()), web_dir: None, modules_dir: std::env::temp_dir() });
                 let call = |method: &'static str, path: &'static str, body: Option<String>| {
                     let app = app.clone();
@@ -509,7 +517,9 @@ mod tests {
                 let repo = m["by_repository"].as_array().unwrap().iter().find(|r| r["repository"] == repo_name.as_str()).unwrap().clone();
                 assert_eq!((repo["reviews"].as_u64(), repo["known"].as_u64(), repo["unknown"].as_u64(), repo["login"].as_u64(), repo["api"].as_u64()), (Some(3), Some(2), Some(1), Some(1), Some(1)));
                 assert!((repo["billed_usd"].as_f64().unwrap() - 0.6).abs() < 1e-9 && (repo["reported_usd"].as_f64().unwrap() - 0.9).abs() < 1e-9, "{repo}");
-                assert!(m["top"].as_array().unwrap().iter().any(|r| r["id"] == serde_json::json!(ids[0])));
+                // The 0.6 review is among the most expensive unless ten dearer ones already are.
+                let top = m["top"].as_array().unwrap();
+                assert!(top.iter().any(|r| r["id"] == serde_json::json!(ids[0])) || (top.len() == 10 && top.iter().all(|r| r["billed_usd"].as_f64().unwrap() >= 0.6)), "{m}");
                 // A budget just above what is spent: warning at 80%, published once.
                 let spent = base.billed_usd + 0.6;
                 let budget = ((spent / 0.85) * 100.0).ceil() / 100.0;
@@ -535,10 +545,26 @@ mod tests {
                     seen.push((e.kind.clone(), e.data["state"].as_str().map(str::to_owned)));
                 }
                 assert_eq!(seen, [("costs.changed".to_string(), None), ("costs.changed".to_string(), None), ("costs.budget".to_string(), Some("over".to_string()))]);
-                // Warn only: over, but not paused; the budget raised: going on.
-                let (_, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"on_exceed": "warn"}).to_string())).await;
-                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool()), (Some("over"), Some(false)));
+                // The budget raised above the spend, still pause_auto: no longer over, going on.
+                let raised = ((spent * 4.0) * 100.0).ceil() / 100.0;
+                let (_, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"budget_usd": raised}).to_string())).await;
+                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool(), b["on_exceed"].as_str()), (Some("ok"), Some(false), Some("pause_auto")), "{b}");
                 assert_eq!(costs::auto_paused(&state).await, None);
+                // Over again with warn only: over, but not paused.
+                let (_, b) = call("PUT", "/api/costs/budget", Some(serde_json::json!({"budget_usd": small, "on_exceed": "warn"}).to_string())).await;
+                assert_eq!((b["state"].as_str(), b["auto_paused"].as_bool(), b["complete"].as_bool()), (Some("over"), Some(false), Some(true)));
+                assert_eq!(costs::auto_paused(&state).await, None);
+                // Two updates of different keys at once: both kept (one statement each).
+                for _ in 0..10 {
+                    let (x, y) = tokio::join!(
+                        call("PUT", "/api/costs/budget", Some(r#"{"warn_at_percent": 61}"#.into())),
+                        call("PUT", "/api/costs/budget", Some(r#"{"on_exceed": "pause_auto"}"#.into()))
+                    );
+                    assert_eq!((x.0, y.0), (200, 200));
+                    let (_, b) = call("GET", "/api/costs/budget", None).await;
+                    assert_eq!((b["warn_at_percent"].as_i64(), b["on_exceed"].as_str()), (Some(61), Some("pause_auto")), "{b}");
+                    call("PUT", "/api/costs/budget", Some(r#"{"warn_at_percent": 80, "on_exceed": "warn"}"#.into())).await;
+                }
                 assert_eq!(call("PUT", "/api/costs/budget", Some(r#"{"budget_usd": -2}"#.into())).await.0, 400);
                 assert_eq!(call("PUT", "/api/costs/budget", Some(r#"{"warn_at_percent": 100}"#.into())).await.0, 400);
                 let (status, b) = call("PUT", "/api/costs/budget", Some(r#"{"budget_usd": null}"#.into())).await;

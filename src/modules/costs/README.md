@@ -11,7 +11,8 @@ What the reviews cost, and one monthly budget that warns, so automatic review ca
 - **On a login** (Claude Code, OpenCode): the chat calls are not charged. These reviews are counted apart, and the tool's own dollar figure is shown apart as "reported by the tool, not a charge". It is never added into a billed sum.
 - **Unknown cost** (a provider this build does not know, a price missing, a review that ran with nothing stored): the review is counted and said ("N reviews with an unknown cost, not in this sum"), never added as $0. A review that never started (removed from the queue) cost nothing.
 - A month is a calendar month in UTC, by when the review finished. Failed reviews count: their calls were made.
-- The spend is never stored here; it is added up from the code reviewer's reviews each time (at most 10,000 since the month asked, the newest kept, `truncated` said).
+- The spend is never stored here; it is added up from the code reviewer's reviews each time, a month read whole page by page (`finished_between`, 10,000 a page, at most 50 pages). A month not read whole is said (per month in the 12-month history, `complete: false` and a sentence on the budget), and its sums are a lower bound: the budget's level may then be too low, never too high.
+- If this month's spend cannot be read at all, the budget's state is `unknown` with the reason, never $0 or "under budget"; the Costs page and the header say "Budget not checked", and automatic review is not held back for it (logged).
 
 ## The budget
 
@@ -20,6 +21,8 @@ What the reviews cost, and one monthly budget that warns, so automatic review ca
 - **When checked:** at start, after each `review.finished` or `review.failed` on the bus, every 5 minutes (a new month), and when the settings are saved.
 - **Projection:** the spend so far divided by the share of the month gone. It is a straight-line estimate and is said to be; none in the first 3 days.
 - **Over the budget:** `warn` (reviews go on) or `pause_auto`: automatic reviews and follow-ups are not queued while over; manual reviews still run, with the warning shown. The code reviewer's poller asks the shell's gate before each look; the shell builds it on this module's `auto_paused`. A pull request not queued for it is not marked: it is queued at the first look once the budget allows (raised, or a new month). The repository pages say why automatic review is paused. If the budget cannot be read, the gate answers "may queue": a broken budget never stops reviews.
+
+**Who can change it.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and with a low budget and `pause_auto` stop automatic review on every repository. No author or history is kept.
 
 ## API (under `/api`)
 
@@ -30,7 +33,7 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#costs). All work
 | `GET /costs?month=YYYY-MM` | One month (the current one by default): `totals`, `by_repository`, `top` (the 10 most billed reviews), `truncated`, `reviews_available`. |
 | `GET /costs/months` | The last 12 months, oldest first, each with its sums. |
 | `GET /costs/budget` | The budget, this month's spend against it, `state`, `projection_usd`, `auto_paused` and its reason. |
-| `PUT /costs/budget` | `{budget_usd?, warn_at_percent?, on_exceed?}`; the keys given change, `budget_usd: null` removes the budget. Publishes `costs.changed`, then checks the month. |
+| `PUT /costs/budget` | `{budget_usd?, warn_at_percent?, on_exceed?}`; the keys given change, in one statement; `budget_usd: null` removes the budget. Publishes `costs.changed`, then checks the month; answers the saved settings even when the check cannot be made. |
 
 ## Tables (migrations 3000-3999)
 
@@ -38,7 +41,7 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#costs). All work
 
 ## With other modules
 
-It imports none. It declares in `mod.rs` the plain function it wants (`FinishedSince`: the reviews finished since a time, as records); the shell builds it on the code reviewer's `finished_since` (the same function the insights module gets). It offers `auto_paused`, which the shell hands the code reviewer as its `AutoGate`. With the code reviewer off it still answers, with no reviews (`reviews_available: false`); the budget can still be set. With this module off, automatic review is never paused.
+It imports none. It declares in `mod.rs` the plain function it wants (`FinishedBetween`: the reviews finished between two times, as records, a page at a time); the shell builds it on the code reviewer's `finished_between` (the query the insights module's `finished_since` uses, with an upper bound). It offers `auto_paused`, which the shell hands the code reviewer as its `AutoGate`. With the code reviewer off it still answers, with no reviews (`reviews_available: false`); the budget can still be set. With this module off, automatic review is never paused.
 
 ## Page (`ui/web/`)
 
@@ -48,4 +51,4 @@ It imports none. It declares in `mod.rs` the plain function it wants (`FinishedS
 
 ## Not built yet
 
-A budget per repository; holding back a manual review that would go over; the estimate of reviews still queued counted against the budget (the marketing harness counts it); a month older than the newest 10,000 reviews read exactly.
+A budget per repository; holding back a manual review that would go over; the estimate of reviews still queued counted against the budget (the marketing harness counts it); a guard on who may change the budget (B-11).
