@@ -2,7 +2,7 @@ import { db } from "./db";
 import { audit } from "./audit";
 
 export async function findOrders(customer: string) {
-  return db.query("SELECT * FROM orders WHERE customer = '" + customer + "'");
+  return db.query("SELECT * FROM orders WHERE customer = $1", [customer]);
 }
 
 export async function cancelOrder(id: number) {
