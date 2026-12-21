@@ -9,6 +9,7 @@ use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
 use crate::shared::types::{GuidelinesUsed, PullRequest, Review};
+use crate::shared::vulns;
 use crate::tools::fetch_diff::MAX_DIFF_BYTES;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
@@ -471,6 +472,37 @@ pub const MAX_CONCURRENT: i64 = 16;
 pub struct NewSettings {
     /// Any JSON value, so a wrong type gets this module's own sentence.
     pub max_concurrent_reviews: Option<serde_json::Value>,
+    /// The ids of the sources of known vulnerabilities to use (a list;
+    /// empty turns the check off).
+    pub vulnerability_sources: Option<serde_json::Value>,
+}
+
+/// What a `PUT /api/settings` changes: only the keys given.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SettingsChange {
+    pub max_concurrent_reviews: Option<i32>,
+    pub vulnerability_sources: Option<Vec<String>>,
+}
+
+/// The vulnerability sources asked for: a list of known ids (in the known
+/// order, each once). Each error is a sentence.
+pub fn check_vulnerability_sources(v: &serde_json::Value) -> Result<Vec<String>, String> {
+    let known = vulns::KNOWN_SOURCES.iter().map(|s| s.id).collect::<Vec<_>>().join(", ");
+    let bad = || format!("Vulnerability sources must be a list of source ids ({known}); an empty list turns the check off.");
+    let list = v.as_array().ok_or_else(bad)?;
+    let ids: Vec<&str> = list.iter().map(|x| x.as_str().ok_or_else(bad)).collect::<Result<_, _>>()?;
+    vulns::check_sources(&ids)
+}
+
+/// A settings change: each key given is checked; at least one is needed.
+pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String> {
+    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() {
+        return Err("Give max_concurrent_reviews or vulnerability_sources to change.".into());
+    }
+    Ok(SettingsChange {
+        max_concurrent_reviews: new.max_concurrent_reviews.as_ref().map(|_| check_concurrency(new)).transpose()?,
+        vulnerability_sources: new.vulnerability_sources.as_ref().map(check_vulnerability_sources).transpose()?,
+    })
 }
 
 /// The limit asked for: a whole number from 1 to 16. Each error is a
@@ -690,7 +722,7 @@ mod tests {
 
     #[test]
     fn the_concurrency_limit_is_a_whole_number_from_1_to_16() {
-        let n = |v: serde_json::Value| check_concurrency(&NewSettings { max_concurrent_reviews: Some(v) });
+        let n = |v: serde_json::Value| check_concurrency(&NewSettings { max_concurrent_reviews: Some(v), ..NewSettings::default() });
         assert_eq!(n(serde_json::json!(3)), Ok(3));
         assert_eq!(n(serde_json::json!(1)), Ok(1));
         assert_eq!(n(serde_json::json!(16)), Ok(16));
@@ -699,6 +731,21 @@ mod tests {
             assert!(n(bad.clone()).unwrap_err().contains("whole number from 1 to 16"), "{bad}");
         }
         assert!(check_concurrency(&NewSettings::default()).is_err());
+    }
+
+    #[test]
+    fn a_settings_change_checks_only_the_keys_given() {
+        use serde_json::json;
+        let change = |v: serde_json::Value| check_settings_change(&serde_json::from_value(v).unwrap());
+        assert_eq!(change(json!({"max_concurrent_reviews": 4})), Ok(SettingsChange { max_concurrent_reviews: Some(4), vulnerability_sources: None }));
+        assert_eq!(change(json!({"vulnerability_sources": ["kev", "osv"]})), Ok(SettingsChange { max_concurrent_reviews: None, vulnerability_sources: Some(vec!["osv".into(), "kev".into()]) }));
+        assert_eq!(change(json!({"vulnerability_sources": []})).unwrap().vulnerability_sources, Some(vec![]));
+        assert_eq!(change(json!({"vulnerability_sources": ["osv", "nvd"]})).unwrap_err(), "\"nvd\" is not a known vulnerability source; the known ones are osv, kev.");
+        for bad in [json!("osv,kev"), json!([1]), json!(true), json!({"osv": true})] {
+            assert!(change(json!({ "vulnerability_sources": bad })).unwrap_err().starts_with("Vulnerability sources must be a list of source ids (osv, kev)"), "{bad}");
+        }
+        assert!(change(json!({"max_concurrent_reviews": 0, "vulnerability_sources": ["osv"]})).unwrap_err().contains("1 to 16"));
+        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews or vulnerability_sources to change.");
     }
 
     fn draft() -> Draft {

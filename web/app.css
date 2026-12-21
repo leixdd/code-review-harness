@@ -63,6 +63,8 @@ button.secondary { background: transparent; color: var(--accent); }
 .sev-major { border-left-color: var(--major); } .sev-major .sev { color: var(--major); }
 .sev-minor { border-left-color: var(--minor); } .sev-minor .sev { color: var(--minor); }
 .sev-trivial .sev, .sev-info .sev { color: var(--trivial); }
+.security-tag { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: 6px; }
+.badge.owasp, .badge.cwe { color: var(--accent); white-space: normal; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
 pre { background: var(--code-bg); padding: 10px 12px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; margin: 4px 0; }
@@ -122,3 +124,6 @@ table.pulls { width: 100%; border-collapse: collapse; background: var(--card); b
   .top { padding: 10px 16px; gap: 6px 16px; }
   .top-status { margin-left: 0; flex-basis: 100%; justify-content: space-between; }
 }
+fieldset.plain { border: 0; margin: 10px 0 0; padding: 0; min-width: 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.field label.switch { display: inline-flex; margin-bottom: 0; }

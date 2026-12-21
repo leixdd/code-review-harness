@@ -7,6 +7,7 @@ use super::{db, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source};
 use crate::server::http::{self, ApiError, ApiJson};
 use crate::shared::github::GitHost;
+use crate::shared::vulns;
 use crate::tools::{list_pull_requests, report};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -119,9 +120,12 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
 
 async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>, ApiError> {
     let (limit, running, queued) = db::settings(&state.pool).await?;
+    let sources = db::vulnerability_sources(&state.pool).await?;
     let (provider, model) = (state.config.provider, &state.config.model);
     Ok(Json(json!({
         "max_concurrent_reviews": limit,
+        "vulnerability_sources": sources,
+        "known_vulnerability_sources": vulns::KNOWN_SOURCES,
         "running": running,
         "queued": queued,
         "provider": provider.name(),
@@ -135,14 +139,23 @@ pub async fn settings(State(state): AppState) -> Result<Json<serde_json::Value>,
     settings_json(&state).await
 }
 
-/// `PUT /api/settings`: `{max_concurrent_reviews}`, 1 to 16. It applies to
-/// the next review claimed; running reviews are never stopped.
+/// `PUT /api/settings`: `{max_concurrent_reviews, vulnerability_sources}`;
+/// only the keys given change, and all are checked before any is written.
+/// The limit applies to the next review claimed (running reviews are never
+/// stopped); the sources to the next review that starts.
 pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model::NewSettings>) -> Result<Json<serde_json::Value>, ApiError> {
-    let limit = model::check_concurrency(&new).map_err(ApiError::bad_request)?;
-    db::set_max_concurrent(&state.pool, limit).await?;
-    // Idle workers look again now, in case the limit went up.
-    state.queued.notify_waiters();
-    state.events.publish("settings.changed", notify::settings(limit));
+    let change = model::check_settings_change(&new).map_err(ApiError::bad_request)?;
+    if let Some(sources) = &change.vulnerability_sources {
+        db::set_vulnerability_sources(&state.pool, sources).await?;
+    }
+    if let Some(limit) = change.max_concurrent_reviews {
+        db::set_max_concurrent(&state.pool, limit).await?;
+        // Idle workers look again now, in case the limit went up.
+        state.queued.notify_waiters();
+    }
+    let (limit, _, _) = db::settings(&state.pool).await?;
+    let sources = db::vulnerability_sources(&state.pool).await?;
+    state.events.publish("settings.changed", notify::settings(limit, &sources));
     notify::queue_changed(&state.pool, &state.events).await;
     settings_json(&state).await
 }

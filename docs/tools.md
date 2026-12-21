@@ -14,6 +14,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 | `split_diff` | code | Split a unified diff into reviewable batches | Parse a diff into files and hunks with line numbers, leave out what is not reviewed, batch the rest under a size budget. | diff text, budget → batches, skipped files with reasons | none |
 | `detect_stack` | code | Detect the stacks a change is built on | Say which stacks (Next.js, React, JS/TS, Rust, Python) a change concerns. | touched paths, manifests' text → stacks | none |
 | `scan_secrets` | code | Find and redact secrets in added lines | Report what looks like a credential on an added line and replace its value before anything else sees the diff. | parsed files → findings; files redacted in place | none |
+| `scan_dependencies` | code | Report known vulnerabilities in changed dependencies | Read the packages a change adds or moves to a new version from `Cargo.lock`, `package-lock.json` (v2/v3) and pinned `requirements*.txt`, from the diff alone, and report each known vulnerability the configured sources (OSV.dev, CISA KEV) have for them. | parsed files, sources → findings (at most 50), sources not reached | none (HTTPS lookups; NVD not built) |
 | `review_changes` | code | Review a batch of changes with the chat model | Put one batch and the guidelines to the chat model; bring back findings that point at lines the diff shows. | batch, guidelines → findings, dropped count | chat (`tools/review-changes/`) |
 | `check_finding` | code | Check a finding against the code it points at | A second, sceptical look at one finding: confirmed, unsure or rejected, with a reason. Labels only. | finding, its hunk → check | chat (`tools/check-finding/`) |
 | `list_pull_requests` | code | List a repository's pull requests open for review | Say which pull requests a reviewer should see: the open ones that are not drafts, newest first. | git host, `owner/name` → pull requests | none (git host requests) |
@@ -26,7 +27,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 
 | Category | Tools today | Missing today |
 |---|---|---|
-| code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `review_changes`, `check_finding`, `list_pull_requests`, `fetch_pull_request`, `post_review` | reading whole files for context; git hosts other than GitHub |
+| code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `scan_dependencies`, `review_changes`, `check_finding`, `list_pull_requests`, `fetch_pull_request`, `post_review` | reading whole files for context; git hosts other than GitHub |
 | text | `report` | a summary of a change for a pull request description |
 | general | `estimate` | — |
 

@@ -59,9 +59,18 @@ The first that exists wins:
 
 1. Guidelines given with the request (`--guidelines`, the API's `guidelines`).
 2. The repository's own `.reviewer/guidelines.md`, read from the base revision.
-3. The built-in defaults: `general` plus one file per stack detected (Next.js, React, JavaScript/TypeScript, Rust, Python), in `src/config/guidelines/`.
+3. The built-in defaults: `general`, then `owasp` (the OWASP Top 10), then one file per stack detected (Next.js, React, JavaScript/TypeScript, Rust, Python), in `src/config/guidelines/`.
 
 When the defaults are used the review says so and how to override them.
+
+## Security checks
+
+Every review looks for security problems in two ways (decisions [0024](docs/decisions/0024-owasp-top-10-as-a-default-guideline-with-findings-tagged-by-category.md) and [0025](docs/decisions/0025-known-vulnerabilities-in-changed-dependencies-from-configurable-sources.md)):
+
+- **The OWASP Top 10.** The default guidelines include `owasp.md`: the ten categories of the OWASP Top 10 (2021), each with what to look for in a code change. The reviewer tags each security finding with its category (`owasp`, `A01` to `A10`) and its CWE (`cwe`, `CWE-89`); both are checked and anything else is dropped (the finding is kept). Found secrets are tagged `A07`, `CWE-798`. The report, the posted review and the page show the tag on each finding ("OWASP A03 Injection · CWE-89") and a count per category. A repository's own guidelines, or a request's, replace the defaults entirely, OWASP file included.
+- **Known vulnerabilities in dependencies** (no model). When a change adds a package or moves one to a new version in `Cargo.lock`, `package-lock.json` (lockfileVersion 2 or 3) or a pinned `requirements*.txt`, the package is looked up in the configured sources: **OSV.dev** (which gathers the GitHub Advisory Database, RustSec, PyPA and npm's advisories) and **CISA KEV** (which marks vulnerabilities known to be exploited in the wild; such a finding is critical). Each package and vulnerability is one finding on the added line that carries the version: the CVE id, the severity from its CVSS score, the fixed versions, tagged `A06`, `CWE-1395`; at most 50, with how many more. A source that cannot be reached does not fail the review: the dependency file is listed as not checked and the review is `incomplete`. These findings are not sent to the second look. The sources are `--vuln-sources osv,kev` (`REVIEWER_VULN_SOURCES`; `none` turns the check off) on the CLI, and a setting on the server's **Settings** page. NVD is not a source: it needs an API key and adds little over OSV for packages.
+
+What the dependency check cannot see, since it reads only the diff: a lock file whose hunk starts below a package's name line; `package-lock.json` version 1, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `go.sum` and other ecosystems; ranges in `requirements.txt` (only `name==version` lines); packages that were already there.
 
 ## Another provider
 
@@ -97,6 +106,7 @@ you ask for a review  (a checkout + base, a pasted diff, or a pull request; opti
                fetch_pull_request            package.json read at its base branch)
  2. Prepare    split_diff, scan_secrets,     files and numbered lines; secrets redacted;
                detect_stack, estimate        guidelines chosen; batches; a cost estimate
+    Deps       scan_dependencies             known vulnerabilities in the packages the change adds (no model)
  3. Review     review_changes   [AI model]   findings: file, line, severity, comment, fix
  4. Check      check_finding    [AI model]   each finding labelled confirmed / unsure / rejected
  5. Report     report                        the review as JSON, Markdown and on the page
@@ -114,6 +124,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`split_diff`](src/tools/split_diff/README.md) | Parse the diff, leave out what is not reviewed, batch the rest. | no |
 | [`detect_stack`](src/tools/detect_stack/README.md) | Say which stacks the change is built on. | no |
 | [`scan_secrets`](src/tools/scan_secrets/README.md) | Find and redact secrets on added lines. | no |
+| [`scan_dependencies`](src/tools/scan_dependencies/README.md) | Report known vulnerabilities (OSV.dev, CISA KEV) in the packages a change adds. | no |
 | [`review_changes`](src/tools/review_changes/README.md) | Review one batch against the guidelines. | yes |
 | [`check_finding`](src/tools/check_finding/README.md) | Take a second look at one finding and label it. | yes |
 | [`estimate`](src/tools/estimate/README.md) | Say what a review will cost before it runs. | no |
@@ -127,8 +138,8 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | Folder | What | README |
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
-| `src/shared/` | Plain data and running git. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The eleven tools. | [src/tools](src/tools/README.md) |
+| `src/shared/` | Plain data, running git, GitHub, the sources of known vulnerabilities. | [src/shared](src/shared/README.md) |
+| `src/tools/` | The twelve tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |
@@ -140,7 +151,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 
 ## Settings
 
-Every setting is a flag and an environment variable. How many reviews run at the same time is not: it is set on the server's **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16; more wait in the queue and start as others finish. The Settings page also shows which model the server uses.
+Every setting is a flag and an environment variable. Two are not, on the server: how many reviews run at the same time, set on the **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16 (more wait in the queue and start as others finish); and the sources of known vulnerabilities, on the same page, OSV.dev and CISA KEV by default (a review uses the list as it is when it starts). The Settings page also shows which model the server uses.
 
 | Variable | Default | What |
 |---|---|---|
@@ -164,6 +175,9 @@ Every setting is a flag and an environment variable. How many reviews run at the
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
+| `REVIEWER_VULN_SOURCES` | `osv,kev` | Where the packages a change adds are looked up for known vulnerabilities (CLI): `osv`, `kev`, or `none`. On the server, the Settings page. |
+| `REVIEWER_OSV_URL` | `https://api.osv.dev` | OSV.dev's API (a mirror, or a stand-in for tests). |
+| `REVIEWER_KEV_URL` | CISA's `known_exploited_vulnerabilities.json` | CISA's catalogue of known exploited vulnerabilities (a mirror, or a stand-in). |
 
 ## Status and limits
 

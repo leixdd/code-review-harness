@@ -1,4 +1,4 @@
-use crate::shared::types::{Finding, GuidelinesSource, Review, Severity};
+use crate::shared::types::{by_owasp, security_tag, Finding, GuidelinesSource, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
     f.rejected()
@@ -21,7 +21,12 @@ fn plain(text: &str) -> String {
 }
 
 fn one(f: &Finding) -> String {
-    let mut out = format!("### {} `{}:{}` {}\n\n{}\n", f.severity.name().to_uppercase(), f.file.replace('`', "'"), f.line, plain(&f.title), plain(&f.comment));
+    let mut out = format!("### {} `{}:{}` {}\n\n", f.severity.name().to_uppercase(), f.file.replace('`', "'"), f.line, plain(&f.title));
+    // The ids are validated and the names are ours.
+    if let Some(tag) = security_tag(f) {
+        out.push_str(&format!("**{tag}**\n\n"));
+    }
+    out.push_str(&format!("{}\n", plain(&f.comment)));
     if let Some(s) = &f.suggestion {
         if s.contains('\n') {
             out.push_str(&format!("\nSuggested fix:\n\n```\n{s}\n```\n"));
@@ -64,6 +69,13 @@ pub fn markdown(review: &Review) -> String {
                 (n > 0).then(|| format!("{n} {}", s.name()))
             })
             .collect();
+        let security = by_owasp(kept.iter().copied());
+        if !security.is_empty() {
+            out.push_str("\n## Security findings by OWASP category\n\n");
+            for (id, name, n) in security {
+                out.push_str(&format!("- {id} {name}: {n}\n"));
+            }
+        }
         out.push_str(&format!("\n## Findings ({})\n\n", counts.join(", ")));
         out.push_str(&kept.iter().map(|f| one(f)).collect::<Vec<_>>().join("\n"));
     }
@@ -81,7 +93,7 @@ pub fn markdown(review: &Review) -> String {
     if review.dropped > 0 {
         out.push_str(&format!("\n{} the reviewer proposed pointed at no line of the diff and {} dropped.\n", plural(review.dropped as usize, "finding", "findings"), if review.dropped == 1 { "was" } else { "were" }));
     }
-    if !review.checked && review.findings.iter().any(|f| f.source != "scan-secrets") {
+    if !review.checked && review.findings.iter().any(|f| f.source == "review-changes") {
         out.push_str("\nThe findings were not checked a second time.\n");
     }
     if !review.files_reviewed.is_empty() {
@@ -109,7 +121,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: Severity, verdict: Verdict) -> Finding {
-        Finding { id: id.into(), file: "a.ts".into(), line: 3, severity, title: format!("title {id}"), comment: "why".into(), suggestion: Some("fix".into()), source: "review-changes".into(), check: Some(Check { verdict, confidence: Some(0.8), reason: "because".into() }) }
+        Finding { id: id.into(), file: "a.ts".into(), line: 3, severity, title: format!("title {id}"), comment: "why".into(), suggestion: Some("fix".into()), source: "review-changes".into(), check: Some(Check { verdict, confidence: Some(0.8), reason: "because".into() }), owasp: None, cwe: None }
     }
 
     #[test]
@@ -147,5 +159,23 @@ mod tests {
         let md = markdown(&review(Status::Complete, vec![risky], 0));
         assert!(md.contains("&lt;script>alert(1)&lt;/script> &amp; more") && !md.contains("<script>"));
         assert!(md.contains("the built-in defaults (general, react)"));
+    }
+
+    #[test]
+    fn security_findings_carry_their_tag_and_are_counted_by_category() {
+        let mut sql = finding("f-1", Severity::Critical, Verdict::Confirmed);
+        sql.owasp = Some("A03".into());
+        sql.cwe = Some("CWE-89".into());
+        let mut dep = finding("f-2", Severity::Major, Verdict::Confirmed);
+        dep.owasp = Some("A06".into());
+        let mut xss = finding("f-3", Severity::Major, Verdict::Confirmed);
+        xss.owasp = Some("A03".into());
+        let md = markdown(&review(Status::Complete, vec![sql, dep, xss, finding("f-4", Severity::Minor, Verdict::Confirmed)], 0));
+        assert!(md.contains("**OWASP A03 Injection · CWE-89**"), "{md}");
+        assert!(md.contains("## Security findings by OWASP category\n\n- A03 Injection: 2\n- A06 Vulnerable and Outdated Components: 1\n"), "{md}");
+        let at = |s: &str| md.find(s).unwrap();
+        assert!(at("## Security findings") < at("## Findings"));
+        // No tagged finding: no such list.
+        assert!(!markdown(&review(Status::Complete, vec![finding("f-1", Severity::Minor, Verdict::Confirmed)], 0)).contains("OWASP"));
     }
 }

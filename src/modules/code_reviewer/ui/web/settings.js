@@ -1,5 +1,8 @@
-// The Settings page: how many reviews run at the same time, and which
-// model the server uses. The limit is the server's (GET/PUT /api/settings);
+// The Settings page: how many reviews run at the same time, where the
+// packages a change adds are looked up for known vulnerabilities, and which
+// model the server uses. The sources' checkboxes are drawn once from the
+// server's list and only ticked from the server while the person has not
+// changed them since the last save. The limit is the server's (GET/PUT /api/settings);
 // this page shows and sends it. The queue line follows "queue.changed"; the
 // field follows "settings.changed" only while the person is not editing
 // it. Leaving the field with the server's value in it ends the editing;
@@ -38,6 +41,51 @@ export function drawSettings(main) {
     }
   });
   const poll = fallback(() => load(), 5000, () => true);
+
+  // Known vulnerabilities: a checkbox per source the server knows.
+  const sourcesBox = h("div", {}, "Loading…");
+  const sourcesError = h("p", { class: "error", role: "alert" });
+  const sourcesSaved = h("span", { class: "muted", role: "status" });
+  const sourcesUnsaved = h("span", { class: "help", role: "status" });
+  const boxes = new Map();
+  let sourcesEdited = false;
+  let sourcesServer = null; // the ids on, as the server last said
+  function sourcesFromServer(known, on) {
+    if (Array.isArray(on)) sourcesServer = on;
+    if (!boxes.size && Array.isArray(known)) {
+      clear(sourcesBox);
+      for (const src of known) {
+        const id = "vuln-source-" + src.id;
+        const box = h("input", { id, type: "checkbox", "aria-describedby": id + "-about" });
+        box.addEventListener("change", () => {
+          sourcesEdited = true;
+          clear(sourcesSaved);
+          clear(sourcesUnsaved).append("Not saved.");
+        });
+        boxes.set(src.id, box);
+        sourcesBox.append(h("div", { class: "field" },
+          h("label", { class: "switch", for: id }, box, h("span", {}, src.name)),
+          h("p", { id: id + "-about", class: "help" }, src.about)));
+      }
+    }
+    if (!sourcesEdited && sourcesServer) for (const [id, box] of boxes) box.checked = sourcesServer.includes(id);
+  }
+  async function saveSources(event) {
+    event.preventDefault();
+    clear(sourcesError);
+    clear(sourcesSaved);
+    const on = [...boxes].filter(([, box]) => box.checked).map(([id]) => id);
+    try {
+      const s = await put("/settings", { vulnerability_sources: on });
+      sourcesEdited = false;
+      clear(sourcesUnsaved);
+      sourcesFromServer(s.known_vulnerability_sources, s.vulnerability_sources);
+      show(s);
+      sourcesSaved.append(s.vulnerability_sources.length ? "Saved." : "Saved: the check is off.");
+    } catch (err) {
+      sourcesError.append(err.message);
+    }
+  }
   const model = h("p", {}, "Loading…");
 
   function show(s) {
@@ -69,6 +117,7 @@ export function drawSettings(main) {
       const s = await get("/settings");
       if (stopped) return;
       fromServer(s.max_concurrent_reviews);
+      sourcesFromServer(s.known_vulnerability_sources, s.vulnerability_sources);
       show(s);
     } catch (err) {
       if (!stopped) clear(queue).append(h("span", { class: "error" }, err.message));
@@ -77,7 +126,10 @@ export function drawSettings(main) {
   }
   const unlisten = listen([
     ["queue.changed", show],
-    ["settings.changed", (d) => fromServer(d.max_concurrent_reviews)],
+    ["settings.changed", (d) => {
+      fromServer(d.max_concurrent_reviews);
+      sourcesFromServer(null, d.vulnerability_sources);
+    }],
     ["live.resync", () => load()],
     ["live.state", poll.state],
   ]);
@@ -94,6 +146,13 @@ export function drawSettings(main) {
         error),
       h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), saved),
       queue),
+    h("form", { class: "card", onsubmit: saveSources },
+      h("h2", {}, "Known vulnerabilities"),
+      h("p", { class: "help" }, "When a change adds or updates a package in Cargo.lock, package-lock.json or requirements.txt, it is looked up in these sources; no model is used. A source that cannot be reached makes the review incomplete."),
+      h("fieldset", { class: "plain" }, h("legend", { class: "sr-only" }, "Sources of known vulnerabilities"), sourcesBox),
+      sourcesUnsaved,
+      sourcesError,
+      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), sourcesSaved)),
     h("section", { class: "card" },
       h("h2", {}, "Model"),
       model,

@@ -17,11 +17,12 @@ use crate::platform::usage::{ChatUsage, Prices, Usage};
 use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::types::{DiffFile, Finding, GuidelinesUsed, Review, Skipped, Status};
+use crate::shared::vulns::{self, VulnSource};
 use crate::tools::detect_stack::{self, Manifests};
 use crate::tools::estimate::{self, Estimate};
 use crate::tools::split_diff::{self, Plan};
 use crate::tools::post_review;
-use crate::tools::{check_finding, fetch_diff, fetch_pull_request, review_changes, scan_secrets};
+use crate::tools::{check_finding, fetch_diff, fetch_pull_request, review_changes, scan_dependencies, scan_secrets};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,14 @@ pub struct Config {
     /// The GitHub token (`shared::github::resolve_token`); without one only
     /// public repositories can be read and nothing can be posted.
     pub github_token: Option<String>,
+    /// The sources of known vulnerabilities a change's new dependencies are
+    /// looked up in (`osv`, `kev`; `shared::vulns::KNOWN_SOURCES`); empty
+    /// turns the check off.
+    pub vuln_sources: Vec<String>,
+    /// OSV.dev's API (`REVIEWER_OSV_URL`) and CISA's catalogue
+    /// (`REVIEWER_KEV_URL`): theirs, a mirror or a stand-in.
+    pub osv_url: String,
+    pub kev_url: String,
 }
 
 impl Config {
@@ -151,6 +160,8 @@ struct Prepared {
     scope: String,
     plan: Plan,
     secrets: Vec<Finding>,
+    /// The packages the change adds or moves to a new version.
+    dependencies: Vec<scan_dependencies::Found>,
     guidelines: String,
     guidelines_used: GuidelinesUsed,
     pull: Option<PullInfo>,
@@ -229,6 +240,9 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     let mut files = split_diff::parse(&diff);
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
+    // Read here, looked up in the run: lock files are not sent to the
+    // model, so their packages are taken before batching.
+    let dependencies = scan_dependencies::extract(&files);
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let manifests = match (checkout, found_manifests) {
         (Some(path), _) => manifests(path, &paths),
@@ -240,7 +254,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     // change under review cannot rewrite the rules it is reviewed by.
     let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, has_repo);
     let plan = split_diff::plan(files, config.batch_chars);
-    Ok(Prepared { scope, plan, secrets, guidelines, guidelines_used, pull })
+    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull })
 }
 
 /// The model for these settings: the API, or a command-line agent. It
@@ -335,12 +349,35 @@ pub fn run_with(
     run_with_host(req, config, llm, &config.github(), on_stage, on_progress)
 }
 
-/// A whole review with the model and the git host given.
+/// A whole review with the model and the git host given; the sources of
+/// known vulnerabilities are the settings' (`config.vuln_sources`).
 pub fn run_with_host(
     req: &Request,
     config: &Config,
     llm: &dyn ChatModel,
     host: &dyn GitHost,
+    on_stage: &mut dyn FnMut(Stage),
+    on_progress: &(dyn Fn(Progress) + Sync),
+) -> Result<RunResult, RunFailure> {
+    let built = match vulns::build_sources(&config.vuln_sources, &config.osv_url, &config.kev_url) {
+        Ok(built) => built,
+        Err(e) => {
+            let prompts = run_prompts::load(&config.prompts_dir);
+            return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(prompts.used) });
+        }
+    };
+    let sources: Vec<&dyn VulnSource> = built.iter().map(|s| s.as_ref()).collect();
+    run_with_sources(req, config, llm, host, &sources, on_stage, on_progress)
+}
+
+/// A whole review with the model, the git host and the sources of known
+/// vulnerabilities given (the seam the tests use).
+pub fn run_with_sources(
+    req: &Request,
+    config: &Config,
+    llm: &dyn ChatModel,
+    host: &dyn GitHost,
+    sources: &[&dyn VulnSource],
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
@@ -350,7 +387,7 @@ pub fn run_with_host(
         eprintln!("Instructions: {problem}");
     }
     let mut usage = Usage::new(&config.model);
-    let result = stages(req, config, llm, host, &prompts, &mut usage, on_stage, on_progress);
+    let result = stages(req, config, llm, host, sources, &prompts, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     settle(&mut usage, llm, config);
     match result {
@@ -365,14 +402,15 @@ fn stages(
     config: &Config,
     llm: &dyn ChatModel,
     host: &dyn GitHost,
+    sources: &[&dyn VulnSource],
     prompts: &Prompts,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<(Review, Option<PullInfo>)> {
     let mut clock = Instant::now();
-    let mut lap = |usage: &mut Usage, stage: Stage| {
-        usage.stages.insert(stage.name().to_string(), clock.elapsed().as_secs_f64());
+    let mut lap = |usage: &mut Usage, stage: &str| {
+        usage.stages.insert(stage.to_string(), clock.elapsed().as_secs_f64());
         clock = Instant::now();
     };
 
@@ -380,17 +418,37 @@ fn stages(
     // fails in `fetching`; splitting starts only after.
     on_stage(Stage::Fetching);
     let mut fetched = || {
-        lap(usage, Stage::Fetching);
+        lap(usage, Stage::Fetching.name());
         on_stage(Stage::Splitting);
     };
-    let Prepared { scope, plan, secrets, guidelines, guidelines_used, pull } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
     on_progress(Progress::Guidelines(guidelines_used.clone()));
-    lap(usage, Stage::Splitting);
+    lap(usage, Stage::Splitting.name());
+
+    let mut findings = secrets;
+    let mut skipped = plan.skipped;
+    // Known vulnerabilities in the packages the change adds: no model, and
+    // never sent to the second look. A source that cannot be reached makes
+    // the review incomplete rather than clean.
+    if !dependencies.is_empty() && !sources.is_empty() {
+        let scanned = scan_dependencies::scan(&dependencies, sources);
+        findings.extend(scanned.findings);
+        let mut files: Vec<&str> = Vec::new();
+        for d in &dependencies {
+            if !files.contains(&d.file.as_str()) {
+                files.push(&d.file);
+            }
+        }
+        for why in &scanned.unreachable {
+            for file in &files {
+                skipped.push(Skipped { file: file.to_string(), reason: format!("known vulnerabilities could not be checked: {why}"), by_design: false });
+            }
+        }
+        lap(usage, "dependencies");
+    }
 
     on_stage(Stage::Reviewing);
     let total = plan.batches.len();
-    let mut findings = secrets;
-    let mut skipped = plan.skipped;
     let mut dropped = 0;
     let mut done = 0;
     for group in plan.batches.chunks(BATCHES_AT_ONCE) {
@@ -429,7 +487,7 @@ fn stages(
     for (n, f) in findings.iter_mut().enumerate() {
         f.id = format!("f-{}", n + 1);
     }
-    lap(usage, Stage::Reviewing);
+    lap(usage, Stage::Reviewing.name());
 
     let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
     if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
@@ -437,7 +495,7 @@ fn stages(
         let mut used = ChatUsage::default();
         check_finding::check_all(llm, prompts, &mut findings, &sent, review_changes::SOURCE, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
         usage.tool("check-finding").add(&used);
-        lap(usage, Stage::Checking);
+        lap(usage, Stage::Checking.name());
     }
 
     on_stage(Stage::Reporting);
@@ -448,12 +506,15 @@ fn stages(
             files_reviewed.push(f.path.clone());
         }
     }
-    let status = if total == 0 {
-        Status::NothingToReview
-    } else if failed.is_empty() {
-        Status::Complete
-    } else {
+    // Something that should have been looked at and was not (a batch, a
+    // source of known vulnerabilities) makes it incomplete, even when no
+    // batch was sent.
+    let status = if !failed.is_empty() {
         Status::Incomplete
+    } else if total == 0 {
+        Status::NothingToReview
+    } else {
+        Status::Complete
     };
     Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used }, pull))
 }
@@ -501,7 +562,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into() }
     }
 
     fn request(text: &str) -> Request {
@@ -544,7 +605,7 @@ diff --git a/package-lock.json b/package-lock.json
         assert_eq!(review.findings[1].check.as_ref().unwrap().verdict, Verdict::Confirmed);
         // Defaults for the stack, said so; the secret never sent.
         assert_eq!(review.guidelines.source, GuidelinesSource::Default);
-        assert_eq!(review.guidelines.defaults, ["general", "typescript", "react"]);
+        assert_eq!(review.guidelines.defaults, ["general", "owasp", "typescript", "react"]);
         assert!(review.guidelines.notice.is_some());
         let seen = llm.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
@@ -730,5 +791,112 @@ diff --git a/package-lock.json b/package-lock.json
             assert_eq!(usage.cost_usd.is_some(), provider.route() == Route::Api, "{provider}");
             assert_eq!(serde_json::to_value(estimate(&request(DIFF), &c).unwrap().0).unwrap()["priced"], serde_json::json!(provider.route() == Route::Api));
         }
+    }
+
+    const LOCK_ONLY: &str = "diff --git a/package-lock.json b/package-lock.json
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -10,4 +10,4 @@
+     \"node_modules/minimist\": {
+-      \"version\": \"1.2.8\",
++      \"version\": \"0.0.8\",
+       \"dev\": true
+     },
+";
+
+    /// OSV as a table: minimist 0.0.8 has one critical vulnerability.
+    struct Osv;
+    impl VulnSource for Osv {
+        fn id(&self) -> &'static str {
+            "osv"
+        }
+        fn name(&self) -> &'static str {
+            "OSV.dev"
+        }
+        fn lookup(&self, packages: &[vulns::Package]) -> Result<Vec<(vulns::Package, Vec<vulns::Vulnerability>)>> {
+            let v = vulns::Vulnerability {
+                id: "GHSA-xvch-5gv4-984h".into(),
+                aliases: vec!["CVE-2021-44906".into()],
+                summary: "Prototype Pollution in minimist".into(),
+                severity: Some(9.8),
+                rating: None,
+                fixed_in: vec!["0.2.4".into(), "1.2.6".into()],
+                known_exploited: false,
+                source: "osv".into(),
+            };
+            Ok(packages.iter().filter(|p| p.name == "minimist").map(|p| (p.clone(), vec![v.clone()])).collect())
+        }
+    }
+
+    /// A source that cannot be reached.
+    struct Unreachable;
+    impl VulnSource for Unreachable {
+        fn id(&self) -> &'static str {
+            "osv"
+        }
+        fn name(&self) -> &'static str {
+            "OSV.dev"
+        }
+        fn lookup(&self, _: &[vulns::Package]) -> Result<Vec<(vulns::Package, Vec<vulns::Vulnerability>)>> {
+            bail!("OSV.dev: no connection")
+        }
+    }
+
+    fn host() -> Host {
+        Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) }
+    }
+
+    #[test]
+    fn a_lock_file_only_change_reports_its_known_vulnerabilities_without_a_model() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let r = run_with_sources(&request(LOCK_ONLY), &config(), &llm, &host(), &[&Osv], &mut |_| {}, &|_| {}).unwrap();
+        assert!(llm.seen.lock().unwrap().is_empty());
+        assert_eq!(r.review.status, Status::NothingToReview);
+        let f = &r.review.findings[0];
+        assert_eq!((f.id.as_str(), f.file.as_str(), f.line, f.severity, f.source.as_str()), ("f-1", "package-lock.json", 11, Severity::Critical, "scan-dependencies"));
+        assert_eq!(f.title, "`minimist` `0.0.8` has a known vulnerability (CVE-2021-44906)");
+        assert!(r.usage.stages.contains_key("dependencies") && r.usage.total().calls == 0);
+        assert_eq!(
+            r.review.headline(),
+            "Nothing was sent to the reviewer (no reviewable changes), but the checks that need no model (secrets, known vulnerabilities in dependencies) made 1 finding. This is not a clean result."
+        );
+    }
+
+    #[test]
+    fn dependency_findings_are_not_sent_to_the_second_look_and_no_sources_means_no_lookup() {
+        let both = format!("{DIFF}{LOCK_ONLY}");
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let r = run_with_sources(&request(&both), &config(), &llm, &host(), &[&Osv], &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Complete);
+        let got: Vec<(&str, &str, bool)> = r.review.findings.iter().map(|f| (f.id.as_str(), f.source.as_str(), f.check.is_some())).collect();
+        assert_eq!(got, [("f-1", "scan-secrets", false), ("f-2", "scan-dependencies", false), ("f-3", "review-changes", true)]);
+        assert_eq!(r.usage.by_tool["check-finding"].calls, 1);
+        // The lock file is still kept from the model.
+        assert!(llm.seen.lock().unwrap().iter().all(|s| !s.contains("minimist")));
+        // Sources `none`: nothing looked up, no stage time.
+        let r = run_with_sources(&request(LOCK_ONLY), &config(), &llm, &host(), &[], &mut |_| {}, &|_| {}).unwrap();
+        assert!(r.review.findings.is_empty() && !r.usage.stages.contains_key("dependencies"));
+        assert_eq!(r.review.status, Status::NothingToReview);
+        // From the settings: none built, so the same; an unknown name fails the run.
+        let r = run_with_host(&request(LOCK_ONLY), &config(), &llm, &host(), &mut |_| {}, &|_| {}).unwrap();
+        assert!(r.review.findings.is_empty());
+        let bad = Config { vuln_sources: vec!["nvd".into()], ..config() };
+        assert!(run_with_host(&request(LOCK_ONLY), &bad, &llm, &host(), &mut |_| {}, &|_| {}).unwrap_err().error.contains("the known ones are osv, kev"));
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_reached_makes_the_review_incomplete_not_clean() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let r = run_with_sources(&request(LOCK_ONLY), &config(), &llm, &host(), &[&Unreachable], &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Incomplete);
+        assert_eq!(
+            r.review.skipped.iter().filter(|s| !s.by_design).map(|s| (s.file.as_str(), s.reason.as_str())).collect::<Vec<_>>(),
+            [("package-lock.json", "known vulnerabilities could not be checked: OSV.dev could not be reached (no connection)")]
+        );
+        assert!(r.review.headline().contains("not a clean result"));
+        // With code reviewed too, it is still incomplete.
+        let both = format!("{DIFF}{LOCK_ONLY}");
+        let r = run_with_sources(&request(&both), &config(), &llm, &host(), &[&Unreachable], &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!((r.review.status, r.review.files_reviewed.clone()), (Status::Incomplete, vec!["app/page.tsx".to_string()]));
     }
 }

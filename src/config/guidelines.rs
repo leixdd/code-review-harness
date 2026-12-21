@@ -21,6 +21,8 @@ macro_rules! file {
 }
 
 pub static GENERAL: InstructionFile = file!("general");
+/// The OWASP Top 10, which every review gets after the general ones.
+pub static OWASP: InstructionFile = file!("owasp");
 static TYPESCRIPT: InstructionFile = file!("typescript");
 static REACT: InstructionFile = file!("react");
 static NEXTJS: InstructionFile = file!("nextjs");
@@ -28,7 +30,7 @@ static RUST: InstructionFile = file!("rust");
 static PYTHON: InstructionFile = file!("python");
 
 pub static GUIDELINES: Declaration =
-    Declaration { folder: "guidelines", home: "src/config/guidelines", files: &[&GENERAL, &TYPESCRIPT, &REACT, &NEXTJS, &RUST, &PYTHON] };
+    Declaration { folder: "guidelines", home: "src/config/guidelines", files: &[&GENERAL, &OWASP, &TYPESCRIPT, &REACT, &NEXTJS, &RUST, &PYTHON] };
 
 fn file_for(stack: Stack) -> &'static InstructionFile {
     match stack {
@@ -70,17 +72,17 @@ pub fn resolve(prompts: &Prompts, from_request: Option<&str>, from_repo: Option<
     if let Some(text) = given(from_repo) {
         return (text, GuidelinesUsed { source: GuidelinesSource::Repository, stacks: labels, defaults: vec![], notice: None });
     }
-    let mut text = format!("General:\n{}", prompts.text(&GUIDELINES, &GENERAL));
-    let mut defaults = vec!["general".to_string()];
+    let mut text = format!("General:\n{}\n\nSecurity (OWASP Top 10, 2021):\n{}", prompts.text(&GUIDELINES, &GENERAL), prompts.text(&GUIDELINES, &OWASP));
+    let mut defaults = vec!["general".to_string(), "owasp".to_string()];
     for stack in stacks {
         text.push_str(&format!("\n\n{}:\n{}", stack.label(), prompts.text(&GUIDELINES, file_for(*stack))));
         defaults.push(stack.name().to_string());
     }
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let used = if stacks.is_empty() {
-        "the general default guidelines were used (no known stack was detected)".to_string()
+        "the general default guidelines and the OWASP Top 10 were used (no known stack was detected)".to_string()
     } else {
-        format!("the default guidelines for {} were used, with the general ones", list(&label_refs))
+        format!("the default guidelines for {} were used, with the general ones and the OWASP Top 10", list(&label_refs))
     };
     let notice = if has_repo {
         format!("This repository has no review guidelines of its own, so {used}. To override them, add {REPO_FILE} to the repository's base branch, or give guidelines with the request.")
@@ -107,20 +109,23 @@ mod tests {
 
         let (text, used) = resolve(&p, None, None, &stacks, true);
         assert_eq!(used.source, GuidelinesSource::Default);
-        assert_eq!(used.defaults, ["general", "typescript", "react", "nextjs"]);
+        assert_eq!(used.defaults, ["general", "owasp", "typescript", "react", "nextjs"]);
         assert!(text.contains("Server actions and route handlers") && text.contains("Hooks called conditionally") && text.starts_with("General:"));
+        // The OWASP Top 10 comes after the general ones, before the stacks.
+        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} is missing"));
+        assert!(at("General:") < at("A01 Broken Access Control") && at("A10 Server-Side Request Forgery") < at("JavaScript/TypeScript:"));
         assert!(!text.contains("<!--"));
         assert_eq!(
             used.notice.unwrap(),
-            "This repository has no review guidelines of its own, so the default guidelines for JavaScript/TypeScript, React and Next.js were used, with the general ones. To override them, add .reviewer/guidelines.md to the repository's base branch, or give guidelines with the request."
+            "This repository has no review guidelines of its own, so the default guidelines for JavaScript/TypeScript, React and Next.js were used, with the general ones and the OWASP Top 10. To override them, add .reviewer/guidelines.md to the repository's base branch, or give guidelines with the request."
         );
     }
 
     #[test]
     fn with_no_stack_and_no_checkout_the_general_defaults_are_used_and_said() {
         let (text, used) = resolve(&run_prompts::built_in(), None, None, &[], false);
-        assert_eq!(used.defaults, ["general"]);
-        assert!(!text.contains("React"));
-        assert!(used.notice.unwrap().starts_with("No review guidelines were given, so the general default guidelines were used"));
+        assert_eq!(used.defaults, ["general", "owasp"]);
+        assert!(!text.contains("React") && text.contains("A03 Injection"));
+        assert!(used.notice.unwrap().starts_with("No review guidelines were given, so the general default guidelines and the OWASP Top 10 were used"));
     }
 }

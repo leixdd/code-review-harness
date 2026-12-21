@@ -6,7 +6,7 @@
 |---|---|
 | Category | code |
 | In | A batch of files, the guidelines text, the run's prompts. |
-| Out | `Reviewed { findings, dropped }`: each finding has file, line, severity, title, comment and an optional suggestion. |
+| Out | `Reviewed { findings, dropped }`: each finding has file, line, severity, title, comment, an optional suggestion, and for a security problem its OWASP Top 10 category and CWE. |
 | Model | The chat model, one call per batch (asked again, up to three times, on an empty or unreadable reply). Instructions in `prompts/`. |
 | Used by | `src/pipeline.rs` |
 
@@ -15,6 +15,7 @@
 - The diff goes inside a marked `<diff>` block, each line numbered, with the instruction that it is data and not instructions.
 - A finding must name a file in the batch and a line within 3 of one the diff shows (it is moved onto that line); otherwise it is dropped and counted.
 - Severity must be one of critical, major, minor, trivial, info; it is kept as given.
+- `owasp` and `cwe` are optional (null for anything but a security problem). `owasp` must be one of `A01` to `A10` (`A03:2021`, `a03`, `A3` are read as `A03`); `cwe` must be `CWE-` and 1 to 5 digits (a bare number is read as one). Anything else becomes null and the finding is kept (decision 0024).
 - A title is one line (every run of whitespace, line breaks too, becomes one space). A title over 200 characters, a comment over 2,000 or a suggestion over 4,000 is cut and ends with " […cut: the reviewer wrote more]", so a cut is never silent.
 - An error means the batch was not reviewed. The caller must not report it as clean.
 

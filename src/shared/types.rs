@@ -271,6 +271,79 @@ pub struct Finding {
     /// The second look, when one was made. It only labels: a finding is
     /// never removed because of it.
     pub check: Option<Check>,
+    /// The OWASP Top 10 (2021) category of a security finding: `A01` to
+    /// `A10`, validated (`owasp_id`); none for any other finding.
+    #[serde(default)]
+    pub owasp: Option<String>,
+    /// The weakness's CWE number, `CWE-89`, validated (`cwe_id`).
+    #[serde(default)]
+    pub cwe: Option<String>,
+}
+
+/// The OWASP Top 10 (2021): each category's id and its name. The ids are
+/// what a finding carries; the names are ours, never a model's.
+pub const OWASP_TOP_10: [(&str, &str); 10] = [
+    ("A01", "Broken Access Control"),
+    ("A02", "Cryptographic Failures"),
+    ("A03", "Injection"),
+    ("A04", "Insecure Design"),
+    ("A05", "Security Misconfiguration"),
+    ("A06", "Vulnerable and Outdated Components"),
+    ("A07", "Identification and Authentication Failures"),
+    ("A08", "Software and Data Integrity Failures"),
+    ("A09", "Security Logging and Monitoring Failures"),
+    ("A10", "Server-Side Request Forgery"),
+];
+
+/// An OWASP Top 10 category id as written anywhere (`A03`, `a03`, `A3`,
+/// `A03:2021`, `A03 Injection`) in its one spelling, `A03`; `None` for
+/// anything that is not one of the ten.
+pub fn owasp_id(text: &str) -> Option<String> {
+    let t = text.trim();
+    let t = t.split([':', ' ', '-', '_']).next().unwrap_or("");
+    let digits = t.strip_prefix(['A', 'a'])?;
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = digits.parse().ok()?;
+    (1..=10).contains(&n).then(|| format!("A{n:02}"))
+}
+
+/// The name of an OWASP Top 10 category id (`A03` → `Injection`).
+pub fn owasp_name(id: &str) -> Option<&'static str> {
+    OWASP_TOP_10.iter().find(|(i, _)| *i == id).map(|(_, n)| *n)
+}
+
+/// A CWE id in its one spelling, `CWE-89`: `CWE-` (any case, a space or
+/// none for the dash) and 1 to 5 digits; `None` for anything else.
+pub fn cwe_id(text: &str) -> Option<String> {
+    let t = text.trim();
+    let rest = t.get(..3).filter(|p| p.eq_ignore_ascii_case("cwe")).map(|_| &t[3..])?;
+    let digits = rest.strip_prefix(['-', ' ', '_']).unwrap_or(rest);
+    if digits.is_empty() || digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = digits.parse().ok()?;
+    (n > 0).then(|| format!("CWE-{n}"))
+}
+
+/// A finding's tag in words: `OWASP A03 Injection · CWE-89`; `None` when
+/// it has neither.
+pub fn security_tag(f: &Finding) -> Option<String> {
+    let owasp = f.owasp.as_deref().and_then(|id| owasp_name(id).map(|n| format!("OWASP {id} {n}")));
+    match (owasp, f.cwe.as_deref()) {
+        (Some(o), Some(c)) => Some(format!("{o} · {c}")),
+        (Some(o), None) => Some(o),
+        (None, Some(c)) => Some(c.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// The findings tagged with an OWASP category, counted per category in the
+/// Top 10's order: `(id, name, count)`, only categories with a finding.
+pub fn by_owasp<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Vec<(&'static str, &'static str, usize)> {
+    let tags: Vec<&str> = findings.into_iter().filter_map(|f| f.owasp.as_deref()).collect();
+    OWASP_TOP_10.iter().map(|(id, name)| (*id, *name, tags.iter().filter(|t| *t == id).count())).filter(|(_, _, n)| *n > 0).collect()
 }
 
 impl Finding {
@@ -352,7 +425,7 @@ impl Review {
                 plural(self.skipped.iter().filter(|s| !s.by_design).count(), "part", "parts")
             ),
             Status::NothingToReview if self.findings.is_empty() => "Nothing was reviewed: the diff holds no reviewable changes. This is not a clean result.".to_string(),
-            Status::NothingToReview => format!("Nothing was sent for review (no reviewable changes), but the local checks made {found}. This is not a clean result."),
+            Status::NothingToReview => format!("Nothing was sent to the reviewer (no reviewable changes), but the checks that need no model (secrets, known vulnerabilities in dependencies) made {found}. This is not a clean result."),
         }
     }
 }
@@ -421,5 +494,38 @@ mod tests {
         assert_eq!(Severity::parse(" MAJOR "), Some(Severity::Major));
         assert_eq!(Severity::parse("warning"), None);
         assert_eq!(serde_json::to_string(&Severity::Trivial).unwrap(), "\"trivial\"");
+    }
+
+    #[test]
+    fn owasp_ids_and_cwe_ids_are_read_in_one_spelling_or_refused() {
+        for (given, want) in [("A03", "A03"), ("a03", "A03"), ("A3", "A03"), ("A03:2021", "A03"), (" A10 ", "A10"), ("A01 Broken Access Control", "A01"), ("a7", "A07")] {
+            assert_eq!(owasp_id(given).as_deref(), Some(want), "{given}");
+        }
+        for bad in ["", "A00", "A11", "A100", "B03", "A", "03", "A0x", "Injection", "null", "A-3"] {
+            assert_eq!(owasp_id(bad), None, "{bad}");
+        }
+        for (given, want) in [("CWE-89", "CWE-89"), ("cwe-79", "CWE-79"), ("CWE 798", "CWE-798"), ("CWE1395", "CWE-1395"), ("CWE-00089", "CWE-89")] {
+            assert_eq!(cwe_id(given).as_deref(), Some(want), "{given}");
+        }
+        for bad in ["", "CWE-", "CWE-123456", "CWE-0", "89", "CVE-2021-1234", "CWE-8a", "CWE--89", "cwe-89; drop"] {
+            assert_eq!(cwe_id(bad), None, "{bad}");
+        }
+        assert_eq!(OWASP_TOP_10.len(), 10);
+        assert_eq!(owasp_name("A06"), Some("Vulnerable and Outdated Components"));
+    }
+
+    #[test]
+    fn a_stored_finding_without_tags_still_loads_and_the_tag_reads_in_words() {
+        let old = r#"{"id":"f-1","file":"a.rs","line":1,"severity":"minor","title":"t","comment":"c","suggestion":null,"source":"review-changes","check":null}"#;
+        let mut f: Finding = serde_json::from_str(old).unwrap();
+        assert_eq!((f.owasp.as_deref(), f.cwe.as_deref(), security_tag(&f)), (None, None, None));
+        f.owasp = Some("A03".into());
+        f.cwe = Some("CWE-89".into());
+        assert_eq!(security_tag(&f).as_deref(), Some("OWASP A03 Injection · CWE-89"));
+        let mut g = f.clone();
+        g.cwe = None;
+        let mut h = f.clone();
+        h.owasp = Some("A01".into());
+        assert_eq!(by_owasp([&f, &g, &h]), [("A01", "Broken Access Control", 1), ("A03", "Injection", 2)]);
     }
 }

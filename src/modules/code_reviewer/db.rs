@@ -135,6 +135,15 @@ pub async fn settings(pool: &PgPool) -> sqlx::Result<(i32, i64, i64)> {
     .await
 }
 
+/// The sources of known vulnerabilities a review uses (read when it starts).
+pub async fn vulnerability_sources(pool: &PgPool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT vulnerability_sources FROM settings WHERE id").fetch_one(pool).await
+}
+
+pub async fn set_vulnerability_sources(pool: &PgPool, sources: &[String]) -> sqlx::Result<()> {
+    sqlx::query("UPDATE settings SET vulnerability_sources = $1, updated_at = now() WHERE id").bind(sources).execute(pool).await.map(|_| ())
+}
+
 pub async fn set_max_concurrent(pool: &PgPool, limit: i32) -> sqlx::Result<()> {
     sqlx::query("UPDATE settings SET max_concurrent_reviews = $1, updated_at = now() WHERE id").bind(limit).execute(pool).await.map(|_| ())
 }

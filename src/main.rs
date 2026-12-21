@@ -9,6 +9,7 @@ use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{CliSettings, Provider, StoredProvider, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
+use reviewer::shared::vulns;
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::report;
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
@@ -99,6 +100,15 @@ pub struct ModelArgs {
     /// A GitHub token; else GITHUB_TOKEN, GH_TOKEN, then the GitHub CLI's login (gh auth token).
     #[arg(long, env = "REVIEWER_GITHUB_TOKEN", hide_env_values = true)]
     github_token: Option<String>,
+    /// Where the packages a change adds are looked up for known vulnerabilities: a comma list of osv (OSV.dev) and kev (CISA's list of vulnerabilities exploited in the wild), or none to turn the check off.
+    #[arg(long, env = "REVIEWER_VULN_SOURCES", default_value = "osv,kev")]
+    vuln_sources: String,
+    /// OSV.dev's API (a mirror, or a stand-in).
+    #[arg(long, env = "REVIEWER_OSV_URL", default_value = vulns::DEFAULT_OSV_URL)]
+    osv_url: String,
+    /// CISA's catalogue of known exploited vulnerabilities, as JSON (a mirror, or a stand-in).
+    #[arg(long, env = "REVIEWER_KEV_URL", default_value = vulns::DEFAULT_KEV_URL)]
+    kev_url: String,
 }
 
 impl ModelArgs {
@@ -126,6 +136,9 @@ impl ModelArgs {
                 None if need_github => github::resolve_token().map(|(t, _)| t),
                 None => None,
             },
+            vuln_sources: vulns::parse_sources(&self.vuln_sources).map_err(|e| anyhow::anyhow!("--vuln-sources: {e}"))?,
+            osv_url: self.osv_url,
+            kev_url: self.kev_url,
         })
     }
 }
@@ -284,5 +297,20 @@ mod tests {
         // Usage stored before providers (no name) is still the API.
         let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
         assert_eq!(spent(&old), "Actual cost: $0.2500 (0 call(s), 0 input and 0 output tokens).");
+    }
+
+    #[test]
+    fn the_vulnerability_sources_default_to_both_and_none_turns_them_off() {
+        let config = |extra: &[&str]| {
+            let mut argv = vec!["reviewer", "--provider", "claude-cli"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).unwrap().provider.config(false, false)
+        };
+        assert_eq!(config(&[]).unwrap().vuln_sources, ["osv", "kev"]);
+        assert_eq!(config(&["--vuln-sources", "osv"]).unwrap().vuln_sources, ["osv"]);
+        assert!(config(&["--vuln-sources", "none"]).unwrap().vuln_sources.is_empty());
+        let e = config(&["--vuln-sources", "osv,nvd"]).unwrap_err().to_string();
+        assert!(e.contains("\"nvd\" is not a known vulnerability source; the known ones are osv, kev."), "{e}");
+        assert_eq!(config(&[]).unwrap().osv_url, "https://api.osv.dev");
     }
 }

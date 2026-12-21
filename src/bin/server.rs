@@ -6,6 +6,7 @@ use reviewer::pipeline::Config;
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{CliSettings, Provider, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
+use reviewer::shared::vulns;
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::path::PathBuf;
@@ -70,6 +71,12 @@ struct Args {
     prompts_dir: PathBuf,
     #[arg(long, env = "REVIEWER_BATCH_CHARS", default_value_t = DEFAULT_BATCH_CHARS)]
     batch_chars: usize,
+    /// OSV.dev's API (a mirror, or a stand-in). Which sources a review uses is a setting (the Settings page).
+    #[arg(long, env = "REVIEWER_OSV_URL", default_value = vulns::DEFAULT_OSV_URL)]
+    osv_url: String,
+    /// CISA's catalogue of known exploited vulnerabilities, as JSON (a mirror, or a stand-in).
+    #[arg(long, env = "REVIEWER_KEV_URL", default_value = vulns::DEFAULT_KEV_URL)]
+    kev_url: String,
 }
 
 #[tokio::main]
@@ -102,6 +109,10 @@ async fn main() -> Result<()> {
         batch_chars: args.batch_chars,
         github_api_url: args.github_api_url,
         github_token: github.as_ref().map(|(t, _)| t.clone()),
+        // Each review uses the Settings page's list, read when it starts.
+        vuln_sources: vulns::default_sources(),
+        osv_url: args.osv_url,
+        kev_url: args.kev_url,
     };
     let settings = Settings {
         database_url: args.database_url,

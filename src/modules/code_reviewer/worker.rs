@@ -95,7 +95,12 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         }
     });
 
-    let config = state.config.clone();
+    // The vulnerability sources as the Settings page has them now.
+    let mut config = state.config.clone();
+    match db::vulnerability_sources(&state.pool).await {
+        Ok(sources) => config.vuln_sources = sources,
+        Err(e) => eprintln!("review {id}: reading the vulnerability sources failed, so the server's defaults are used: {e}"),
+    }
     let result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();
         pipeline::run(

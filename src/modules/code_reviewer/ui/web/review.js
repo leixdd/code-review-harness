@@ -12,6 +12,42 @@ import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 
+// The OWASP Top 10 (2021): the ids a finding may carry (checked by the
+// server) and our names for them.
+const OWASP = {
+  A01: "Broken Access Control",
+  A02: "Cryptographic Failures",
+  A03: "Injection",
+  A04: "Insecure Design",
+  A05: "Security Misconfiguration",
+  A06: "Vulnerable and Outdated Components",
+  A07: "Identification and Authentication Failures",
+  A08: "Software and Data Integrity Failures",
+  A09: "Security Logging and Monitoring Failures",
+  A10: "Server-Side Request Forgery",
+};
+
+function owaspOf(f) {
+  return f.owasp && Object.hasOwn(OWASP, f.owasp) ? f.owasp : null;
+}
+
+// "OWASP A03 Injection · CWE-89" as badges, or nothing.
+function securityTag(f) {
+  const id = owaspOf(f);
+  const cwe = typeof f.cwe === "string" && /^CWE-\d{1,5}$/.test(f.cwe) ? f.cwe : null;
+  if (!id && !cwe) return null;
+  return h("span", { class: "security-tag" },
+    id ? h("span", { class: "badge owasp" }, `OWASP ${id} ${OWASP[id]}`) : null,
+    cwe ? h("span", { class: "badge cwe" }, cwe) : null);
+}
+
+// The findings tagged with an OWASP category, counted per category.
+function byOwasp(findings) {
+  return Object.keys(OWASP)
+    .map((id) => [id, findings.filter((f) => owaspOf(f) === id).length])
+    .filter(([, n]) => n > 0);
+}
+
 function rejected(f) {
   return f.check && f.check.verdict === "rejected";
 }
@@ -24,7 +60,7 @@ function finding(f) {
         f.check.reason)
     : null;
   return h("article", { class: "finding sev-" + f.severity },
-    h("header", {}, h("span", { class: "badge sev" }, f.severity), h("code", {}, `${f.file}:${f.line}`)),
+    h("header", {}, h("span", { class: "badge sev" }, f.severity), h("code", {}, `${f.file}:${f.line}`), securityTag(f)),
     h("h3", {}, f.title),
     h("p", {}, f.comment),
     f.suggestion ? h("div", { class: "suggestion" }, h("span", { class: "muted" }, "Suggested fix"), h("pre", {}, f.suggestion)) : null,
@@ -90,6 +126,11 @@ function done(r) {
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
+  const security = byOwasp(kept);
+  if (security.length) {
+    out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),
+      h("ul", {}, security.map(([id, n]) => h("li", {}, `${id} ${OWASP[id]}: ${n}`)))));
+  }
   if (kept.length) out.push(h("section", {}, h("h2", {}, `Findings (${kept.length})`), kept.map(finding)));
   if (doubtful.length) {
     out.push(h("section", {}, h("h2", {}, `Likely false positives (${doubtful.length})`),

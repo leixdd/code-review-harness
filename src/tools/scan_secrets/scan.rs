@@ -102,6 +102,9 @@ pub fn scan_and_redact(files: &mut [DiffFile], first_id: usize) -> Vec<Finding> 
                     suggestion: None,
                     source: SOURCE.to_string(),
                     check: None,
+                    // Hard-coded credentials: OWASP's home for them.
+                    owasp: Some("A07".to_string()),
+                    cwe: Some("CWE-798".to_string()),
                 });
             }
         }

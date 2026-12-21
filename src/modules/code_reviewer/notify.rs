@@ -63,8 +63,8 @@ pub fn pulls(repository_id: Uuid) -> Value {
     json!({ "repository_id": repository_id })
 }
 
-pub fn settings(limit: i32) -> Value {
-    json!({ "max_concurrent_reviews": limit })
+pub fn settings(limit: i32, vulnerability_sources: &[String]) -> Value {
+    json!({ "max_concurrent_reviews": limit, "vulnerability_sources": vulnerability_sources })
 }
 
 /// `queue.changed` with the counts now (the settings query). A failed
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(keys(&post_failed(id)), ["id"]);
         assert_eq!(keys(&queue(1, 2, 3)), ["max_concurrent_reviews", "queued", "running"]);
         assert_eq!(keys(&pulls(id)), ["repository_id"]);
-        assert_eq!(keys(&settings(3)), ["max_concurrent_reviews"]);
+        assert_eq!(keys(&settings(3, &["osv".into()])), ["max_concurrent_reviews", "vulnerability_sources"]);
     }
 
     #[test]

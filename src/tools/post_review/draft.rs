@@ -1,4 +1,4 @@
-use crate::shared::types::{Finding, GuidelinesSource, Review, Severity};
+use crate::shared::types::{by_owasp, security_tag, Finding, GuidelinesSource, Review, Severity};
 use serde::{Deserialize, Serialize};
 
 /// Line comments posted at most; the rest are listed in the summary.
@@ -246,7 +246,12 @@ fn fenced(text: &str) -> String {
 
 /// One finding as the text of its line comment.
 fn comment(f: &Finding) -> String {
-    let mut out = format!("**{}**: {}\n\n{}", f.severity.name().to_uppercase(), title(&f.title), neutralise_block(&closed(f.comment.trim())));
+    let mut out = format!("**{}**: {}\n\n", f.severity.name().to_uppercase(), title(&f.title));
+    // The ids are validated and the names are ours.
+    if let Some(tag) = security_tag(f) {
+        out.push_str(&format!("_{tag}_\n\n"));
+    }
+    out.push_str(&neutralise_block(&closed(f.comment.trim())));
     if let Some(s) = f.suggestion.as_deref().filter(|s| !s.trim().is_empty()) {
         out.push_str(&format!("\n\nSuggested fix:\n\n{}", fenced(s)));
     }
@@ -295,6 +300,13 @@ pub fn draft(review: &Review) -> Draft {
     } else {
         body.push_str(&format!("\nFindings: {} ({} on the lines below).\n", counts.join(", "), plural(inline.len(), "comment", "comments")));
     }
+    let security = by_owasp(kept.iter().copied());
+    if !security.is_empty() {
+        body.push_str("\nSecurity findings by OWASP category:\n\n");
+        for (id, name, n) in security {
+            body.push_str(&format!("- {id} {name}: {n}\n"));
+        }
+    }
     if !over.is_empty() {
         body.push_str(&format!("\n### More findings\n\nOnly {MAX_INLINE} are posted on lines; these are the rest.\n"));
         for f in over {
@@ -318,7 +330,7 @@ pub fn draft(review: &Review) -> Draft {
     if review.dropped > 0 {
         body.push_str(&format!("\n{} the reviewer proposed pointed at no line of the diff and {} dropped.\n", plural(review.dropped as usize, "finding", "findings"), if review.dropped == 1 { "was" } else { "were" }));
     }
-    if !review.checked && review.findings.iter().any(|f| f.source != "scan-secrets") {
+    if !review.checked && review.findings.iter().any(|f| f.source == "review-changes") {
         body.push_str("\nThe findings were not checked a second time.\n");
     }
     if body.chars().count() > MAX_BODY_CHARS {
@@ -350,6 +362,8 @@ mod tests {
             suggestion: None,
             source: "review-changes".into(),
             check: verdict.map(|verdict| Check { verdict, confidence: Some(0.9), reason: "because".into() }),
+            owasp: None,
+            cwe: None,
         }
     }
 
@@ -497,5 +511,20 @@ mod tests {
         // Nor does one close a block.
         assert_eq!(closed("```\nb\n    ```"), "```\nb\n    ```\n```");
         assert_eq!(closed("```\nb\n   ```"), "```\nb\n   ```");
+    }
+
+    #[test]
+    fn a_security_finding_is_posted_with_its_tag_and_counted_by_category() {
+        let mut sql = finding("f-1", Severity::Critical, Some(Verdict::Confirmed));
+        sql.owasp = Some("A03".into());
+        sql.cwe = Some("CWE-89".into());
+        let mut rejected = finding("f-2", Severity::Major, Some(Verdict::Rejected));
+        rejected.owasp = Some("A01".into());
+        let d = draft(&review(vec![sql, rejected, finding("f-3", Severity::Minor, None)]));
+        assert!(d.comments[0].body.starts_with("**CRITICAL**: title f-1\n\n_OWASP A03 Injection · CWE-89_\n\nwhy"), "{}", d.comments[0].body);
+        assert!(!d.comments[1].body.contains("OWASP"));
+        // Only the findings not rejected are counted.
+        assert!(d.body.contains("\nSecurity findings by OWASP category:\n\n- A03 Injection: 1\n") && !d.body.contains("A01"), "{}", d.body);
+        assert!(!draft(&review(vec![finding("f-3", Severity::Minor, None)])).body.contains("OWASP"));
     }
 }

@@ -8,6 +8,7 @@ One job each, one folder each. A tool uses only `platform/` and `shared/`; it im
 | [`split_diff`](split_diff/README.md) | Parse the diff, leave out what is not reviewed, batch the rest. | no |
 | [`detect_stack`](detect_stack/README.md) | Say which stacks the change is built on. | no |
 | [`scan_secrets`](scan_secrets/README.md) | Find and redact secrets on added lines. | no |
+| [`scan_dependencies`](scan_dependencies/README.md) | Report known vulnerabilities (OSV.dev, CISA KEV) in the packages a change adds. | no |
 | [`review_changes`](review_changes/README.md) | Review one batch against the guidelines. | yes |
 | [`check_finding`](check_finding/README.md) | Take a second look at one finding and label it. | yes |
 | [`estimate`](estimate/README.md) | Say what a review will cost before it runs. | no |

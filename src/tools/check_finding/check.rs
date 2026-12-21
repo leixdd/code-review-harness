@@ -110,7 +110,7 @@ mod tests {
     }
 
     fn finding(id: &str, line: u32, source: &str) -> Finding {
-        Finding { id: id.into(), file: "a.rs".into(), line, severity: Severity::Major, title: "T".into(), comment: "C".into(), suggestion: None, source: source.into(), check: None }
+        Finding { id: id.into(), file: "a.rs".into(), line, severity: Severity::Major, title: "T".into(), comment: "C".into(), suggestion: None, source: source.into(), check: None, owasp: None, cwe: None }
     }
 
     struct Echo(Mutex<Vec<String>>);

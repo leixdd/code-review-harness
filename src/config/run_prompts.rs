@@ -29,7 +29,7 @@ mod tests {
         let from_tree = load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts"));
         assert!(from_tree.used.problems.is_empty(), "{:?}", from_tree.used.problems);
         assert!(from_tree.used.built_in.is_empty());
-        assert_eq!(from_tree.used.from_folder.len(), 4 + 6);
+        assert_eq!(from_tree.used.from_folder.len(), 4 + 7);
         assert_eq!(from_tree.used.fingerprint, built_in().used.fingerprint);
     }
 }

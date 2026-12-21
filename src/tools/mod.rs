@@ -18,16 +18,18 @@ pub mod list_pull_requests;
 pub mod post_review;
 pub mod report;
 pub mod review_changes;
+pub mod scan_dependencies;
 pub mod scan_secrets;
 pub mod split_diff;
 
 /// Every tool: its folder, what it works on and its descriptive name, as
 /// each declares them in its `mod.rs`; `docs/tools.md` lists the same.
-pub const TOOLS: [(&str, Material, &str); 11] = [
+pub const TOOLS: [(&str, Material, &str); 12] = [
     ("fetch_diff", fetch_diff::CATEGORY, fetch_diff::NAME),
     ("split_diff", split_diff::CATEGORY, split_diff::NAME),
     ("detect_stack", detect_stack::CATEGORY, detect_stack::NAME),
     ("scan_secrets", scan_secrets::CATEGORY, scan_secrets::NAME),
+    ("scan_dependencies", scan_dependencies::CATEGORY, scan_dependencies::NAME),
     ("review_changes", review_changes::CATEGORY, review_changes::NAME),
     ("check_finding", check_finding::CATEGORY, check_finding::NAME),
     ("estimate", estimate::CATEGORY, estimate::NAME),

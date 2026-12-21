@@ -16,9 +16,10 @@ src/
                       a git host's RepoInfo, PullRequest, ReviewPost
     git.rs            git as a program: checked revisions, no shell
     github.rs         the GitHost trait and GitHub's REST API; the token (environment, else `gh auth token`)
+    vulns.rs          known vulnerabilities: the VulnSource trait, OSV.dev and CISA KEV (HTTPS, no model)
   tools/           2  one job each, one folder each (docs/tools.md); closed
     mod.rs            the registry: TOOLS, MODEL_TOOLS
-    fetch_diff/ split_diff/ detect_stack/ scan_secrets/
+    fetch_diff/ split_diff/ detect_stack/ scan_secrets/ scan_dependencies/
     review_changes/ check_finding/   (each with instructions.rs and prompts/)
     estimate/ report/
     list_pull_requests/ fetch_pull_request/ post_review/   (a git host's pull requests)
@@ -53,10 +54,11 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 ## A review, stage by stage (`pipeline::run`)
 
 1. **Fetching.** `fetch_diff` (a checkout), the pasted text, or `fetch_pull_request` (a pull request on GitHub: its diff and head commit, and the repository's guidelines and root `package.json` read at its base branch).
-2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
+2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `scan_dependencies::extract` reads the packages the change adds from the dependency files (lock files stay out of the model's batches); `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
+   Then, when the change adds a package and a source is on, `scan_dependencies::scan` looks them up in the sources of known vulnerabilities (OSV.dev, CISA KEV; no model, `usage.stages["dependencies"]`); a source not reached lists the dependency file as not checked (decision 0025).
 3. **Reviewing.** `review_changes` per batch, three at a time. A batch with no usable answer after three attempts is listed as not reviewed.
 4. **Checking.** `check_finding` per finding, four at a time. Labels only.
-5. **Reporting.** The `Review` is put together: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings means clean.
+5. **Reporting.** The `Review` is put together: `complete`, `incomplete` (anything that should have been looked at and was not) or `nothing_to_review`. Only `complete` with no findings means clean.
 
 `pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 and stop: no model is called.
 

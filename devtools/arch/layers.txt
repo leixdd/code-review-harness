@@ -20,6 +20,7 @@ platform/prompts 0     # the prompt engine: files, comments, placeholders, finge
 shared/types 1         # Material, Severity, Stack, the parsed diff, Finding, Review
 shared/git 1           # running git as a program
 shared/github 1        # a git host's pull requests: the GitHost trait and GitHub's REST API
+shared/vulns 1         # known vulnerabilities: the VulnSource trait, OSV.dev and CISA KEV
 
 # 2. Tools (src/tools/<tool>/): one job each.
 closed 2
@@ -27,6 +28,7 @@ tools/fetch_diff 2       # a diff from a git checkout
 tools/split_diff 2       # parse a diff, leave out what is not reviewed, batch the rest
 tools/detect_stack 2     # the stacks a change is built on
 tools/scan_secrets 2     # find and redact secrets in added lines
+tools/scan_dependencies 2  # known vulnerabilities in the dependencies a change adds
 tools/review_changes 2   # the chat model reviews a batch
 tools/check_finding 2    # the chat model checks a finding
 tools/estimate 2         # what a review will cost
