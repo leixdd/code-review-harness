@@ -27,6 +27,30 @@ pub trait ChatModel: Sync {
     fn token_prices(&self) -> Option<(f64, f64)> {
         None
     }
+    /// The most output tokens one reply may use, where the model has such a
+    /// limit: a reply with no text that used them all ran out before
+    /// answering, and asking the same again would only pay for it twice.
+    fn output_limit(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The default limit on a reply's output tokens, thinking included. A
+/// reasoning model thinks before it answers and the thinking counts: at
+/// 8,000 (the first value) a review of a 24,000-character batch often used
+/// every token thinking and sent no answer at all.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 32_000;
+
+/// The limit in use: `REVIEWER_MAX_OUTPUT_TOKENS`, else the default.
+pub fn max_output_tokens() -> u64 {
+    std::env::var("REVIEWER_MAX_OUTPUT_TOKENS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (256..=400_000).contains(n)).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
+/// Whether a reply with no text ran out of output tokens: it used at least
+/// the model's limit (a little under counts, as providers stop a few short).
+fn ran_out(limit: Option<u64>, usage: Option<TokenUsage>) -> Option<u64> {
+    let (limit, used) = (limit?, usage?.completion_tokens);
+    (used + 16 >= limit).then_some(limit)
 }
 
 /// How many times a request is asked before giving up.
@@ -51,7 +75,14 @@ pub fn complete_parsed<T>(
                 usage.add_reply(reply.usage);
                 match reply.content {
                     Some(text) => parse(&text),
-                    None => Err(anyhow!("the model sent a reply with no text")),
+                    // Out of output tokens: the same request would end the
+                    // same way, so it is not asked again.
+                    None => match ran_out(llm.output_limit(), reply.usage) {
+                        Some(limit) => bail!(
+                            "the model used all {limit} output tokens thinking and gave no answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)"
+                        ),
+                        None => Err(anyhow!("the model sent a reply with no text")),
+                    },
                 }
             }
             Err(e) => {
@@ -92,7 +123,7 @@ impl ChatModel for OpenAiCompatChat {
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
-            "max_tokens": 8000,
+            "max_tokens": max_output_tokens(),
         });
         let resp = http()?.post(&url).bearer_auth(&self.api_key).json(&body).send().with_context(|| format!("calling {url}"))?;
         let status = resp.status();
@@ -105,6 +136,10 @@ impl ChatModel for OpenAiCompatChat {
 
     /// Some servers' model lists carry prices in 1/10000 of a dollar per
     /// million tokens. Others leave the fields out, and this is `None`.
+    fn output_limit(&self) -> Option<u64> {
+        Some(max_output_tokens())
+    }
+
     fn token_prices(&self) -> Option<(f64, f64)> {
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
         let list: serde_json::Value = http().ok()?.get(url).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
@@ -156,6 +191,31 @@ mod tests {
         let v = complete_parsed(&llm, "s", "u", "test", json_object, &mut usage).unwrap();
         assert_eq!(v["a"], 1);
         assert_eq!((usage.calls, usage.failed_calls, usage.prompt_tokens), (2, 1, 20));
+    }
+
+    /// A model that stops at its output limit with nothing said.
+    struct Exhausted(Mutex<u32>);
+    impl ChatModel for Exhausted {
+        fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+            *self.0.lock().unwrap() += 1;
+            Ok(ChatReply { content: None, usage: Some(TokenUsage { prompt_tokens: 100, completion_tokens: 4_000 }) })
+        }
+        fn output_limit(&self) -> Option<u64> {
+            Some(4_000)
+        }
+    }
+
+    #[test]
+    fn a_reply_that_ran_out_of_output_tokens_is_not_asked_again() {
+        let llm = Exhausted(Mutex::new(0));
+        let mut usage = ChatUsage::default();
+        let e = complete_parsed(&llm, "s", "u", "test", json_object, &mut usage).unwrap_err();
+        assert!(e.to_string().contains("used all 4000 output tokens"), "{e}");
+        // One call, counted, no retry.
+        assert_eq!((*llm.0.lock().unwrap(), usage.calls, usage.completion_tokens), (1, 1, 4_000));
+        assert_eq!(ran_out(Some(8_000), Some(TokenUsage { prompt_tokens: 1, completion_tokens: 7_990 })), Some(8_000));
+        assert_eq!(ran_out(Some(8_000), Some(TokenUsage { prompt_tokens: 1, completion_tokens: 900 })), None);
+        assert_eq!(ran_out(None, Some(TokenUsage { prompt_tokens: 1, completion_tokens: 9_000 })), None);
     }
 
     #[test]
