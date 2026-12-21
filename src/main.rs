@@ -4,10 +4,10 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, Config, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, CheckChoice, Checker, ClassifierConfig, Config, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
-use reviewer::platform::provider::{CliSettings, Provider, StoredProvider, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::report;
@@ -60,7 +60,7 @@ pub struct ModelArgs {
     /// Where the model calls go: api (an OpenAI-compatible API, paid per call), claude-cli (Claude Code headless on this machine's login) or opencode-cli (OpenCode headless on this machine's login).
     #[arg(long, env = "REVIEWER_PROVIDER", default_value = "api")]
     provider: Provider,
-    /// The chat model. With api: any model the server at --llm-url offers (default deepseek/deepseek-v4.1-flash). With a command-line agent: passed as its --model only when set.
+    /// The chat model. With api: any model the server at --llm-url offers (default deepseek/deepseek-v4.1-flash). With claude-cli: passed as its --model (default opus). With opencode-cli: passed as its --model only when set.
     #[arg(long, env = "REVIEWER_MODEL")]
     model: Option<String>,
     /// The Claude Code program (for --provider claude-cli).
@@ -75,6 +75,9 @@ pub struct ModelArgs {
     /// Seconds one call to a command-line agent may take before it is stopped.
     #[arg(long, env = "REVIEWER_CLI_TIMEOUT_SECS", default_value_t = DEFAULT_CLI_TIMEOUT_SECS)]
     cli_timeout_secs: u64,
+    /// Claude Code's effort (its --effort): low, medium, high, xhigh, max, or default for none (default medium). Not passed to OpenCode.
+    #[arg(long, env = "REVIEWER_CLI_EFFORT", value_parser = parse_cli_effort)]
+    cli_effort: Option<String>,
     /// An OpenAI-compatible API: Novita by default; OpenRouter, Gemini's OpenAI endpoint or a local server work the same way.
     #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
     llm_url: String,
@@ -99,6 +102,21 @@ pub struct ModelArgs {
     /// A GitHub token; else GITHUB_TOKEN, GH_TOKEN, then the GitHub CLI's login (gh auth token).
     #[arg(long, env = "REVIEWER_GITHUB_TOKEN", hide_env_values = true)]
     github_token: Option<String>,
+    /// Which model takes the second look at each finding: decision (Novita's decision model: a yes/no and a probability, far cheaper), chat (the chat model) or auto (decision whenever there is a key for it, whatever the provider; else chat).
+    #[arg(long, env = "REVIEWER_CHECK_WITH", default_value = "auto")]
+    check_with: CheckChoice,
+    /// The decision endpoint (default Novita's).
+    #[arg(long, env = "REVIEWER_CLASSIFIER_URL")]
+    classifier_url: Option<String>,
+    /// The decision model's key; else REVIEWER_API_KEY (unless that is another API server's), else NOVITA_API_KEY.
+    #[arg(long, env = "REVIEWER_CLASSIFIER_KEY", hide_env_values = true)]
+    classifier_key: Option<String>,
+    /// The decision model.
+    #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL", default_value = DEFAULT_CLASSIFIER_MODEL)]
+    classifier_model: String,
+    /// US dollars per million input tokens of the decision model (its output is not billed).
+    #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
+    classifier_price: f64,
 }
 
 impl ModelArgs {
@@ -106,13 +124,22 @@ impl ModelArgs {
     /// `need_github`: whether a GitHub token is looked for (only a pull
     /// request needs one, so `gh` is not asked otherwise).
     fn config(self, need_key: bool, need_github: bool) -> Result<Config> {
-        let api_key = self.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+        let novita_key = std::env::var("NOVITA_API_KEY").ok();
+        let classifier_key = pipeline::classifier_key(self.classifier_key.as_deref(), self.api_key.as_deref(), novita_key.as_deref(), self.provider, &self.llm_url);
+        let api_key = self.api_key.or(novita_key).filter(|k| !k.trim().is_empty());
         if need_key && self.provider == Provider::Api && api_key.is_none() {
             bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
         }
-        Ok(Config {
+        let classifier = ClassifierConfig {
+            check_with: self.check_with,
+            url: self.classifier_url.filter(|u| !u.trim().is_empty()),
+            api_key: classifier_key,
+            model: self.classifier_model,
+            price: self.classifier_price,
+        };
+        let config = Config {
             provider: self.provider,
-            cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs),
+            cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs, self.cli_effort),
             llm_url: self.llm_url,
             api_key: api_key.unwrap_or_default(),
             model: self.provider.model(self.model.as_deref()),
@@ -126,7 +153,12 @@ impl ModelArgs {
                 None if need_github => github::resolve_token().map(|(t, _)| t),
                 None => None,
             },
-        })
+            classifier,
+        };
+        if need_key && pipeline::checker(&config) == Checker::Decision && config.classifier.api_key.is_none() {
+            bail!("checking with the decision model needs a key for it: set REVIEWER_CLASSIFIER_KEY (or NOVITA_API_KEY), or use --check-with chat");
+        }
+        Ok(config)
     }
 }
 
@@ -142,12 +174,23 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
 /// name this build does not know, no cost at all.
 fn spent(usage: &Usage) -> String {
     let u = usage.total();
-    let tokens = format!("{} call(s), {} input and {} output tokens", u.calls, u.prompt_tokens, u.completion_tokens);
+    let d = usage.classifier_total();
+    let decisions = match (d.calls + d.failed_calls, usage.classifier_cost_usd) {
+        (0, _) => String::new(),
+        (_, cost) => format!(
+            "; decision model {} call(s), {} input tokens{}",
+            d.calls + d.failed_calls,
+            d.prompt_tokens,
+            cost.map(|c| format!(", ${c:.5}")).unwrap_or_default()
+        ),
+    };
+    let tokens = format!("{} call(s), {} input and {} output tokens{decisions}", u.calls, u.prompt_tokens, u.completion_tokens);
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(p) => match p.tool() {
             Some(tool) => {
                 let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
-                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).")
+                let second = usage.classifier_cost_usd.map(|c| format!(" The second look used the decision model: ${c:.4}, billed.")).unwrap_or_default();
+                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).{second}")
             }
             None => format!("Actual cost: ${:.4} ({tokens}).", usage.cost_usd.unwrap_or(0.0)),
         },
@@ -181,6 +224,7 @@ fn main() -> Result<()> {
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
     }
+    eprintln!("Checks: {}.", pipeline::describe_checks(&config));
     match config.provider.tool() {
         Some(tool) => eprintln!(
             "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).",
@@ -264,10 +308,10 @@ mod tests {
     }
 
     #[test]
-    fn a_command_line_agent_needs_no_key_and_gets_no_default_model() {
+    fn a_command_line_agent_needs_no_key_and_claude_code_defaults_to_opus() {
         let args = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--estimate"]).unwrap();
         let config = args.provider.config(true, false).unwrap();
-        assert_eq!((config.provider, config.model.as_str(), config.cli.claude_bin.as_str()), (Provider::ClaudeCli, "", "claude"));
+        assert_eq!((config.provider, config.model.as_str(), config.cli.claude_bin.as_str()), (Provider::ClaudeCli, "opus", "claude"));
         let args = Args::try_parse_from(["reviewer", "--provider", "opencode-cli", "--model", "anthropic/claude-x", "--opencode-agent", "review", "--cli-timeout-secs", "30"]).unwrap();
         let config = args.provider.config(true, false).unwrap();
         assert_eq!((config.model.as_str(), config.cli.opencode_agent.as_deref(), config.cli.timeout.as_secs()), ("anthropic/claude-x", Some("review"), 30));
@@ -284,5 +328,46 @@ mod tests {
         // Usage stored before providers (no name) is still the API.
         let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
         assert_eq!(spent(&old), "Actual cost: $0.2500 (0 call(s), 0 input and 0 output tokens).");
+    }
+
+    #[test]
+    fn the_check_is_chosen_with_check_with_and_auto_follows_the_key() {
+        let config = |args: &[&str]| {
+            let mut all = vec!["reviewer", "--estimate"];
+            all.extend_from_slice(args);
+            Args::try_parse_from(all).unwrap().provider.config(false, false).unwrap()
+        };
+        // On Novita's API (the default) its key serves the decision model too.
+        let c = config(&["--api-key", "k"]);
+        assert_eq!((pipeline::checker(&c), c.classifier.url(), c.classifier.model.as_str(), c.classifier.price), (Checker::Decision, "https://api.novita.ai/v3/autotrust/v1/decide", "autotrust/jev-27b-vl", 0.03));
+        assert_eq!(c.classifier.api_key.as_deref(), Some("k"));
+        // Another API server's key is not the decision model's.
+        if std::env::var("NOVITA_API_KEY").is_err() && std::env::var("REVIEWER_CLASSIFIER_KEY").is_err() {
+            assert_eq!(pipeline::checker(&config(&["--api-key", "k", "--llm-url", "https://openrouter.ai/api/v1"])), Checker::Chat);
+            assert_eq!(pipeline::checker(&config(&["--provider", "claude-cli"])), Checker::Chat);
+            // An explicit decision with no key is refused, also on a login.
+            let no_key = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--check-with", "decision"]).unwrap();
+            assert!(no_key.provider.config(true, false).unwrap_err().to_string().contains("needs a key for it"));
+        }
+        assert_eq!(pipeline::checker(&config(&["--api-key", "k", "--llm-url", "https://openrouter.ai/api/v1", "--classifier-key", "n"])), Checker::Decision);
+        // Claude Code with a key for the decision model: it still checks.
+        let c = config(&["--provider", "claude-cli", "--classifier-key", "n"]);
+        assert_eq!((pipeline::checker(&c), c.model.as_str(), c.cli.effort_for(reviewer::platform::provider::CliFlavour::ClaudeCode).as_deref()), (Checker::Decision, "opus", Some("medium")));
+        assert_eq!(pipeline::checker(&config(&["--provider", "opencode-cli", "--api-key", "n"])), Checker::Decision);
+        assert_eq!(pipeline::checker(&config(&["--api-key", "k", "--check-with", "chat"])), Checker::Chat);
+        assert!(Args::try_parse_from(["reviewer", "--check-with", "maybe"]).is_err());
+        assert!(Args::try_parse_from(["reviewer", "--cli-effort", "extreme"]).is_err());
+        assert_eq!(config(&["--provider", "claude-cli", "--cli-effort", "high", "--model", "sonnet"]).model, "sonnet");
+        // The decision model's calls are in the line that says what a run used.
+        let mut usage = Usage::new("m");
+        usage.classifier_tool("check-finding").add_reply(Some(650), Some(1));
+        usage.cost_usd = Some(0.0);
+        usage.price_classifier(0.03);
+        assert!(spent(&usage).contains("decision model 1 call(s), 650 input tokens, $0.00002"), "{}", spent(&usage));
+        let mut login = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
+        login.classifier_tool("check-finding").add_reply(Some(4000), None);
+        login.on_login();
+        login.price_classifier(0.03);
+        assert!(spent(&login).starts_with("Ran on the Claude Code login: no per-call price") && spent(&login).ends_with("The second look used the decision model: $0.0001, billed."), "{}", spent(&login));
     }
 }

@@ -9,7 +9,7 @@
 
 mod cost;
 
-pub use cost::{estimate, Estimate};
+pub use cost::{estimate, estimate_with, Estimate};
 
 use crate::shared::types::Material;
 

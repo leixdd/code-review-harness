@@ -23,6 +23,19 @@ pub struct InstructionFile {
     pub placeholders: &'static [&'static str],
     /// The committed file, compiled in with `include_str!`.
     pub built_in: &'static str,
+    pub kind: FileKind,
+}
+
+/// What kind of file an `InstructionFile` is.
+#[derive(Debug, Clone, Copy)]
+pub enum FileKind {
+    /// Sent to a model once its placeholders are filled in.
+    Sent,
+    /// A tool's `## Settings` (its thresholds), read by the tool and never
+    /// sent. The function is the tool's own reader: a file it refuses falls
+    /// back to the built-in text, and the problem is reported, as for a
+    /// sent file.
+    Settings(fn(&str) -> Result<(), String>),
 }
 
 /// What an owner of instruction files says about them: a tool that talks
@@ -98,7 +111,7 @@ impl Prompts {
                     dir.parent().unwrap_or(Path::new("")).join(tool.home).join(file.name)
                 };
                 let from_file = match std::fs::read_to_string(&on_disk) {
-                    Ok(raw) => match clean(&raw).and_then(|t| check(&t, file).map(|()| t)) {
+                    Ok(raw) => match clean(&raw).and_then(|t| check(&t, file).map(|()| t)).and_then(|t| validate(&t, file).map(|()| t)) {
                         Ok(text) => Some(text),
                         Err(why) => {
                             used.problems.push(format!("{logical} could not be used ({why}); the built-in text was used instead."));
@@ -184,6 +197,78 @@ fn check(text: &str, file: &InstructionFile) -> Result<(), String> {
     Ok(())
 }
 
+fn validate(text: &str, file: &InstructionFile) -> Result<(), String> {
+    match file.kind {
+        FileKind::Sent => Ok(()),
+        FileKind::Settings(read) => read(text),
+    }
+}
+
+// ---------- Settings files ----------
+
+/// The heading a settings file's values sit under.
+pub const SETTINGS: &str = "Settings";
+
+/// The `Name: value` items of a settings file (comments already left out):
+/// a `## Settings` heading and a bullet list under it. Above the heading
+/// nothing is read; any other `##` heading, a second one or a line under it
+/// that is no bullet is an error. Bold and code marks are dropped.
+pub fn settings_items(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut lines: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            let h = h.trim().trim_end_matches('#').trim().trim_matches('*').trim().trim_end_matches(':').trim();
+            if !h.eq_ignore_ascii_case(SETTINGS) {
+                return Err(format!("the heading \"## {h}\" is not one the reviewer reads (it reads \"## {SETTINGS}\")"));
+            }
+            if lines.is_some() {
+                return Err(format!("the heading \"## {SETTINGS}\" appears twice"));
+            }
+            lines = Some(Vec::new());
+        } else if let Some(l) = lines.as_mut() {
+            l.push(line);
+        }
+    }
+    let lines = lines.ok_or_else(|| format!("the section \"## {SETTINGS}\" is missing"))?;
+    let mut items = Vec::new();
+    for line in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) else {
+            return Err(format!("\"{line}\" under \"## {SETTINGS}\" is not a bullet (\"- Name: value\")"));
+        };
+        let item = item.replace("**", "").replace('`', "");
+        let Some((key, value)) = item.split_once(':') else {
+            return Err(format!("\"{}\" under \"## {SETTINGS}\" should be \"Name: value\"", item.trim()));
+        };
+        items.push((key.trim().to_string(), value.trim().to_string()));
+    }
+    Ok(items)
+}
+
+/// `70%`, `70 %`, `0.7`: a chance from 0 to 1. A bare number over 1 is read
+/// as a percentage. 0 and 100% are allowed.
+pub fn chance(value: &str, key: &str) -> Result<f64, String> {
+    let v = value.trim();
+    let (number, percent) = match v.strip_suffix('%') {
+        Some(n) => (n.trim(), true),
+        None => (v, false),
+    };
+    let n: f64 = number.parse().map_err(|_| format!("\"{key}: {value}\" is not a percentage such as 70%"))?;
+    let p = if percent || n > 1.0 { n / 100.0 } else { n };
+    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+        return Err(format!("\"{key}: {value}\" must be from 0% to 100%"));
+    }
+    Ok(p)
+}
+
+/// `on`/`off` (also yes/no, true/false).
+pub fn on_off(value: &str, key: &str) -> Result<bool, String> {
+    match value.trim().to_lowercase().as_str() {
+        "on" | "yes" | "true" => Ok(true),
+        "off" | "no" | "false" => Ok(false),
+        _ => Err(format!("\"{key}: {value}\" should be on or off")),
+    }
+}
+
 /// Fills every `{{name}}` in one pass, so a value that itself holds
 /// `{{...}}` (code under review may) is never filled again.
 pub fn fill(text: &str, values: &[(&str, &str)]) -> String {
@@ -224,8 +309,20 @@ fn fingerprint(texts: &BTreeMap<String, String>) -> String {
 mod tests {
     use super::*;
 
-    static TASK: InstructionFile = InstructionFile { name: "task.md", placeholders: &["diff"], built_in: "Review this:\n{{diff}}" };
+    static TASK: InstructionFile = InstructionFile { name: "task.md", placeholders: &["diff"], built_in: "Review this:\n{{diff}}", kind: FileKind::Sent };
     static TOOL: Declaration = Declaration { folder: "tools/do-thing", home: "src/tools/do_thing/prompts", files: &[&TASK] };
+
+    fn only_level(text: &str) -> Result<(), String> {
+        for (k, v) in settings_items(text)? {
+            if k != "Level" {
+                return Err(format!("\"{k}\" is not a setting"));
+            }
+            chance(&v, &k)?;
+        }
+        Ok(())
+    }
+    static SETTINGS_FILE: InstructionFile = InstructionFile { name: "settings.md", placeholders: &[], built_in: "## Settings\n\n- Level: 50%", kind: FileKind::Settings(only_level) };
+    static WITH_SETTINGS: Declaration = Declaration { folder: "tools/do-thing", home: "src/tools/do_thing/prompts", files: &[&TASK, &SETTINGS_FILE] };
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("reviewer-prompts-{name}-{}", std::process::id()));
@@ -274,6 +371,37 @@ mod tests {
         let dir = temp("comment");
         std::fs::write(dir.join("tools/do-thing/task.md"), "<!-- hello -->\nReview this:\n{{diff}}").unwrap();
         assert_eq!(Prompts::load(&dir, &[&TOOL]).used.fingerprint, Prompts::built_in(&[&TOOL]).used.fingerprint);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_is_read_by_its_owner_and_a_refused_one_falls_back() {
+        assert_eq!(settings_items("Intro\n## Settings\n\n- **Level**: `60%`\n* B: on\n").unwrap(), [("Level".to_string(), "60%".to_string()), ("B".into(), "on".into())]);
+        assert!(settings_items("- Level: 1").unwrap_err().contains("missing"));
+        assert!(settings_items("## Other\n- Level: 1").unwrap_err().contains("not one the reviewer reads"));
+        assert!(settings_items("## Settings\n- A: 1\n## Settings\n").unwrap_err().contains("twice"));
+        assert!(settings_items("## Settings\nLevel 1").unwrap_err().contains("not a bullet"));
+        assert!(settings_items("## Settings\n- Level 1").unwrap_err().contains("Name: value"));
+        assert_eq!((chance("70%", "k"), chance("0.7", "k"), chance("70 %", "k"), chance("0", "k")), (Ok(0.7), Ok(0.7), Ok(0.7), Ok(0.0)));
+        assert!(chance("170%", "k").is_err() && chance("-1", "k").is_err() && chance("lots", "k").is_err());
+        assert_eq!((on_off("ON", "k"), on_off("no", "k")), (Ok(true), Ok(false)));
+        assert!(on_off("maybe", "k").is_err());
+
+        let dir = temp("settings");
+        std::fs::write(dir.join("tools/do-thing/task.md"), "Review this:\n{{diff}}").unwrap();
+        std::fs::write(dir.join("tools/do-thing/settings.md"), "<!-- mine -->\n## Settings\n- Level: 65%").unwrap();
+        let p = Prompts::load(&dir, &[&WITH_SETTINGS]);
+        assert!(p.used.problems.is_empty(), "{:?}", p.used.problems);
+        assert_eq!(p.text(&WITH_SETTINGS, &SETTINGS_FILE), "## Settings\n- Level: 65%");
+        // A changed threshold changes the fingerprint: it changes the results.
+        assert_ne!(p.used.fingerprint, Prompts::built_in(&[&WITH_SETTINGS]).used.fingerprint);
+        for bad in ["## Settings\n- Level: 150%", "## Settings\n- Depth: 3", "- Level: 50%"] {
+            std::fs::write(dir.join("tools/do-thing/settings.md"), bad).unwrap();
+            let p = Prompts::load(&dir, &[&WITH_SETTINGS]);
+            assert_eq!(p.text(&WITH_SETTINGS, &SETTINGS_FILE), SETTINGS_FILE.built_in, "{bad}");
+            assert_eq!(p.used.problems.len(), 1, "{bad}");
+            assert!(p.used.problems[0].starts_with("tools/do-thing/settings.md could not be used"), "{:?}", p.used.problems);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

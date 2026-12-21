@@ -16,11 +16,20 @@ function rejected(f) {
   return f.check && f.check.verdict === "rejected";
 }
 
+// How sure the check was: the decision model's chance that the finding is
+// real ("91% likely real · decision model"), else the chat model's own
+// confidence ("80% sure"); checks stored before have no probability.
+function howSure(c) {
+  if (c.probability != null) return ` ${Math.round(c.probability * 100)}% likely real · decision model. `;
+  if (c.confidence != null) return ` ${Math.round(c.confidence * 100)}% sure. `;
+  return " ";
+}
+
 function finding(f) {
   const check = f.check
     ? h("p", { class: "check-line" },
         h("span", { class: "badge verdict-" + f.check.verdict }, f.check.verdict.replace("_", " ")),
-        f.check.confidence === null ? "" : ` ${Math.round(f.check.confidence * 100)}% sure. `,
+        howSure(f.check),
         f.check.reason)
     : null;
   return h("article", { class: "finding sev-" + f.severity },
