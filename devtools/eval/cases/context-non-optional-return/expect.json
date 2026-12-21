@@ -1,0 +1,30 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "account-maybe-null",
+      "file": "src/onboarding/welcome.ts",
+      "lines": [
+        16,
+        27
+      ],
+      "about": [
+        "be null",
+        "is null",
+        "null check",
+        "be undefined",
+        "is undefined",
+        "undefined if",
+        "nullable",
+        "optional chaining",
+        "not found",
+        "no account",
+        "does not exist",
+        "doesn't exist",
+        "may not exist",
+        "might not exist",
+        "missing account"
+      ]
+    }
+  ]
+}

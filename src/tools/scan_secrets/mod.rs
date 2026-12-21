@@ -6,12 +6,13 @@
 //! value, and replace the value with `[REDACTED]` in the diff, so nothing
 //! that looks like a secret is sent to a model or stored. In: the parsed
 //! files. Out: findings; the files are changed in place. It calls no model.
-//! It is a pattern check: it misses secrets that look like ordinary text,
+//! `redact_lines` does the same to plain lines (unchanged code read as
+//! context beyond the diff), reporting nothing. It is a pattern check: it misses secrets that look like ordinary text,
 //! and flags test values that look like secrets.
 
 mod scan;
 
-pub use scan::{scan_and_redact, SOURCE};
+pub use scan::{redact_lines, scan_and_redact, SOURCE};
 
 use crate::shared::types::Material;
 

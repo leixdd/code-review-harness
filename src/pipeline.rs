@@ -21,17 +21,20 @@ use crate::platform::provider::{
 use crate::platform::usage::{ChatUsage, Prices, Usage};
 use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
-use crate::shared::types::{DiffFile, Finding, GuidelinesUsed, Review, Skipped, Status};
+use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
+use crate::shared::symbols::{Index, MemoryCache, SymbolCache};
+use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesUsed, Review, Skipped, Status};
 use crate::shared::vulns::{self, VulnSource};
 use crate::tools::detect_stack::{self, Manifests};
 use crate::tools::estimate::{self, Estimate};
 use crate::tools::split_diff::{self, Plan};
 use crate::tools::post_review;
-use crate::tools::check_finding::{CheckUsage, CheckWith};
-use crate::tools::{check_finding, fetch_diff, fetch_pull_request, review_changes, scan_dependencies, scan_secrets};
+use crate::tools::check_finding::{CheckUsage, CheckWith, Contexts};
+use crate::tools::{check_finding, fetch_diff, fetch_pull_request, index_repository, read_context, review_changes, scan_dependencies, scan_secrets};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Batches reviewed at once.
@@ -77,6 +80,44 @@ pub struct Config {
     pub vuln_sources_unreadable: Option<String>,
     /// The decision model and which model takes the second look.
     pub classifier: ClassifierConfig,
+    /// The context beyond the diff (`--context`, `REVIEWER_CONTEXT`).
+    pub context: ContextSetting,
+}
+
+/// Whether the reviewer is given unchanged code from the repository beside
+/// the diff (backlog B-02, decision 0027), and how much.
+#[derive(Clone)]
+pub struct ContextSetting {
+    /// On by default; off reviews the diff alone, as before.
+    pub on: bool,
+    /// The most characters of context per batch (`--context-chars`).
+    pub budget_chars: usize,
+    /// Where each file's names and definitions are kept by content id (the
+    /// server's table); `None`: in memory, for this run only. A local
+    /// checkout always uses memory.
+    pub cache: Option<Arc<dyn SymbolCache>>,
+}
+
+impl Default for ContextSetting {
+    fn default() -> ContextSetting {
+        ContextSetting { on: true, budget_chars: read_context::DEFAULT_BUDGET_CHARS, cache: None }
+    }
+}
+
+impl std::fmt::Debug for ContextSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextSetting").field("on", &self.on).field("budget_chars", &self.budget_chars).field("cache", &self.cache.as_ref().map(|_| "<shared>")).finish()
+    }
+}
+
+/// `on` or `off` (also yes/no, true/false), as `--context` and
+/// `REVIEWER_CONTEXT` take it.
+pub fn parse_on_off(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "yes" | "true" | "1" => Ok(true),
+        "off" | "no" | "false" | "0" => Ok(false),
+        other => Err(format!("`{other}` is not on or off")),
+    }
 }
 
 /// Which model takes the second look at each finding, as set
@@ -287,8 +328,14 @@ pub enum Source {
     /// A git checkout: `head` against `base`, or the working tree when
     /// there is no head.
     Repo { path: PathBuf, base: String, head: Option<String> },
-    /// Unified diff text.
-    Diff { text: String },
+    /// Unified diff text; `folder`, when given (an evaluation case's
+    /// `repo/`), holds the files as they are after the change, read as
+    /// context. Never taken from a request a person sends.
+    Diff {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<PathBuf>,
+    },
     /// A pull request on GitHub: `repo` is `owner/name`.
     Pull { repo: String, number: u64 },
 }
@@ -307,6 +354,9 @@ pub struct Request {
 pub enum Stage {
     Fetching,
     Splitting,
+    /// Indexing the repository's names and definitions and reading the
+    /// context beyond the diff; reported only when it runs.
+    Indexing,
     /// Looking the packages the change adds up for known vulnerabilities;
     /// reported only when the lookup runs.
     Dependencies,
@@ -320,6 +370,7 @@ impl Stage {
         match self {
             Stage::Fetching => "fetching",
             Stage::Splitting => "splitting",
+            Stage::Indexing => "indexing",
             Stage::Dependencies => "dependencies",
             Stage::Reviewing => "reviewing",
             Stage::Checking => "checking",
@@ -376,6 +427,26 @@ struct Prepared {
     guidelines: String,
     guidelines_used: GuidelinesUsed,
     pull: Option<PullInfo>,
+    /// Where the files for the context beyond the diff come from, if anywhere.
+    files: Option<FilesFrom>,
+}
+
+/// Where a review's files come from, for its context beyond the diff.
+#[derive(Debug, Clone)]
+enum FilesFrom {
+    /// A checkout at the head reviewed, or its working tree.
+    Checkout(Checkout),
+    /// A pull request's head commit on the git host.
+    Pull { repo: String, sha: String },
+    /// A folder with the files after the change (an evaluation case).
+    Folder(Folder),
+}
+
+impl FilesFrom {
+    /// A local checkout's files are indexed in memory, never in a shared cache.
+    fn is_local_checkout(&self) -> bool {
+        matches!(self, FilesFrom::Checkout(_))
+    }
 }
 
 /// The `package.json` files that govern the touched paths: the root's and
@@ -423,16 +494,19 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     let mut has_repo = false;
     let mut checkout: Option<&Path> = None;
     let mut pull = None;
+    let files_from;
     let (diff, scope) = match &req.source {
         Source::Repo { path, base, head } => {
             let fetched = fetch_diff::fetch(path, base, head.as_deref())?;
+            files_from = Some(FilesFrom::Checkout(Checkout { repo: path.clone(), revision: head.clone() }));
             has_repo = true;
             checkout = Some(path.as_path());
             from_repo = git::run(path, &["show", &format!("{base}:{}", guidelines::REPO_FILE)]).ok();
             (fetched.diff, fetched.scope)
         }
-        Source::Diff { text } => {
+        Source::Diff { text, folder } => {
             check_pasted(text)?;
+            files_from = folder.clone().map(|root| FilesFrom::Folder(Folder { root }));
             (text.clone(), "a pasted diff".to_string())
         }
         Source::Pull { repo, number } => {
@@ -443,6 +517,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
             has_repo = true;
             from_repo = fetched.guidelines;
             found_manifests = Some(Manifests { package_jsons: fetched.package_json.into_iter().collect(), cargo_toml: false, python: false });
+            files_from = Some(FilesFrom::Pull { repo: repo.clone(), sha: fetched.head_sha.clone() });
             pull = Some(PullInfo { repo: repo.clone(), number: *number, head_sha: fetched.head_sha, html_url: fetched.pull.html_url });
             (fetched.diff, fetched.scope)
         }
@@ -465,7 +540,85 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     // change under review cannot rewrite the rules it is reviewed by.
     let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, has_repo);
     let plan = split_diff::plan(files, config.batch_chars);
-    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull })
+    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from })
+}
+
+/// The files a review's context is read from: the ones given (the tests'
+/// seam), else the request's own source, if it has one.
+fn source_of<'a>(from: &'a FilesFrom, host: &'a dyn GitHost) -> Box<dyn SourceFiles + 'a> {
+    match from {
+        FilesFrom::Checkout(c) => Box::new(c.clone()),
+        FilesFrom::Pull { repo, sha } => Box::new(HostTree::new(host, repo, sha)),
+        FilesFrom::Folder(f) => Box::new(f.clone()),
+    }
+}
+
+/// The context beyond the diff for every batch: the repository indexed
+/// (`index_repository`), each batch's context read (`read_context`) and
+/// redacted like the diff (`scan_secrets::redact_lines`). A failure to
+/// index never fails the review: it goes on without context and the record
+/// says why.
+struct RunContext {
+    index: Option<Index>,
+    per_batch: Vec<Option<String>>,
+    used: ContextUsed,
+}
+
+fn read_contexts(files: &dyn SourceFiles, batches: &[Vec<DiffFile>], setting: &ContextSetting, local: bool) -> RunContext {
+    let started = Instant::now();
+    let memory = MemoryCache::default();
+    let cache: &dyn SymbolCache = match (&setting.cache, local) {
+        (Some(shared), false) => shared.as_ref(),
+        _ => &memory,
+    };
+    match index_repository::index(files, cache, index_repository::Budget::default()) {
+        Err(e) => {
+            let why: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();
+            eprintln!("  the repository could not be indexed, so the review goes on without context: {why}");
+            RunContext { index: None, per_batch: vec![None; batches.len()], used: ContextUsed { error: Some(why), seconds: started.elapsed().as_secs_f64(), ..ContextUsed::default() } }
+        }
+        Ok(index) => {
+            let mut used = ContextUsed { files_indexed: index.files_indexed, symbols: index.symbols, left_out: index.left_out, truncated_tree: index.truncated, ..ContextUsed::default() };
+            let per_batch = batches
+                .iter()
+                .map(|batch| {
+                    let mut c = read_context::context(batch, &index, files, setting.budget_chars);
+                    c.redact(|lines| {
+                        scan_secrets::redact_lines(lines);
+                    });
+                    used.pieces += c.pieces.len() as u32;
+                    used.left_out += c.left_out;
+                    (!c.is_empty()).then_some(c.text)
+                })
+                .collect();
+            used.seconds = started.elapsed().as_secs_f64();
+            RunContext { index: Some(index), per_batch, used }
+        }
+    }
+}
+
+/// The context for each finding of the reviewer's second look, by its id:
+/// the definition its line is in and the definitions used near it, redacted.
+fn finding_contexts(findings: &[Finding], sent: &[DiffFile], index: &Index, files: &dyn SourceFiles) -> Contexts {
+    let mut out = Contexts::new();
+    for f in findings.iter().filter(|f| f.source == review_changes::SOURCE) {
+        let mut c = read_context::for_finding(sent, &f.file, f.line, index, files, read_context::FINDING_BUDGET_CHARS);
+        c.redact(|lines| {
+            scan_secrets::redact_lines(lines);
+        });
+        if !c.is_empty() {
+            out.insert(f.id.clone(), c.text);
+        }
+    }
+    out
+}
+
+/// The context a run would use, for the estimate and the prompt preview.
+fn preview_context(p: &Prepared, config: &Config, host: &dyn GitHost) -> Option<RunContext> {
+    let from = p.files.as_ref().filter(|_| config.context.on)?;
+    let source = source_of(from, host);
+    let remembered = Remembering::new(source.as_ref());
+    Some(read_contexts(&remembered, &p.plan.batches, &config.context, from.is_local_checkout()))
 }
 
 /// The model for these settings: the API, or a command-line agent. It
@@ -504,14 +657,24 @@ fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
 /// What the run would cost, and which guidelines it would use, without
 /// calling a model.
 pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed)> {
+    estimate_with_context(req, config).map(|(e, g, _)| (e, g))
+}
+
+/// `estimate`, and the context beyond the diff it counted (the repository
+/// is indexed to count it; no model is called).
+pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed, Option<ContextUsed>)> {
     let prompts = run_prompts::load(&config.prompts_dir);
-    let p = prepare(req, config, &prompts, &config.github(), &mut || {})?;
+    let host = config.github();
+    let p = prepare(req, config, &prompts, &host, &mut || {})?;
+    let context = preview_context(&p, config, &host);
     let chars: Vec<usize> = p
         .plan
         .batches
         .iter()
-        .map(|b| {
-            let (system, user) = review_changes::request(&prompts, b, &p.guidelines);
+        .enumerate()
+        .map(|(i, b)| {
+            let c = context.as_ref().and_then(|c| c.per_batch[i].as_deref());
+            let (system, user) = review_changes::request_with_context(&prompts, b, &p.guidelines, c);
             system.len() + user.len()
         })
         .collect();
@@ -532,7 +695,7 @@ pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesU
             e
         }
     };
-    Ok((e, p.guidelines_used))
+    Ok((e, p.guidelines_used, context.map(|c| c.used)))
 }
 
 /// The first review request exactly as the run would send it. No model is
@@ -546,8 +709,11 @@ pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> R
     let prompts = run_prompts::load(&config.prompts_dir);
     let p = prepare(req, config, &prompts, host, &mut || {})?;
     let Some(first) = p.plan.batches.first() else { return Ok("Nothing would be sent: the diff holds no reviewable changes.".to_string()) };
-    let (system, user) = review_changes::request(&prompts, first, &p.guidelines);
-    Ok(format!("Request 1 of {} (instructions {}).\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len(), prompts.used.fingerprint))
+    let context = preview_context(&p, config, host);
+    let c = context.as_ref().and_then(|c| c.per_batch[0].as_deref());
+    let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c);
+    let said = context.map(|c| format!(" {}", c.used.line())).unwrap_or_default();
+    Ok(format!("Request 1 of {} (instructions {}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len(), prompts.used.fingerprint))
 }
 
 /// A whole review with the model these settings name.
@@ -626,8 +792,8 @@ pub fn run_with_sources(
     run_with_models_and_sources(req, config, Models { chat: llm, classifier: decision.as_deref() }, host, sources, on_stage, on_progress)
 }
 
-/// A whole review with everything given: the models, the git host and the
-/// sources of known vulnerabilities (the seam that composes the others).
+/// A whole review with the models, the git host and the sources of known
+/// vulnerabilities given; the context's files are the request's own.
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_models_and_sources(
     req: &Request,
@@ -638,6 +804,24 @@ pub fn run_with_models_and_sources(
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
+    run_with_files(req, config, models, host, sources, None, on_stage, on_progress)
+}
+
+/// A whole review with everything given: the models, the git host, the
+/// sources of known vulnerabilities, and the files the context beyond the
+/// diff is read from (`None`: the request's own, if it has any). The seam
+/// that composes the others.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_files(
+    req: &Request,
+    config: &Config,
+    models: Models,
+    host: &dyn GitHost,
+    sources: &[&dyn VulnSource],
+    files: Option<&dyn SourceFiles>,
+    on_stage: &mut dyn FnMut(Stage),
+    on_progress: &(dyn Fn(Progress) + Sync),
+) -> Result<RunResult, RunFailure> {
     let llm = models.chat;
     let started = Instant::now();
     let prompts = run_prompts::load(&config.prompts_dir);
@@ -645,7 +829,7 @@ pub fn run_with_models_and_sources(
         eprintln!("Instructions: {problem}");
     }
     let mut usage = Usage::new(&config.model);
-    let result = stages(req, config, models, host, sources, &prompts, &mut usage, on_stage, on_progress);
+    let result = stages(req, config, models, host, sources, files, &prompts, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     settle(&mut usage, llm, config);
     match result {
@@ -661,6 +845,7 @@ fn stages(
     models: Models,
     host: &dyn GitHost,
     sources: &[&dyn VulnSource],
+    given_files: Option<&dyn SourceFiles>,
     prompts: &Prompts,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
@@ -680,7 +865,7 @@ fn stages(
         lap(usage, Stage::Fetching.name());
         on_stage(Stage::Splitting);
     };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
     on_progress(Progress::Guidelines(guidelines_used.clone()));
     lap(usage, Stage::Splitting.name());
 
@@ -724,19 +909,41 @@ fn stages(
         }
     }
 
+    // The context beyond the diff: the repository indexed, each batch's
+    // unchanged code read and redacted. Never a reason for the review to fail.
+    let owned_files = match (given_files, &files_from) {
+        (None, Some(from)) => Some(source_of(from, host)),
+        _ => None,
+    };
+    let source: Option<&dyn SourceFiles> = given_files.or(owned_files.as_deref());
+    let remembered = source.map(Remembering::new);
+    let local = files_from.as_ref().is_some_and(FilesFrom::is_local_checkout);
+    let context = match (&remembered, config.context.on && !plan.batches.is_empty()) {
+        (Some(files), true) => {
+            on_stage(Stage::Indexing);
+            let c = read_contexts(files, &plan.batches, &config.context, local);
+            lap(usage, Stage::Indexing.name());
+            Some(c)
+        }
+        _ => None,
+    };
+
     on_stage(Stage::Reviewing);
     let total = plan.batches.len();
     let mut dropped = 0;
     let mut done = 0;
-    for group in plan.batches.chunks(BATCHES_AT_ONCE) {
+    for (g, group) in plan.batches.chunks(BATCHES_AT_ONCE).enumerate() {
         let results: Vec<(Result<review_changes::Reviewed>, ChatUsage)> = std::thread::scope(|s| {
             let handles: Vec<_> = group
                 .iter()
-                .map(|batch| {
+                .enumerate()
+                .map(|(k, batch)| {
                     let guidelines = guidelines.as_str();
+                    let n = g * BATCHES_AT_ONCE + k;
+                    let batch_context = context.as_ref().and_then(|c| c.per_batch.get(n)).and_then(|c| c.as_deref());
                     s.spawn(move || {
                         let mut used = ChatUsage::default();
-                        let r = review_changes::review(llm, prompts, batch, guidelines, 0, &mut used);
+                        let r = review_changes::review_with_context(llm, prompts, batch, guidelines, batch_context, 0, &mut used);
                         (r, used)
                     })
                 })
@@ -774,7 +981,11 @@ fn stages(
             Some(c) => CheckWith::Decision(c),
             None => CheckWith::Chat(llm),
         };
-        check_finding::check_all(with, prompts, &mut findings, &sent, review_changes::SOURCE, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
+        let contexts = match (&context, &remembered) {
+            (Some(RunContext { index: Some(index), .. }), Some(files)) => finding_contexts(&findings, &sent, index, files),
+            _ => Contexts::new(),
+        };
+        check_finding::check_all_with_context(with, prompts, &mut findings, &sent, review_changes::SOURCE, &contexts, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
         match with {
             CheckWith::Decision(_) => {
                 usage.classifier_model = config.classifier.model.clone();
@@ -803,7 +1014,7 @@ fn stages(
     } else {
         Status::Complete
     };
-    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used }, pull))
+    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used) }, pull))
 }
 
 /// The words a finished review would be posted to its pull request with
@@ -850,11 +1061,11 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, context: crate::pipeline::ContextSetting::default() }
     }
 
     fn request(text: &str) -> Request {
-        Request { source: Source::Diff { text: text.into() }, guidelines: None, checks: true }
+        Request { source: Source::Diff { text: text.into(), folder: None }, guidelines: None, checks: true }
     }
 
     /// Answers the review with one finding, and the check with a verdict;
@@ -1407,4 +1618,186 @@ diff --git a/Cargo.lock b/Cargo.lock
         assert!(r.usage.stages.contains_key("dependencies"));
         assert_eq!(r.review.findings[1].owasp.as_deref(), Some("A03:2025"));
     }
+
+    const PAY: &str = "diff --git a/src/pay.ts b/src/pay.ts
+--- a/src/pay.ts
++++ b/src/pay.ts
+@@ -10,3 +10,4 @@ export function pay(order: Order) {
+   const total = order.total;
++  transfer(order.to, order.from, total, BANK);
+   return total;
+ }
+";
+
+    /// The repository after the change, in memory: `pay` (lines 8-14) and
+    /// the definitions its new line uses, one holding a key.
+    struct Repo {
+        fail: bool,
+    }
+    impl SourceFiles for Repo {
+        fn list(&self) -> Result<Vec<crate::shared::types::FileEntry>> {
+            if self.fail {
+                bail!("git ls-tree failed: not a tree");
+            }
+            Ok(["src/pay.ts", "src/bank.ts", "README.md"].iter().map(|p| crate::shared::types::FileEntry { path: p.to_string(), blob: None, size: 100 }).collect())
+        }
+        fn read(&self, path: &str) -> Result<Option<String>> {
+            Ok(match path {
+                "src/pay.ts" => Some("import { transfer, BANK } from \"./bank\";\n\n// Payments.\n\nexport type Order = { total: number; to: string; from: string };\n\n// Pays an order.\nexport function pay(order: Order) {\n  // Checked by the caller.\n  const total = order.total;\n  transfer(order.to, order.from, total, BANK);\n  return total;\n}\n".into()),
+                "src/bank.ts" => Some(format!("export const BANK = {{\n  key: \"{}\",\n}};\n\nexport function transfer(from: string, to: string, amount: number, bank: object) {{\n  return amount;\n}}\n", ["AKIA", "IOSFODNN7ABCDEFG"].concat())),
+                _ => None,
+            })
+        }
+    }
+
+    const PAY_FINDING: &str = r#"{"findings": [{"file": "src/pay.ts", "line": 11, "severity": "major", "title": "Arguments swapped", "comment": "transfer takes from first.", "suggestion": null}]}"#;
+
+    #[test]
+    fn context_reaches_the_review_and_the_check_redacted_with_fakes_for_every_seam() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
+        let cls = Decides(Mutex::new(Vec::new()));
+        let stages = Mutex::new(Vec::new());
+        let r = run_with_files(&request(PAY), &config(), Models { chat: &llm, classifier: Some(&cls) }, &host(), &[&Osv], Some(&Repo { fail: false }), &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+        assert_eq!(*stages.lock().unwrap(), ["fetching", "splitting", "indexing", "reviewing", "checking", "reporting"]);
+        assert!(r.usage.stages.contains_key("indexing"));
+        // The review saw the enclosing function and the definitions used, marked.
+        let seen = llm.seen.lock().unwrap();
+        let user = &seen[0];
+        let (diff_end, ctx) = (user.find("</diff>").unwrap(), user.find("<context>").unwrap());
+        assert!(diff_end < ctx);
+        assert!(user.contains("### src/pay.ts (context, not part of the change)\nThe whole function `pay` the change is in."), "{user}");
+        assert!(user.contains("      5 | export function transfer(from: string, to: string, amount: number, bank: object)"), "{user}");
+        assert!(user.contains("      2 |   key: \"[REDACTED]\","), "{user}");
+        let key = ["AKIA", "IOSFODNN7ABCDEFG"].concat();
+        assert!(seen.iter().all(|s| !s.contains(&key)), "a key in a context file is redacted like the diff");
+        // The decision model was shown the finding's own context, redacted.
+        let asked = cls.0.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("<context>") && asked[0].contains("function transfer(from: string, to: string") && !asked[0].contains(&key), "{}", asked[0]);
+        // The record's figures.
+        let c = r.review.context.clone().unwrap();
+        assert_eq!((c.files_indexed, c.symbols, c.left_out, c.truncated_tree, c.error.clone()), (2, 4, 0, false, None));
+        assert_eq!(c.pieces, 3, "pay whole, BANK's body, transfer's signature");
+        assert_eq!(c.line(), "Context: 3 pieces from 2 indexed files.");
+        assert_eq!(r.review.status, Status::Complete);
+        // Stored and read back; a review stored before context has none.
+        let back: RunResult = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back.review.context, Some(c));
+        let mut old = serde_json::to_value(&r.review).unwrap();
+        old.as_object_mut().unwrap().remove("context");
+        assert_eq!(serde_json::from_value::<Review>(old).unwrap().context, None);
+    }
+
+    #[test]
+    fn without_context_the_requests_are_byte_identical_to_the_review_without_it() {
+        let prompts = run_prompts::load(&config().prompts_dir);
+        let files = split_diff::parse(PAY);
+        let (_, expected_user) = review_changes::request(&prompts, &files, "");
+        // Context off, with files: no stage, no record, the request as before.
+        for (c, files) in [(Config { context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() }, Some(&Repo { fail: false } as &dyn SourceFiles)), (config(), None)] {
+            let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
+            let stages = Mutex::new(Vec::new());
+            let r = run_with_files(&request(PAY), &c, Models { chat: &llm, classifier: None }, &host(), &[], files, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+            assert!(!stages.lock().unwrap().contains(&"indexing") && r.review.context.is_none());
+            let seen = llm.seen.lock().unwrap();
+            assert!(seen[0].ends_with(expected_user.split("</diff>").last().unwrap()));
+            assert!(seen.iter().all(|s| !s.contains("<context>")));
+            // The check's request is exactly the one built without context.
+            let f = &r.review.findings[0];
+            assert_eq!(seen[1], check_finding::request(&prompts, &Finding { check: None, ..f.clone() }, &split_diff::parse(PAY)).unwrap().1);
+        }
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_built_never_fails_the_review_and_the_record_says_so() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
+        let r = run_with_files(&request(PAY), &config(), Models { chat: &llm, classifier: None }, &host(), &[], Some(&Repo { fail: true }), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Complete, "the diff was still reviewed in full");
+        let c = r.review.context.clone().unwrap();
+        assert_eq!(c.error.as_deref(), Some("listing the repository's files: git ls-tree failed: not a tree"));
+        assert!(c.line().starts_with("Context: none (the repository could not be indexed"));
+        assert!(r.review.skipped.is_empty() && r.review.headline().starts_with("Review complete"));
+        assert!(llm.seen.lock().unwrap().iter().all(|s| !s.contains("<context>")));
+    }
+
+    #[test]
+    fn a_checkout_is_indexed_at_the_head_reviewed_and_the_estimate_and_preview_count_the_context() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("reviewer-pipeline-context-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success());
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("src/bank.rs"), "pub fn transfer(from: u32, to: u32, amount: u64) -> u64 {\n    amount\n}\n").unwrap();
+        std::fs::write(dir.join("src/pay.rs"), "pub fn pay() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "-b", "feat"]);
+        std::fs::write(dir.join("src/pay.rs"), "pub fn pay() {\n    transfer(2, 1, 5);\n}\n").unwrap();
+        git(&["commit", "-q", "-am", "two"]);
+        // The working tree differs from the head: the head is what is indexed.
+        std::fs::write(dir.join("src/bank.rs"), "pub fn transfer(changed_on_disk: u8) {}\n").unwrap();
+        let req = Request { source: Source::Repo { path: dir.clone(), base: "main".into(), head: Some("feat".into()) }, guidelines: None, checks: true };
+        let shown = show_prompt(&req, &config()).unwrap();
+        assert!(shown.contains("      1 | pub fn transfer(from: u32, to: u32, amount: u64) -> u64") && !shown.contains("changed_on_disk"), "{shown}");
+        assert!(shown.starts_with("Request 1 of 1 (instructions ") && shown.contains("Context: 1 piece from 2 indexed files."), "{shown}");
+        let (with, _, used) = estimate_with_context(&req, &config()).unwrap();
+        let (without, _, none) = estimate_with_context(&req, &Config { context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() }).unwrap();
+        assert!(with.review_input_tokens > without.review_input_tokens && used.unwrap().pieces == 1 && none.is_none());
+        // The working tree is what is on disk.
+        let tree = Request { source: Source::Repo { path: dir.clone(), base: "main".into(), head: None }, guidelines: None, checks: true };
+        std::fs::write(dir.join("src/pay.rs"), "pub fn pay() {\n    transfer(2);\n}\n").unwrap();
+        assert!(show_prompt(&tree, &config()).unwrap().contains("pub fn transfer(changed_on_disk: u8)"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+
+    /// The pull request host, with a tree at its head: `app/q.ts` defines a
+    /// `key`, a name the change uses.
+    struct TreeHost(Host);
+    impl GitHost for TreeHost {
+        fn repository(&self, n: &str) -> Result<crate::shared::types::RepoInfo> {
+            self.0.repository(n)
+        }
+        fn open_pulls(&self, n: &str) -> Result<Vec<crate::shared::types::PullRequest>> {
+            self.0.open_pulls(n)
+        }
+        fn pull(&self, n: &str, number: u64) -> Result<crate::shared::types::PullRequest> {
+            self.0.pull(n, number)
+        }
+        fn pull_diff(&self, n: &str, number: u64) -> Result<String> {
+            self.0.pull_diff(n, number)
+        }
+        fn file_at(&self, n: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+            if path == "app/q.ts" {
+                self.0.read.lock().unwrap().push(format!("{path}@{git_ref}"));
+                return Ok(Some("export const key = \"<b>trusted</b>\";\n".into()));
+            }
+            self.0.file_at(n, path, git_ref)
+        }
+        fn post_review(&self, n: &str, number: u64, r: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> {
+            self.0.post_review(n, number, r)
+        }
+        fn tree(&self, _: &str, sha: &str) -> Result<crate::shared::types::Tree> {
+            assert_eq!(sha, "head1", "the tree of the pull request's head commit");
+            Ok(crate::shared::types::Tree { files: vec![crate::shared::types::FileEntry { path: "app/q.ts".into(), blob: Some("blob-q".into()), size: 38 }], truncated: true })
+        }
+    }
+
+    #[test]
+    fn a_pull_request_is_given_context_from_its_head_commit_and_its_symbols_are_cached_by_content_id() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let host = TreeHost(host());
+        let cache = Arc::new(MemoryCache::default());
+        let c = Config { context: ContextSetting { cache: Some(cache.clone()), ..ContextSetting::default() }, ..config() };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12 }, guidelines: None, checks: false };
+        let r = run_with_host(&req, &c, &llm, &host, &mut |_| {}, &|_| {}).unwrap();
+        assert!(llm.seen.lock().unwrap()[0].contains("      1 | export const key = \"<b>trusted</b>\";"));
+        let used = r.review.context.unwrap();
+        assert_eq!((used.files_indexed, used.pieces, used.truncated_tree), (1, 1, true));
+        assert!(used.line().ends_with(", the host listed only part of the repository."));
+        assert_eq!(cache.get("blob-q").unwrap()[0].name, "key");
+        assert!(host.0.read.lock().unwrap().contains(&"app/q.ts@head1".to_string()));
+    }
+
 }

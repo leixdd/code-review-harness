@@ -83,7 +83,9 @@ function running(r) {
   const waiting = r.queued_ahead === undefined || r.queued_ahead === null
     ? "Waiting for a free slot…"
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;
-  const working = r.stage === "dependencies" ? "Checking dependencies for known vulnerabilities…" : `Working: ${r.stage || "starting"}…`;
+  const working = r.stage === "dependencies" ? "Checking dependencies for known vulnerabilities…"
+    : r.stage === "indexing" ? "Reading the repository for context beyond the diff…"
+    : `Working: ${r.stage || "starting"}…`;
   const lines = [h("p", {}, r.status === "queued" ? waiting : working)];
   if (p.guidelines && p.guidelines.notice) lines.push(h("p", { class: "notice" }, p.guidelines.notice));
   if (p.batches_total) lines.push(h("p", {}, `${p.batches_done} of ${p.batches_total} part${p.batches_total === 1 ? "" : "s"} reviewed.`));
@@ -124,6 +126,16 @@ function pullCard(r, reload) {
   return h("section", { class: "card pull-card" }, lines, area);
 }
 
+// The context beyond the diff in one line, as the report says it
+// (shared::types::ContextUsed::line). The error is the server's text, shown as text.
+function contextLine(c) {
+  if (c.error) return `Context: none (the repository could not be indexed: ${c.error}); the diff was reviewed without it.`;
+  let line = `Context: ${c.pieces} piece${c.pieces === 1 ? "" : "s"} from ${c.files_indexed} indexed file${c.files_indexed === 1 ? "" : "s"}`;
+  if (c.left_out > 0) line += `, ${c.left_out} left out`;
+  if (c.truncated_tree) line += ", the host listed only part of the repository";
+  return line + ".";
+}
+
 function done(r) {
   const review = r.review;
   const kept = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
@@ -135,6 +147,7 @@ function done(r) {
       h("p", { class: "headline" }, r.headline),
       h("p", { class: "muted" }, `Compared: ${review.scope}. Guidelines: ${source}.` + (g.stacks.length ? ` Stack detected: ${g.stacks.join(", ")}.` : "")),
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
+      review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
       h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
   const security = byOwasp(kept);

@@ -288,6 +288,9 @@ pub fn draft(review: &Review) -> Draft {
     if let Some(notice) = &g.notice {
         body.push_str(&format!("\n> {}\n", neutralise(notice)));
     }
+    if let Some(c) = &review.context {
+        body.push_str(&format!("\n{}\n", neutralise(&c.line())));
+    }
     let counts: Vec<String> = Severity::ALL
         .into_iter()
         .filter_map(|s| {
@@ -377,6 +380,7 @@ mod tests {
             dropped: 0,
             checked: true,
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()) },
+            context: None,
         }
     }
 
@@ -387,6 +391,10 @@ mod tests {
         assert!(d.body.contains("Compared: pull request #\u{200B}12 of a/b: Add search."));
         assert!(d.body.contains("Guidelines: the built-in defaults (general, react). Stack detected: React."));
         assert!(d.body.contains("> No guidelines of its own."));
+        assert!(!d.body.contains("Context:"));
+        let mut with = review(vec![]);
+        with.context = Some(crate::shared::types::ContextUsed { files_indexed: 1, pieces: 1, left_out: 2, truncated_tree: true, ..Default::default() });
+        assert!(draft(&with).body.contains("\nContext: 1 piece from 1 indexed file, 2 left out, the host listed only part of the repository.\n"), "{}", draft(&with).body);
         assert!(d.body.contains("Findings: 1 critical, 1 minor (2 comments on the lines below)."));
         assert!(d.body.contains("### Likely false positives") && d.body.contains("- **MAJOR** `app/page.tsx:3` title f-3: because"));
         assert!(d.body.contains("### Not reviewed\n\n- `package-lock.json`: a lock file"));

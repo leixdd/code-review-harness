@@ -10,8 +10,9 @@
 //! `GET /github`, `POST|GET /repositories`, `GET|PUT|DELETE
 //! /repositories/{id}`, `GET /repositories/{id}/pulls`,
 //! `POST /repositories/{id}/pulls/{number}/reviews`. The whole API is in
-//! docs/api.md. Tables: `reviews`, `repositories`, `settings` (migrations
-//! 1000-1999).
+//! docs/api.md. Tables: `reviews`, `repositories`, `settings`, `symbols`
+//! (each source file's names and definitions by content id, for the
+//! context beyond the diff) (migrations 1000-1999).
 //! Pages: `/reviews`, `/repositories`, `/settings`. It offers other modules nothing
 //! yet, and uses none.
 //!
@@ -26,6 +27,7 @@ mod db;
 pub mod model;
 mod notify;
 mod poller;
+mod symbols;
 mod worker;
 
 use crate::pipeline::Config;
@@ -112,6 +114,10 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
         eprintln!("Requeued {requeued} review(s) left running by a previous process");
     }
     let github = config.github_token.is_some();
+    // Each file's names and definitions are kept by content id, shared by
+    // every review (a local checkout's are kept in memory: the pipeline's rule).
+    let mut config = config;
+    config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
     let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events });
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));

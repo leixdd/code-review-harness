@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, evaluate, CheckChoice, ClassifierConfig, Config, KeySources, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, evaluate, CheckChoice, ClassifierConfig, Config, ContextSetting, KeySources, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{
@@ -14,6 +14,7 @@ use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::{report, score_review};
+use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::path::{Path, PathBuf};
 
@@ -141,6 +142,12 @@ pub struct ModelArgs {
     /// US dollars per million input tokens of the decision model (its output is not billed).
     #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
     classifier_price: f64,
+    /// Give the reviewer unchanged code from the repository beside the diff (the rest of the definitions the change is in, the definitions of names it uses, the files that import a dependency it adds): on or off. A pasted diff has no repository, so no context.
+    #[arg(long, env = "REVIEWER_CONTEXT", default_value = "on", value_parser = pipeline::parse_on_off, action = clap::ArgAction::Set)]
+    context: bool,
+    /// The most characters of that context per batch.
+    #[arg(long, env = "REVIEWER_CONTEXT_CHARS", default_value_t = DEFAULT_BUDGET_CHARS)]
+    context_chars: usize,
 }
 
 impl ModelArgs {
@@ -193,6 +200,7 @@ impl ModelArgs {
             osv_url,
             kev_url,
             vuln_sources_unreadable: None,
+            context: ContextSetting { on: self.context, budget_chars: self.context_chars, cache: None },
         };
         if need_key {
             pipeline::check_settings(&config)?;
@@ -241,6 +249,7 @@ fn spent(usage: &Usage) -> String {
 /// summary. The numbers are the result: it exits 0 when the set ran, 2
 /// when a case's review was incomplete or failed.
 fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
+    let context_on = provider.context;
     let report = match rescore {
         Some(stored) => {
             let stored: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
@@ -250,7 +259,10 @@ fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path
         None => run_set(dir, only, &provider.config(true, false)?)?,
     };
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    let md = score_review::markdown(&report);
+    let mut md = score_review::markdown(&report);
+    if rescore.is_none() {
+        md.push_str(&format!("\nContext beyond the diff: {} (`--context`; cases with a `repo/` folder are given unchanged code from it).\n", if context_on { "on" } else { "off" }));
+    }
     std::fs::write(out.join("eval.json"), serde_json::to_string_pretty(&report)?)?;
     std::fs::write(out.join("eval.md"), &md)?;
     for line in score_review::summary(&report).lines() {
@@ -265,6 +277,7 @@ fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path
 
 fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review::EvalReport> {
     eprintln!("Evaluating the cases in {} on {}...", dir.display(), config.provider.name());
+    eprintln!("Context beyond the diff: {} (cases with a repo/ folder).", if config.context.on { "on" } else { "off" });
     eprintln!("{}.", pipeline::describe_checks(config));
     evaluate::evaluate(dir, only, config, &|c| {
         let s = &c.score;
@@ -288,7 +301,7 @@ fn main() -> Result<()> {
         return run_evaluation(dir, &args.eval_out, &args.eval_only, args.eval_rescore.as_deref(), args.provider);
     }
     let source = match (&args.diff, &args.pr) {
-        (Some(file), _) => Source::Diff { text: read(file, "diff")? },
+        (Some(file), _) => Source::Diff { text: read(file, "diff")?, folder: None },
         (None, Some(pr)) => {
             let (repo, number) = github::parse_pull(pr)?;
             Source::Pull { repo, number }
@@ -310,9 +323,15 @@ fn main() -> Result<()> {
     if args.post && config.github_token.is_none() {
         bail!("--post needs a GitHub token: log in with `gh auth login`, or set REVIEWER_GITHUB_TOKEN");
     }
-    let (estimate, guidelines) = pipeline::estimate(&request, &config)?;
+    let (estimate, guidelines, context) = pipeline::estimate_with_context(&request, &config)?;
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
+    }
+    match &context {
+        Some(c) if c.error.is_none() => eprintln!("{} {} definitions indexed in {:.2} s.", c.line(), c.symbols, c.seconds),
+        Some(c) => eprintln!("{}", c.line()),
+        None if !config.context.on => eprintln!("Context: off."),
+        None => {}
     }
     eprintln!("{}.", pipeline::describe_checks(&config));
     match config.provider.tool() {
@@ -361,6 +380,9 @@ fn main() -> Result<()> {
     std::fs::write(args.out.join("review.md"), report::markdown(&done.review))?;
 
     println!("{}", report::headline(&done.review));
+    if let Some(c) = &done.review.context {
+        println!("{}", c.line());
+    }
     for f in &done.review.findings {
         let check = f.check.as_ref().map(|c| format!(" [{}]", c.verdict.name().replace('_', " "))).unwrap_or_default();
         let doubt = if f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected) { " (likely a false positive)" } else { "" };

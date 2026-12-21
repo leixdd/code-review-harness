@@ -479,6 +479,71 @@ pub struct Review {
     pub dropped: u32,
     pub checked: bool,
     pub guidelines: GuidelinesUsed,
+    /// The context beyond the diff the reviewer was given (unchanged code
+    /// from the repository); `None` when it was off or there was no source
+    /// of files (a pasted diff), and in reviews stored before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsed>,
+}
+
+/// What the context beyond the diff was built from and what it gave.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextUsed {
+    /// Source files whose names and definitions were indexed.
+    pub files_indexed: u32,
+    /// Definitions found in them.
+    pub symbols: u32,
+    /// Pieces of unchanged code given to the reviewer, over every batch.
+    pub pieces: u32,
+    /// Pieces found but left out to stay within the budget, and files the
+    /// index left out (over its limits or unreadable).
+    pub left_out: u32,
+    /// The git host listed only part of the repository's files.
+    #[serde(default)]
+    pub truncated_tree: bool,
+    /// Seconds spent indexing and reading the context.
+    pub seconds: f64,
+    /// Why there is no context, when the index could not be built: the
+    /// review went on without it (the diff was still reviewed in full).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ContextUsed {
+    /// The context in one line: "Context: 14 pieces from 212 indexed files".
+    pub fn line(&self) -> String {
+        if let Some(e) = &self.error {
+            return format!("Context: none (the repository could not be indexed: {e}); the diff was reviewed without it.");
+        }
+        let mut out = format!("Context: {} from {} indexed {}", plural(self.pieces as usize, "piece", "pieces"), self.files_indexed, if self.files_indexed == 1 { "file" } else { "files" });
+        if self.left_out > 0 {
+            out.push_str(&format!(", {} left out", self.left_out));
+        }
+        if self.truncated_tree {
+            out.push_str(", the host listed only part of the repository");
+        }
+        out.push('.');
+        out
+    }
+}
+
+/// A file of a repository as a source of files lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Relative to the repository's root, with `/`.
+    pub path: String,
+    /// The content id (a git blob id) when the source has one; the same id
+    /// is the same content, whichever repository or revision it is in.
+    pub blob: Option<String>,
+    pub size: u64,
+}
+
+/// A repository's files at a commit, as a git host lists them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tree {
+    pub files: Vec<FileEntry>,
+    /// The host listed only part of them.
+    pub truncated: bool,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

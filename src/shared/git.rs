@@ -41,6 +41,36 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Runs `git -C <repo> <args>` as `run` does, with `input` on its standard
+/// input, and returns its standard output as bytes (for `cat-file --batch`,
+/// whose output holds file contents).
+pub fn run_with_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "core.pager=cat", "-c", "diff.external=", "-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting git (is it installed and on the PATH?)")?;
+    // Written from its own thread, so a large answer cannot block the write.
+    let mut stdin = child.stdin.take().context("git's standard input")?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().context("waiting for git")?;
+    let _ = writer.join();
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
 /// Whether `dir` is inside a git working tree.
 pub fn is_work_tree(dir: &Path) -> bool {
     run(dir, &["rev-parse", "--is-inside-work-tree"]).map(|s| s.trim() == "true").unwrap_or(false)

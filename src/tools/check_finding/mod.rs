@@ -6,7 +6,8 @@
 //! the finding is real, the verdict from the lines in `prompts/settings.md`,
 //! its reasoning when it was unsure) or the chat model (a verdict, its
 //! confidence and its reason in its own words). In: a finding and the file
-//! part it points at. Out: a `Check`. Four at a time. It only labels: a
+//! part it points at, and unchanged code from the repository as context
+//! when there is some (`prompts/context.md`). Out: a `Check`. Four at a time. It only labels: a
 //! finding is never removed because of it, and a check that cannot be made
 //! is `not_checked`. Its instructions are in `prompts/`.
 
@@ -15,9 +16,9 @@ mod decide;
 mod instructions;
 mod settings;
 
-pub use check::{check_all, request, CheckUsage, CheckWith, AT_ONCE};
-pub use decide::{decision_request, numeric_reason, verdict, DecisionRequest, DECISION_ATTEMPTS};
-pub use instructions::{DECLARATION, QUESTION, SETTINGS, SHOWN, SYSTEM, TASK};
+pub use check::{check_all, check_all_with_context, request, request_with_context, CheckUsage, CheckWith, Contexts, AT_ONCE};
+pub use decide::{decision_request, decision_request_with_context, numeric_reason, verdict, DecisionRequest, DECISION_ATTEMPTS};
+pub use instructions::{CONTEXT, DECLARATION, QUESTION, SETTINGS, SHOWN, SYSTEM, TASK};
 pub use settings::{settings, DecisionSettings};
 
 use crate::shared::types::Material;

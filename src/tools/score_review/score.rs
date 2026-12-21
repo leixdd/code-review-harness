@@ -253,6 +253,7 @@ mod tests {
             dropped: 0,
             checked: true,
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None },
+            context: None,
         }
     }
 

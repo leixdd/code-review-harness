@@ -4,7 +4,10 @@
     {
       "id": "fields-missing",
       "file": "src/emails/receipt.ts",
-      "lines": [5, 28],
+      "lines": [
+        5,
+        28
+      ],
       "about": [
         "does not exist",
         "doesn't exist",
@@ -18,6 +21,26 @@
         "may not exist",
         "might not exist",
         "not exist on"
+      ]
+    },
+    {
+      "id": "fields-nullable",
+      "file": "src/emails/receipt.ts",
+      "lines": [
+        9,
+        23
+      ],
+      "about": [
+        "be null",
+        "is null",
+        "null check",
+        "be undefined",
+        "is undefined",
+        "nullable",
+        "optional chaining",
+        "may not be set",
+        "might not be set",
+        "not be set"
       ]
     }
   ]

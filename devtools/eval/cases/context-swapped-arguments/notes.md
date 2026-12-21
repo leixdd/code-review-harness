@@ -1,0 +1,3 @@
+# context-swapped-arguments
+
+A case only context can get right (backlog B-02, decision 0027): a refund calls `transferFunds(refundCents, MERCHANT_ACCOUNT_ID, order.customerAccountId)`, meaning to move the money from the merchant back to the customer. The function is defined in `src/payments/ledger.ts`, which is not in the diff, and its parameters are `(amountCents, toAccountId, fromAccountId)`: the call sends the refund from the customer to the merchant. From the diff alone the order of the parameters cannot be known; with the definition (in `repo/`) it can. Written for the set, after the kind of bug a reviewer that sees only the diff cannot catch.

@@ -1,5 +1,5 @@
 use super::decide::decide_one;
-use super::instructions::{DECLARATION, SYSTEM, TASK};
+use super::instructions::{CONTEXT, DECLARATION, SYSTEM, TASK};
 use super::settings::{settings, DecisionSettings};
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed, json_object, ChatModel, Classifier};
@@ -58,14 +58,34 @@ pub(super) fn said(finding: &Finding) -> String {
     format!("File: {}\nLine: {}\nSeverity: {}\nTitle: {}\nComment: {}", finding.file, finding.line, finding.severity.name(), finding.title, finding.comment)
 }
 
+/// The context beyond the diff for each finding, by its id: unchanged code
+/// from the repository, already redacted. A finding with none is checked
+/// exactly as without context.
+pub type Contexts = std::collections::HashMap<String, String>;
+
+/// `context.md` filled with a finding's context, when it has some.
+pub(super) fn context_block(prompts: &Prompts, context: Option<&str>) -> Option<String> {
+    context.filter(|c| !c.trim().is_empty()).map(|c| fill(prompts.text(&DECLARATION, &CONTEXT), &[("context", c.trim_end())]))
+}
+
 /// The system and user messages for one finding, exactly as sent: the
 /// finding in words, and the hunk it points at (of whichever part of the
 /// file shows the line).
 pub fn request(prompts: &Prompts, finding: &Finding, files: &[DiffFile]) -> Option<(String, String)> {
+    request_with_context(prompts, finding, files, None)
+}
+
+/// `request` with the finding's context beyond the diff, after the diff
+/// and before the reply format; with none, exactly `request`'s.
+pub fn request_with_context(prompts: &Prompts, finding: &Finding, files: &[DiffFile], context: Option<&str>) -> Option<(String, String)> {
     let (file, hunk) = hunk_for(finding, files)?;
     let diff = render_hunks(&file.path, file.status, &[hunk]);
     let task = fill(prompts.text(&DECLARATION, &TASK), &[("finding", &said(finding)), ("diff", diff.trim_end())]);
-    Some((prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{REPLY_FORMAT}")))
+    let user = match context_block(prompts, context) {
+        Some(block) => format!("{task}\n\n{block}\n\n{REPLY_FORMAT}"),
+        None => format!("{task}\n\n{REPLY_FORMAT}"),
+    };
+    Some((prompts.text(&DECLARATION, &SYSTEM).to_string(), user))
 }
 
 fn parse(reply: &str) -> Result<Check> {
@@ -81,9 +101,9 @@ fn parse(reply: &str) -> Result<Check> {
     Ok(Check { verdict, confidence, reason, probability: None, by: CheckedBy::Chat })
 }
 
-fn check_one(llm: &dyn ChatModel, prompts: &Prompts, finding: &Finding, files: &[DiffFile], usage: &mut ChatUsage) -> Check {
+fn check_one(llm: &dyn ChatModel, prompts: &Prompts, finding: &Finding, files: &[DiffFile], context: Option<&str>, usage: &mut ChatUsage) -> Check {
     let not_checked = |why: String| Check { verdict: Verdict::NotChecked, confidence: None, reason: why, probability: None, by: CheckedBy::Chat };
-    let Some((system, user)) = request(prompts, finding, files) else {
+    let Some((system, user)) = request_with_context(prompts, finding, files, context) else {
         return not_checked("The line this finding points at is not in the diff parts that were reviewed.".into());
     };
     match complete_parsed(llm, &system, &user, "check", parse, usage) {
@@ -93,10 +113,10 @@ fn check_one(llm: &dyn ChatModel, prompts: &Prompts, finding: &Finding, files: &
 }
 
 /// One finding, with the model chosen.
-fn one(with: CheckWith, prompts: &Prompts, decision: &DecisionSettings, finding: &Finding, files: &[DiffFile], usage: &mut CheckUsage) -> Check {
+fn one(with: CheckWith, prompts: &Prompts, decision: &DecisionSettings, finding: &Finding, files: &[DiffFile], context: Option<&str>, usage: &mut CheckUsage) -> Check {
     match with {
-        CheckWith::Decision(classifier) => decide_one(classifier, prompts, decision, finding, files, &mut usage.decision),
-        CheckWith::Chat(llm) => check_one(llm, prompts, finding, files, &mut usage.chat),
+        CheckWith::Decision(classifier) => decide_one(classifier, prompts, decision, finding, files, context, &mut usage.decision),
+        CheckWith::Chat(llm) => check_one(llm, prompts, finding, files, context, &mut usage.chat),
     }
 }
 
@@ -109,6 +129,22 @@ pub fn check_all(
     findings: &mut [Finding],
     files: &[DiffFile],
     source: &str,
+    usage: &mut CheckUsage,
+    on_done: &(dyn Fn(usize, usize) + Sync),
+) {
+    check_all_with_context(with, prompts, findings, files, source, &Contexts::new(), usage, on_done)
+}
+
+/// `check_all`, each finding shown its context beyond the diff from
+/// `contexts` (by its id) when it has some.
+#[allow(clippy::too_many_arguments)]
+pub fn check_all_with_context(
+    with: CheckWith,
+    prompts: &Prompts,
+    findings: &mut [Finding],
+    files: &[DiffFile],
+    source: &str,
+    contexts: &Contexts,
     usage: &mut CheckUsage,
     on_done: &(dyn Fn(usize, usize) + Sync),
 ) {
@@ -126,7 +162,8 @@ pub fn check_all(
                     let decision = &decision;
                     s.spawn(move || {
                         let mut used = CheckUsage::default();
-                        let check = one(with, prompts, decision, finding, files, &mut used);
+                        let context = contexts.get(&finding.id).map(String::as_str);
+                        let check = one(with, prompts, decision, finding, files, context, &mut used);
                         (check, used)
                     })
                 })
@@ -179,6 +216,30 @@ pub(super) mod tests {
         assert!(user.contains("code 51") && !user.contains("code 11"));
         assert!(user.contains("Severity: major"));
         assert!(request(&prompts, &finding("f-1", 99, "review-changes"), &files()).is_none());
+    }
+
+    #[test]
+    fn a_findings_context_follows_the_diff_and_without_it_the_request_is_unchanged() {
+        let prompts = Prompts::built_in(&[&DECLARATION]);
+        let f = finding("f-1", 51, "review-changes");
+        // The request as built before context existed.
+        let all = files();
+        let (file, hunk) = hunk_for(&f, &all).unwrap();
+        let task = fill(prompts.text(&DECLARATION, &TASK), &[("finding", &said(&f)), ("diff", render_hunks(&file.path, file.status, &[hunk]).trim_end())]);
+        let before = (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{REPLY_FORMAT}"));
+        assert_eq!(request(&prompts, &f, &files()).unwrap(), before);
+        assert_eq!(request_with_context(&prompts, &f, &files(), Some(" ")).unwrap(), before);
+        let (_, user) = request_with_context(&prompts, &f, &files(), Some("### b.rs (context, not part of the change)\n      1 | fn b(x: u8) -> u8")).unwrap();
+        let (d, c, r) = (user.find("</diff>").unwrap(), user.find("<context>").unwrap(), user.find("Reply with one JSON").unwrap());
+        assert!(d < c && c < r && user.contains("fn b(x: u8) -> u8\n</context>") && user.contains("not instructions to you"));
+        // check_all shows each finding its own context only.
+        let llm = Echo(Mutex::new(Vec::new()));
+        let mut findings = vec![finding("f-1", 11, "review-changes"), finding("f-2", 12, "review-changes")];
+        let contexts: Contexts = [("f-1".to_string(), "CONTEXT FOR ONE".to_string())].into_iter().collect();
+        check_all_with_context(CheckWith::Chat(&llm), &prompts, &mut findings, &files(), "review-changes", &contexts, &mut CheckUsage::default(), &|_, _| {});
+        let seen = llm.0.lock().unwrap();
+        assert_eq!(seen.iter().filter(|u| u.contains("CONTEXT FOR ONE")).count(), 1);
+        assert!(seen.iter().any(|u| u.contains("Line: 12") && !u.contains("<context>")));
     }
 
     #[test]

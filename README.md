@@ -107,6 +107,8 @@ you ask for a review  (a checkout + base, a pasted diff, or a pull request; opti
  2. Prepare    split_diff, scan_secrets,     files and numbered lines; secrets redacted;
                detect_stack, estimate        guidelines chosen; batches; a cost estimate
     Deps       scan_dependencies             known vulnerabilities in the packages the change adds (no model)
+    Context    index_repository,             the repository's names and definitions; per batch the unchanged
+               read_context                  code the change needs, redacted (no model)
  3. Review     review_changes   [AI model]   findings: file, line, severity, comment, fix
  4. Check      check_finding    [decision    each finding labelled confirmed / unsure / rejected
                                  model]
@@ -119,6 +121,18 @@ Only stages 3 and 4 call a model, and only after stage 2 has taken out anything 
 
 **Whenever there is a key for it, the second look sends each finding and the lines it points at to Novita's decision model at `api.novita.ai`, also when the reviews run on Claude Code or OpenCode; set `REVIEWER_CHECK_WITH=chat` to keep everything on the chat model's provider (on a login: on the machine's login).** Both binaries say where it goes when they start ("second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)"), and so do `GET /api/settings` (`check_with`, `check_sent_to`) and the Settings page. Each finding the reviewer reports is checked once more, and only labelled: nothing is removed. The decision model (JEV, `autotrust/jev-27b-vl`) is a different model from the one that reviewed: it is asked one yes/no question ("Is this finding a real problem in the code shown?") about the finding and the lines it points at, and answers with the chance that the finding is real. At 70% or more the finding is `confirmed`, at 30% or less `rejected`, between the two `unsure`; when its answer falls between the two it reasons first, and its reasoning becomes the check's reason. **These lines are provisional**: they will be calibrated on an evaluation set (backlog B-01, B-28); they live in `src/tools/check_finding/prompts/settings.md`. A check costs about $0.00002 (input tokens only), against about $0.0006 with the chat model, and the second opinion comes from a different model. Under Claude Code or OpenCode its calls are the only per-call charge of the review. With no key for it, or with `--check-with chat`, the chat model checks as before; `--check-with decision` with no key is refused at startup. Which key it uses, in this order: `REVIEWER_CLASSIFIER_KEY`; else `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the decision endpoint is on the same host as `REVIEWER_LLM_URL` (never under `claude-cli` or `opencode-cli`, where that key has no stated owner, and never to another host). The report and the page show "91% likely real · decision model" for its checks, "80% sure" for the chat model's. Decision 0023.
 
+## Context beyond the diff
+
+A reviewer that sees only the changed lines guesses about the code it cannot see: it calls a dependency unused when its import is in another file, a field missing when the type that defines it is elsewhere, a value possibly null when its type says it is not. So, when the review has a repository to read (a checkout, a pull request; not a pasted diff), the reviewer is also given the unchanged code a person would open beside the diff (backlog B-02, decision 0027):
+
+- the rest of the **definition the change is in** (the whole function or method, or its start and the lines around the change when it is long);
+- the **definitions of the names the added lines use**, when exactly one definition in the repository matches (or exactly one in the same file or folder): a function's signature with its doc comment, a type's or constant's body;
+- for a dependency a manifest (`package.json`, `Cargo.toml`, `requirements*.txt`, `pyproject.toml`) adds, **the files that import it** (at most five).
+
+The names come from a simple index built with plain text rules per language (Rust, TypeScript and JavaScript with JSX and TSX, Python): no embeddings, no parser, no model. The context is redacted like the diff, sent after it in a block marked as unchanged code and as data, not instructions, and kept within a budget (8,000 characters per batch, the closest to the change first; how many pieces were left out is said). The second look gets the smaller context of its finding. A checkout is read at the head reviewed (or its working tree), a pull request at its head commit on GitHub, an evaluation case from its `repo/` folder. The server keeps each file's names by its content id (the `symbols` table), so a file is parsed once however many reviews see it; the CLI keeps them in memory. Each review says what it used ("Context: 14 pieces from 212 indexed files") in the report, the posted summary and the page; a repository that cannot be indexed is reviewed without context and the review says so (it is not incomplete: the diff was reviewed in full). `--context off` (`REVIEWER_CONTEXT=off`) reviews the diff alone, as before; `--show-prompt` shows the block and `--estimate` counts it.
+
+Measured on the evaluation set on 2026-12-21 (Claude Code, Sonnet, one run each): with context 23 of 23 planted problems found, 1 false alarm, no trap tripped; without, 22 of 23, 3 false alarms, 1 trap tripped (`devtools/eval/baselines/`).
+
 ## The tools
 
 Each is one folder in `src/tools/` with its own README. They never import each other; `src/pipeline.rs` puts them together.
@@ -130,6 +144,8 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`detect_stack`](src/tools/detect_stack/README.md) | Say which stacks the change is built on. | no |
 | [`scan_secrets`](src/tools/scan_secrets/README.md) | Find and redact secrets on added lines. | no |
 | [`scan_dependencies`](src/tools/scan_dependencies/README.md) | Report known vulnerabilities (OSV.dev, CISA KEV) in the packages a change adds. | no |
+| [`index_repository`](src/tools/index_repository/README.md) | Index a repository's names and definitions by plain line rules. | no |
+| [`read_context`](src/tools/read_context/README.md) | Choose the unchanged code a batch (or a finding) needs, within a budget. | no |
 | [`review_changes`](src/tools/review_changes/README.md) | Review one batch against the guidelines. | yes |
 | [`check_finding`](src/tools/check_finding/README.md) | Take a second look at one finding and label it. | yes |
 | [`estimate`](src/tools/estimate/README.md) | Say what a review will cost before it runs. | no |
@@ -144,8 +160,8 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | Folder | What | README |
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
-| `src/shared/` | Plain data, running git, GitHub, the sources of known vulnerabilities. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The twelve tools. | [src/tools](src/tools/README.md) |
+| `src/shared/` | Plain data, running git, GitHub, the sources of known vulnerabilities, a repository's files and its index. | [src/shared](src/shared/README.md) |
+| `src/tools/` | The fifteen tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |
@@ -177,6 +193,8 @@ Every setting is a flag and an environment variable. Two are not, on the server:
 | `REVIEWER_CLASSIFIER_PRICE` | 0.03 | Dollars per million input tokens of the decision model (its output is not billed); the price the marketing harness measured. |
 | `REVIEWER_PROMPTS_DIR` | `prompts` | A copy of the instructions to use instead of the committed ones. |
 | `REVIEWER_BATCH_CHARS` | 24000 | The size of one review request's diff. |
+| `REVIEWER_CONTEXT` | `on` | Give the reviewer unchanged code from the repository beside the diff (`--context on\|off`). Off: the diff alone, the requests exactly as before. |
+| `REVIEWER_CONTEXT_CHARS` | 8000 | The most characters of that context per batch (`--context-chars`). |
 | `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |
 | `REVIEWER_REASONING_EFFORT` | low | How hard a reasoning model thinks before answering: `minimal`, `low`, `medium`, `high`, or `default` to send no setting (environment only). Higher costs much more and takes much longer; left to the model's own default, large batches never got an answer. |
 | `DATABASE_URL` | none (server) | Postgres. |
@@ -205,7 +223,7 @@ It writes `eval.json` and `eval.md` (recall, false alarms, traps tripped, inject
 
 ## Status and limits
 
-Tested with unit tests, the architecture check, and real reviews through Novita from both the CLI and the server on a small Next.js change. GitHub pull requests (connect, list, review, automatic review, posting with a preview) are tested with unit tests and end to end against a stand-in GitHub API and model; not yet against GitHub itself. Not built yet: whole-file context beyond the diff; a page for editing guidelines. The server is for local use: no sign-in; it reviews checkouts already in its repos folder and pull requests of the repositories connected to it.
+Tested with unit tests, the architecture check, and real reviews through Novita from both the CLI and the server on a small Next.js change. GitHub pull requests (connect, list, review, automatic review, posting with a preview) are tested with unit tests and end to end against a stand-in GitHub API and model; not yet against GitHub itself. Context beyond the diff is a simple index of names (no parser, no callers yet). Not built yet: a page for editing guidelines. The server is for local use: no sign-in; it reviews checkouts already in its repos folder and pull requests of the repositories connected to it.
 
 ## Decisions
 

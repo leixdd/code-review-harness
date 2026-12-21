@@ -58,6 +58,9 @@ pub fn markdown(review: &Review) -> String {
     if let Some(notice) = &g.notice {
         out.push_str(&format!("\n> {notice}\n"));
     }
+    if let Some(c) = &review.context {
+        out.push_str(&format!("\n{}\n", plain(&c.line())));
+    }
 
     let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !rejected(f)).collect();
     kept.sort_by_key(|f| f.severity);
@@ -117,6 +120,7 @@ mod tests {
             dropped: 0,
             checked: true,
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()) },
+            context: None,
         }
     }
 
@@ -140,6 +144,17 @@ mod tests {
             let h = headline(&r);
             assert!(h.contains("not a clean result") && !h.contains("no problems"), "{h}");
         }
+    }
+
+    #[test]
+    fn the_context_used_is_one_line_and_its_failure_is_said() {
+        let mut r = review(Status::Complete, vec![], 0);
+        assert!(!markdown(&r).contains("Context:"));
+        r.context = Some(crate::shared::types::ContextUsed { files_indexed: 212, symbols: 1400, pieces: 14, left_out: 0, truncated_tree: false, seconds: 0.4, error: None });
+        assert!(markdown(&r).contains("\nContext: 14 pieces from 212 indexed files.\n"));
+        r.context = Some(crate::shared::types::ContextUsed { error: Some("GitHub answered 500 for <x>".into()), ..Default::default() });
+        assert!(markdown(&r).contains("Context: none (the repository could not be indexed: GitHub answered 500 for &lt;x>); the diff was reviewed without it."));
+        assert!(headline(&r).starts_with("Review complete"), "a review without context is still complete");
     }
 
     #[test]

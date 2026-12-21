@@ -2,12 +2,13 @@
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, CheckChoice, ClassifierConfig, Config, KeySources};
+use reviewer::pipeline::{self, CheckChoice, ClassifierConfig, Config, ContextSetting, KeySources};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
+use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::path::PathBuf;
 
@@ -92,6 +93,12 @@ struct Args {
     classifier_model: String,
     #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
     classifier_price: f64,
+    /// Give the reviewer unchanged code from the repository beside the diff (the definitions the change is in and uses): on or off.
+    #[arg(long, env = "REVIEWER_CONTEXT", default_value = "on", value_parser = pipeline::parse_on_off, action = clap::ArgAction::Set)]
+    context: bool,
+    /// The most characters of that context per batch.
+    #[arg(long, env = "REVIEWER_CONTEXT_CHARS", default_value_t = DEFAULT_BUDGET_CHARS)]
+    context_chars: usize,
 }
 
 #[tokio::main]
@@ -139,9 +146,12 @@ async fn main() -> Result<()> {
             model: args.classifier_model,
             price: args.classifier_price,
         },
+        // The code reviewer module keeps each file's symbols in its table.
+        context: ContextSetting { on: args.context, budget_chars: args.context_chars, cache: None },
     };
     pipeline::check_settings(&config)?;
     eprintln!("{}", pipeline::describe_checks(&config));
+    eprintln!("Context beyond the diff: {}", if config.context.on { format!("on, up to {} characters per batch", config.context.budget_chars) } else { "off".to_string() });
     let settings = Settings {
         database_url: args.database_url,
         repos_dir: args.repos_dir.unwrap_or_else(|| args.data_dir.join("repos")),

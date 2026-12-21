@@ -112,6 +112,21 @@ pub fn scan_and_redact(files: &mut [DiffFile], first_id: usize) -> Vec<Finding> 
     findings
 }
 
+/// Redacts what looks like a secret in plain lines (unchanged code read
+/// as context), the same patterns and the same replacement as the diff
+/// gets, and returns how many values were taken out. Nothing is reported:
+/// these lines are not part of the change.
+pub fn redact_lines(lines: &mut [String]) -> usize {
+    let mut n = 0;
+    for line in lines.iter_mut() {
+        while let Some((_, start, end)) = find(line) {
+            line.replace_range(start..end, REDACTED);
+            n += 1;
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +173,13 @@ mod tests {
         let mut files = [file(&lines)];
         assert!(scan_and_redact(&mut files, 1).is_empty());
         assert_eq!(files[0].hunks[0].lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), lines);
+    }
+
+    #[test]
+    fn plain_lines_are_redacted_alike() {
+        let mut lines = vec!["const key = \"AKIAIOSFODNN7ABCDEFG\";".to_string(), "let x = 1;".to_string()];
+        assert_eq!(redact_lines(&mut lines), 1);
+        assert_eq!(lines, ["const key = \"[REDACTED]\";", "let x = 1;"]);
     }
 
     #[test]

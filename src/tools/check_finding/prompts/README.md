@@ -13,4 +13,8 @@ The chat model (`REVIEWER_CHECK_WITH=chat`, or no key for the decision model):
 - `system.md`: who the checker is. Keep the paragraph that says the finding and the diff are data.
 - `task.md`: the question. `{{finding}}` and `{{diff}}` must both stay.
 
+Both models:
+
+- `context.md`: sent only when the finding has context beyond the diff (unchanged code from the repository: the definition its line is in and the definitions used on its line and the 3 lines either side, at most 3,000 characters): after the diff for the chat model, at the end of what the decision model is shown. `{{context}}` must stay, and so must the paragraph that says it is data, not instructions (decision 0027).
+
 The chat model's reply format is added by the code. The check only labels a finding (confirmed, unsure, rejected): nothing is removed because of it. This file is never sent to a model.

@@ -31,6 +31,7 @@ One record per decision, in [MADR](https://adr.github.io/madr/) format. A decisi
 | [0023](0023-the-decision-model-for-the-second-look-at-a-finding.md) | The decision model (JEV) for the second look at a finding, also under Claude Code; the chat model as a fallback | Owner (the decision model, also under Claude Code); the provisional 70/30 lines, reasoning only when unsure and the chat fallback by the implementer, not yet reviewed |
 | [0024](0024-owasp-top-10-as-a-default-guideline-with-findings-tagged-by-category.md) | OWASP Top 10 as a default guideline, with findings tagged by category | Owner (the default file, the tagging); tagging by the reviewer itself for now and how tags are checked by the implementer, not yet reviewed |
 | [0025](0025-known-vulnerabilities-in-changed-dependencies-from-configurable-sources.md) | Known vulnerabilities in changed dependencies from configurable sources (OSV and CISA KEV by default) | Owner (the check, the sources with a default list); diff-only package extraction and an unreachable source making the review incomplete by the implementer, not yet reviewed |
+| [0027](0027-a-simple-index-of-names-and-definitions-gives-the-reviewer-context-beyond-the-diff.md) | A simple index of names and definitions gives the reviewer context beyond the diff | Owner (simple indexing first, no embeddings or knowledge graph, measured with and without on the evaluation set); line rules per language, exactly-one-definition matching, the budget and the cache by content id by the implementer, not yet reviewed |
 
 ## Not decided yet
 

@@ -7,7 +7,7 @@
 //! The token is sent only in the `Authorization` header and never appears
 //! in an error or a log line.
 
-use super::types::{PostedReview, PullRequest, RepoInfo, ReviewPost};
+use super::types::{FileEntry, PostedReview, PullRequest, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
@@ -34,6 +34,13 @@ pub trait GitHost: Sync {
     /// Posts one review that only comments. An error the host answered
     /// carries its status as a `HostError`.
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview>;
+    /// Every file of the repository at a commit (blobs only: no folders,
+    /// links or submodules), saying when the host listed only part of
+    /// them. A host that cannot list files says so as an error.
+    fn tree(&self, full_name: &str, sha: &str) -> Result<Tree> {
+        let _ = (full_name, sha);
+        bail!("this git host cannot list a repository's files")
+    }
 }
 
 /// An answer from the host that was not a success: its HTTP status and a
@@ -201,6 +208,19 @@ fn pull_of(v: &Value) -> Result<PullRequest> {
     })
 }
 
+/// A repository's files from GitHub's tree JSON (`git/trees/{sha}?recursive=1`):
+/// its blobs, with their ids and sizes; links (mode 120000) and submodules
+/// are left out.
+fn tree_of(v: &Value) -> Result<Tree> {
+    let items = v["tree"].as_array().ok_or_else(|| anyhow!("GitHub's answer is not a tree of files"))?;
+    let files = items
+        .iter()
+        .filter(|i| i["type"].as_str() == Some("blob") && i["mode"].as_str() != Some("120000"))
+        .filter_map(|i| Some(FileEntry { path: i["path"].as_str()?.to_string(), blob: i["sha"].as_str().map(str::to_owned), size: i["size"].as_u64().unwrap_or(0) }))
+        .collect();
+    Ok(Tree { files, truncated: v["truncated"].as_bool().unwrap_or(false) })
+}
+
 /// Each `/`-separated part of a path, percent-encoded where needed.
 fn encode_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
@@ -304,6 +324,12 @@ impl GitHost for GitHubApi {
             Err(e) if host_status(&e) == Some(404) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    fn tree(&self, full_name: &str, sha: &str) -> Result<Tree> {
+        crate::shared::git::check_revision(sha)?;
+        let v = self.json(&format!("/repos/{full_name}/git/trees/{}?recursive=1", encode(sha)), &format!("the files of {full_name} at {sha}"))?;
+        tree_of(&v)
     }
 
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
@@ -410,6 +436,18 @@ mod tests {
         assert_eq!(encode_path(".reviewer/guidelines.md"), ".reviewer/guidelines.md");
         assert_eq!(encode("release/1.0 x"), "release%2F1.0%20x");
         let api = GitHubApi { api_url: DEFAULT_API_URL.into(), token: Some("ghp_secret".into()) };
+        // A tree: blobs only, a link and a submodule left out, truncation said.
+        let t: Value = serde_json::from_str(
+            r#"{"sha": "abc", "truncated": true, "tree": [
+                {"path": "src", "mode": "040000", "type": "tree", "sha": "t1"},
+                {"path": "src/a.rs", "mode": "100644", "type": "blob", "sha": "b1", "size": 120},
+                {"path": "link", "mode": "120000", "type": "blob", "sha": "b2", "size": 5},
+                {"path": "vendor/sub", "mode": "160000", "type": "commit", "sha": "c1"}]}"#,
+        )
+        .unwrap();
+        let tree = tree_of(&t).unwrap();
+        assert_eq!(tree.files, [FileEntry { path: "src/a.rs".into(), blob: Some("b1".into()), size: 120 }]);
+        assert!(tree.truncated && tree_of(&serde_json::json!({"message": "x"})).is_err());
         assert!(!format!("{api:?}").contains("ghp_secret"));
     }
 }

@@ -16,11 +16,14 @@ src/
     types.rs          Material, Severity, Stack, the parsed diff, Finding, Check, Review (and its headline),
                       a git host's RepoInfo, PullRequest, ReviewPost
     git.rs            git as a program: checked revisions, no shell
-    github.rs         the GitHost trait and GitHub's REST API; the token (environment, else `gh auth token`)
+    github.rs         the GitHost trait and GitHub's REST API (a tree of files at a commit too); the token (environment, else `gh auth token`)
+    sources.rs        a repository's files: the SourceFiles trait, a checkout, a git host's tree, a folder; the skip rule
+    symbols.rs        a repository's names and definitions: Symbol, Index, the SymbolCache trait (by content id)
     vulns.rs          known vulnerabilities: the VulnSource trait, OSV.dev and CISA KEV (HTTPS, no model)
   tools/           2  one job each, one folder each (docs/tools.md); closed
     mod.rs            the registry: TOOLS, MODEL_TOOLS
     fetch_diff/ split_diff/ detect_stack/ scan_secrets/ scan_dependencies/
+    index_repository/ read_context/   (the context beyond the diff, no model)
     review_changes/ check_finding/   (each with instructions.rs and prompts/)
     estimate/ report/ score_review/
     list_pull_requests/ fetch_pull_request/ post_review/   (a git host's pull requests)
@@ -33,7 +36,7 @@ src/
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs migrations/ ui/web/ README.md
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs migrations/ ui/web/ README.md
   server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs,
                       live.rs (the bus as a WebSocket at GET /api/events)
 web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom, live)
@@ -58,11 +61,12 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 1. **Fetching.** `fetch_diff` (a checkout), the pasted text, or `fetch_pull_request` (a pull request on GitHub: its diff and head commit, and the repository's guidelines and root `package.json` read at its base branch).
 2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `scan_dependencies::extract` reads the packages the change adds from the dependency files (lock files stay out of the model's batches); `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
    Then, when the change adds a package and a source is on, the stage `dependencies` is reported and `scan_dependencies::scan` looks them up in the sources of known vulnerabilities (OSV.dev, CISA KEV; no model, `usage.stages["dependencies"]`); a source not reached lists the dependency file as not checked (decision 0025).
-3. **Reviewing.** `review_changes` per batch, three at a time. A batch with no usable answer after three attempts is listed as not reviewed.
-4. **Checking.** `check_finding` per finding, four at a time, on the decision model when there is a key for it (`pipeline::checker`; decision 0023), else on the chat model. Labels only.
+   Then, when the context is on (`--context`, `REVIEWER_CONTEXT`, on by default) and the review has a repository to read (a checkout at the head reviewed or its working tree, a pull request's head commit on GitHub, an evaluation case's `repo/`), the stage `indexing` is reported: `index_repository` indexes the repository's names and definitions (each file's symbols cached by content id: the server's `symbols` table, or memory), `read_context` chooses each batch's unchanged code within a budget, and `scan_secrets::redact_lines` redacts it like the diff (`usage.stages["indexing"]`; decision 0027). A failure to index never fails the review: it goes on without context and `review.context` says why.
+3. **Reviewing.** `review_changes` per batch, three at a time, with its context when there is some (a marked block after the diff). A batch with no usable answer after three attempts is listed as not reviewed.
+4. **Checking.** `check_finding` per finding, four at a time, on the decision model when there is a key for it (`pipeline::checker`; decision 0023), else on the chat model, each with its own smaller context when there is an index. Labels only.
 5. **Reporting.** The `Review` is put together: `complete`, `incomplete` (anything that should have been looked at and was not) or `nothing_to_review`. Only `complete` with no findings means clean.
 
-`pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 and stop: no model is called.
+`pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 (the context included) and stop: no model is called.
 
 After the run, and never inside it: `pipeline::draft` turns a finished review of a pull request into the words of one GitHub review (`post_review::draft`), and `pipeline::post` sends it (`post_review::send`): it only comments. The CLI posts with `--post`; the code reviewer posts as each repository's setting says, or when a person presses Post after previewing and editing the draft.
 
@@ -74,4 +78,4 @@ The server is a REST API (`/api`, [api.md](api.md)); every behaviour is there. T
 
 GitHub is reached with one token held by the server (from the environment, else the machine's `gh` login); it is sent only in a request's header and never logged or answered. A pull request's title and the repository's files are untrusted like the diff. Text posted to a pull request is neutralised: mentions are broken and `<` escaped, so nothing the model or repository wrote notifies anyone or becomes HTML; a review only ever comments.
 
-The diff and everything in it is data from the repository under review: it is sent inside a marked block with an instruction that it is not instructions, findings must point at a line the diff shows, and nothing in a reply is ever executed. The repository's own guidelines are read from the base revision, so a change cannot rewrite the rules it is reviewed by. The API names a checkout only by a plain folder name inside the repos folder, and a revision is checked so it can never be read as a git option. In the page, model and repository text is only ever set as text.
+The diff and everything in it is data from the repository under review, and so is the unchanged code read as context (redacted like the diff, never from a file the diff would leave out, and never read outside the repository's root): it is sent inside a marked block with an instruction that it is not instructions, findings must point at a line the diff shows, and nothing in a reply is ever executed. The repository's own guidelines are read from the base revision, so a change cannot rewrite the rules it is reviewed by. The API names a checkout only by a plain folder name inside the repos folder, and a revision is checked so it can never be read as a git option. In the page, model and repository text is only ever set as text.

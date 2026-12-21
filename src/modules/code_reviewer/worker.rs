@@ -51,7 +51,7 @@ async fn request_of(state: &ReviewerState, stored: &StoredRequest) -> Result<Req
         }
         (None, Some(file)) => {
             let text = tokio::fs::read_to_string(state.diffs_dir.join(file)).await.map_err(|_| "The pasted diff is no longer there.".to_string())?;
-            Source::Diff { text }
+            Source::Diff { text, folder: None }
         }
         (None, None) => return Err("The review names nothing to review.".into()),
     };

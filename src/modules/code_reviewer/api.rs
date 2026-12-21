@@ -43,7 +43,7 @@ pub async fn list_repos(State(state): AppState) -> Result<Json<serde_json::Value
 /// The pipeline's request for a checked one; a checkout must exist.
 fn to_request(state: &ReviewerState, checked: Checked, guidelines: Option<String>, checks: bool) -> Result<Request, ApiError> {
     let source = match checked {
-        Checked::Diff { text } => Source::Diff { text },
+        Checked::Diff { text } => Source::Diff { text, folder: None },
         Checked::Repo { name, base, head } => {
             let Some(path) = model::repo_path(&state.repos_dir, &name) else {
                 return Err(ApiError::bad_request(format!("There is no checkout called \"{name}\".")));

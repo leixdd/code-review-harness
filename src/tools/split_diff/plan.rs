@@ -1,3 +1,6 @@
+// Why a file is not sent for review, by its path alone: one rule with the
+// context beyond the diff (`shared::sources`).
+use crate::shared::sources::skip_reason;
 use crate::shared::types::{DiffFile, DiffLine, FileStatus, Hunk, Skipped};
 
 /// The default size of one batch, in characters of rendered diff (about
@@ -9,33 +12,6 @@ pub struct Plan {
     /// Each batch is sent to the reviewer in one request.
     pub batches: Vec<Vec<DiffFile>>,
     pub skipped: Vec<Skipped>,
-}
-
-/// Why a file is not sent for review, by its path alone; `None` to send it.
-fn skip_reason(path: &str) -> Option<&'static str> {
-    let lower = path.to_ascii_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
-    const LOCKS: [&str; 10] = [
-        "cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "composer.lock", "gemfile.lock", "poetry.lock", "go.sum", "uv.lock",
-    ];
-    if LOCKS.contains(&name) {
-        return Some("a lock file (generated)");
-    }
-    let secret_name = name == ".env"
-        || name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample") && !name.ends_with(".template")
-        || [".pem", ".key", ".p12", ".pfx", ".keystore"].iter().any(|e| name.ends_with(e))
-        || ["id_rsa", "id_ed25519", "id_ecdsa", "credentials.json"].contains(&name);
-    if secret_name {
-        return Some("a file that usually holds secrets: not sent to the model");
-    }
-    if [".min.js", ".min.css", ".map", ".snap"].iter().any(|e| name.ends_with(e)) {
-        return Some("a generated or minified file");
-    }
-    let dirs = ["node_modules/", "vendor/", "dist/", "build/", "target/", ".next/", "__pycache__/"];
-    if dirs.iter().any(|d| lower.starts_with(d) || lower.contains(&format!("/{d}"))) {
-        return Some("in a vendored or build folder");
-    }
-    None
 }
 
 /// Cuts a hunk into pieces of at most `budget` characters, by lines. Each

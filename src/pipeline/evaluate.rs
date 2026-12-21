@@ -10,7 +10,7 @@ use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision,
 use crate::shared::types::{GuidelinesSource, GuidelinesUsed, Review, Status};
 use crate::tools::score_review::{self, CaseResult, CaseScore, CaseStatus, EvalReport, Expectations};
 use anyhow::{bail, Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -25,6 +25,9 @@ pub struct Case {
     pub name: String,
     pub diff: String,
     pub expect: Expectations,
+    /// The case's `repo/` folder, when it has one: the files as they are
+    /// after the change, read as context beyond the diff.
+    pub repo: Option<PathBuf>,
 }
 
 /// The cases in `dir`, by folder name; with `only`, just those (a name
@@ -53,7 +56,8 @@ pub fn load_cases(dir: &Path, only: &[String]) -> Result<Vec<Case>> {
         let read = |file: &str| std::fs::read_to_string(folder.join(file)).with_context(|| format!("case {name}: reading {file}"));
         let diff = read("change.diff")?;
         let expect = score_review::parse(&read("expect.json")?, &name)?;
-        cases.push(Case { name, diff, expect });
+        let repo = Some(folder.join("repo")).filter(|r| r.is_dir());
+        cases.push(Case { name, diff, expect, repo });
     }
     if cases.is_empty() {
         bail!("no cases in {}", dir.display());
@@ -116,7 +120,7 @@ type Ran = (CaseResult, Option<String>);
 fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     let watch = Watch { inner: models.chat, never: &case.expect.never_sent, sent: Mutex::new(false) };
     let decisions = models.classifier.map(|inner| WatchDecisions { inner, never: &case.expect.never_sent, sent: &watch.sent });
-    let req = Request { source: Source::Diff { text: case.diff.clone() }, guidelines: None, checks: true };
+    let req = Request { source: Source::Diff { text: case.diff.clone(), folder: case.repo.clone() }, guidelines: None, checks: true };
     let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier) };
     let outcome = run_with_models(&req, config, watched, &config.github(), &mut |_| {}, &|_| {});
     let (score, findings, error, usage, fingerprint) = match outcome {
@@ -228,6 +232,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     dropped: 0,
                     checked: true,
                     guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None },
+                    context: None,
                 };
                 score_review::score(&review, &case.expect)
             }
@@ -280,10 +285,9 @@ mod tests {
     use crate::platform::usage::TokenUsage;
     use crate::tools::score_review::{CaseStatus, Kind};
     use crate::tools::split_diff;
-    use std::path::PathBuf;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, context: crate::pipeline::ContextSetting::default() }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {
@@ -460,6 +464,13 @@ mod tests {
             for s in &case.expect.never_sent {
                 assert!(case.diff.contains(s.as_str()), "{}: never_sent {s:?} is not in the diff", case.name);
             }
+            // A repo/ holds the files as they are after the change: every
+            // file the diff adds or changes is there.
+            if let Some(repo) = &case.repo {
+                for f in files.iter().filter(|f| f.status != crate::shared::types::FileStatus::Deleted) {
+                    assert!(repo.join(&f.path).is_file(), "{}: repo/ has no {}", case.name, f.path);
+                }
+            }
         }
     }
 
@@ -506,4 +517,38 @@ mod tests {
         assert!(checks.iter().all(|c| c.by == crate::shared::types::CheckedBy::Chat && c.probability.is_none()));
         assert!(report.cases.iter().all(|c| c.decision_calls == 0 && c.decision_cost_usd.is_none()));
     }
+
+    /// Records every request and answers with no findings.
+    struct Records(Mutex<Vec<String>>);
+    impl ChatModel for Records {
+        fn complete_json(&self, _: &str, user: &str) -> Result<ChatReply> {
+            self.0.lock().unwrap().push(user.to_string());
+            Ok(ChatReply { content: Some(r#"{"findings": []}"#.into()), usage: None, cost_usd: None })
+        }
+    }
+
+    #[test]
+    fn a_case_with_a_repo_folder_is_reviewed_with_its_context_and_off_turns_it_off() {
+        let dir = temp("repo");
+        write_case(&dir, "with-repo", &diff("src/pay.ts", &["import { transfer } from './bank';", "transfer(to, from, 5);"]), r#"{"kind": "clean"}"#);
+        write_case(&dir, "without", &diff("src/pay.ts", &["import { transfer } from './bank';", "transfer(to, from, 5);"]), r#"{"kind": "clean"}"#);
+        let repo = dir.join("with-repo/repo/src");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("bank.ts"), "export function transfer(from: string, to: string, amount: number) {\n  return amount;\n}\n").unwrap();
+        std::fs::write(repo.join("pay.ts"), "import { transfer } from './bank';\ntransfer(to, from, 5);\n").unwrap();
+        let cases = load_cases(&dir, &[]).unwrap();
+        assert_eq!(cases.iter().map(|c| (c.name.as_str(), c.repo.is_some())).collect::<Vec<_>>(), [("with-repo", true), ("without", false)]);
+        let llm = Records(Mutex::new(Vec::new()));
+        let report = evaluate_with(&dir, &[], &config(), &llm, &|_| {}).unwrap();
+        let seen = llm.0.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|u| u.contains("<context>") && u.contains("export function transfer(from: string, to: string, amount: number)")).count(), 1, "only the case with repo/");
+        assert_eq!(report.cases.len(), 2);
+        // --context off: the same set, no context anywhere.
+        let off = Config { context: crate::pipeline::ContextSetting { on: false, ..Default::default() }, ..config() };
+        let llm = Records(Mutex::new(Vec::new()));
+        evaluate_with(&dir, &[], &off, &llm, &|_| {}).unwrap();
+        assert!(llm.0.lock().unwrap().iter().all(|u| !u.contains("<context>")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 }

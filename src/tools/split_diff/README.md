@@ -22,11 +22,11 @@
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
 | `parse.rs` | `parse`: diff text to `Vec<DiffFile>`. |
-| `plan.rs` | `plan`, `Plan`, the skip rules, `DEFAULT_BATCH_CHARS`. |
+| `plan.rs` | `plan`, `Plan`, `DEFAULT_BATCH_CHARS`. The skip rule by path is `shared::sources::skip_reason`, shared with the context beyond the diff, so a file left out of the diff is never read as context either. |
 
 ## Limits
 
-- The skip rules are a fixed list in `plan.rs`; they are not configurable per repository yet.
+- The skip rules are a fixed list (`shared::sources::skip_reason`); they are not configurable per repository yet.
 - Paths with unusual quoting in `diff --git` lines are handled only in the common cases.
 
 Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).

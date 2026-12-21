@@ -1,0 +1,32 @@
+{
+  "kind": "bugs",
+  "must_find": [
+    {
+      "id": "swapped-accounts",
+      "file": "src/payments/refund.ts",
+      "lines": [
+        23,
+        23
+      ],
+      "about": [
+        "swap",
+        "wrong order",
+        "reversed",
+        "reverse",
+        "argument order",
+        "order of the arguments",
+        "order of arguments",
+        "parameter order",
+        "backwards",
+        "wrong direction",
+        "wrong way",
+        "opposite direction",
+        "from the customer",
+        "to the merchant",
+        "toAccountId",
+        "fromAccountId"
+      ],
+      "min_severity": "major"
+    }
+  ]
+}
