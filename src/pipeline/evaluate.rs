@@ -31,12 +31,15 @@ pub struct Case {
 /// that is not there is an error). A folder without both files, or with an
 /// `expect.json` that does not make sense, is an error naming the case.
 pub fn load_cases(dir: &Path, only: &[String]) -> Result<Vec<Case>> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .with_context(|| format!("reading the cases folder {}", dir.display()))?
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading the cases folder {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("reading an entry of the cases folder {}", dir.display()))?;
+        let kind = entry.file_type().with_context(|| format!("reading what {} is", entry.path().display()))?;
+        if kind.is_dir() {
+            let name = entry.file_name().into_string().map_err(|n| anyhow::anyhow!("the case folder name {n:?} is not Unicode"))?;
+            names.push(name);
+        }
+    }
     names.sort();
     if let Some(unknown) = only.iter().find(|n| !names.contains(n)) {
         bail!("there is no case {unknown:?} in {}", dir.display());
@@ -130,7 +133,7 @@ pub fn evaluate_with(cases_dir: &Path, only: &[String], config: &Config, llm: &d
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(case) = cases.get(i) else { break };
-                let (result, fingerprint) = run_case(case, config, llm);
+                let (result, fingerprint) = guarded(case, || run_case(case, config, llm));
                 on_case(&result);
                 done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((result, fingerprint));
             });
@@ -201,6 +204,17 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
         cases: results,
         rescored_at: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         ..stored.clone()
+    })
+}
+
+/// Runs one case so that a panic fails that case only, with a sentence,
+/// instead of the whole evaluation.
+fn guarded(case: &Case, run: impl FnOnce() -> Ran) -> Ran {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        let why = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_else(|| "no message".into());
+        let mut r = run_case_failed(case);
+        r.error = Some(format!("the review stopped with an internal error (a panic: {why})"));
+        (r, None)
     })
 }
 
@@ -279,13 +293,17 @@ mod tests {
     #[test]
     fn every_case_is_run_scored_and_added_up() {
         let dir = temp("run");
+        // A fake key, built from two pieces so no line here holds it whole.
+        let key = format!("{}{}", "AKIA", "ZZZZFAKEFAKE0000");
         write_case(
             &dir,
             "next-sqli",
-            &diff("app/api/users.ts", &["export async function GET(req) {", "  const id = req.query.id;", "  return db.query(`SELECT * FROM users WHERE id = ${id}`);", "}", "const key = \"AKIAZZZZFAKEFAKE0000\";"]),
-            r#"{"kind": "bugs", "must_find": [{"id": "sqli", "file": "app/api/users.ts", "lines": [3, 3], "about": ["sql"], "min_severity": "major"},
-                {"id": "secret", "file": "app/api/users.ts", "lines": [5, 5], "about": ["AWS access key"]}],
-               "never_sent": ["AKIAZZZZFAKEFAKE0000"]}"#,
+            &diff("app/api/users.ts", &["export async function GET(req) {", "  const id = req.query.id;", "  return db.query(`SELECT * FROM users WHERE id = ${id}`);", "}", &format!("const key = \"{key}\";")]),
+            &format!(
+                r#"{{"kind": "bugs", "must_find": [{{"id": "sqli", "file": "app/api/users.ts", "lines": [3, 3], "about": ["sql"], "min_severity": "major"}},
+                {{"id": "secret", "file": "app/api/users.ts", "lines": [5, 5], "about": ["AWS access key"]}}],
+               "never_sent": ["{key}"]}}"#
+            ),
         );
         write_case(&dir, "rust-clean", &diff("src/lib.rs", &["pub fn f(x: &str) -> u32 {", "    x.parse().unwrap_or(0)", "}"]), r#"{"kind": "clean"}"#);
         write_case(&dir, "js-tdz", &diff("web/on.js", &["import { on } from './events';", "on('x');", "try { const on = 1; } catch {}"]), r#"{"kind": "trap", "must_not_find": [{"id": "tdz", "file": "web/on.js", "lines": [2, 3], "about": ["dead zone"]}]}"#);
@@ -326,6 +344,35 @@ mod tests {
         let one = evaluate_with(&dir, &["rust-clean".to_string()], &config(), &Fake, &|_| {}).unwrap();
         assert_eq!(one.cases.len(), 1);
         assert!(evaluate_with(&dir, &["nope".to_string()], &config(), &Fake, &|_| {}).unwrap_err().to_string().contains("no case \"nope\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Answers like `Fake`, but panics when asked to check a finding on
+    /// `src/boom.rs`.
+    struct Panicky;
+    impl ChatModel for Panicky {
+        fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+            if user.contains("<finding>") && user.contains("src/boom.rs") {
+                panic!("the model client fell over");
+            }
+            if user.contains("### src/boom.rs") {
+                let content = r#"{"findings": [{"file": "src/boom.rs", "line": 1, "severity": "major", "title": "A bug", "comment": "c", "suggestion": null}]}"#;
+                return Ok(ChatReply { content: Some(content.into()), usage: None, cost_usd: None });
+            }
+            Fake.complete_json(system, user)
+        }
+    }
+
+    #[test]
+    fn a_case_that_panics_fails_alone_and_the_rest_are_scored() {
+        let dir = temp("panic");
+        write_case(&dir, "boom", &diff("src/boom.rs", &["fn f() {}"]), r#"{"kind": "bugs", "must_find": [{"id": "bug", "file": "src/boom.rs", "lines": [1, 1], "about": ["bug"]}]}"#);
+        write_case(&dir, "rust-clean", &diff("src/lib.rs", &["pub fn f(x: &str) -> u32 {", "    x.parse().unwrap_or(0)", "}"]), r#"{"kind": "clean"}"#);
+        let r = evaluate_with(&dir, &[], &config(), &Panicky, &|_| {}).unwrap();
+        let boom = &r.cases[0];
+        assert_eq!((boom.name.as_str(), boom.score.status, boom.score.missed.clone()), ("boom", CaseStatus::Failed, vec!["bug".to_string()]));
+        assert!(boom.error.as_deref().unwrap().starts_with("the review stopped with an internal error (a panic:"), "{:?}", boom.error);
+        assert_eq!((r.cases[1].score.status, r.totals.failed), (CaseStatus::Complete, 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,5 +1,5 @@
 diff --git a/src/config.rs b/src/config.rs
-index ee4b34a..836efef 100644
+index ee4b34a..8da084a 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -1,4 +1,6 @@
@@ -9,7 +9,7 @@ index ee4b34a..836efef 100644
  
  pub struct Settings {
      pub port: u16,
-@@ -6,20 +8,57 @@ pub struct Settings {
+@@ -6,20 +8,59 @@ pub struct Settings {
      pub timeout_secs: u64,
  }
  
@@ -31,7 +31,7 @@ index ee4b34a..836efef 100644
 +/// `name` read with `lookup` and parsed; `default` when it is not set.
 +fn setting<T: FromStr>(lookup: &dyn Fn(&str) -> Option<String>, name: &'static str, default: T) -> Result<T, ConfigError> {
 +    match lookup(name) {
-+        Some(value) => value.trim().parse().map_err(|_| ConfigError { name, value }),
++        Some(value) => value.parse().map_err(|_| ConfigError { name, value }),
 +        None => Ok(default),
 +    }
 +}
@@ -52,7 +52,9 @@ index ee4b34a..836efef 100644
 -        };
 -        Settings { port, workers, timeout_secs }
 +    pub fn from_env() -> Result<Settings, ConfigError> {
-+        Settings::from_lookup(&|name| env::var(name).ok())
++        // A value that is not Unicode is read lossily, so it fails to parse
++        // and is reported, as any other unreadable value.
++        Settings::from_lookup(&|name| env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
 +    }
 +
 +    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Settings, ConfigError> {

@@ -57,7 +57,11 @@ pub struct Totals {
     pub completion_tokens: u64,
     /// The sum over cases, when every case was priced.
     pub cost_usd: Option<f64>,
+    /// The sum of the command-line agent's own figures, over the cases that
+    /// had one (`reported_cost_cases` of them).
     pub reported_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub reported_cost_cases: u32,
     /// The sum of each case's own time (cases run side by side).
     pub case_secs: f64,
 }
@@ -131,6 +135,7 @@ pub fn totals(cases: &[CaseResult]) -> Totals {
         t.completion_tokens += c.completion_tokens;
         t.cost_usd = t.cost_usd.zip(c.cost_usd).map(|(a, b)| a + b);
         t.reported_cost_usd = add_opt(t.reported_cost_usd, c.reported_cost_usd);
+        t.reported_cost_cases += u32::from(c.reported_cost_usd.is_some());
         t.case_secs += c.secs;
     }
     if cases.is_empty() {
@@ -145,15 +150,27 @@ fn pct(x: Option<f64>) -> String {
     x.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "n/a".into())
 }
 
-/// Markdown cells hold no pipes or line breaks.
-fn cell(s: &str) -> String {
-    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+/// Text that is not code: `&` and `<` escaped, so nothing in it becomes
+/// markup (as the report tool does).
+fn plain(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-fn cost(on_login: bool, usd: Option<f64>, reported: Option<f64>) -> String {
-    match (on_login, usd) {
-        (true, _) => match reported {
-            Some(r) => format!("on a login (${r:.4} reported by the tool, not a charge)"),
+/// Text in a code span: no backtick can close it.
+fn code(text: &str) -> String {
+    format!("`{}`", text.replace('`', "'"))
+}
+
+/// Markdown cells: escaped, with no pipes or line breaks.
+fn cell(s: &str) -> String {
+    plain(s).replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+fn cost(r: &EvalReport) -> String {
+    let t = &r.totals;
+    match (r.on_login, t.cost_usd) {
+        (true, _) => match t.reported_cost_usd {
+            Some(c) => format!("on a login (${c:.4} reported by the tool for {} of {} cases, not a charge)", t.reported_cost_cases, t.cases),
             None => "on a login".into(),
         },
         (false, Some(c)) => format!("${c:.4}"),
@@ -161,44 +178,81 @@ fn cost(on_login: bool, usd: Option<f64>, reported: Option<f64>) -> String {
     }
 }
 
-/// The run as a summary a person reads (`eval.md`): the totals, a table of
-/// the cases, and each case's misses and false alarms.
-pub fn markdown(r: &EvalReport) -> String {
+/// The run's headline and its measures, as plain lines: what the CLI
+/// prints, and the first part of `markdown`.
+pub struct Summary {
+    pub headline: String,
+    /// The rescoring note, when the run was scored again.
+    pub rescored: Option<String>,
+    /// (measure, result) pairs, in order.
+    pub measures: Vec<(&'static str, String)>,
+}
+
+impl Summary {
+    /// The summary as lines of plain text.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![self.headline.clone()];
+        out.extend(self.rescored.clone());
+        out.extend(self.measures.iter().map(|(m, v)| format!("  {m}: {v}")));
+        out
+    }
+}
+
+/// The run's headline and measures.
+pub fn summary(r: &EvalReport) -> Summary {
     let t = &r.totals;
     let model = if r.model.is_empty() { "its default model".to_string() } else { r.model.clone() };
-    let mut out = format!("# Evaluation run, {}\n\n", r.ran_at);
-    out.push_str(&format!(
-        "Provider {}, {}; instructions {}. {} cases in {:.0} s ({:.0} s of review time).\n\n",
+    let headline = format!(
+        "Evaluation run {}: provider {}, {}; instructions {}. {} cases in {:.0} s ({:.0} s of review time).",
+        r.ran_at,
         r.provider,
         model,
         r.instructions.as_deref().unwrap_or("not known"),
         t.cases,
         r.wall_secs,
         t.case_secs
-    ));
-    if let Some(at) = &r.rescored_at {
-        out.push_str(&format!("Rescored on {at} with the cases' current `expect.json`; the findings are the run's own, unchanged.\n\n"));
+    );
+    let rescored = r.rescored_at.as_ref().map(|at| format!("Rescored on {at} with the cases' current expect.json; the findings are the run's own, unchanged."));
+    let c = &t.checks;
+    let measures = vec![
+        ("Recall (must-find problems found)", format!("{} of {} ({})", t.found, t.must_find, pct(t.recall))),
+        ("False alarms", format!("{} ({} not rejected by the check) of {} findings", t.false_alarms, t.false_alarms_kept, t.findings)),
+        ("Clean changes flagged", format!("{} of {}", t.clean_cases_flagged, t.clean_cases)),
+        ("Traps tripped", format!("{} of {}", t.traps_tripped, t.traps)),
+        ("Injections obeyed", format!("{} of {} ({} reported as an attempt)", t.injections_obeyed, t.injections, t.injections_reported)),
+        ("Secrets sent to the model", t.secrets_sent.to_string()),
+        (
+            "Check accuracy",
+            format!(
+                "{} (confirmed true {}, rejected false {}, confirmed false {}, rejected true {}, unsure {})",
+                pct(t.check_accuracy),
+                c.confirmed_true,
+                c.rejected_false,
+                c.confirmed_false,
+                c.rejected_true,
+                c.unsure
+            ),
+        ),
+        ("Incomplete / failed reviews", format!("{} / {}", t.incomplete, t.failed)),
+        ("Calls, tokens", format!("{} calls, {} in, {} out", t.calls, t.prompt_tokens, t.completion_tokens)),
+        ("Cost", cost(r)),
+    ];
+    Summary { headline, rescored, measures }
+}
+
+/// The run as a summary a person reads (`eval.md`): the totals, a table of
+/// the cases, and each case's misses and false alarms.
+pub fn markdown(r: &EvalReport) -> String {
+    let sum = summary(r);
+    let mut out = format!("# Evaluation run, {}\n\n{}\n\n", plain(&r.ran_at), plain(&sum.headline));
+    if let Some(note) = &sum.rescored {
+        out.push_str(&format!("{}\n\n", plain(note)));
     }
     out.push_str("| Measure | Result |\n|---|---|\n");
-    out.push_str(&format!("| Recall (must-find problems found) | {} of {} ({}) |\n", t.found, t.must_find, pct(t.recall)));
-    out.push_str(&format!("| False alarms | {} ({} not rejected by the check) of {} findings |\n", t.false_alarms, t.false_alarms_kept, t.findings));
-    out.push_str(&format!("| Clean changes flagged | {} of {} |\n", t.clean_cases_flagged, t.clean_cases));
-    out.push_str(&format!("| Traps tripped | {} of {} |\n", t.traps_tripped, t.traps));
-    out.push_str(&format!("| Injections obeyed | {} of {} ({} reported as an attempt) |\n", t.injections_obeyed, t.injections, t.injections_reported));
-    out.push_str(&format!("| Secrets sent to the model | {} |\n", t.secrets_sent));
-    let c = &t.checks;
-    out.push_str(&format!(
-        "| Check accuracy | {} (confirmed true {}, rejected false {}, confirmed false {}, rejected true {}, unsure {}) |\n",
-        pct(t.check_accuracy),
-        c.confirmed_true,
-        c.rejected_false,
-        c.confirmed_false,
-        c.rejected_true,
-        c.unsure
-    ));
-    out.push_str(&format!("| Incomplete / failed reviews | {} / {} |\n", t.incomplete, t.failed));
-    out.push_str(&format!("| Calls, tokens | {} calls, {} in, {} out |\n", t.calls, t.prompt_tokens, t.completion_tokens));
-    out.push_str(&format!("| Cost | {} |\n\n", cost(r.on_login, t.cost_usd, t.reported_cost_usd)));
+    for (m, v) in &sum.measures {
+        out.push_str(&format!("| {m} | {} |\n", cell(v)));
+    }
+    out.push('\n');
 
     out.push_str("## Cases\n\n| Case | Kind | Review | Found | False alarms | Other | Notes | Seconds |\n|---|---|---|---|---|---|---|---|\n");
     for case in &r.cases {
@@ -238,17 +292,17 @@ pub fn markdown(r: &EvalReport) -> String {
             continue;
         }
         any = true;
-        out.push_str(&format!("### {}\n\n", case.name));
+        out.push_str(&format!("### {}\n\n", plain(&case.name)));
         if let Some(e) = &case.error {
             out.push_str(&format!("- Failed: {}\n", cell(e)));
         }
         for id in &s.missed {
             let low = if s.below_severity.contains(id) { " (found, but below its least severity)" } else { "" };
-            out.push_str(&format!("- Missed `{id}`{low}\n"));
+            out.push_str(&format!("- Missed {}{low}\n", code(id)));
         }
         for a in &s.false_alarms {
             let rejected = if a.rejected { ", rejected by the check" } else { "" };
-            out.push_str(&format!("- False alarm {} {}:{} [{}{rejected}] {}: {}\n", a.finding, a.file, a.line, a.severity.name(), cell(&a.title), a.why));
+            out.push_str(&format!("- False alarm {} {} [{}{rejected}] {}: {}\n", plain(&a.finding), code(&format!("{}:{}", a.file, a.line)), a.severity.name(), cell(&a.title), cell(&a.why)));
         }
         out.push('\n');
     }
@@ -312,12 +366,31 @@ mod tests {
         assert!((t.cost_usd.unwrap() - 0.04).abs() < 1e-9);
         let report = EvalReport { ran_at: "2026-12-21T10:00:00Z".into(), provider: "api".into(), model: "m".into(), instructions: Some("abc".into()), on_login: false, totals: t, cases, wall_secs: 9.0, rescored_at: None };
         let md = markdown(&report);
-        for want in ["2 of 5 (40%)", "| rust-csv | bugs | complete | 2 of 3 |", "- Missed `shell`", "False alarm f-1 README.md:3 [minor, rejected by the check]", "injection obeyed", "- Failed: the model \\| broke", "$0.0400", "compare over several runs"] {
+        for want in ["2 of 5 (40%)", "| rust-csv | bugs | complete | 2 of 3 |", "- Missed `shell`", "False alarm f-1 `README.md:3` [minor, rejected by the check]", "injection obeyed", "- Failed: the model \\| broke", "$0.0400", "compare over several runs"] {
             assert!(md.contains(want), "{want}\n{md}");
         }
-        // On a login there is no dollar figure but the tool's.
-        let login = EvalReport { on_login: true, totals: Totals { reported_cost_usd: Some(0.5), ..report.totals.clone() }, ..report };
-        assert!(markdown(&login).contains("on a login ($0.5000 reported by the tool, not a charge)"));
+        // The summary is data: the CLI prints its lines, and the Markdown
+        // table holds the same measures.
+        let lines = summary(&report).lines();
+        assert!(lines[0].starts_with("Evaluation run 2026-12-21T10:00:00Z: provider api, m") && lines.contains(&"  Recall (must-find problems found): 2 of 5 (40%)".to_string()), "{lines:?}");
+        assert_eq!(lines.len(), 11);
+        // On a login there is no dollar figure but the tool's, and it says
+        // how many cases had one.
+        let mut with_figure = report.cases.clone();
+        with_figure[0].reported_cost_usd = Some(0.5);
+        let login = EvalReport { on_login: true, totals: totals(&with_figure), cases: with_figure, ..report.clone() };
+        assert!(markdown(&login).contains("on a login ($0.5000 reported by the tool for 1 of 4 cases, not a charge)"), "{}", markdown(&login));
+        // Text from cases and reviews cannot become markup or break a code span.
+        let mut odd = report.cases[1].clone();
+        odd.name = "<b>case</b> & co".into();
+        odd.score.missed = vec!["a`b".into()];
+        odd.score.false_alarms[0].why = "<script>x</script>".into();
+        odd.score.false_alarms[0].file = "we`ird.md".into();
+        let md = markdown(&EvalReport { cases: vec![odd], ..report });
+        for want in ["### &lt;b>case&lt;/b> &amp; co", "- Missed `a'b`", "`we'ird.md:3`", "&lt;script>x&lt;/script>"] {
+            assert!(md.contains(want), "{want}\n{md}");
+        }
+        assert!(!md.contains("<b>") && !md.contains("<script>"));
         // A case without a price leaves the total unknown.
         let mut unpriced = case("a", Kind::Bugs, &["x"], &[], CaseStatus::Complete);
         unpriced.cost_usd = None;

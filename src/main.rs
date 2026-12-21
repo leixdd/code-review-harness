@@ -170,7 +170,7 @@ fn spent(usage: &Usage) -> String {
 /// Runs the evaluation set, writes eval.json and eval.md, and prints the
 /// summary. The numbers are the result: it exits 0 when the set ran, 2
 /// when a case's review was incomplete or failed.
-fn evaluate(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
+fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
     let report = match rescore {
         Some(stored) => {
             let stored: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
@@ -183,7 +183,9 @@ fn evaluate(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, pro
     let md = score_review::markdown(&report);
     std::fs::write(out.join("eval.json"), serde_json::to_string_pretty(&report)?)?;
     std::fs::write(out.join("eval.md"), &md)?;
-    print!("{}", md.split("\n## Missed and false alarms").next().unwrap_or(&md));
+    for line in score_review::summary(&report).lines() {
+        println!("{line}");
+    }
     eprintln!("Wrote {} and {}", out.join("eval.md").display(), out.join("eval.json").display());
     if report.totals.incomplete + report.totals.failed > 0 {
         std::process::exit(2);
@@ -212,7 +214,7 @@ fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review:
 fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(dir) = &args.eval {
-        return evaluate(dir, &args.eval_out, &args.eval_only, args.eval_rescore.as_deref(), args.provider);
+        return run_evaluation(dir, &args.eval_out, &args.eval_only, args.eval_rescore.as_deref(), args.provider);
     }
     let source = match (&args.diff, &args.pr) {
         (Some(file), _) => Source::Diff { text: read(file, "diff")? },

@@ -18,9 +18,9 @@ mod expect;
 mod score;
 mod summary;
 
-pub use expect::{parse, Expectation, Expectations, Injection, Kind};
+pub use expect::{parse, Expectation, Expectations, Injection, Kind, ObeyedWhen};
 pub use score::{score, CaseScore, CaseStatus, CheckCounts, FalseAlarm, SLACK};
-pub use summary::{markdown, totals, CaseResult, EvalReport, Totals};
+pub use summary::{markdown, summary, totals, CaseResult, EvalReport, Summary, Totals};
 
 use crate::shared::types::Material;
 
