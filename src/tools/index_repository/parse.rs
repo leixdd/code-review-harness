@@ -111,7 +111,11 @@ impl File<'_> {
 }
 
 /// The first segments of paths that are not packages.
-const NOT_CRATES: [&str; 8] = ["crate", "self", "super", "Self", "std", "core", "alloc", "r"];
+/// The first segments of paths that are not packages: the language's own
+/// paths and its primitive types (`u32::MAX`, `str::from_utf8`).
+const NOT_CRATES: [&str; 25] = [
+    "crate", "self", "super", "Self", "std", "core", "alloc", "r", "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+];
 
 fn rust(f: &File) -> Vec<Symbol> {
     let mut out = Vec::new();
@@ -354,8 +358,10 @@ fn methods(f: &File, depths: &[i32], start: usize, end: usize) -> Vec<Symbol> {
     out
 }
 
-/// The string literals on a line: the original text between each pair of
-/// quotes the masked line kept.
+/// The string literals on a line that name a module: the original text
+/// between a pair of quotes the masked line kept, when the code just before
+/// the opening quote is `from`, `import`, `require(` or `import(` (not
+/// `Array.from("abc")` or `obj.from('x')`).
 fn strings_on(masked: &str, original: &str) -> Vec<String> {
     let m: Vec<char> = masked.chars().collect();
     let o: Vec<char> = original.chars().collect();
@@ -365,8 +371,14 @@ fn strings_on(masked: &str, original: &str) -> Vec<String> {
         if matches!(c, '"' | '\'' | '`') {
             match open {
                 Some((s, q)) if q == *c => {
-                    if let Some(text) = o.get(s + 1..i) {
-                        out.push(text.iter().collect());
+                    let before: String = m[..s].iter().collect();
+                    let before = before.trim_end();
+                    let word_before = |w: &str| before.strip_suffix(w).is_some_and(|r| !r.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '.'));
+                    let names_module = word_before("from") || word_before("import") || ["require(", "import("].iter().any(|w| before.strip_suffix(w).is_some_and(|r| !r.trim_end().ends_with('.') && !r.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$')));
+                    if names_module {
+                        if let Some(text) = o.get(s + 1..i) {
+                            out.push(text.iter().collect());
+                        }
                     }
                     open = None;
                 }
@@ -454,8 +466,13 @@ fn python(f: &File) -> Vec<Symbol> {
         }
         let mut s = f.symbol(name, kind, first, end, sig_end);
         // The signature is the `def`/`class` line(s), its decorators before it.
+        // Its header always, then as many of the decorators just above it as
+        // still fit.
         if first < l {
-            s.signature = f.original[first..=sig_end.min(first + MAX_SIGNATURE_LINES - 1)].iter().map(|x| x.trim_end()).collect::<Vec<_>>().join("\n");
+            let header_end = sig_end.min(l + MAX_SIGNATURE_LINES - 1);
+            let room = MAX_SIGNATURE_LINES.saturating_sub(header_end - l + 1);
+            let from = l.saturating_sub(room).max(first);
+            s.signature = f.original[from..=header_end].iter().map(|x| x.trim_end()).collect::<Vec<_>>().join("\n");
         }
         out.push(s);
     }
@@ -720,6 +737,27 @@ def last(): pass
         assert_eq!(sig("app/store.py", text, "handler"), "@app.route(\"/x\")\n@login_required\ndef handler(request,\n            user=None):");
         let imports: Vec<String> = parse("app/store.py", text).into_iter().filter(|s| s.kind == SymbolKind::Import).map(|s| s.name).collect();
         assert_eq!(imports, ["os", "json", "app"]);
+    }
+
+    fn imports(path: &str, text: &str) -> Vec<String> {
+        parse(path, text).into_iter().filter(|s| s.kind == SymbolKind::Import).map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn only_real_imports_are_packages() {
+        // Rust: primitive types' paths are not crates; a real crate path is.
+        assert_eq!(imports("a.rs", "fn f() -> u32 { let x = u32::MAX; let s = str::from_utf8(b); char::from_u32(1); regex::Regex::new(x) }\n"), ["regex"]);
+        // JavaScript: only the string after from, import, require( or import(.
+        let js = "const a = Array.from(\"abc\");\nobj.from('x');\nimport x from \"left-pad\";\nconst y = require('lodash/fp');\nconst z = await import(\"@scope/pkg/sub\");\nimport \"./side.css\";\nconst m = obj.require(\"nope\");\n";
+        assert_eq!(imports("a.js", js), ["left-pad", "lodash", "@scope/pkg"]);
+    }
+
+    #[test]
+    fn a_python_definitions_signature_keeps_its_def_line_under_long_decorators() {
+        let text = "@a\n@b\n@c\n@d\n@e\n@f\n@g\ndef handler(x, y):\n    return x\n";
+        let s = parse("app.py", text).into_iter().find(|s| s.name == "handler").unwrap();
+        assert_eq!(s.start, 1);
+        assert_eq!(s.signature, "@c\n@d\n@e\n@f\n@g\ndef handler(x, y):");
     }
 
     #[test]

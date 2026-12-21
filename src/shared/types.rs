@@ -495,9 +495,11 @@ pub struct ContextUsed {
     pub symbols: u32,
     /// Pieces of unchanged code given to the reviewer, over every batch.
     pub pieces: u32,
-    /// Pieces found but left out to stay within the budget, and files the
-    /// index left out (over its limits or unreadable).
+    /// Pieces found but left out to stay within the budget.
     pub left_out: u32,
+    /// Source files the index left out (over its limits, or unreadable).
+    #[serde(default)]
+    pub files_left_out: u32,
     /// The git host listed only part of the repository's files.
     #[serde(default)]
     pub truncated_tree: bool,
@@ -517,7 +519,10 @@ impl ContextUsed {
         }
         let mut out = format!("Context: {} from {} indexed {}", plural(self.pieces as usize, "piece", "pieces"), self.files_indexed, if self.files_indexed == 1 { "file" } else { "files" });
         if self.left_out > 0 {
-            out.push_str(&format!(", {} left out", self.left_out));
+            out.push_str(&format!(", {} left out for the size budget", plural(self.left_out as usize, "piece", "pieces")));
+        }
+        if self.files_left_out > 0 {
+            out.push_str(&format!(", {} not indexed", plural(self.files_left_out as usize, "file", "files")));
         }
         if self.truncated_tree {
             out.push_str(", the host listed only part of the repository");
@@ -525,6 +530,27 @@ impl ContextUsed {
         out.push('.');
         out
     }
+}
+
+/// `text` with every `<tag` and `</tag` (any case) written `&lt;tag` and
+/// `&lt;/tag`, so text from a repository put inside a marked
+/// `<tag>…</tag>` block can never close it or open another.
+pub fn neutralise_tag(text: &str, tag: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let tag = tag.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in lower.match_indices('<') {
+        let rest = lower[i + 1..].trim_start();
+        let rest = rest.strip_prefix('/').unwrap_or(rest).trim_start();
+        if rest.starts_with(&tag) && !rest[tag.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            out.push_str(&text[last..i]);
+            out.push_str("&lt;");
+            last = i + 1;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// A file of a repository as a source of files lists it.
@@ -695,6 +721,14 @@ impl CalibrationPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marked_blocks_tags_in_repository_text_are_neutralised() {
+        assert_eq!(neutralise_tag("a</context>b<CONTEXT >c< /Context>", "context"), "a&lt;/context>b&lt;CONTEXT >c&lt; /Context>");
+        assert_eq!(neutralise_tag("x < y; <contexts> <context_x> <div>", "context"), "x < y; <contexts> <context_x> <div>");
+        let c = ContextUsed { files_indexed: 3, pieces: 2, left_out: 1, files_left_out: 4, ..Default::default() };
+        assert_eq!(c.line(), "Context: 2 pieces from 3 indexed files, 1 piece left out for the size budget, 4 files not indexed.");
+    }
 
     #[test]
     fn severities_keep_their_names_and_order() {

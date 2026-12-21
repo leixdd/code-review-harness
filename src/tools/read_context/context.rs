@@ -89,9 +89,14 @@ const KEYWORDS: &[&str] = &[
     "var", "Vec", "void", "where", "while", "with", "yield", "console", "Math", "JSON", "Date", "Error", "Map", "Set", "Box", "Arc", "Rc", "HashMap", "async", "document", "window",
 ];
 
-/// The names on a line of code: words that are not keywords, at least
-/// `MIN_NAME` long, outside quoted strings and line comments.
-pub fn names(line: &str, python: bool) -> Vec<String> {
+/// The names on a line of code of the file at `path`: words that are not
+/// keywords, at least `MIN_NAME` long, outside quoted strings and line
+/// comments (`//` in Rust and JavaScript, `#` in Python, where `//` is
+/// floor division). Only in Rust is a `'` after a letter, `&` or `<` a
+/// lifetime rather than a string.
+pub fn names(line: &str, path: &str) -> Vec<String> {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    let (rust, python) = (ext == "rs", ext == "py" || ext == "pyi");
     let mut code = String::new();
     let mut quote: Option<char> = None;
     let mut prev = ' ';
@@ -99,13 +104,12 @@ pub fn names(line: &str, python: bool) -> Vec<String> {
         match quote {
             Some(q) if c == q && prev != '\\' => quote = None,
             Some(_) => {}
-            None if c == '"' || c == '\'' && !python_lifetime(prev) => quote = Some(c),
+            None if c == '"' || c == '\'' && !(rust && rust_lifetime(prev)) => quote = Some(c),
             None => code.push(c),
         }
         prev = c;
     }
-    let code = code.split("//").next().unwrap_or("");
-    let code = if python { code.split('#').next().unwrap_or("") } else { code };
+    let code = if python { code.split('#').next().unwrap_or("") } else { code.split("//").next().unwrap_or("") };
     let mut out: Vec<String> = Vec::new();
     for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
         if word.len() >= MIN_NAME && word.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') && !KEYWORDS.contains(&word) && !out.iter().any(|w| w == word) {
@@ -116,7 +120,7 @@ pub fn names(line: &str, python: bool) -> Vec<String> {
 }
 
 /// A `'` after a letter or `&`/`<` is a Rust lifetime, not a string.
-fn python_lifetime(prev: char) -> bool {
+fn rust_lifetime(prev: char) -> bool {
     prev == '&' || prev == '<' || prev.is_alphanumeric()
 }
 
@@ -185,7 +189,9 @@ fn one_of(found: Vec<&Symbol>) -> Option<&Symbol> {
 /// definitions of the names on its lines.
 fn gather(targets: &[Target], shown: &dyn Fn(&str, u32) -> bool, index: &Index) -> Vec<Candidate> {
     let mut out = Vec::new();
-    let mut looked: HashSet<String> = HashSet::new();
+    // Once per file and name: which definition a name finds depends on the
+    // file it is used in (the same file, the same folder).
+    let mut looked: HashSet<(String, String)> = HashSet::new();
     for t in targets {
         // (a) The definition the change is in, unless the hunk shows all of it.
         if let Some(s) = index.enclosing(t.path, t.anchor) {
@@ -207,10 +213,9 @@ fn gather(targets: &[Target], shown: &dyn Fn(&str, u32) -> bool, index: &Index) 
         if !is_code(t.path) {
             continue;
         }
-        let python = t.path.ends_with(".py") || t.path.ends_with(".pyi");
         for (line, text) in &t.lines {
-            for name in names(text, python) {
-                if defined_here.contains(name.as_str()) || !looked.insert(name.clone()) {
+            for name in names(text, t.path) {
+                if defined_here.contains(name.as_str()) || !looked.insert((t.path.to_string(), name.clone())) {
                     continue;
                 }
                 // A module's declaration says nothing about what the line does.
@@ -256,6 +261,28 @@ fn importers(batch: &[DiffFile], index: &Index) -> Vec<Candidate> {
         }
     }
     out
+}
+
+/// The fewest lines worth showing of a piece cut to fit the budget.
+const MIN_CUT_LINES: usize = 3;
+
+/// `piece` with only its first lines, as many as fit in `room` characters
+/// (at least `MIN_CUT_LINES`), its reason saying it was cut; `None` when
+/// not even that fits.
+fn cut_to_fit(piece: &Piece, room: usize) -> Option<Piece> {
+    let mut cut = Piece { lines: Vec::new(), why: format!("{} (Cut to its first lines to fit the size budget.)", piece.why), ..piece.clone() };
+    for line in &piece.lines {
+        cut.lines.push(line.clone());
+        if render_piece(&cut).len() + 1 > room {
+            cut.lines.pop();
+            break;
+        }
+    }
+    if cut.lines.len() < MIN_CUT_LINES.min(piece.lines.len()) || cut.lines.len() == piece.lines.len() {
+        return None;
+    }
+    cut.end_line = cut.start_line + cut.lines.len() as u32 - 1;
+    Some(cut)
 }
 
 /// Reads each candidate's lines, merges overlapping ones, and keeps the
@@ -308,6 +335,11 @@ fn assemble(mut found: Vec<Candidate>, files: &dyn SourceFiles, budget: usize) -
         let size = render_piece(&pieces[i].0).len() + 1;
         if used + size <= budget {
             used += size;
+            keep[i] = true;
+        } else if let Some(cut) = cut_to_fit(&pieces[i].0, budget - used) {
+            // Too long whole: its first lines, as many as fit, said so.
+            used += render_piece(&cut).len() + 1;
+            pieces[i].0 = cut;
             keep[i] = true;
         } else {
             left_out += 1;
@@ -451,6 +483,25 @@ mod tests {
     }
 
     #[test]
+    fn a_name_used_in_two_folders_finds_each_its_own_definition() {
+        let (i, files) = setup();
+        let c = context(&[diff("src/a/w.rs", 1, 1, &[(1, "load();")]), diff("src/b/v.rs", 1, 1, &[(1, "load();")])], &i, &files, DEFAULT_BUDGET_CHARS);
+        let got: Vec<&str> = c.pieces.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(got, ["src/a/x.rs", "src/b/y.rs"]);
+    }
+
+    #[test]
+    fn a_piece_too_long_for_the_budget_is_cut_to_its_first_lines_not_dropped() {
+        let (i, files) = setup();
+        let c = context(&[diff("src/shop.rs", 18, 21, &[(19, "let x = 1;")])], &i, &files, 400);
+        assert_eq!(c.pieces.len(), 1);
+        let p = &c.pieces[0];
+        assert!(p.start_line == 10 && p.end_line < 30 && p.end_line >= 12, "{}..{}", p.start_line, p.end_line);
+        assert!(p.why.ends_with("(Cut to its first lines to fit the size budget.)") && c.text.len() <= 400, "{}", c.text);
+        assert_eq!(c.left_out, 0);
+    }
+
+    #[test]
     fn a_definitions_doc_comment_and_attributes_come_with_it() {
         let mut i = Index::default();
         i.add_file("src/bank.rs", vec![sym("", "transfer", K::Function, 5, 7, "pub fn transfer(amount: u64, to: u32, from: u32)")]);
@@ -500,8 +551,12 @@ mod tests {
         let got: Vec<(&str, u32)> = c.pieces.iter().map(|p| (p.path.as_str(), p.start_line)).collect();
         assert_eq!(got, [("src/model.rs", 8), ("src/shop.rs", 10)], "line 27 is more than 3 lines away");
         assert!(for_finding(&batch, "src/shop.rs", 99, &i, &files, FINDING_BUDGET_CHARS).is_empty());
-        assert_eq!(names("let total = cart.sum(); // compute order", false), ["total", "cart", "sum"]);
-        assert_eq!(names("x = fetch('/api/users')  # users", true), ["fetch"]);
-        assert_eq!(names("fn f<'a>(x: &'a Shop) -> Res", false), ["Shop", "Res"]);
+        assert_eq!(names("let total = cart.sum(); // compute order", "a.ts"), ["total", "cart", "sum"]);
+        assert_eq!(names("x = fetch('/api/users')  # users", "a.py"), ["fetch"]);
+        assert_eq!(names("fn f<'a>(x: &'a Shop) -> Res", "a.rs"), ["Shop", "Res"]);
+        // Python: `//` is floor division; prefixed strings are strings.
+        assert_eq!(names("n = total // size + compute(rows)", "a.py"), ["total", "size", "compute", "rows"]);
+        assert_eq!(names("msg = f'hello {user}' + render(page)", "a.py"), ["msg", "render", "page"]);
+        assert_eq!(names("const s = b'raw text' + load(x)", "a.js"), ["load"]);
     }
 }

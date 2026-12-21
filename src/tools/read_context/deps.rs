@@ -45,9 +45,24 @@ const NOT_DEPS: [&str; 26] = [
     "repository", "homepage", "documentation", "rust-version", "publish", "resolver", "python", "requires-python", "build",
 ];
 
+/// A value that can only be a version range: a number, a range operator, or
+/// one of the protocols only dependencies use. Used where the hunk does not
+/// show the section a line is in, so it must not take a URL (`"url":
+/// "https://…"`) or a script (`"dev": "next dev"`) for one.
 fn version_like(v: &str) -> bool {
     let v = v.trim().trim_start_matches(['"', '\'']);
-    v.starts_with(|c: char| c.is_ascii_digit() || "^~*><=".contains(c)) || ["workspace:", "npm:", "file:", "link:", "git", "http", "latest", "next"].iter().any(|p| v.starts_with(p))
+    v.starts_with(|c: char| c.is_ascii_digit() || "^~*><=".contains(c)) || ["workspace:", "npm:", "file:", "link:"].iter().any(|p| v.starts_with(p))
+}
+
+/// A requirement written as a string (`"httpx>=0.27"`): its package name,
+/// when it looks like one (no spaces or `::`, which classifiers have).
+fn requirement(spec: &str) -> Option<String> {
+    let spec = spec.trim_end_matches([',', '"', '\'']).trim();
+    if spec.contains("::") || spec.split(['<', '>', '=', '!', '~', ';', '[', '@']).next().is_some_and(|n| n.trim().contains(' ')) {
+        return None;
+    }
+    let name: String = spec.chars().take_while(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
+    (!name.is_empty() && name.starts_with(|c: char| c.is_ascii_alphabetic())).then_some(name)
 }
 
 /// The dependencies added on `file`'s added lines, each with its line,
@@ -57,6 +72,8 @@ pub fn added(file: &DiffFile, eco: Ecosystem) -> Vec<(String, u32)> {
     for hunk in &file.hunks {
         // None: the hunk does not show which section a line is in.
         let mut in_deps: Option<bool> = None;
+        // pyproject.toml: whether the array a line is in lists dependencies.
+        let mut in_array: Option<bool> = None;
         for l in hunk.lines.iter().filter(|l| l.kind != LineKind::Removed) {
             let t = l.text.trim();
             let found: Option<String> = match eco {
@@ -80,9 +97,19 @@ pub fn added(file: &DiffFile, eco: Ecosystem) -> Vec<(String, u32)> {
                 }
                 Ecosystem::Cargo | Ecosystem::Pip if t.starts_with('[') => {
                     let header = t.trim_matches(['[', ']']).to_ascii_lowercase();
-                    in_deps = Some(header.contains("dependencies"));
-                    // `[dependencies.serde]` names one.
-                    header.split_once("dependencies.").map(|(_, n)| n.to_string()).filter(|_| l.kind == LineKind::Added && eco == Ecosystem::Cargo)
+                    in_array = Some(false);
+                    match header.split_once("dependencies.") {
+                        // `[dependencies.serde]` names one; its keys (version,
+                        // features) are its settings, not dependencies.
+                        Some((_, name)) => {
+                            in_deps = Some(false);
+                            (l.kind == LineKind::Added && eco == Ecosystem::Cargo).then(|| name.to_string())
+                        }
+                        None => {
+                            in_deps = Some(header.contains("dependencies"));
+                            None
+                        }
+                    }
                 }
                 Ecosystem::Cargo => t.split_once('=').and_then(|(k, v)| {
                     let k = k.trim().split('.').next().unwrap_or("").trim_matches('"');
@@ -99,10 +126,29 @@ pub fn added(file: &DiffFile, eco: Ecosystem) -> Vec<(String, u32)> {
                 }
                 Ecosystem::Pip => {
                     if let Some(spec) = t.strip_prefix('"').or_else(|| t.strip_prefix('\'')) {
-                        let name: String = spec.chars().take_while(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
-                        (!name.is_empty()).then_some(name)
-                    } else if in_deps == Some(true) {
-                        t.split_once('=').map(|(k, _)| k.trim().trim_matches('"').to_string()).filter(|k| !k.is_empty() && !NOT_DEPS.contains(&k.as_str()))
+                        // An entry of an array: only one that lists dependencies
+                        // (`dependencies = [`, or any array under
+                        // `[project.optional-dependencies]`); when the hunk does
+                        // not show which, only what reads as a requirement.
+                        match in_array {
+                            Some(true) | None => requirement(spec),
+                            Some(false) => None,
+                        }
+                    } else if t.starts_with(']') {
+                        in_array = Some(false);
+                        None
+                    } else if let Some((k, v)) = t.split_once('=') {
+                        let k = k.trim().trim_matches('"');
+                        if v.trim_start().starts_with('[') {
+                            let lists = k == "dependencies" || in_deps == Some(true);
+                            in_array = Some(lists && !v.contains(']'));
+                            None
+                        } else if in_deps == Some(true) {
+                            // Poetry's `name = "^1.0"` under a dependencies table.
+                            Some(k.to_string()).filter(|k| !k.is_empty() && !NOT_DEPS.contains(&k.as_str()))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -154,6 +200,21 @@ mod tests {
         assert_eq!(added(&req, Ecosystem::Pip).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["requests", "PyYAML"]);
         let py = file("pyproject.toml", &[(C, "dependencies = ["), (A, "    \"httpx>=0.27\",")]);
         assert_eq!(added(&py, Ecosystem::Pip)[0].0, "httpx");
+        // Other arrays are not dependencies; optional ones are.
+        let py = file(
+            "pyproject.toml",
+            &[(A, "classifiers = ["), (A, "    \"Programming Language :: Python\","), (A, "    \"typing-extras\","), (A, "]"), (A, "[build-system]"), (A, "requires = [\"setuptools\"]"), (A, "[project.optional-dependencies]"), (A, "dev = ["), (A, "    \"pytest>=8\","), (A, "]")],
+        );
+        assert_eq!(added(&py, Ecosystem::Pip).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["pytest"]);
+        // Unknown array: only a requirement-shaped entry.
+        let py = file("pyproject.toml", &[(A, "    \"Programming Language :: Python\","), (A, "    \"rich>=13\",")]);
+        assert_eq!(added(&py, Ecosystem::Pip).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["rich"]);
+        // A `[dependencies.<name>]` table's keys are its settings.
+        let cargo = file("Cargo.toml", &[(A, "[dependencies.rand]"), (A, "version = \"0.8\""), (A, "features = [\"small_rng\"]"), (A, "default-features = false")]);
+        assert_eq!(added(&cargo, Ecosystem::Cargo).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["rand"]);
+        // No section shown: a URL or a script is no version.
+        let part = file("package.json", &[(A, "    \"url\": \"https://github.com/acme/x\","), (A, "    \"dev\": \"next dev\","), (A, "    \"zod\": \"^3.24.1\",")]);
+        assert_eq!(added(&part, Ecosystem::Npm).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["zod"]);
         assert_eq!((manifest("a/Cargo.toml"), manifest("requirements.txt"), manifest("src/x.ts")), (Some(Ecosystem::Cargo), Some(Ecosystem::Pip), None));
         assert_eq!(import_names("serde-json", Ecosystem::Cargo), ["serde_json"]);
         assert_eq!(import_names("PyYAML", Ecosystem::Pip), ["pyyaml", "yaml"]);

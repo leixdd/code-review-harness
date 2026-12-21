@@ -204,6 +204,7 @@ pub fn evaluate_with_models(cases_dir: &Path, only: &[String], config: &Config, 
         rescored_at: None,
         decision_model: models.classifier.is_some().then(|| config.classifier.model.clone()),
         points,
+        context: Some(config.context.on),
     })
 }
 
@@ -581,8 +582,13 @@ mod tests {
         // --context off: the same set, no context anywhere.
         let off = Config { context: crate::pipeline::ContextSetting { on: false, ..Default::default() }, ..config() };
         let llm = Records(Mutex::new(Vec::new()));
-        evaluate_with(&dir, &[], &off, &llm, &|_| {}).unwrap();
+        let off_report = evaluate_with(&dir, &[], &off, &llm, &|_| {}).unwrap();
         assert!(llm.0.lock().unwrap().iter().all(|u| !u.contains("<context>")));
+        // The setting is in eval.json and eval.md, and a rescore keeps it.
+        assert_eq!((report.context, off_report.context), (Some(true), Some(false)));
+        let back: EvalReport = serde_json::from_str(&serde_json::to_string(&off_report).unwrap()).unwrap();
+        assert_eq!(rescore(&back, &dir).unwrap().context, Some(false));
+        assert!(score_review::markdown(&off_report).contains("Context beyond the diff: off"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -209,14 +209,15 @@ fn pull_of(v: &Value) -> Result<PullRequest> {
 }
 
 /// A repository's files from GitHub's tree JSON (`git/trees/{sha}?recursive=1`):
-/// its blobs, with their ids and sizes; links (mode 120000) and submodules
+/// its blobs, with their ids and sizes; links (mode 120000), submodules and
+/// a blob whose size is not given (its size limit could not be applied)
 /// are left out.
 fn tree_of(v: &Value) -> Result<Tree> {
     let items = v["tree"].as_array().ok_or_else(|| anyhow!("GitHub's answer is not a tree of files"))?;
     let files = items
         .iter()
         .filter(|i| i["type"].as_str() == Some("blob") && i["mode"].as_str() != Some("120000"))
-        .filter_map(|i| Some(FileEntry { path: i["path"].as_str()?.to_string(), blob: i["sha"].as_str().map(str::to_owned), size: i["size"].as_u64().unwrap_or(0) }))
+        .filter_map(|i| Some(FileEntry { path: i["path"].as_str()?.to_string(), blob: i["sha"].as_str().map(str::to_owned), size: i["size"].as_u64()? }))
         .collect();
     Ok(Tree { files, truncated: v["truncated"].as_bool().unwrap_or(false) })
 }
@@ -442,7 +443,8 @@ mod tests {
                 {"path": "src", "mode": "040000", "type": "tree", "sha": "t1"},
                 {"path": "src/a.rs", "mode": "100644", "type": "blob", "sha": "b1", "size": 120},
                 {"path": "link", "mode": "120000", "type": "blob", "sha": "b2", "size": 5},
-                {"path": "vendor/sub", "mode": "160000", "type": "commit", "sha": "c1"}]}"#,
+                {"path": "vendor/sub", "mode": "160000", "type": "commit", "sha": "c1"},
+                {"path": "no-size.rs", "mode": "100644", "type": "blob", "sha": "b3"}]}"#,
         )
         .unwrap();
         let tree = tree_of(&t).unwrap();

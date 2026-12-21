@@ -394,7 +394,7 @@ mod tests {
         assert!(!d.body.contains("Context:"));
         let mut with = review(vec![]);
         with.context = Some(crate::shared::types::ContextUsed { files_indexed: 1, pieces: 1, left_out: 2, truncated_tree: true, ..Default::default() });
-        assert!(draft(&with).body.contains("\nContext: 1 piece from 1 indexed file, 2 left out, the host listed only part of the repository.\n"), "{}", draft(&with).body);
+        assert!(draft(&with).body.contains("\nContext: 1 piece from 1 indexed file, 2 pieces left out for the size budget, the host listed only part of the repository.\n"), "{}", draft(&with).body);
         assert!(d.body.contains("Findings: 1 critical, 1 minor (2 comments on the lines below)."));
         assert!(d.body.contains("### Likely false positives") && d.body.contains("- **MAJOR** `app/page.tsx:3` title f-3: because"));
         assert!(d.body.contains("### Not reviewed\n\n- `package-lock.json`: a lock file"));

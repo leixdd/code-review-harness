@@ -149,8 +149,12 @@ impl Index {
     }
 }
 
-/// Where a file's symbols are kept, by its content id, so it is parsed once.
-/// A failure to read or write is not an error: the file is parsed again.
+/// Where a file's symbols are kept, by a key made of its content id and the
+/// version of the rules that found them (`index_repository::cache_key`), so
+/// it is parsed once. The symbols are kept without a path (the same content
+/// can be at many paths, in many repositories): whoever reads them gives
+/// them the path of the file asked about (`Index::add_file`). A failure to
+/// read or write is not an error: the file is parsed again.
 pub trait SymbolCache: Send + Sync {
     fn get(&self, blob: &str) -> Option<Vec<Symbol>>;
     fn put(&self, blob: &str, path: &str, symbols: &[Symbol]);

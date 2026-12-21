@@ -131,7 +131,8 @@ function pullCard(r, reload) {
 function contextLine(c) {
   if (c.error) return `Context: none (the repository could not be indexed: ${c.error}); the diff was reviewed without it.`;
   let line = `Context: ${c.pieces} piece${c.pieces === 1 ? "" : "s"} from ${c.files_indexed} indexed file${c.files_indexed === 1 ? "" : "s"}`;
-  if (c.left_out > 0) line += `, ${c.left_out} left out`;
+  if (c.left_out > 0) line += `, ${c.left_out} piece${c.left_out === 1 ? "" : "s"} left out for the size budget`;
+  if (c.files_left_out > 0) line += `, ${c.files_left_out} file${c.files_left_out === 1 ? "" : "s"} not indexed`;
   if (c.truncated_tree) line += ", the host listed only part of the repository";
   return line + ".";
 }

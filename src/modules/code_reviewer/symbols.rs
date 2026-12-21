@@ -1,5 +1,10 @@
 //! The code reviewer's cache of each source file's names and definitions
-//! (the `symbols` table, migration 1005), keyed by the file's content id,
+//! (the `symbols` table, migration 1005), keyed by the file's content id
+//! and the version of the indexing rules (`index_repository::cache_key`:
+//! a change to the rules reads as a miss, never as stale symbols; the rows
+//! of older versions stay until removed by hand). The symbols are stored
+//! without a path and returned without one; `path` is only where the
+//! content was first seen, for reading the table by hand,
 //! so a file is parsed once however many reviews see it. The pipeline runs
 //! off the async runtime (`spawn_blocking`), so the cache reaches the pool
 //! through the runtime's handle, blocking that thread only; reads and
@@ -45,7 +50,9 @@ impl SymbolCache for PgSymbols {
                 Ok(rows) => {
                     for (blob, symbols) in rows {
                         // A row this build cannot read is a miss: parsed again, and kept as it is.
-                        if let Ok(s) = serde_json::from_value::<Vec<Symbol>>(symbols) {
+                        if let Ok(mut s) = serde_json::from_value::<Vec<Symbol>>(symbols) {
+                            // Never another file's path, whatever a row holds.
+                            s.iter_mut().for_each(|x| x.path.clear());
                             out.insert(blob, s);
                         }
                     }
@@ -58,9 +65,25 @@ impl SymbolCache for PgSymbols {
 
     fn put_many(&self, entries: &[(&str, &str, &[Symbol])]) {
         for chunk in entries.chunks(CHUNK) {
-            let blobs: Vec<String> = chunk.iter().map(|(b, _, _)| b.to_string()).collect();
-            let paths: Vec<String> = chunk.iter().map(|(_, p, _)| p.to_string()).collect();
-            let symbols: Vec<serde_json::Value> = chunk.iter().map(|(_, _, s)| serde_json::to_value(s).unwrap_or(serde_json::Value::Array(vec![]))).collect();
+            // A list that cannot be written as JSON is left out (logged), never
+            // stored as an empty list: it is parsed again next time.
+            let mut blobs: Vec<String> = Vec::new();
+            let mut paths: Vec<String> = Vec::new();
+            let mut symbols: Vec<serde_json::Value> = Vec::new();
+            for (b, p, s) in chunk {
+                match serde_json::to_value(s) {
+                    Ok(v) => {
+                        blobs.push(b.to_string());
+                        paths.push(p.to_string());
+                        symbols.push(v);
+                    }
+                    Err(e) => eprintln!("the symbols of {p} could not be kept: {e}"),
+                }
+            }
+            if blobs.is_empty() {
+                continue;
+            }
+            let n = blobs.len();
             let written = self.handle.block_on(
                 sqlx::query("INSERT INTO symbols (blob, path, symbols) SELECT * FROM UNNEST($1::text[], $2::text[], $3::jsonb[]) ON CONFLICT (blob) DO NOTHING")
                     .bind(blobs)
@@ -69,7 +92,7 @@ impl SymbolCache for PgSymbols {
                     .execute(&self.pool),
             );
             if let Err(e) = written {
-                eprintln!("keeping the symbols of {} file(s) failed (they will be parsed again next time): {e}", chunk.len());
+                eprintln!("keeping the symbols of {n} file(s) failed (they will be parsed again next time): {e}");
             }
         }
     }
@@ -106,6 +129,7 @@ mod tests {
             let got = cache.get_many(&asked);
             assert_eq!(got.len(), 1_200);
             assert_eq!(got["test-0"][0].name, "f0");
+            assert!(got.values().flatten().all(|s| s.path.is_empty()), "never another file's path");
             assert_eq!(cache.get("test-1199").unwrap()[0].signature, "fn f1199()");
             assert!(cache.get("test-1250").is_none());
         })

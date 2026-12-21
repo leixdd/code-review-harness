@@ -116,7 +116,11 @@ pub fn mask(text: &str, lang: Lang) -> Vec<String> {
                 continue;
             }
             // Rust: "...", r"...", r#"..."#, b"..."; 'x' and '\n' (not 'a lifetimes).
-            (Lang::Rust, 'r') if (at(i + 1) == '"' || (at(i + 1) == '#' && (at(i + 2) == '"' || at(i + 2) == '#'))) && (i == 0 || !is_ident(chars[i - 1])) => {
+            // A `b` or `c` before the `r` (`br"…"`, `cr#"…"#`) is still a raw string.
+            (Lang::Rust, 'r')
+                if (at(i + 1) == '"' || (at(i + 1) == '#' && (at(i + 2) == '"' || at(i + 2) == '#')))
+                    && (i == 0 || !is_ident(chars[i - 1]) || (matches!(chars[i - 1], 'b' | 'c') && (i == 1 || !is_ident(chars[i - 2])))) =>
+            {
                 let hashes = chars[i + 1..].iter().take_while(|c| **c == '#').count();
                 let open = i + 1 + hashes;
                 if at(open) == '"' {
@@ -152,7 +156,8 @@ pub fn mask(text: &str, lang: Lang) -> Vec<String> {
             (Lang::Rust, '\'') => {
                 // A character literal: '\x', '\u{..}', or one character then '.
                 let end = if at(i + 1) == '\\' {
-                    chars[i + 2..].iter().take(12).position(|c| *c == '\'').map(|p| i + 2 + p)
+                    // After the escaped character: `'\''` closes at its last quote.
+                    chars.get(i + 3..).and_then(|rest| rest.iter().take(12).position(|c| *c == '\'')).map(|p| i + 3 + p)
                 } else if at(i + 2) == '\'' {
                     Some(i + 2)
                 } else {
@@ -228,7 +233,13 @@ mod tests {
         let m = mask("let s = \"a { b\"; // }\nlet c = '{'; let l: &'a str = x;\n/* { /* } */ */ fn f() {}\n", Lang::Rust);
         assert_eq!(m[0], "let s = \"     \";     ");
         assert_eq!(m[1], "let c = ' '; let l: &'a str = x;");
-        assert!(m[2].ends_with("fn f() {}") && !m[2].contains('{') || m[2].trim() == "fn f() {}");
+        assert_eq!(m[2].trim(), "fn f() {}");
+        // An escaped quote as a character, then code with braces.
+        let m = mask("let q = '\\''; fn g() { \"}\" }\n", Lang::Rust);
+        assert_eq!(m[0], "let q = '  '; fn g() { \" \" }", "{:?}", m[0]);
+        // Raw byte and raw C strings are raw.
+        let m = mask("let a = br#\"x \" { \"#; let b = cr\"\\\"; fn h() {}\n", Lang::Rust);
+        assert!(m[0].ends_with("fn h() {}") && m[0].matches('{').count() == 1, "{:?}", m[0]);
         let m = mask("const t = `a ${x} {`;\nconst r = 'it\\'s {';\n", Lang::Js);
         assert_eq!(m[0].matches('{').count(), 0, "{:?}", m[0]);
         assert_eq!(m[1].matches('{').count(), 0, "{:?}", m[1]);

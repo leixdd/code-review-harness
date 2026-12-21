@@ -74,6 +74,22 @@ fn find(line: &str) -> Option<(&'static str, usize, usize)> {
     None
 }
 
+/// Replaces every value `find` reports in `line` with `[REDACTED]`, each
+/// search starting after the last replacement, so a pattern that could
+/// match the replacement itself can never loop; returns the kinds found.
+fn redact_line(line: &mut String, find: impl Fn(&str) -> Option<(&'static str, usize, usize)>) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    let mut from = 0;
+    while from < line.len() {
+        let Some((kind, start, end)) = find(&line[from..]) else { break };
+        let (start, end) = (from + start, from + end);
+        line.replace_range(start..end, REDACTED);
+        kinds.push(kind);
+        from = start + REDACTED.len();
+    }
+    kinds
+}
+
 /// Scans every added line of every file (the ones that will not be sent
 /// too), redacts each value found, and returns the findings, numbered from
 /// `first_id`. A line is scanned until it holds no more secrets.
@@ -83,8 +99,7 @@ pub fn scan_and_redact(files: &mut [DiffFile], first_id: usize) -> Vec<Finding> 
         let path = file.path.clone();
         for line in file.hunks.iter_mut().flat_map(|h| &mut h.lines).filter(|l| l.kind == LineKind::Added) {
             let mut kinds: Vec<&'static str> = Vec::new();
-            while let Some((kind, start, end)) = find(&line.text) {
-                line.text.replace_range(start..end, REDACTED);
+            for kind in redact_line(&mut line.text, find) {
                 if !kinds.contains(&kind) {
                     kinds.push(kind);
                 }
@@ -119,10 +134,7 @@ pub fn scan_and_redact(files: &mut [DiffFile], first_id: usize) -> Vec<Finding> 
 pub fn redact_lines(lines: &mut [String]) -> usize {
     let mut n = 0;
     for line in lines.iter_mut() {
-        while let Some((_, start, end)) = find(line) {
-            line.replace_range(start..end, REDACTED);
-            n += 1;
-        }
+        n += redact_line(line, find).len();
     }
     n
 }
@@ -132,6 +144,12 @@ mod tests {
     use super::*;
     use crate::shared::types::{DiffLine, FileStatus, Hunk};
 
+    /// A fake AWS key id, built from two pieces so that no line of this
+    /// file holds a whole key-shaped literal (the reviewer reviews itself).
+    fn fake_key() -> String {
+        ["AKIA", "IOSFODNN7ABCDEFG"].concat()
+    }
+
     fn file(lines: &[&str]) -> DiffFile {
         let lines = lines.iter().enumerate().map(|(i, t)| DiffLine { kind: LineKind::Added, old: None, new: Some(i as u32 + 1), text: t.to_string() }).collect();
         DiffFile { path: "config.ts".into(), old_path: None, status: FileStatus::Added, binary: false, hunks: vec![Hunk { old_start: 0, new_start: 1, header: String::new(), lines }] }
@@ -139,8 +157,9 @@ mod tests {
 
     #[test]
     fn secrets_are_found_redacted_and_never_repeated() {
+        let first = format!("const key = \"{}\";", fake_key());
         let mut files = [file(&[
-            "const key = \"AKIAIOSFODNN7ABCDEFG\";",
+            &first,
             "  password: 'hunter2hunter2hunter2',",
             "-----BEGIN RSA PRIVATE KEY-----",
             "headers[\"x\"] = \"sk-abcdefghijklmnopqrstuvwxyz012345\"",
@@ -150,7 +169,7 @@ mod tests {
         assert_eq!(found.iter().map(|f| f.line).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
         assert_eq!(found[4].id, "f-5");
         let text: String = files[0].hunks[0].lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
-        for secret in ["AKIAIOSFODNN7ABCDEFG", "hunter2", "sk-abcdefghij", "9f8e7d6c", "BEGIN RSA"] {
+        for secret in [fake_key().as_str(), "hunter2", "sk-abcdefghij", "9f8e7d6c", "BEGIN RSA"] {
             assert!(!text.contains(secret), "{secret} is still in the diff");
             assert!(found.iter().all(|f| !f.comment.contains(secret) && !f.title.contains(secret)));
         }
@@ -177,14 +196,25 @@ mod tests {
 
     #[test]
     fn plain_lines_are_redacted_alike() {
-        let mut lines = vec!["const key = \"AKIAIOSFODNN7ABCDEFG\";".to_string(), "let x = 1;".to_string()];
-        assert_eq!(redact_lines(&mut lines), 1);
-        assert_eq!(lines, ["const key = \"[REDACTED]\";", "let x = 1;"]);
+        let mut lines = vec![format!("const key = \"{}\"; const k2 = \"{}\";", fake_key(), fake_key()), "let x = 1;".to_string()];
+        assert_eq!(redact_lines(&mut lines), 2);
+        assert_eq!(lines, ["const key = \"[REDACTED]\"; const k2 = \"[REDACTED]\";", "let x = 1;"]);
+    }
+
+    #[test]
+    fn a_pattern_that_matches_its_own_replacement_cannot_loop() {
+        // A finder that matches the replacement itself, and anything else.
+        let greedy = |s: &str| s.find('[').or_else(|| s.find('x')).map(|i| ("a secret", i, i + 1));
+        let mut line = "x and x".to_string();
+        let kinds = redact_line(&mut line, greedy);
+        assert_eq!(line, "[REDACTED] and [REDACTED]");
+        assert_eq!(kinds.len(), 2);
     }
 
     #[test]
     fn removed_and_context_lines_are_not_scanned() {
-        let mut f = file(&["key = \"AKIAIOSFODNN7ABCDEFG\""]);
+        let removed = format!("key = \"{}\"", fake_key());
+        let mut f = file(&[&removed]);
         f.hunks[0].lines[0].kind = LineKind::Removed;
         assert!(scan_and_redact(&mut [f], 1).is_empty());
     }

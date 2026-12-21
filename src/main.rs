@@ -266,7 +266,6 @@ fn spent(usage: &Usage) -> String {
 /// summary. The numbers are the result: it exits 0 when the set ran, 2
 /// when a case's review was incomplete or failed.
 fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
-    let context_on = provider.context;
     let config = provider.config(rescore.is_none(), false)?;
     let report = match rescore {
         Some(stored) => {
@@ -277,10 +276,7 @@ fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path
         None => run_set(dir, only, &config)?,
     };
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
-    let mut md = score_review::markdown(&report);
-    if rescore.is_none() {
-        md.push_str(&format!("\nContext beyond the diff: {} (`--context`; cases with a `repo/` folder are given unchanged code from it).\n", if context_on { "on" } else { "off" }));
-    }
+    let md = score_review::markdown(&report);
     std::fs::write(out.join("eval.json"), serde_json::to_string_pretty(&report)?)?;
     std::fs::write(out.join("eval.md"), &md)?;
     for line in score_review::summary(&report).lines() {

@@ -150,7 +150,7 @@ mod tests {
     fn the_context_used_is_one_line_and_its_failure_is_said() {
         let mut r = review(Status::Complete, vec![], 0);
         assert!(!markdown(&r).contains("Context:"));
-        r.context = Some(crate::shared::types::ContextUsed { files_indexed: 212, symbols: 1400, pieces: 14, left_out: 0, truncated_tree: false, seconds: 0.4, error: None });
+        r.context = Some(crate::shared::types::ContextUsed { files_indexed: 212, symbols: 1400, pieces: 14, left_out: 0, files_left_out: 0, truncated_tree: false, seconds: 0.4, error: None });
         assert!(markdown(&r).contains("\nContext: 14 pieces from 212 indexed files.\n"));
         r.context = Some(crate::shared::types::ContextUsed { error: Some("GitHub answered 500 for <x>".into()), ..Default::default() });
         assert!(markdown(&r).contains("Context: none (the repository could not be indexed: GitHub answered 500 for &lt;x>); the diff was reviewed without it."));

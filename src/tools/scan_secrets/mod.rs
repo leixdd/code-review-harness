@@ -6,7 +6,8 @@
 //! value, and replace the value with `[REDACTED]` in the diff, so nothing
 //! that looks like a secret is sent to a model or stored. In: the parsed
 //! files. Out: findings; the files are changed in place. It calls no model.
-//! `redact_lines` does the same to plain lines (unchanged code read as
+//! Each line is searched again only after its last replacement, so it
+//! cannot loop. `redact_lines` does the same to plain lines (unchanged code read as
 //! context beyond the diff), reporting nothing. It is a pattern check: it misses secrets that look like ordinary text,
 //! and flags test values that look like secrets.
 

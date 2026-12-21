@@ -21,7 +21,7 @@
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `scan.rs` | `scan_and_redact`, the patterns, `SOURCE`. |
+| `scan.rs` | `scan_and_redact`, `redact_lines` (the same redaction over plain lines: the context beyond the diff), the patterns, `SOURCE`. Each line is searched again only after its last replacement, so a pattern can never loop on `[REDACTED]`. |
 
 ## Limits
 

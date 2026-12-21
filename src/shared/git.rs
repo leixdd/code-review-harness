@@ -64,10 +64,13 @@ pub fn run_with_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8
     let input = input.to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let out = child.wait_with_output().context("waiting for git")?;
-    let _ = writer.join();
+    let written = writer.join();
+    // git's own failure first: it explains a write it stopped reading.
     if !out.status.success() {
         bail!("git {} failed: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
     }
+    // An answer to part of the input is no answer.
+    written.map_err(|_| anyhow::anyhow!("writing to git's standard input stopped unexpectedly"))?.context("writing to git's standard input")?;
     Ok(out.stdout)
 }
 
@@ -79,6 +82,16 @@ pub fn is_work_tree(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_reaches_git_and_its_failure_is_reported() {
+        let dir = std::env::temp_dir();
+        // Outside a repository, hash-object still reads standard input.
+        let out = run_with_input(&dir, &["hash-object", "--stdin"], b"x").unwrap();
+        let id = String::from_utf8(out).unwrap();
+        assert!(id.trim().len() == 40 && id.trim().chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert!(run_with_input(&dir, &["no-such-command"], b"").unwrap_err().to_string().starts_with("git no-such-command failed"));
+    }
 
     #[test]
     fn a_revision_can_never_be_an_option_or_a_range() {

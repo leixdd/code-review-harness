@@ -16,7 +16,7 @@ mod index;
 mod mask;
 mod parse;
 
-pub use index::{index, Budget};
+pub use index::{cache_key, index, Budget, RULES_VERSION};
 pub use mask::lang_of;
 pub use parse::{parse, MAX_SYMBOL_LINES};
 

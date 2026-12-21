@@ -84,10 +84,19 @@ pub fn check_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a path may be read as context at all: a safe path, nothing
+/// under a `.git` folder (its config can hold a remote's token), and not
+/// one `skip_reason` names. Every source's `read` and `read_many` check it,
+/// whoever asks, and answer `None` for a path it refuses.
+pub fn readable(path: &str) -> Result<bool> {
+    check_path(path)?;
+    Ok(!path.split('/').any(|p| p.eq_ignore_ascii_case(".git")) && skip_reason(path).is_none())
+}
+
 /// Whether a listed file may be read as context: a safe path, not one
 /// `skip_reason` names, and not too large.
 pub fn wanted(entry: &FileEntry) -> bool {
-    check_path(&entry.path).is_ok() && skip_reason(&entry.path).is_none() && entry.size <= MAX_FILE_BYTES
+    readable(&entry.path).unwrap_or(false) && entry.size <= MAX_FILE_BYTES
 }
 
 /// The text of a file's bytes: `None` for a binary (a NUL in its first 8 KB,
@@ -189,15 +198,13 @@ impl SourceFiles for Checkout {
     }
 
     fn read(&self, path: &str) -> Result<Option<String>> {
-        check_path(path)?;
+        if !readable(path)? {
+            return Ok(None);
+        }
         match &self.revision {
-            Some(rev) => {
-                git::check_revision(rev)?;
-                match git::run_with_input(&self.repo, &["cat-file", "blob", &format!("{rev}:{path}")], b"") {
-                    Ok(bytes) => Ok(text_of(bytes)),
-                    Err(_) => Ok(None),
-                }
-            }
+            // One answer from `cat-file --batch`: a missing file is `None`,
+            // a git that fails is an error.
+            Some(_) => self.read_many(&[path]).pop().unwrap_or(Ok(None)),
             None => Ok(self.on_disk(path)?.and_then(|f| read_file(&f))),
         }
     }
@@ -212,11 +219,12 @@ impl SourceFiles for Checkout {
         let mut asked: Vec<usize> = Vec::new();
         let mut out: Vec<Result<Option<String>>> = paths.iter().map(|_| Ok(None)).collect();
         for (i, p) in paths.iter().enumerate() {
-            match check_path(p) {
-                Ok(()) => {
+            match readable(p) {
+                Ok(true) => {
                     input.extend_from_slice(format!("{rev}:{p}\n").as_bytes());
                     asked.push(i);
                 }
+                Ok(false) => {}
                 Err(e) => out[i] = Err(e),
             }
         }
@@ -232,21 +240,34 @@ impl SourceFiles for Checkout {
                 return out;
             }
         };
-        // Each answer: "<id> <type> <size>\n<content>\n", or "<name> missing\n".
+        // Each answer: "<id> <type> <size>\n<content>\n", or "<name> missing\n"
+        // (the name may hold spaces). An answer that cannot be read makes it
+        // and every later one an error, never a file that is not there.
         let mut at = 0;
-        for i in asked {
-            let Some(nl) = answer[at..].iter().position(|b| *b == b'\n') else { break };
-            let header = String::from_utf8_lossy(&answer[at..at + nl]).to_string();
-            at += nl + 1;
-            let parts: Vec<&str> = header.split(' ').collect();
-            if let [_, kind, size] = parts[..] {
-                let Ok(size) = size.parse::<usize>() else { break };
-                if at + size > answer.len() {
+        for (k, &i) in asked.iter().enumerate() {
+            let parsed = (|| {
+                let nl = answer[at..].iter().position(|b| *b == b'\n')?;
+                let header = String::from_utf8_lossy(&answer[at..at + nl]).to_string();
+                let after_header = at + nl + 1;
+                if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+                    return Some((after_header, None));
+                }
+                let mut parts = header.rsplitn(3, ' ');
+                let (size, kind) = (parts.next()?.parse::<usize>().ok()?, parts.next()?);
+                let body = answer.get(after_header..after_header + size)?.to_vec();
+                Some((after_header + size + 1, Some((kind == "blob").then(|| text_of(body)).flatten())))
+            })();
+            match parsed {
+                Some((next, text)) => {
+                    at = next;
+                    out[i] = Ok(text.flatten());
+                }
+                None => {
+                    for &j in &asked[k..] {
+                        out[j] = Err(anyhow::anyhow!("git cat-file's answer could not be read"));
+                    }
                     break;
                 }
-                let body = answer[at..at + size].to_vec();
-                at += size + 1;
-                out[i] = Ok(if kind == "blob" { text_of(body) } else { None });
             }
         }
         out
@@ -277,7 +298,9 @@ impl SourceFiles for HostTree<'_> {
     }
 
     fn read(&self, path: &str) -> Result<Option<String>> {
-        check_path(path)?;
+        if !readable(path)? {
+            return Ok(None);
+        }
         git::check_revision(&self.sha)?;
         Ok(self.host.file_at(&self.repo, path, &self.sha)?.and_then(|t| text_of(t.into_bytes())))
     }
@@ -304,9 +327,23 @@ impl SourceFiles for HostTree<'_> {
 
 /// A plain folder (an evaluation case's `repo/`): every file under it,
 /// links and `.git` left out; no content ids.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Folder {
     pub root: PathBuf,
+    truncated: AtomicBool,
+    max_walk: usize,
+}
+
+impl Folder {
+    pub fn new(root: PathBuf) -> Folder {
+        Folder { root, truncated: AtomicBool::new(false), max_walk: MAX_WALK }
+    }
+}
+
+impl Clone for Folder {
+    fn clone(&self) -> Folder {
+        Folder { root: self.root.clone(), truncated: AtomicBool::new(self.truncated.load(Ordering::SeqCst)), max_walk: self.max_walk }
+    }
 }
 
 /// Entries walked at most in a folder.
@@ -318,20 +355,24 @@ impl SourceFiles for Folder {
         let mut out = Vec::new();
         let mut todo = vec![root.clone()];
         let mut walked = 0;
-        while let Some(dir) = todo.pop() {
+        self.truncated.store(false, Ordering::SeqCst);
+        'walk: while let Some(dir) = todo.pop() {
             let mut entries: Vec<_> = std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
                 walked += 1;
-                if walked > MAX_WALK {
-                    return Ok(out);
+                if walked > self.max_walk {
+                    self.truncated.store(true, Ordering::SeqCst);
+                    break 'walk;
                 }
                 let Ok(kind) = e.file_type() else { continue };
-                let name = e.file_name().to_string_lossy().into_owned();
-                if kind.is_dir() && name != ".git" {
-                    todo.push(e.path());
+                let Ok(rel) = e.path().strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")) else { continue };
+                if kind.is_dir() {
+                    // `.git` and the folders the skip rule leaves out are not walked.
+                    if !e.file_name().eq_ignore_ascii_case(".git") && skip_reason(&format!("{rel}/x")).is_none() {
+                        todo.push(e.path());
+                    }
                 } else if kind.is_file() {
-                    let Ok(rel) = e.path().strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")) else { continue };
                     out.push(FileEntry { path: rel, blob: None, size: e.metadata().map(|m| m.len()).unwrap_or(0) });
                 }
             }
@@ -341,9 +382,15 @@ impl SourceFiles for Folder {
     }
 
     fn read(&self, path: &str) -> Result<Option<String>> {
-        check_path(path)?;
+        if !readable(path)? {
+            return Ok(None);
+        }
         let root = self.root.canonicalize().with_context(|| format!("reading the folder {}", self.root.display()))?;
         Ok(within(&root, path)?.and_then(|f| read_file(&f)))
+    }
+
+    fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::SeqCst)
     }
 }
 
@@ -375,14 +422,25 @@ impl SourceFiles for Remembering<'_> {
     }
 
     fn read_many(&self, paths: &[&str]) -> Vec<Result<Option<String>>> {
-        let read = self.inner.read_many(paths);
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        for (p, r) in paths.iter().zip(&read) {
-            if let Ok(t) = r {
-                seen.insert(p.to_string(), t.clone());
+        // What was read before is answered from memory; only the rest is read.
+        let mut out: Vec<Option<Result<Option<String>>>> = {
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            paths.iter().map(|p| seen.get(*p).cloned().map(Ok)).collect()
+        };
+        let missing: Vec<usize> = (0..paths.len()).filter(|i| out[*i].is_none()).collect();
+        if !missing.is_empty() {
+            let asked: Vec<&str> = missing.iter().map(|i| paths[*i]).collect();
+            let mut read = self.inner.read_many(&asked).into_iter();
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            for i in missing {
+                let r = read.next().unwrap_or_else(|| Err(anyhow::anyhow!("the source gave no answer for {}", paths[i])));
+                if let Ok(t) = &r {
+                    seen.insert(paths[i].to_string(), t.clone());
+                }
+                out[i] = Some(r);
             }
         }
-        read
+        out.into_iter().map(|r| r.unwrap_or(Ok(None))).collect()
     }
 
     fn truncated(&self) -> bool {
@@ -478,12 +536,49 @@ mod tests {
     }
 
     #[test]
+    fn no_source_reads_a_skipped_or_git_file_whoever_asks() {
+        let dir = temp("skipped");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        write(&dir, ".env", b"TOKEN=abc\n");
+        write(&dir, "keys/id_rsa", b"key\n");
+        write(&dir, "node_modules/x/index.js", b"x\n");
+        write(&dir, "a b.rs", b"fn a() {}\n");
+        write(&dir, "src/ok.rs", b"fn ok() {}\n");
+        git(&dir, &["add", "-f", "."]);
+        git(&dir, &["commit", "-q", "-m", "one"]);
+        let refused = [".env", "keys/id_rsa", "node_modules/x/index.js", ".git/config", "src/.git/HEAD", ".GIT/config"];
+        let sources: Vec<Box<dyn SourceFiles>> = vec![Box::new(Checkout { repo: dir.clone(), revision: Some("HEAD".into()) }), Box::new(Checkout { repo: dir.clone(), revision: None }), Box::new(Folder::new(dir.clone()))];
+        for s in &sources {
+            for p in refused {
+                assert_eq!(s.read(p).unwrap(), None, "{p}");
+            }
+            assert!(s.read_many(&refused).iter().all(|r| matches!(r, Ok(None))));
+            assert_eq!(s.read("src/ok.rs").unwrap().as_deref(), Some("fn ok() {}\n"));
+        }
+        // A missing path with a space does not cut the batch short.
+        let head = Checkout { repo: dir.clone(), revision: Some("HEAD".into()) };
+        let got = head.read_many(&["gone x.rs", "a b.rs", "src/ok.rs"]);
+        assert_eq!(got.iter().map(|r| r.as_ref().unwrap().clone()).collect::<Vec<_>>(), [None, Some("fn a() {}\n".to_string()), Some("fn ok() {}\n".to_string())]);
+        // A git that fails is an error, not a file that is not there.
+        let broken = Checkout { repo: dir.join("not-a-repo-xyz"), revision: Some("HEAD".into()) };
+        assert!(broken.read("src/ok.rs").is_err());
+        // The folder walk leaves `.git` and vendored folders out; a walk cut short says so.
+        let f = Folder::new(dir.clone());
+        let listed: Vec<String> = f.list().unwrap().into_iter().map(|e| e.path).collect();
+        assert!(!listed.iter().any(|p| p.starts_with(".git/") || p.starts_with("node_modules/")), "{listed:?}");
+        assert!(!f.truncated());
+        let short = Folder { max_walk: 2, ..Folder::new(dir.clone()) };
+        assert!(short.list().unwrap().len() <= 2 && short.truncated());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_folder_is_walked_without_git_or_links_and_read_inside_its_root() {
         let dir = temp("folder");
         write(&dir, "src/a.ts", b"export const a = 1;\n");
         write(&dir, ".git/HEAD", b"ref\n");
         write(&dir, "b.py", b"x = 1\n");
-        let f = Folder { root: dir.clone() };
+        let f = Folder::new(dir.clone());
         let listed = f.list().unwrap();
         assert_eq!(listed.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["b.py", "src/a.ts"]);
         assert!(listed.iter().all(|e| e.blob.is_none()));
@@ -541,11 +636,16 @@ mod tests {
         let mut reads = host.reads.lock().unwrap().clone();
         reads.sort();
         assert_eq!(reads, ["bin.dat@abc123", "gone.rs@abc123", "src/a.rs@abc123"]);
-        // Remembering reads each file once.
+        // Remembering reads each file once, one at a time or in batches.
         let r = Remembering::new(&t);
         r.read("src/a.rs").unwrap();
         r.read("src/a.rs").unwrap();
         assert_eq!(host.reads.lock().unwrap().len(), 4);
+        let again = r.read_many(&["src/a.rs", "gone.rs", "src/a.rs"]);
+        assert_eq!(again[0].as_ref().unwrap().as_deref(), Some("fn a() {}"));
+        assert_eq!(host.reads.lock().unwrap().len(), 5, "only gone.rs is read");
+        r.read_many(&["gone.rs"]);
+        assert_eq!(host.reads.lock().unwrap().len(), 5);
         // A commit that could be an option is refused before the host is asked.
         assert!(HostTree::new(&host, "ann/shop", "-x").list().is_err());
         // A host that cannot list files says so.

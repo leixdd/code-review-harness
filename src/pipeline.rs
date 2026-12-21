@@ -421,10 +421,13 @@ pub enum Source {
     Repo { path: PathBuf, base: String, head: Option<String> },
     /// Unified diff text; `folder`, when given (an evaluation case's
     /// `repo/`), holds the files as they are after the change, read as
-    /// context. Never taken from a request a person sends.
+    /// context. `folder` is never read from or written to JSON
+    /// (`serde(skip)`): only code sets it (the evaluation set), so no
+    /// request, stored or sent to the API, can make the reviewer read a
+    /// folder.
     Diff {
         text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip)]
         folder: Option<PathBuf>,
     },
     /// A pull request on GitHub: `repo` is `owner/name`.
@@ -597,7 +600,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
         }
         Source::Diff { text, folder } => {
             check_pasted(text)?;
-            files_from = folder.clone().map(|root| FilesFrom::Folder(Folder { root }));
+            files_from = folder.clone().map(|root| FilesFrom::Folder(Folder::new(root)));
             (text.clone(), "a pasted diff".to_string())
         }
         Source::Pull { repo, number } => {
@@ -669,7 +672,7 @@ fn read_contexts(files: &dyn SourceFiles, batches: &[Vec<DiffFile>], setting: &C
             RunContext { index: None, per_batch: vec![None; batches.len()], used: ContextUsed { error: Some(why), seconds: started.elapsed().as_secs_f64(), ..ContextUsed::default() } }
         }
         Ok(index) => {
-            let mut used = ContextUsed { files_indexed: index.files_indexed, symbols: index.symbols, left_out: index.left_out, truncated_tree: index.truncated, ..ContextUsed::default() };
+            let mut used = ContextUsed { files_indexed: index.files_indexed, symbols: index.symbols, files_left_out: index.left_out, truncated_tree: index.truncated, ..ContextUsed::default() };
             let per_batch = batches
                 .iter()
                 .map(|batch| {
@@ -1808,10 +1811,23 @@ diff --git a/Cargo.lock b/Cargo.lock
     }
 
     #[test]
+    fn a_requests_folder_is_never_read_from_or_written_to_json() {
+        let sent = r#"{"source": {"kind": "diff", "text": "x", "folder": "/etc"}, "guidelines": null, "checks": true}"#;
+        let req: Request = serde_json::from_str(sent).unwrap();
+        assert_eq!(req.source, Source::Diff { text: "x".into(), folder: None });
+        let with = Request { source: Source::Diff { text: "x".into(), folder: Some("/etc".into()) }, guidelines: None, checks: true };
+        assert!(!serde_json::to_string(&with).unwrap().contains("etc"));
+    }
+
+    #[test]
     fn without_context_the_requests_are_byte_identical_to_the_review_without_it() {
         let prompts = run_prompts::load(&config().prompts_dir);
         let files = split_diff::parse(PAY);
-        let (_, expected_user) = review_changes::request(&prompts, &files, "");
+        // The request as the review built it before context: the same
+        // guidelines `prepare` chooses for a pasted diff of this file.
+        let stacks = detect_stack::detect(&["src/pay.ts"], &Manifests::default());
+        let (guidelines, _) = guidelines::resolve(&prompts, None, None, &stacks, false);
+        let (_, expected_user) = review_changes::request(&prompts, &files, &guidelines);
         // Context off, with files: no stage, no record, the request as before.
         for (c, files) in [(Config { context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() }, Some(&Repo { fail: false } as &dyn SourceFiles)), (config(), None)] {
             let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };
@@ -1819,7 +1835,7 @@ diff --git a/Cargo.lock b/Cargo.lock
             let r = run_with_files(&request(PAY), &c, Models { chat: &llm, classifier: None }, &host(), &[], files, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
             assert!(!stages.lock().unwrap().contains(&"indexing") && r.review.context.is_none());
             let seen = llm.seen.lock().unwrap();
-            assert!(seen[0].ends_with(expected_user.split("</diff>").last().unwrap()));
+            assert_eq!(seen[0], expected_user, "the whole request, byte for byte");
             assert!(seen.iter().all(|s| !s.contains("<context>")));
             // The check's request is exactly the one built without context.
             let f = &r.review.findings[0];
@@ -1915,7 +1931,8 @@ diff --git a/Cargo.lock b/Cargo.lock
         let used = r.review.context.unwrap();
         assert_eq!((used.files_indexed, used.pieces, used.truncated_tree), (1, 1, true));
         assert!(used.line().ends_with(", the host listed only part of the repository."));
-        assert_eq!(cache.get("blob-q").unwrap()[0].name, "key");
+        let kept = cache.get(&index_repository::cache_key("blob-q")).unwrap();
+        assert_eq!((kept[0].name.as_str(), kept[0].path.as_str()), ("key", ""), "kept by content and rules, with no path");
         assert!(host.0.read.lock().unwrap().contains(&"app/q.ts@head1".to_string()));
     }
 
