@@ -111,6 +111,10 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             let head = done.pull.as_ref().map(|p| p.head_sha.clone());
             let posted = match (&done.pull, post) {
                 // Only while its repository is still connected, read again now.
+                // Removing a repository also turns `post` off for its running
+                // reviews, so one claimed as it was removed does not post
+                // either. One window is left, and accepted: a removal after
+                // this read and before GitHub answers; that review is posted.
                 (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
                     Ok(Ok(())) => Some(post_now(state, &done.review, pull).await),
                     Ok(Err(why)) => Some(Err(why.to_string())),

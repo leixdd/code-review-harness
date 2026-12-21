@@ -14,7 +14,9 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 type AppState = State<Arc<ReviewerState>>;
@@ -269,35 +271,58 @@ pub async fn post_preview(State(state): AppState, Path(id): Path<String>) -> Res
     Ok(Json(pipeline::draft(&review)))
 }
 
+/// The reviews being posted by hand right now, shared with the tasks that
+/// post them.
+pub type Posting = Arc<Mutex<HashSet<Uuid>>>;
+
 /// One post at a time per review: held from before the row is read until
-/// how the post went is written, and let go however the request ends.
-struct PostingGuard<'a> {
-    state: &'a ReviewerState,
+/// how the post went is written. It lives in the task that posts, not in
+/// the request, so a client going away cannot let it go early.
+struct PostingGuard {
+    posting: Posting,
     id: Uuid,
 }
 
-impl<'a> PostingGuard<'a> {
-    fn take(state: &'a ReviewerState, id: Uuid) -> Result<Self, ApiError> {
-        if !state.posting.lock().map_err(|e| ApiError::internal("posting", e))?.insert(id) {
+impl PostingGuard {
+    fn take(posting: &Posting, id: Uuid) -> Result<Self, ApiError> {
+        if !posting.lock().map_err(|e| ApiError::internal("posting", e))?.insert(id) {
             return Err(ApiError::bad_request("This review is being posted already."));
         }
-        Ok(PostingGuard { state, id })
+        Ok(PostingGuard { posting: posting.clone(), id })
     }
 }
 
-impl Drop for PostingGuard<'_> {
+impl Drop for PostingGuard {
     fn drop(&mut self) {
-        if let Ok(mut posting) = self.state.posting.lock() {
+        if let Ok(mut posting) = self.posting.lock() {
             posting.remove(&self.id);
         }
     }
+}
+
+/// Runs `work` holding the guard for `id`, in a task of its own: if the
+/// request is dropped (the client disconnects) the work still runs to the
+/// end, and the guard is let go only when it has, after the write.
+async fn post_once<T, F>(posting: &Posting, id: Uuid, work: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, ApiError>> + Send + 'static,
+{
+    let guard = PostingGuard::take(posting, id)?;
+    let task = tokio::spawn(async move {
+        let result = work.await;
+        drop(guard);
+        result
+    });
+    task.await.map_err(|e| ApiError::internal("posting", e))?
 }
 
 /// `POST /api/reviews/{id}/post`: posts a finished pull request review now,
 /// as drafted or as edited (`{body?, comments?: [{finding_id, body}]}`). A
 /// review is posted at most once: the guard for the review is taken first,
 /// then the row is read and checked (`posted_at`), posted, and written, so
-/// two requests can never both pass the check.
+/// two requests can never both pass the check. The post runs in a task the
+/// request cannot cancel (`post_once`).
 pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<ReviewJson>, ApiError> {
     let body = body.map_err(http::bytes_rejection)?;
     let edit: Option<PostEdit> = if body.iter().all(u8::is_ascii_whitespace) {
@@ -306,27 +331,76 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         Some(serde_json::from_slice(&body).map_err(|e| http::json_error(&e))?)
     };
     let review_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("review"))?;
-    let _guard = PostingGuard::take(&state, review_id)?;
-    let row = find(&state, &id).await?;
-    let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
-    let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
-    let config = state.config.clone();
-    let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
-    let result = match sent {
-        Ok(Ok(posted)) => {
-            if !posted.inline {
-                eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+    let work_state = state.clone();
+    let work_id = id.clone();
+    post_once(&state.posting, review_id, async move {
+        let state = work_state;
+        let row = find(&state, &work_id).await?;
+        let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
+        let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
+        let config = state.config.clone();
+        let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
+        let result = match sent {
+            Ok(Ok(posted)) => {
+                if !posted.inline {
+                    eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+                }
+                db::set_posted(&state.pool, row.id, &posted.html_url).await.map(|_| Ok(()))
             }
-            db::set_posted(&state.pool, row.id, &posted.html_url).await.map(|_| Ok(()))
+            Ok(Err(e)) => {
+                let sentence = format!("Posting to the pull request failed: {e:#}");
+                db::set_post_error(&state.pool, row.id, &sentence).await.map(|_| Err(sentence))
+            }
+            Err(e) => Ok(Err(format!("Posting to the pull request stopped unexpectedly: {e}"))),
+        };
+        match result? {
+            Ok(()) => Ok(()),
+            Err(sentence) => Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence)),
         }
-        Ok(Err(e)) => {
-            let sentence = format!("Posting to the pull request failed: {e:#}");
-            db::set_post_error(&state.pool, row.id, &sentence).await.map(|_| Err(sentence))
-        }
-        Err(e) => Ok(Err(format!("Posting to the pull request stopped unexpectedly: {e}"))),
-    };
-    if let Err(sentence) = result? {
-        return Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence));
-    }
+    })
+    .await?;
     Ok(Json(ReviewJson::from_row(find(&state, &id).await?, true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn a_dropped_request_keeps_the_guard_until_the_post_is_written() {
+        let posting: Posting = Arc::default();
+        let id = Uuid::new_v4();
+        let (finish, finished) = oneshot::channel::<()>();
+        let (wrote, written) = oneshot::channel::<()>();
+        let request = post_once(&posting, id, async move {
+            let _ = finished.await;
+            let _ = wrote.send(());
+            Ok(())
+        });
+        // The client goes away while the post is in flight.
+        assert!(tokio::time::timeout(Duration::from_millis(20), request).await.is_err());
+        let again = PostingGuard::take(&posting, id).err().expect("a second post must wait");
+        assert!(format!("{again:?}").contains("This review is being posted already."));
+        // The post goes on to its end, and only then is the guard let go.
+        finish.send(()).unwrap();
+        written.await.unwrap();
+        for _ in 0..100 {
+            if !posting.lock().unwrap().contains(&id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(PostingGuard::take(&posting, id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_lets_the_guard_go_and_keeps_its_error() {
+        let posting: Posting = Arc::default();
+        let id = Uuid::new_v4();
+        let err = post_once::<(), _>(&posting, id, async { Err(ApiError::new(StatusCode::BAD_GATEWAY, "Posting to the pull request failed: no")) }).await.err().unwrap();
+        assert_eq!(err.into_response().status(), StatusCode::BAD_GATEWAY);
+        assert!(posting.lock().unwrap().is_empty());
+    }
 }

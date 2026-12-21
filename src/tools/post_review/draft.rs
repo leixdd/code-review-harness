@@ -37,10 +37,24 @@ pub struct DraftComment {
 /// issue or pull request gets a cross-reference. Links are made inert, so
 /// a review cannot be made to post a live link under the reviewer's name:
 /// a zero-width space after a scheme's `:` (before `//`) and after a bare
-/// `www`, and a Markdown link or image's `](` written `]\(`. A line that
-/// would be a heading gets a `\` before its `#`.
+/// `www`, and, outside code (`unlinked`), every `[` written `\[` and a
+/// `](` written `]\(`, so no link form (inline, reference, shortcut, a
+/// definition, an image) can resolve. A line that would be a heading gets a
+/// `\` before its `#`. The text may sit mid-line, so a fence on its first
+/// line is not trusted as one.
 pub fn neutralise(text: &str) -> String {
-    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace("](", "]\\(");
+    escaped(&unlinked(text, false))
+}
+
+/// `neutralise` for text that starts a line of its own (a comment's body):
+/// a fence on its first line counts.
+fn neutralise_block(text: &str) -> String {
+    escaped(&unlinked(text, true))
+}
+
+/// The rest of `neutralise`, on text whose brackets are dealt with.
+fn escaped(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;");
     let text = text.split('\n').map(unheaded).collect::<Vec<_>>().join("\n");
     let mut out = String::with_capacity(text.len() + 8);
     let mut prev: Option<char> = None;
@@ -68,6 +82,115 @@ pub fn neutralise(text: &str) -> String {
     out
 }
 
+/// A fence line (at most three spaces, then three or more backticks or
+/// tildes; a backtick fence's info string holds no backtick): its
+/// character, its length and its indent.
+fn fence(line: &str) -> Option<(char, usize, usize)> {
+    let rest = line.trim_start_matches(' ');
+    let indent = line.len() - rest.len();
+    let c = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let after = rest.trim_start_matches(c);
+    let n = rest.len() - after.len();
+    (indent <= 3 && n >= 3 && !(c == '`' && after.contains('`'))).then_some((c, n, indent))
+}
+
+/// Whether `line` closes a fence of `n` `c`s: at least as many of the same
+/// character and nothing else.
+fn closes(line: &str, c: char, n: usize) -> bool {
+    fence(line).is_some_and(|(d, m, _)| d == c && m >= n && line.trim_start_matches(' ').trim_start_matches(c).trim().is_empty())
+}
+
+/// Every `[` outside code written `\[`, and a `](` written `]\(`, so no
+/// link can resolve; text in a code span or a fenced block is left as it
+/// is. What is taken as code is only what Markdown is sure to read as
+/// code wherever the text is put, and nothing is left that could open
+/// code past the text's end: a fenced block only when its opening line is
+/// at the start of a line (`at_line_start` for the first line) with no
+/// indent and it is closed within the text; a code span only when it is
+/// closed on the same line with no `|` in it (a table cell would split it).
+/// Any other fence line or backtick run is escaped, so it opens nothing.
+fn unlinked(text: &str, at_line_start: bool) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut k = 0;
+    while k < lines.len() {
+        if k > 0 {
+            out.push('\n');
+        }
+        let line = lines[k];
+        let opener = fence(line).filter(|&(_, _, indent)| indent == 0 && (k > 0 || at_line_start));
+        let end = opener.and_then(|(c, n, _)| (k + 1..lines.len()).find(|&j| closes(lines[j], c, n)));
+        if let Some(end) = end {
+            out.push_str(&lines[k..=end].join("\n"));
+            k = end + 1;
+            continue;
+        }
+        match fence(line) {
+            // A tilde fence that is not trusted is made plain text (a
+            // backtick one is, as an unclosed backtick run, just below).
+            Some(('~', _, indent)) => {
+                out.push_str(&line[..indent]);
+                out.push('\\');
+                inline_unlinked(&line[indent..], &mut out);
+            }
+            _ => inline_unlinked(line, &mut out),
+        }
+        k += 1;
+    }
+    out
+}
+
+/// `unlinked` for one line outside a fenced block.
+fn inline_unlinked(line: &str, out: &mut String) {
+    let chars: Vec<char> = line.chars().collect();
+    let run = |i: usize| chars[i..].iter().take_while(|&&c| c == '`').count();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            // An escaped character stays as written (`\[` is plain already).
+            '\\' if chars.get(i + 1).is_some_and(char::is_ascii_punctuation) => {
+                out.push(c);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            '`' => {
+                let n = run(i);
+                let mut j = i + n;
+                let close = loop {
+                    if j >= chars.len() || chars[j] == '|' {
+                        break None;
+                    }
+                    if chars[j] == '`' {
+                        let m = run(j);
+                        if m == n {
+                            break Some(j);
+                        }
+                        j += m;
+                    } else {
+                        j += 1;
+                    }
+                };
+                match close {
+                    Some(j) => out.extend(&chars[i..j + n]),
+                    None => (0..n).for_each(|_| out.push_str("\\`")),
+                }
+                i = close.map_or(i + n, |j| j + n);
+                continue;
+            }
+            '[' => out.push_str("\\["),
+            ']' if chars.get(i + 1) == Some(&'(') => {
+                out.push_str("]\\(");
+                i += 2;
+                continue;
+            }
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+}
+
 /// A line that Markdown would read as a heading (up to three spaces, one
 /// or more `#`, then a space or nothing) gets a `\` before its `#`.
 fn unheaded(line: &str) -> String {
@@ -89,20 +212,15 @@ fn title(text: &str) -> String {
 
 /// Model text with a code fence it never closed gets the closing fence, so
 /// nothing after it is shown as code. A fence is a line starting with three
-/// or more backticks or tildes; a block is closed by a line of at least as
-/// many of the same character and nothing else.
+/// or more backticks or tildes after at most three spaces (four or more
+/// make an indented code line, not a fence); a block is closed by a line of
+/// at least as many of the same character and nothing else.
 fn closed(text: &str) -> String {
     let mut open: Option<(char, usize)> = None;
     for line in text.lines() {
-        let line = line.trim_start();
-        let Some(c) = line.chars().next().filter(|c| *c == '`' || *c == '~') else { continue };
-        let n = line.len() - line.trim_start_matches(c).len();
-        if n < 3 {
-            continue;
-        }
         match open {
-            None => open = Some((c, n)),
-            Some((o, m)) if o == c && n >= m && line.trim_start_matches(c).trim().is_empty() => open = None,
+            None => open = fence(line).map(|(c, n, _)| (c, n)),
+            Some((c, n)) if closes(line, c, n) => open = None,
             Some(_) => {}
         }
     }
@@ -128,7 +246,7 @@ fn fenced(text: &str) -> String {
 
 /// One finding as the text of its line comment.
 fn comment(f: &Finding) -> String {
-    let mut out = format!("**{}**: {}\n\n{}", f.severity.name().to_uppercase(), title(&f.title), neutralise(&closed(f.comment.trim())));
+    let mut out = format!("**{}**: {}\n\n{}", f.severity.name().to_uppercase(), title(&f.title), neutralise_block(&closed(f.comment.trim())));
     if let Some(s) = f.suggestion.as_deref().filter(|s| !s.trim().is_empty()) {
         out.push_str(&format!("\n\nSuggested fix:\n\n{}", fenced(s)));
     }
@@ -320,9 +438,9 @@ mod tests {
 
     #[test]
     fn links_and_headings_in_model_text_are_made_inert_but_a_suggestion_is_kept_as_written() {
-        assert_eq!(neutralise("[click](https://evil.example/x)"), "[click]\\(https:\u{200B}//evil.example/x)");
+        assert_eq!(neutralise("[click](https://evil.example/x)"), "\\[click]\\(https:\u{200B}//evil.example/x)");
         assert_eq!(neutralise("see https://evil.example now"), "see https:\u{200B}//evil.example now");
-        assert_eq!(neutralise("![img](http://x)"), "![img]\\(http:\u{200B}//x)");
+        assert_eq!(neutralise("![img](http://x)"), "!\\[img]\\(http:\u{200B}//x)");
         assert_eq!(neutralise("go to www.evil.example or WWW.x.y"), "go to www\u{200B}.evil.example or WWW\u{200B}.x.y");
         assert_eq!(neutralise("# heading\n  ## two\n#3 is fine\nnot # one\n#hashtag"), "\\# heading\n  \\## two\n#\u{200B}3 is fine\nnot # one\n#hashtag");
         assert_eq!(neutralise("a.www.b and http:/x"), "a.www.b and http:/x");
@@ -330,7 +448,54 @@ mod tests {
         f.comment = "[click](https://evil.example/x)".into();
         f.suggestion = Some("fetch(\"https://api.example/x\")".into());
         let c = &draft(&review(vec![f])).comments[0].body;
-        assert!(!c.contains("](https") && c.contains("[click]\\(https:\u{200B}//evil"), "{c}");
+        assert!(!c.contains("](https") && c.contains("\\[click]\\(https:\u{200B}//evil"), "{c}");
         assert!(c.contains("```\nfetch(\"https://api.example/x\")\n```"), "{c}");
+    }
+    #[test]
+    fn no_link_form_resolves_outside_code_and_code_is_left_as_written() {
+        // Reference, shortcut, definition and image forms: every `[` is escaped.
+        assert_eq!(neutralise("[click][evil]\n\n[evil]: https://evil.example/x"), "\\[click]\\[evil]\n\n\\[evil]: https:\u{200B}//evil.example/x");
+        assert_eq!(neutralise("see [evil]"), "see \\[evil]");
+        assert_eq!(neutralise("![a][b]"), "!\\[a]\\[b]");
+        // Plain brackets still read as brackets: `\[` renders as `[`.
+        assert_eq!(neutralise("arr[0]"), "arr\\[0]");
+        // Already escaped: not escaped twice.
+        assert_eq!(neutralise("a \\[b](c)"), "a \\[b]\\(c)");
+        // Inside a code span, nothing changes.
+        assert_eq!(neutralise("use `arr[0]` and `f](x)`"), "use `arr[0]` and `f](x)`");
+        assert_eq!(neutralise("``a ` [b]``"), "``a ` [b]``");
+        // A backtick run with no close on its line opens nothing: it is escaped, and so is the text after it.
+        assert_eq!(neutralise("`a [b]"), "\\`a \\[b]");
+        assert_eq!(neutralise("`a | [b]`"), "\\`a | \\[b]\\`");
+        // A fenced block in a comment is left as written.
+        let mut f = finding("f-1", Severity::Major, None);
+        f.comment = "Look:\n```js\nconst x = arr[0]; // [a](b)\n```\n[click][evil]".into();
+        f.suggestion = Some("let y = arr[0];\n[evil]: https://x".into());
+        let c = &draft(&review(vec![f])).comments[0].body;
+        assert!(c.contains("```js\nconst x = arr[0]; // [a](b)\n```\n\\[click]\\[evil]"), "{c}");
+        assert!(c.contains("```\nlet y = arr[0];\n[evil]: https://x\n```"), "{c}");
+        // A comment may start with its fence.
+        assert_eq!(neutralise_block("```\n[a](b)\n```"), "```\n[a](b)\n```");
+    }
+
+    #[test]
+    fn a_fence_that_markdown_might_not_read_as_one_is_not_trusted() {
+        // On the first line of text that may sit mid-line.
+        assert_eq!(neutralise("```\n[a][b]\n```"), "\\`\\`\\`\n\\[a]\\[b]\n\\`\\`\\`");
+        // Never closed: it could close a fence opened elsewhere.
+        assert_eq!(neutralise("x\n~~~\n[a][b]"), "x\n\\~~~\n\\[a]\\[b]");
+        // Indented, as in a list item.
+        assert_eq!(neutralise("x\n  ~~~\n[a]\n  ~~~"), "x\n  \\~~~\n\\[a]\n  \\~~~");
+        // A backtick in a backtick fence's info string: no fence at all.
+        assert_eq!(neutralise("x\n```a`b\n[c]"), "x\n\\`\\`\\`a\\`b\n\\[c]");
+    }
+
+    #[test]
+    fn a_fence_indented_four_spaces_is_a_code_line_not_a_fence() {
+        assert_eq!(closed("a\n    ```\nb"), "a\n    ```\nb");
+        assert_eq!(closed("a\n   ```\nb"), "a\n   ```\nb\n```");
+        // Nor does one close a block.
+        assert_eq!(closed("```\nb\n    ```"), "```\nb\n    ```\n```");
+        assert_eq!(closed("```\nb\n   ```"), "```\nb\n   ```");
     }
 }

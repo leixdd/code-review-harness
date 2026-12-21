@@ -34,7 +34,6 @@ use axum::routing::{get, post};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
-use uuid::Uuid;
 use axum::Router;
 use sqlx::migrate::Migrator;
 use sqlx::PgPool;
@@ -69,7 +68,7 @@ pub struct ReviewerState {
     /// Where the GitHub token in `config` came from.
     pub github_source: Option<TokenSource>,
     /// Reviews being posted by hand right now.
-    pub posting: Mutex<HashSet<Uuid>>,
+    pub posting: api::Posting,
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
@@ -107,7 +106,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
         eprintln!("Requeued {requeued} review(s) left running by a previous process");
     }
     let github = config.github_token.is_some();
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Mutex::new(HashSet::new()) });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())) });
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
     }

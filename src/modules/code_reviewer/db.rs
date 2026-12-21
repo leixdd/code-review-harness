@@ -267,14 +267,18 @@ pub async fn delete_repository(pool: &PgPool, id: Uuid, queued_error: &str) -> s
         .bind(queued_error)
         .execute(&mut *tx)
         .await?;
+    // A running review of it (one claimed in the same instant included)
+    // no longer posts by itself; set before the delete nulls `repository_id`.
+    sqlx::query("UPDATE reviews SET post = false WHERE repository_id = $1 AND status = 'running'").bind(id).execute(&mut *tx).await?;
     let deleted = sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected() == 1;
     tx.commit().await?;
     Ok(deleted)
 }
 
-/// A review's repository now (null once the repository is removed).
-pub async fn repository_of(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar("SELECT repository_id FROM reviews WHERE id = $1").bind(id).fetch_one(pool).await
+/// A review's repository now (null once the repository is removed) and
+/// whether it is still to be posted by itself (false once it is removed).
+pub async fn repository_of(pool: &PgPool, id: Uuid) -> sqlx::Result<(Option<Uuid>, bool)> {
+    sqlx::query_as("SELECT repository_id, post FROM reviews WHERE id = $1").bind(id).fetch_one(pool).await
 }
 
 /// How the last look at a repository went.

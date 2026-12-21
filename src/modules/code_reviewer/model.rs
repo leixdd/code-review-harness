@@ -368,11 +368,15 @@ pub fn to_auto_review<'a>(pulls: &'a [PullRequest], reviewed: &[i32], auto_since
 pub const REMOVED_BEFORE_RUN: &str = "The repository was removed before this review ran.";
 
 /// Whether a finished review may be posted by itself now: only while its
-/// repository is still connected (`repository_id`, read again just before
-/// posting). Otherwise the sentence stored as `post_error`. Posting by hand
+/// repository is still connected and its `post` was not turned off by the
+/// removal (`repository_id` and `post`, read again just before posting).
+/// Otherwise the sentence stored as `post_error`. Posting by hand
 /// (`POST /reviews/{id}/post`) is not held to this: a person chose it.
-pub fn may_post_automatically(repository_id: Option<Uuid>) -> Result<(), &'static str> {
-    repository_id.map(|_| ()).ok_or("The repository was removed, so the review was not posted.")
+pub fn may_post_automatically((repository_id, post): (Option<Uuid>, bool)) -> Result<(), &'static str> {
+    match repository_id {
+        Some(_) if post => Ok(()),
+        _ => Err("The repository was removed, so the review was not posted."),
+    }
 }
 
 /// Whether a review can be posted (or previewed for posting) now: a
@@ -586,8 +590,12 @@ mod tests {
 
     #[test]
     fn a_review_is_posted_by_itself_only_while_its_repository_is_connected() {
-        assert!(may_post_automatically(Some(Uuid::nil())).is_ok());
-        assert_eq!(may_post_automatically(None), Err("The repository was removed, so the review was not posted."));
+        assert!(may_post_automatically((Some(Uuid::nil()), true)).is_ok());
+        let removed = Err("The repository was removed, so the review was not posted.");
+        assert_eq!(may_post_automatically((None, true)), removed);
+        assert_eq!(may_post_automatically((None, false)), removed);
+        // Running when its repository was removed: `post` was turned off in the same transaction.
+        assert_eq!(may_post_automatically((Some(Uuid::nil()), false)), removed);
     }
 
     #[test]

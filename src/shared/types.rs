@@ -342,7 +342,7 @@ impl Review {
             // Proposals that were all dropped are not a clean result.
             Status::Complete if self.findings.is_empty() && self.dropped > 0 => format!(
                 "Review complete: {files} reviewed, no findings on its lines; {} the reviewer proposed pointed at no line of the diff and {} dropped. This is not a clean result.",
-                self.dropped,
+                plural(self.dropped as usize, "finding", "findings"),
                 if self.dropped == 1 { "was" } else { "were" }
             ),
             Status::Complete if self.findings.is_empty() => format!("Review complete: {files} reviewed, no problems found."),

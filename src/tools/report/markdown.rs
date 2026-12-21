@@ -120,8 +120,10 @@ mod tests {
         all_dropped.dropped = 3;
         assert_eq!(
             headline(&all_dropped),
-            "Review complete: 1 file reviewed, no findings on its lines; 3 the reviewer proposed pointed at no line of the diff and were dropped. This is not a clean result."
+            "Review complete: 1 file reviewed, no findings on its lines; 3 findings the reviewer proposed pointed at no line of the diff and were dropped. This is not a clean result."
         );
+        all_dropped.dropped = 1;
+        assert!(headline(&all_dropped).contains("; 1 finding the reviewer proposed pointed at no line of the diff and was dropped."));
         for r in [review(Status::Incomplete, vec![], 2), review(Status::NothingToReview, vec![], 0)] {
             let h = headline(&r);
             assert!(h.contains("not a clean result") && !h.contains("no problems"), "{h}");

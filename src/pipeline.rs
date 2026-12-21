@@ -184,9 +184,9 @@ pub fn check_pasted(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Everything before a model is called. `fetched` is called once the
+/// Everything before a model is called. `on_fetched` is called once the
 /// change has been fetched, before it is split.
-fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost, fetched: &mut dyn FnMut()) -> Result<Prepared> {
+fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost, on_fetched: &mut dyn FnMut()) -> Result<Prepared> {
     // What the repository says about itself: its own guidelines (from the
     // base, never the head) and its manifests. None for a pasted diff.
     let mut from_repo: Option<String> = None;
@@ -218,7 +218,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
             (fetched.diff, fetched.scope)
         }
     };
-    fetched();
+    on_fetched();
     let mut files = split_diff::parse(&diff);
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
