@@ -8,3 +8,7 @@
 | `arch/jsdeps.py` | The page check: the shell imports no module, a module only the shell and itself. |
 
 These three scripts are the marketing harness's, used unchanged.
+
+| Script | What |
+|---|---|
+| `ui/demo/rec-pull-requests.js` | Records a walkthrough video of the pull request features on a real server: connect a repository, automatic review of a pull request opened during the recording, then a manual review previewed, edited and posted, then Settings. It makes two paid reviews and posts two real reviews, so point it at a test repository. Adapted from the marketing harness's `rec-walkthrough.js` (visible cursor, paced clicks). Usage is in the file's header. |
