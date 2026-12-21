@@ -29,8 +29,26 @@ const CURSOR = () => {
     addEventListener("mousemove", (e) => { d.style.left = e.clientX + "px"; d.style.top = e.clientY + "px"; }, true);
   });
 };
+// Both jobs back to the defaults, whatever happened: the server is never
+// left with the recording's choices.
+async function restore() {
+  const r = await fetch(base + "/api/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ job_models: { review: null, check: null } }) });
+  if (!r.ok) throw new Error(`putting both jobs back to the defaults failed: ${r.status} ${await r.text()}`);
+}
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
+  try {
+    await record(browser);
+  } finally {
+    await restore();
+    await browser.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+
+async function record(browser) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
@@ -104,10 +122,12 @@ const CURSOR = () => {
   await p.keyboard.press("ArrowDown");
   await p.keyboard.press("ArrowDown"); // chat
   await pause(700);
-  for (let i = 0; i < 8 && (await p.evaluate(() => document.activeElement.textContent)) !== "Save"; i++) {
+  const onSave = () => p.evaluate(() => document.activeElement.textContent === "Save" && !!document.activeElement.closest("form.job")?.querySelector("#job-check-provider"));
+  for (let i = 0; i < 8 && !(await onSave()); i++) {
     await p.keyboard.press("Tab");
     await pause(250);
   }
+  if (!(await onSave())) throw new Error("Tab did not reach the second look's Save button");
   await p.keyboard.press("Enter");
   await p.waitForFunction(() => /asked as chat/.test(document.querySelectorAll("form.job .job-in-force")[1]?.textContent || ""));
   mark("the second look on the review's own model (chat), saved from the keyboard");
@@ -115,14 +135,20 @@ const CURSOR = () => {
 
   // A review started now uses what was saved.
   const diff = fs.readFileSync(diffFile, "utf8");
-  const id = await p.evaluate(async (diff) => (await (await fetch("/api/reviews", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ diff }) })).json()).id, diff);
+  const id = await p.evaluate(async (diff) => {
+    const r = await fetch("/api/reviews", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ diff }) });
+    const body = await r.text();
+    if (!r.ok) throw new Error(`the review was refused: ${r.status} ${body}`);
+    return JSON.parse(body).id;
+  }, diff);
+  if (typeof id !== "string") throw new Error(`the review has no id: ${id}`);
   await p.goto(`${base}/reviews/${id}`);
   await p.waitForSelector(".models-used", { timeout: 120000 });
   mark("the review's page: the models each job used, saved");
   await hover(p.locator(".models-used"));
   await pause(3000);
 
-  // Back to the defaults.
+  // Back to the defaults, from the page (and again by `restore` in any case).
   await p.goto(base + "/settings");
   await p.waitForSelector("#job-review-provider");
   await scrollTo(card, 1000);
@@ -134,9 +160,5 @@ const CURSOR = () => {
   await pause(1800);
 
   await ctx.close();
-  await browser.close();
-  if (errors.length) {
-    console.error("console errors:", errors);
-    process.exit(1);
-  }
-})();
+  if (errors.length) throw new Error("console errors: " + errors.join(" | "));
+}

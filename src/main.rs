@@ -313,7 +313,12 @@ fn spent(usage: &Usage) -> String {
                 let billed = if usage.classifier_cost_usd.is_some() { ", billed" } else { "" };
                 format!("Ran on the {tool} login: no per-call price ({tokens}{reported}){decisions}{billed}{other}.")
             }
-            None => format!("Actual cost: ${:.4} ({tokens}{decisions}).", usage.cost_usd.unwrap_or(0.0)),
+            // `cost_usd` already holds the second look's own chat model's cost:
+            // said as part of it, not added again.
+            None => {
+                let part = usage.other_billed_usd.map(|c| format!("; of it, the second look's own chat model: ${c:.5}")).unwrap_or_default();
+                format!("Actual cost: ${:.4} ({tokens}{decisions}{part}).", usage.cost_usd.unwrap_or(0.0))
+            }
         },
         StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens}{decisions})."),
     }
@@ -675,6 +680,25 @@ mod tests {
         let line = spent(&login);
         assert_eq!(line, "Ran on the Claude Code login: no per-call price (0 call(s), 0 input and 0 output tokens); the second look used the decision model: 1 call(s), 4000 input tokens, $0.00012, billed.");
         assert_eq!(line.matches('$').count(), 1);
+    }
+
+    #[test]
+    fn the_second_looks_own_chat_model_is_said_on_the_api_and_on_a_login() {
+        use reviewer::platform::usage::{Prices, TokenUsage};
+        let api_price = || Prices { input_per_m: 1.0, output_per_m: 2.0, from: "settings".into() };
+        // On the API: in the total, said as a part of it.
+        let mut api = Usage::new("m");
+        api.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 0 }));
+        api.tool("check-finding").add_reply(Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 0 }));
+        api.price_tool("check-finding", Prices { input_per_m: 10.0, output_per_m: 0.0, from: "provider".into() });
+        api.price(api_price());
+        assert_eq!(spent(&api), "Actual cost: $0.0110 (2 call(s), 2000 input and 0 output tokens; of it, the second look's own chat model: $0.01000).");
+        // On a login: the only charge, said as billed.
+        let mut login = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
+        login.tool("check-finding").add_reply(Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 0 }));
+        login.price_tool("check-finding", api_price());
+        login.on_login();
+        assert!(spent(&login).ends_with("; the second look's own chat model: $0.00100, billed."), "{}", spent(&login));
     }
 
     #[test]

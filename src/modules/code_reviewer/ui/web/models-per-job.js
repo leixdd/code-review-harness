@@ -101,7 +101,7 @@ export function modelsPerJob(onSaved) {
           provider: `One of ${job.providers.join(", ")}.`,
           model: "The model's name as the provider knows it. Empty: the provider's default.",
           effort: "How hard the model thinks, where the provider takes it.",
-          base_url: "The redacted diff and the findings are sent to this address: change it only to a server you trust. https only (http only to 127.0.0.1 or localhost). The key is never set here: it comes from the server's environment and is only sent to the host it was given for.",
+          base_url: "The redacted diff and the findings are sent to this address: change it only to a server you trust. It must be https, on a host and port the server's environment gave a key for (the key is never set here, and is only sent to the place it was given for).",
         }[f];
         const old = (OLD[job.job] || {})[f];
         clear(help[f]).append(fixedHere ? `Set in the server's environment (${env(f)}${old ? `, or the older ${old}` : ""}): change it there. ` : "", base);
@@ -118,7 +118,12 @@ export function modelsPerJob(onSaved) {
         inForce.append(h("strong", {}, "In force: "), now.line, now.asked !== now.provider ? ` (asked as ${now.asked})` : "", ". ", h("span", { class: "muted" }, `From: ${from}.`));
       }
       clear(problem).append(data.problem || "");
-      if (r.edited) return;
+      // While a person edits, keep their values, but what the environment
+      // fixes is the server's new word for the provider they chose.
+      if (r.edited) {
+        shape();
+        return;
+      }
       const s = data.saved || {};
       select.value = r.fixed.includes("provider") || !s.provider ? (now ? now.asked : data.default_provider) : s.provider;
       model.value = r.fixed.includes("model") ? (now ? now.model : "") : s.model || "";

@@ -15,6 +15,12 @@ mod follow_up;
 pub mod jobs;
 pub mod record;
 
+/// The tests' settings: no keys, nothing resolved (for other modules' tests).
+#[cfg(test)]
+pub fn tests_config() -> Config {
+    tests::config()
+}
+
 pub use jobs::{CheckChoice, Globals, Job, JobChoice, JobModel, JobSettings, KeySources};
 
 use crate::config::{guidelines, run_prompts};
@@ -293,13 +299,25 @@ pub fn check_settings(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Where the second look sends the finding and the lines it points at:
-/// the decision endpoint's host, or `None` when the chat model checks (on
-/// the provider the review already uses).
+/// Where the second look sends the finding and the lines it points at,
+/// when that is not where the reviews already go: the decision endpoint's
+/// host; a check job's own API's host (its base URL, else the API's) when
+/// the review is not on that API at the same host and port; a check job's
+/// own command-line agent ("the Claude Code login") when the review is not
+/// on that agent. `None` when the check runs on the review's own model.
 pub fn check_sent_to(config: &Config) -> Option<String> {
     if let Some(c) = own_check_chat(config) {
-        // A chat model of its own: on the API, where its base URL points.
-        return c.base_url.as_ref().filter(|u| origin_of(&u.value) != origin_of(&config.llm_url) || config.provider != Provider::Api).map(|u| host_of(&u.value));
+        return match c.chat()?.route() {
+            Route::Api => {
+                let url = c.base_url.as_ref().map(|u| u.value.as_str()).unwrap_or(config.llm_url.as_str());
+                let same = config.provider == Provider::Api && origin_of(url) == origin_of(&config.llm_url);
+                (!same).then(|| host_of(url))
+            }
+            Route::Login(_) => {
+                let p = c.chat()?;
+                (p != config.provider).then(|| format!("the {} login", p.tool().unwrap_or(p.name())))
+            }
+        };
     }
     (checker(config) == Checker::Decision).then(|| host_of(config.classifier.url()))
 }
@@ -309,8 +327,8 @@ pub fn check_sent_to(config: &Config) -> Option<String> {
 pub fn describe_checks(config: &Config) -> String {
     if let Some(c) = own_check_chat(config) {
         return match check_sent_to(config) {
-            Some(_) => format!("second look: {} (the finding and the lines it points at are sent there)", c.used().line()),
-            None => format!("second look: {}", c.used().line()),
+            Some(to) => format!("second look: {} (the finding and the lines it points at are sent to {to})", c.used().line()),
+            None => format!("second look: {} (on the review's own provider: nothing else leaves)", c.used().line()),
         };
     }
     match (check_sent_to(config), config.classifier.check_with) {
@@ -360,7 +378,8 @@ impl<'a> Models<'a> {
 /// it reads only the layers.
 pub fn apply_jobs(config: &mut Config, need_keys: bool) -> Result<()> {
     let resolved = config.jobs.resolve().map_err(|e| anyhow!("{e}"))?;
-    let (review, check) = (&resolved[0], &resolved[1]);
+    let find = |job: Job| resolved.iter().find(|m| m.job == job).ok_or_else(|| anyhow!("the {} job was not resolved", job.name()));
+    let (review, check) = (find(Job::Review)?, find(Job::Check)?);
     let provider = review.chat().ok_or_else(|| anyhow!("the review job needs a chat model"))?;
     if need_keys {
         if let Some(p) = &review.problem {
@@ -1217,6 +1236,20 @@ pub fn report_markdown(review: &Review, usage: Option<&Usage>) -> String {
     }
 }
 
+/// The models a run's jobs used, one line, in job order (`Job::ALL`, then
+/// any other recorded name): "review: api m (effort low) · check: decision
+/// d at api.novita.ai". What tells one combination from another; `None` for
+/// usage stored before they were recorded.
+pub fn usage_combination(usage: &Usage) -> Option<String> {
+    if usage.jobs.is_empty() {
+        return None;
+    }
+    let known: Vec<&str> = Job::ALL.iter().map(|j| j.name()).collect();
+    let mut names: Vec<&str> = known.iter().copied().filter(|n| usage.jobs.contains_key(*n)).collect();
+    names.extend(usage.jobs.keys().map(String::as_str).filter(|n| !known.contains(n)));
+    Some(names.iter().map(|n| format!("{n}: {}", usage.jobs[*n].line())).collect::<Vec<_>>().join(" · "))
+}
+
 /// The models each job used and where each value came from, in words:
 /// "Models: review: api m (effort low) at api.novita.ai (all default);
 /// check: decision d at api.novita.ai (provider: environment, model:
@@ -1233,13 +1266,17 @@ pub fn models_used(usage: &Usage) -> Option<String> {
         _ => "unknown",
     };
     let mut parts = Vec::new();
-    for job in Job::ALL.iter().map(|j| j.name()) {
+    let known: Vec<&str> = Job::ALL.iter().map(|j| j.name()).collect();
+    let others = usage.jobs.keys().map(String::as_str).filter(|n| !known.contains(n));
+    for job in known.iter().copied().chain(others) {
         let Some(u) = usage.jobs.get(job) else { continue };
         let froms: Vec<&str> = u.from.values().map(String::as_str).collect();
-        let from = if froms.iter().all(|f| *f == froms[0]) {
-            format!("all {}", word(froms[0]))
-        } else {
-            ["provider", "model", "effort", "base_url"].iter().filter_map(|k| u.from.get(*k).map(|f| format!("{}: {}", k.replace('_', " "), word(f)))).collect::<Vec<_>>().join(", ")
+        let from = match froms.first() {
+            None => "where from not recorded".to_string(),
+            Some(first) if froms.iter().all(|f| f == first) => format!("all {}", word(first)),
+            Some(_) => {
+                ["provider", "model", "effort", "base_url"].iter().filter_map(|k| u.from.get(*k).map(|f| format!("{}: {}", k.replace('_', " "), word(f)))).collect::<Vec<_>>().join(", ")
+            }
         };
         let asked = u.asked.as_deref().map(|a| format!(", asked as {a}")).unwrap_or_default();
         parts.push(format!("{job}: {} ({from}{asked})", u.line()));
@@ -1301,7 +1338,7 @@ diff --git a/package-lock.json b/package-lock.json
 +b
 ";
 
-    fn config() -> Config {
+    pub(crate) fn config() -> Config {
         Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), jobs: Default::default() }
     }
 
@@ -1328,6 +1365,66 @@ diff --git a/package-lock.json b/package-lock.json
 
     const ONE: &str = r#"{"findings": [{"file": "app/page.tsx", "line": 3, "severity": "critical", "title": "XSS", "comment": "q is raw HTML.", "suggestion": null}]}"#;
 
+    /// The settings with these variables (and nothing else) resolved.
+    fn with_env(vars: &[(&str, &str)], globals: Globals) -> Result<Config> {
+        let lookup = |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let mut c = config();
+        c.jobs = JobSettings {
+            globals,
+            env: Job::ALL.iter().map(|j| (*j, jobs::job_from_env(*j, JobChoice::default(), &lookup))).collect(),
+            keys: KeySources::read(None, None, &lookup),
+            ..JobSettings::default()
+        };
+        apply_jobs(&mut c, true)?;
+        Ok(c)
+    }
+
+    #[test]
+    fn each_check_provider_resolves_and_what_leaves_is_said_truly() {
+        let api = Globals::default();
+        let login = Globals { provider: Some(Provider::ClaudeCli), ..Globals::default() };
+        let n = ("NOVITA_API_KEY", "n");
+        // (globals, variables) -> (checker, own chat provider, sent to, the words)
+        type Case<'a> = (Globals, Vec<(&'a str, &'a str)>, Checker, Option<&'a str>, Option<&'a str>, &'a str);
+        let cases: Vec<Case> = vec![
+            // auto with a key: the decision model, its host said.
+            (api.clone(), vec![n], Checker::Decision, None, Some("api.novita.ai"), "the decision model at api.novita.ai (the finding and the lines it points at are sent there)"),
+            // auto with no key, under a login: the review's own model, nothing else leaves.
+            (login.clone(), vec![], Checker::Chat, None, None, "chat (no key for the decision model)"),
+            // chat: the review's own model.
+            (api.clone(), vec![n, ("REVIEWER_CHECK_PROVIDER", "chat")], Checker::Chat, None, None, "chat (asked for; nothing leaves the chat provider)"),
+            // decision, asked for.
+            (login.clone(), vec![n, ("REVIEWER_CHECK_PROVIDER", "decision")], Checker::Decision, None, Some("api.novita.ai"), "sent there"),
+            // Its own API, same place as the review's API: nothing else leaves.
+            (api.clone(), vec![n, ("REVIEWER_CHECK_PROVIDER", "api"), ("REVIEWER_CHECK_MODEL", "m2")], Checker::Chat, Some("api"), None, "on the review's own provider"),
+            // Its own API with no base URL of its own, the review on a login: the API's host is said.
+            (login.clone(), vec![n, ("REVIEWER_CHECK_PROVIDER", "api")], Checker::Chat, Some("api"), Some("api.novita.ai"), "sent to api.novita.ai"),
+            // Its own API elsewhere, with its own key.
+            (api.clone(), vec![n, ("REVIEWER_CHECK_PROVIDER", "api"), ("REVIEWER_CHECK_BASE_URL", "https://check.example.com/v1"), ("REVIEWER_CHECK_API_KEY", "k")], Checker::Chat, Some("api"), Some("check.example.com"), "sent to check.example.com"),
+            // Its own command-line agent, the review on the API: the login is said.
+            (api.clone(), vec![n, ("REVIEWER_CHECK_PROVIDER", "claude-cli")], Checker::Chat, Some("claude-cli"), Some("the Claude Code login"), "sent to the Claude Code login"),
+            // The same agent as the review's: nothing else leaves.
+            (login.clone(), vec![("REVIEWER_CHECK_PROVIDER", "claude-cli"), ("REVIEWER_CHECK_MODEL", "haiku")], Checker::Chat, Some("claude-cli"), None, "on the review's own provider"),
+        ];
+        for (g, vars, checks, own, sent, words) in cases {
+            let c = with_env(&vars, g).unwrap();
+            let said = (checker(&c), own_check_chat(&c).and_then(|j| j.chat()).map(Provider::name), check_sent_to(&c));
+            assert_eq!(said, (checks, own, sent.map(str::to_string)), "{vars:?}");
+            assert!(describe_checks(&c).contains(words), "{vars:?}: {}", describe_checks(&c));
+        }
+        // Each job's values and where they came from, in words.
+        let c = with_env(&[n, ("REVIEWER_REVIEW_MODEL", "r")], api).unwrap();
+        let mut u = Usage::new("r");
+        for j in &c.jobs.resolved {
+            u.jobs.insert(j.job.name().to_string(), j.used());
+        }
+        assert_eq!(models_used(&u).unwrap(), "Models: review: api r (effort low) at api.novita.ai (provider: default, model: environment, effort: default, base url: default); check: decision autotrust/jev-27b-vl at api.novita.ai (all default, asked as auto)");
+        // A job recorded with no sources, or one this build does not know, is shown, never a panic.
+        u.jobs.insert("summary".into(), crate::platform::usage::JobUsed { provider: "api".into(), model: "s".into(), ..Default::default() });
+        assert!(models_used(&u).unwrap().ends_with("; summary: api s (where from not recorded)"));
+        assert!(usage_combination(&u).unwrap().starts_with("review: ") && usage_combination(&u).unwrap().ends_with(" · summary: api s"));
+    }
+
     #[test]
     fn a_check_on_a_chat_model_of_its_own_is_asked_recorded_and_priced_as_its_provider() {
         // The review on the Claude Code login, the check on an API of its own.
@@ -1343,7 +1440,7 @@ diff --git a/package-lock.json b/package-lock.json
         apply_jobs(&mut c, true).unwrap();
         assert_eq!((c.provider, c.model.as_str(), c.cli.effort.as_deref(), checker(&c)), (Provider::ClaudeCli, "opus", Some("medium"), Checker::Chat));
         assert_eq!(own_check_chat(&c).map(|j| j.key.as_deref()), Some(Some("kb")));
-        assert_eq!(describe_checks(&c), "second look: api checker (effort low) at 127.0.0.1:9 (the finding and the lines it points at are sent there)");
+        assert_eq!(describe_checks(&c), "second look: api checker (effort low) at 127.0.0.1:9 (the finding and the lines it points at are sent to 127.0.0.1)");
         let review = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
         let check = Fake { seen: Mutex::new(Vec::new()), review: None };
         let r = run_with_models(&request(DIFF), &c, Models { chat: &review, classifier: None, check_chat: Some(&check) }, &c.github(), &mut |_| {}, &|_| {}).unwrap();
@@ -1352,13 +1449,13 @@ diff --git a/package-lock.json b/package-lock.json
         let u = &r.usage;
         assert_eq!((u.jobs["review"].provider.as_str(), u.jobs["review"].effort.as_deref(), u.jobs["review"].from["provider"].as_str()), ("claude-cli", Some("medium"), "env"));
         assert_eq!((u.jobs["check"].provider.as_str(), u.jobs["check"].model.as_str(), u.jobs["check"].from["base_url"].as_str()), ("api", "checker", "env"));
-        assert_eq!(u.combination().unwrap(), "review: claude-cli opus (effort medium) · check: api checker (effort low) at 127.0.0.1:9");
+        assert_eq!(usage_combination(u).unwrap(), "review: claude-cli opus (effort medium) · check: api checker (effort low) at 127.0.0.1:9");
         // On the login nothing is billed but the check's own API calls.
         assert_eq!(u.cost_usd, None);
         assert!((u.other_billed_usd.unwrap() - (1000.0 * 1.0 + 100.0 * 2.0) / 1e6).abs() < 1e-12, "{:?}", u.other_billed_usd);
         // Stored usage from before has no jobs and loads.
         let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
-        assert!(old.jobs.is_empty() && old.combination().is_none() && old.other_billed_usd.is_none());
+        assert!(old.jobs.is_empty() && usage_combination(&old).is_none() && old.other_billed_usd.is_none());
     }
 
     #[test]
@@ -1832,22 +1929,27 @@ diff --git a/Cargo.lock b/Cargo.lock
         let all = sources(Some("own"), Some("api"), Some("novita"));
         // 1. Its own key, always, wherever it is sent and whatever the provider.
         for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
-            assert_eq!(all.classifier_key(provider, other, "http://127.0.0.1:9/decide").as_deref(), Some("own"));
+            assert_eq!(all.classifier_key(Some(provider), other, "http://127.0.0.1:9/decide").as_deref(), Some("own"));
         }
         // 2. NOVITA_API_KEY only when the endpoint is on api.novita.ai.
         let novita_and_api = sources(None, Some("api"), Some("novita"));
-        assert_eq!(novita_and_api.classifier_key(Provider::Api, novita_chat, novita_decide).as_deref(), Some("novita"));
-        assert_eq!(novita_and_api.classifier_key(Provider::ClaudeCli, "", novita_decide).as_deref(), Some("novita"));
-        assert_eq!(sources(None, None, Some("novita")).classifier_key(Provider::Api, novita_chat, "https://decide.example.com/v1"), None);
+        assert_eq!(novita_and_api.classifier_key(Some(Provider::Api), novita_chat, novita_decide).as_deref(), Some("novita"));
+        assert_eq!(novita_and_api.classifier_key(Some(Provider::ClaudeCli), "", novita_decide).as_deref(), Some("novita"));
+        assert_eq!(sources(None, None, Some("novita")).classifier_key(Some(Provider::Api), novita_chat, "https://decide.example.com/v1"), None);
         // 3. REVIEWER_API_KEY only on the API, with the endpoint on the chat API's host.
         let api_only = sources(None, Some("api"), None);
-        assert_eq!(api_only.classifier_key(Provider::Api, novita_chat, novita_decide).as_deref(), Some("api"));
-        assert_eq!(api_only.classifier_key(Provider::Api, "http://10.0.0.5:8080/v1", "http://10.0.0.5:8081/decide").as_deref(), Some("api"));
-        assert_eq!(api_only.classifier_key(Provider::Api, other, novita_decide), None, "another server's key never goes to Novita");
-        assert_eq!(api_only.classifier_key(Provider::ClaudeCli, novita_chat, novita_decide), None, "no stated owner under a command-line agent");
-        assert_eq!(api_only.classifier_key(Provider::OpenCodeCli, novita_chat, novita_decide), None);
+        assert_eq!(api_only.classifier_key(Some(Provider::Api), novita_chat, novita_decide).as_deref(), Some("api"));
+        assert_eq!(api_only.classifier_key(Some(Provider::Api), "http://10.0.0.5:8080/v1", "http://10.0.0.5:8080/decide").as_deref(), Some("api"));
+        // The same host on another port is another server: never its key.
+        assert_eq!(api_only.classifier_key(Some(Provider::Api), "http://10.0.0.5:8080/v1", "http://10.0.0.5:8081/decide"), None);
+        assert_eq!(api_only.classifier_key(Some(Provider::Api), "https://localhost:8443/v1", "http://localhost:9000/decide"), None);
+        // A review provider that is not known is never the API.
+        assert_eq!(api_only.classifier_key(None, novita_chat, novita_decide), None);
+        assert_eq!(api_only.classifier_key(Some(Provider::Api), other, novita_decide), None, "another server's key never goes to Novita");
+        assert_eq!(api_only.classifier_key(Some(Provider::ClaudeCli), novita_chat, novita_decide), None, "no stated owner under a command-line agent");
+        assert_eq!(api_only.classifier_key(Some(Provider::OpenCodeCli), novita_chat, novita_decide), None);
         // None at all.
-        assert_eq!(KeySources::default().classifier_key(Provider::Api, novita_chat, novita_decide), None);
+        assert_eq!(KeySources::default().classifier_key(Some(Provider::Api), novita_chat, novita_decide), None);
         // Read from the flags, else the environment given (not the shell's).
         let env = |k: &str| match k {
             "REVIEWER_CLASSIFIER_KEY" => Some(" ".to_string()),

@@ -193,7 +193,10 @@ async fn main() -> Result<()> {
     pipeline::apply_jobs(&mut config, false)?;
     for j in &config.jobs.resolved {
         if let Some(problem) = &j.problem {
-            let fixed = j.base_url.as_ref().is_some_and(|b| b.from == jobs::From::Env) || (j.provider.from == jobs::From::Env && j.job == Job::Review);
+            // Any value of the job the environment set: the operator asked for it.
+            let env = jobs::Layer::Env;
+            let fixed = j.asked.from == env || j.model.from == env || j.base_url.as_ref().is_some_and(|b| b.from == env);
+            // `auto` with no key for the decision model checks with the review's model: not a problem.
             let needed = j.job == Job::Review || j.asked.value != "auto";
             if fixed && needed {
                 bail!("{problem}");

@@ -82,6 +82,12 @@ pub async fn get(State(state): AppState) -> Result<Json<Value>, ApiError> {
 
 async fn calibration_json(state: &ReviewerState) -> Result<Value, ApiError> {
     let now = config_now(state, false).await?;
+    calibration_json_with(state, &now).await
+}
+
+/// `calibration_json` for the settings already resolved (`now`), so an
+/// answer describes the decision model a change was just made for.
+async fn calibration_json_with(state: &ReviewerState, now: &Config) -> Result<Value, ApiError> {
     let decision_model = &now.classifier.model;
     let config = now.clone();
     let (file_confirm, file_reject) = tokio::task::spawn_blocking(move || pipeline::file_lines(&config)).await.map_err(|e| ApiError::internal("reading the lines", e))?;
@@ -100,8 +106,8 @@ async fn calibration_json(state: &ReviewerState) -> Result<Value, ApiError> {
     let done_row = done.as_ref().or(run.as_ref().filter(|r| r.status == "done"));
     Ok(json!({
         "decision_model": decision_model,
-        "check_with": pipeline::checker(&now).name(),
-        "check_source": pipeline::describe_checks(&now),
+        "check_with": pipeline::checker(now).name(),
+        "check_source": pipeline::describe_checks(now),
         "review_model": now.provider.describe(&now.model),
         "lines": {"confirm_at": lines.0, "reject_at": lines.1, "source": source.name()},
         "default_lines": {"confirm_at": file_confirm, "reject_at": file_reject},
@@ -311,7 +317,7 @@ pub async fn put_lines(State(state): AppState, ApiJson(new): ApiJson<NewLines>) 
     let now = config_now(&state, false).await?;
     db::set_decision_profile(&state.pool, &now.classifier.model, confirm, reject).await?;
     state.events.publish("calibration.changed", notify::calibration(None, None, "lines"));
-    calibration_json(&state).await.map(Json)
+    calibration_json_with(&state, &now).await.map(Json)
 }
 
 /// `DELETE /api/calibration/lines`: back to the instruction file's lines.
@@ -319,7 +325,7 @@ pub async fn delete_lines(State(state): AppState) -> Result<Json<Value>, ApiErro
     let now = config_now(&state, false).await?;
     db::delete_decision_profile(&state.pool, &now.classifier.model).await?;
     state.events.publish("calibration.changed", notify::calibration(None, None, "lines"));
-    calibration_json(&state).await.map(Json)
+    calibration_json_with(&state, &now).await.map(Json)
 }
 
 /// `PUT /api/calibration/runs/{id}/points/{key}`: a person labels a point

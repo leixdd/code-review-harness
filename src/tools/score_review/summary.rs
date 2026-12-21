@@ -414,6 +414,10 @@ mod tests {
         assert_eq!(lines.len(), 11);
         // On a login there is no dollar figure but the tool's, and it says
         // how many cases had one.
+        // The models of each job, when recorded, so runs of different combinations can be told apart.
+        assert!(!md.contains("Models per job"));
+        let with_models = EvalReport { models: Some("review: api m (effort low) · check: decision d".into()), ..report.clone() };
+        assert!(markdown(&with_models).contains("\nModels per job: review: api m (effort low) · check: decision d.\n"), "{}", markdown(&with_models));
         let mut with_figure = report.cases.clone();
         with_figure[0].reported_cost_usd = Some(0.5);
         let login = EvalReport { on_login: true, totals: totals(&with_figure), cases: with_figure, ..report.clone() };

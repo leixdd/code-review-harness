@@ -368,15 +368,6 @@ impl Usage {
         self.work_out_costs();
     }
 
-    /// The models of a run, one line per job, in job order: what tells one
-    /// combination from another ("review: api m · check: decision d").
-    pub fn combination(&self) -> Option<String> {
-        if self.jobs.is_empty() {
-            return None;
-        }
-        Some(self.jobs.iter().rev().map(|(job, u)| format!("{job}: {}", u.line())).collect::<Vec<_>>().join(" · "))
-    }
-
     /// The chat calls of the tools priced with the review's prices.
     fn review_priced(&self) -> ChatUsage {
         let mut all = ChatUsage::default();
@@ -394,7 +385,6 @@ impl Usage {
     /// in `classifier_cost_usd`.
     pub fn on_login(&mut self) {
         self.prices = Some(Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() });
-        self.reported_cost_usd = self.review_priced().reported_cost_usd;
         self.work_out_costs();
     }
 
@@ -417,6 +407,11 @@ impl Usage {
             }
         }
         self.other_billed_usd = other;
+        // On a login, the tool's own figure for the calls it made (a tool
+        // priced apart is not one of them), whatever order prices were set in.
+        if self.prices.as_ref().is_some_and(|p| p.from == "subscription") {
+            self.reported_cost_usd = self.review_priced().reported_cost_usd;
+        }
         let all = self.review_priced();
         let chat = self.prices.as_ref().filter(|p| p.from != "subscription").map(|p| p.cost(all.prompt_tokens, all.completion_tokens));
         self.cost_usd = chat.map(|c| c + self.classifier_cost_usd.unwrap_or(0.0) + other.unwrap_or(0.0));
@@ -438,6 +433,41 @@ mod tests {
         assert_eq!((all.calls, all.failed_calls, all.calls_without_usage), (3, 1, 1));
         usage.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
         assert!((usage.cost_usd.unwrap() - 1.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_tool_priced_apart_is_billed_at_its_own_prices_whatever_the_order() {
+        let build = |order: u8| {
+            let mut u = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
+            u.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 100 }));
+            u.tool("review-changes").add_reported_cost(Some(0.5));
+            u.tool("check-finding").add_reply(Some(TokenUsage { prompt_tokens: 2_000_000, completion_tokens: 0 }));
+            u.tool("check-finding").add_reported_cost(Some(9.0));
+            let api = Prices { input_per_m: 0.5, output_per_m: 1.0, from: "provider".into() };
+            if order == 0 {
+                u.price_tool("check-finding", api);
+                u.on_login();
+            } else {
+                u.on_login();
+                u.price_tool("check-finding", api);
+            }
+            u
+        };
+        for u in [build(0), build(1)] {
+            // The login is not billed; the check on the API is; the tool's own
+            // figure is only for the calls it made.
+            assert_eq!((u.cost_usd, u.other_billed_usd, u.reported_cost_usd), (None, Some(1.0), Some(0.5)));
+        }
+        // On the API, both are billed, each at its own prices.
+        let mut u = Usage::new("m");
+        u.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        u.tool("check-finding").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        u.price_tool("check-finding", Prices { input_per_m: 2.0, output_per_m: 0.0, from: "provider".into() });
+        u.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+        assert!((u.cost_usd.unwrap() - 2.3).abs() < 1e-12 && (u.other_billed_usd.unwrap() - 2.0).abs() < 1e-12);
+        // A check on a login under an API review: not billed.
+        u.price_tool("check-finding", Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() });
+        assert!((u.cost_usd.unwrap() - 0.3).abs() < 1e-12 && u.other_billed_usd.is_none());
     }
 
     #[test]

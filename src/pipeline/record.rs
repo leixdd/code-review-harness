@@ -236,7 +236,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         provider: usage.map(|u| u.provider.clone()),
         chat_model: usage.and_then(|u| some(&u.chat_model)),
         decision_model: usage.and_then(|u| some(&u.classifier_model)),
-        models: usage.and_then(Usage::combination),
+        models: usage.and_then(super::usage_combination),
         instructions: prompts.and_then(|p| some(&p.fingerprint)),
         guidelines: review.and_then(|r| serde_json::to_value(r.guidelines.source).ok()).and_then(|v| v.as_str().map(str::to_owned)),
         guideline_files: review.map(|r| r.guidelines.defaults.clone()).unwrap_or_default(),

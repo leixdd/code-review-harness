@@ -13,7 +13,7 @@
 //! (`JobSettings::key_for`).
 
 use crate::platform::provider::{
-    check_base_url, host_of, origin_of, JobProvider, Provider, DEFAULT_API_MODEL, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_URL, DEFAULT_CLAUDE_EFFORT,
+    check_base_url, check_stored_base_url, origin_of, place_of, JobProvider, Provider, DEFAULT_API_MODEL, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_URL, DEFAULT_CLAUDE_EFFORT,
     DEFAULT_CLAUDE_MODEL, DEFAULT_REASONING_EFFORT, NOVITA_HOST,
 };
 use crate::platform::usage::JobUsed;
@@ -34,6 +34,14 @@ pub enum CheckChoice {
 
 impl CheckChoice {
     pub const NAMES: [&'static str; 3] = ["auto", "decision", "chat"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CheckChoice::Auto => "auto",
+            CheckChoice::Decision => "decision",
+            CheckChoice::Chat => "chat",
+        }
+    }
 }
 
 impl std::str::FromStr for CheckChoice {
@@ -85,30 +93,42 @@ impl KeySources {
     /// (`classifier_url`), in this order:
     /// 1. `REVIEWER_CLASSIFIER_KEY`, always;
     /// 2. `NOVITA_API_KEY`, only when the decision endpoint is on Novita's
-    ///    host (`api.novita.ai`);
-    /// 3. `REVIEWER_API_KEY`, only when the provider is the API and the
-    ///    decision endpoint is on the same host as `llm_url` (the key is
-    ///    that server's); never under a command-line agent, where it has no
-    ///    stated owner.
+    ///    host on the https port (`api.novita.ai:443`);
+    /// 3. `REVIEWER_API_KEY`, only when the review is known to run on the
+    ///    API and the decision endpoint is on the same host and port as
+    ///    `llm_url` (the key is that server's); never under a command-line
+    ///    agent or an unknown provider, where it has no stated owner.
+    ///
+    /// `JobSettings::key_for` calls it only for the endpoint the environment
+    /// names, so `REVIEWER_CLASSIFIER_KEY` never follows a stored address.
     ///
     /// Otherwise none, and `auto` checks with the chat model.
-    pub fn classifier_key(&self, provider: Provider, llm_url: &str, classifier_url: &str) -> Option<String> {
-        let host = host_of(classifier_url);
+    pub fn classifier_key(&self, review: Option<Provider>, llm_url: &str, classifier_url: &str) -> Option<String> {
         if let Some(k) = &self.classifier_key {
             return Some(k.clone());
         }
-        if host == NOVITA_HOST {
+        if is_novita_origin(classifier_url) {
             if let Some(k) = &self.novita_key {
                 return Some(k.clone());
             }
         }
-        if provider == Provider::Api && !host.is_empty() && host == host_of(llm_url) {
+        // The chat API's key only to that API's own host and port, and only
+        // when the review is known to run on it (`None`, a provider not
+        // known, never counts as the API).
+        let origin = origin_of(classifier_url);
+        if review == Some(Provider::Api) && !origin.is_empty() && origin == origin_of(llm_url) {
             if let Some(k) = &self.api_key {
                 return Some(k.clone());
             }
         }
         None
     }
+}
+
+/// Whether an address is Novita's API: its host on the https port, where
+/// `NOVITA_API_KEY` belongs (another port is another server).
+fn is_novita_origin(url: &str) -> bool {
+    origin_of(url) == format!("https://{NOVITA_HOST}:443")
 }
 
 /// The OpenAI-compatible API's address when none is set.
@@ -199,7 +219,7 @@ impl JobChoice {
 /// Where a value in force came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum From {
+pub enum Layer {
     /// A flag or an environment variable, the job's own or an old global one.
     Env,
     /// The server's stored setting (the Settings page).
@@ -207,12 +227,12 @@ pub enum From {
     Default,
 }
 
-impl From {
+impl Layer {
     pub fn name(self) -> &'static str {
         match self {
-            From::Env => "env",
-            From::Saved => "saved",
-            From::Default => "default",
+            Layer::Env => "env",
+            Layer::Saved => "saved",
+            Layer::Default => "default",
         }
     }
 }
@@ -255,7 +275,7 @@ impl Globals {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Valued<T> {
     pub value: T,
-    pub from: From,
+    pub from: Layer,
 }
 
 /// A job as it will run.
@@ -337,13 +357,13 @@ pub fn job_from_env(job: Job, flags: JobChoice, env: &dyn Fn(&str) -> Option<Str
 }
 
 /// The first value set among the layers given, with where it came from.
-fn first<T: Clone>(layers: &[(Option<T>, From)], default: T) -> Valued<T> {
+fn first<T: Clone>(layers: &[(Option<T>, Layer)], default: T) -> Valued<T> {
     for (v, from) in layers {
         if let Some(v) = v {
             return Valued { value: v.clone(), from: *from };
         }
     }
-    Valued { value: default, from: From::Default }
+    Valued { value: default, from: Layer::Default }
 }
 
 /// A chat provider's default model: the API's, Claude Code's `opus` (the
@@ -383,9 +403,9 @@ impl JobSettings {
     fn asked(&self, job: Job) -> Valued<String> {
         let global = match job {
             Job::Review => self.globals.provider.map(|p| p.name().to_string()),
-            Job::Check => self.globals.check_with.map(|c| CheckChoice::NAMES[c as usize].to_string()),
+            Job::Check => self.globals.check_with.map(|c| c.name().to_string()),
         };
-        first(&[(self.env_of(job).provider, From::Env), (global, From::Env), (self.saved_of(job).provider, From::Saved)], job.default_provider().to_string())
+        first(&[(self.env_of(job).provider, Layer::Env), (global, Layer::Env), (self.saved_of(job).provider, Layer::Saved)], job.default_provider().to_string())
     }
 
     /// The origin the job's own key (`REVIEWER_<JOB>_API_KEY`) is bound to:
@@ -409,15 +429,15 @@ impl JobSettings {
     ///   where it was given for (the job's base URL in the environment, else
     ///   `REVIEWER_LLM_URL`); `REVIEWER_API_KEY`, else `NOVITA_API_KEY`, when
     ///   `url` is on `REVIEWER_LLM_URL`'s host and port, as before; else
-    ///   `NOVITA_API_KEY` when `url` is on api.novita.ai;
+    ///   `NOVITA_API_KEY` when `url` is on api.novita.ai (port 443);
     /// - on the decision model: as before (`KeySources::classifier_key`)
     ///   when `url` is the endpoint the environment names, and when it is
     ///   another (a stored base URL), `REVIEWER_CLASSIFIER_KEY` never, and
-    ///   only `NOVITA_API_KEY` on api.novita.ai or `REVIEWER_API_KEY` on the
+    ///   only `NOVITA_API_KEY` on api.novita.ai (port 443) or `REVIEWER_API_KEY` on the
     ///   review API's own host and port.
     pub fn key_for(&self, job: Job, provider: JobProvider, url: &str, review: Option<Provider>) -> Result<String, String> {
         let origin = origin_of(url);
-        let novita = host_of(url) == NOVITA_HOST;
+        let novita = is_novita_origin(url);
         let k = &self.keys;
         let found = match provider {
             JobProvider::Chat(Provider::Api) => {
@@ -426,7 +446,7 @@ impl JobSettings {
             }
             JobProvider::Decision => {
                 if origin == self.classifier_key_origin() {
-                    k.classifier_key(review.unwrap_or_default(), self.globals.llm_url(), url)
+                    k.classifier_key(review, self.globals.llm_url(), url)
                 } else {
                     k.novita_key.clone().filter(|_| novita).or_else(|| k.api_key.clone().filter(|_| review == Some(Provider::Api) && origin == origin_of(self.globals.llm_url())))
                 }
@@ -439,10 +459,10 @@ impl JobSettings {
 
     /// Why there is no key for a job at `url`, and which variable to set.
     fn no_key(&self, job: Job, provider: JobProvider, url: &str) -> String {
-        let place = origin_of(url);
-        let novita = if host_of(url) == NOVITA_HOST { " or NOVITA_API_KEY" } else { "" };
+        let place = place_of(url);
+        let novita = if is_novita_origin(url) { " or NOVITA_API_KEY" } else { "" };
         match provider {
-            JobProvider::Decision if place == self.classifier_key_origin() => {
+            JobProvider::Decision if origin_of(url) == self.classifier_key_origin() => {
                 format!("the {} job needs a key for the decision model at {place}: set REVIEWER_CLASSIFIER_KEY{novita} in the environment, or check with the chat model (provider chat or auto)", job.name())
             }
             JobProvider::Decision => format!(
@@ -450,7 +470,7 @@ impl JobSettings {
                 job.name(),
                 p = job.env_prefix()
             ),
-            _ if place == origin_of(self.globals.llm_url()) => format!("no API key for {place} (the {} job): set REVIEWER_API_KEY{novita} in the environment", job.name()),
+            _ if origin_of(url) == origin_of(self.globals.llm_url()) => format!("no API key for {place} (the {} job): set REVIEWER_API_KEY{novita} in the environment", job.name()),
             _ => format!(
                 "no key in the environment is given for {place} (the {} job's base URL): keys are only sent to the place they were given for. Set {p}_BASE_URL={url} and {p}_API_KEY in the environment{novita}",
                 job.name(),
@@ -476,9 +496,9 @@ impl JobSettings {
         let asked = self.asked(job);
         let named = |what: &str| -> String {
             match asked.from {
-                From::Env => format!("the {} job's {what} (from the environment)", job.name()),
-                From::Saved => format!("the {} job's {what} (saved on the Settings page)", job.name()),
-                From::Default => format!("the {} job's {what}", job.name()),
+                Layer::Env => format!("the {} job's {what} (from the environment)", job.name()),
+                Layer::Saved => format!("the {} job's {what} (saved on the Settings page)", job.name()),
+                Layer::Default => format!("the {} job's {what}", job.name()),
             }
         };
         if !job.providers().contains(&asked.value.as_str()) {
@@ -530,11 +550,11 @@ impl JobSettings {
         // model of its own they are a fallback under its saved choice, not
         // over it. The decision model's (`REVIEWER_CLASSIFIER_*`) are the
         // check's own, and win as any variable does.
-        let ordered = |own: Option<String>, global: Option<String>, stored: Option<String>| -> Vec<(Option<String>, From)> {
+        let ordered = |own: Option<String>, global: Option<String>, stored: Option<String>| -> Vec<(Option<String>, Layer)> {
             if job != Job::Review && matches!(provider, JobProvider::Chat(_)) {
-                vec![(own, From::Env), (stored, From::Saved), (global, From::Env)]
+                vec![(own, Layer::Env), (stored, Layer::Saved), (global, Layer::Env)]
             } else {
-                vec![(own, From::Env), (global, From::Env), (stored, From::Saved)]
+                vec![(own, Layer::Env), (global, Layer::Env), (stored, Layer::Saved)]
             }
         };
         let model = first(&ordered(env.model.clone(), global_model, keep(saved.model.clone())), default_model(provider));
@@ -542,10 +562,10 @@ impl JobSettings {
         let effort = if provider.efforts().is_empty() {
             // The old global efforts never applied to these providers, so
             // an effort here was given for this job, and cannot be used.
-            if effort_given.from != From::Default {
+            if effort_given.from != Layer::Default {
                 return Err(format!("the {} job's effort: the provider {} takes no effort: leave it unset", job.name(), provider.name()));
             }
-            Valued { value: None, from: From::Default }
+            Valued { value: None, from: Layer::Default }
         } else {
             let given = match effort_given.value.trim().to_ascii_lowercase().as_str() {
                 "none" => "default".to_string(),
@@ -558,7 +578,7 @@ impl JobSettings {
                     Ok(e) => Some(e),
                     // The old API variable kept its forgiving reading: an
                     // unknown value is the default, said in the log.
-                    Err(_) if provider == JobProvider::Chat(Provider::Api) && env.effort.is_none() && effort_given.from == From::Env => {
+                    Err(_) if provider == JobProvider::Chat(Provider::Api) && env.effort.is_none() && effort_given.from == Layer::Env => {
                         eprintln!("REVIEWER_REASONING_EFFORT=\"{given}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}.");
                         Some(DEFAULT_REASONING_EFFORT.to_string())
                     }
@@ -576,8 +596,9 @@ impl JobSettings {
             // The environment's own addresses are taken as they were before;
             // a job's own or a stored one is checked.
             let value = match v.from {
-                From::Env if env.base_url.is_none() => v.value.clone(),
-                From::Default => v.value.clone(),
+                Layer::Env if env.base_url.is_none() => v.value.clone(),
+                Layer::Default => v.value.clone(),
+                Layer::Saved => check_stored_base_url(&v.value).map_err(|e| format!("the {} job's base URL (saved on the Settings page): {e}", job.name()))?,
                 _ => check_base_url(&v.value).map_err(|e| format!("the {} job's base URL: {e}", job.name()))?,
             };
             Some(Valued { value, from: v.from })
@@ -621,7 +642,7 @@ impl JobSettings {
             s.resolve().ok()?.into_iter().find(|j| j.job == job)
         };
         let mut out = Vec::new();
-        if self.asked(job).from == From::Env {
+        if self.asked(job).from == Layer::Env {
             out.push("provider");
         }
         // The other values: in force from the environment even with every
@@ -634,13 +655,13 @@ impl JobSettings {
             base_url: p.takes_base_url().then(|| "https://stand-in.invalid/v1".to_string()),
         });
         if let Some(m) = stand_in.and_then(&probe).or_else(|| probe(JobChoice::default())) {
-            if m.model.from == From::Env {
+            if m.model.from == Layer::Env {
                 out.push("model");
             }
-            if m.effort.from == From::Env {
+            if m.effort.from == Layer::Env {
                 out.push("effort");
             }
-            if m.base_url.as_ref().is_some_and(|b| b.from == From::Env) {
+            if m.base_url.as_ref().is_some_and(|b| b.from == Layer::Env) {
                 out.push("base_url");
             }
         }
@@ -711,7 +732,7 @@ impl JobSettings {
             }
             match (&choice.base_url, provider.takes_base_url()) {
                 (Some(_), false) => return Err(format!("The {name} job's provider {asked} is not reached at a base URL: leave it empty.")),
-                (Some(u), true) => clean.base_url = Some(check_base_url(u).map_err(|e| format!("The {name} job's base URL: {e}."))?),
+                (Some(u), true) => clean.base_url = Some(check_stored_base_url(u).map_err(|e| format!("The {name} job's base URL: {e}."))?),
                 _ => {}
             }
             if let JobProvider::Chat(p) = provider {
@@ -773,14 +794,14 @@ mod tests {
         let (review, check) = both(&settings(Globals::default(), &[("NOVITA_API_KEY", "n")]));
         assert_eq!((review.provider.value, review.model.value.as_str(), review.effort.value.as_deref()), (JobProvider::Chat(Provider::Api), "deepseek/deepseek-v4.1-flash", Some("low")));
         assert_eq!(review.base_url.as_ref().map(|b| b.value.as_str()), Some("https://api.novita.ai/openai/v1"));
-        assert_eq!((review.key.as_deref(), review.model.from, review.effort.from), (Some("n"), From::Default, From::Default));
+        assert_eq!((review.key.as_deref(), review.model.from, review.effort.from), (Some("n"), Layer::Default, Layer::Default));
         assert_eq!((check.asked.value.as_str(), check.provider.value, check.model.value.as_str()), ("auto", JobProvider::Decision, "autotrust/jev-27b-vl"));
         assert_eq!((check.base_url.unwrap().value.as_str(), check.key.as_deref()), ("https://api.novita.ai/v3/autotrust/v1/decide", Some("n")));
         // Under Claude Code: opus at medium effort; with no key, the check is
         // the review's own model (auto), with no problem.
         let (review, check) = both(&settings(Globals { provider: Some(Provider::ClaudeCli), ..Globals::default() }, &[]));
         assert_eq!((review.provider.value, review.model.value.as_str(), review.effort.value.as_deref(), review.key), (JobProvider::Chat(Provider::ClaudeCli), "opus", Some("medium"), None));
-        assert_eq!((review.provider.from, review.model.from), (From::Env, From::Default));
+        assert_eq!((review.provider.from, review.model.from), (Layer::Env, Layer::Default));
         assert_eq!((check.asked.value.as_str(), check.provider.value, check.model.value.as_str(), check.problem), ("auto", JobProvider::Chat(Provider::ClaudeCli), "opus", None));
         // OpenCode: its own default model and no effort.
         let (review, _) = both(&settings(Globals { provider: Some(Provider::OpenCodeCli), ..Globals::default() }, &[]));
@@ -800,8 +821,8 @@ mod tests {
         s.saved.insert(Job::Review, choice("opencode-cli", Some("x"), None, None));
         let (review, check) = both(&s);
         assert_eq!((review.provider.value, review.model.value.as_str(), review.effort.value.as_deref()), (JobProvider::Chat(Provider::ClaudeCli), "sonnet", Some("high")));
-        assert_eq!((review.provider.from, review.model.from, review.effort.from), (From::Env, From::Env, From::Env));
-        assert_eq!((check.provider.value, check.asked.from), (JobProvider::Decision, From::Env));
+        assert_eq!((review.provider.from, review.model.from, review.effort.from), (Layer::Env, Layer::Env, Layer::Env));
+        assert_eq!((check.provider.value, check.asked.from), (JobProvider::Decision, Layer::Env));
         assert_eq!(s.fixed(Job::Review), ["provider", "model", "effort"]);
     }
 
@@ -812,7 +833,7 @@ mod tests {
         s.saved.insert(Job::Check, choice("api", Some("deepseek/other"), Some("minimal"), Some("https://api.novita.ai/openai/v1")));
         let (review, check) = both(&s);
         assert_eq!((review.provider.value, review.model.value.as_str(), review.effort.value.as_deref()), (JobProvider::Chat(Provider::ClaudeCli), "sonnet", Some("high")));
-        assert_eq!((review.provider.from, review.model.from, review.effort.from), (From::Saved, From::Saved, From::Saved));
+        assert_eq!((review.provider.from, review.model.from, review.effort.from), (Layer::Saved, Layer::Saved, Layer::Saved));
         assert_eq!((check.provider.value, check.model.value.as_str(), check.key.as_deref()), (JobProvider::Chat(Provider::Api), "deepseek/other", Some("n")));
         let used = check.used();
         assert_eq!((used.from["provider"].as_str(), used.from["base_url"].as_str(), used.line()), ("saved", "saved", "api deepseek/other (effort minimal) at api.novita.ai".to_string()));
@@ -821,7 +842,7 @@ mod tests {
         let mut fixed = settings(Globals { provider: Some(Provider::Api), ..Globals::default() }, &[("NOVITA_API_KEY", "n")]);
         fixed.saved = s.saved.clone();
         let (review, _) = both(&fixed);
-        assert_eq!((review.provider.value, review.model.value.as_str(), review.model.from), (JobProvider::Chat(Provider::Api), "deepseek/deepseek-v4.1-flash", From::Default));
+        assert_eq!((review.provider.value, review.model.value.as_str(), review.model.from), (JobProvider::Chat(Provider::Api), "deepseek/deepseek-v4.1-flash", Layer::Default));
     }
 
     #[test]
@@ -848,10 +869,10 @@ mod tests {
         // A saved decision endpoint elsewhere never gets REVIEWER_CLASSIFIER_KEY.
         let mut d = settings(Globals::default(), &[("REVIEWER_CLASSIFIER_KEY", "c")]);
         assert_eq!(both(&d).1.key.as_deref(), Some("c"));
-        d.saved.insert(Job::Check, choice("decision", None, None, Some("http://127.0.0.1:9003/decide")));
+        d.saved.insert(Job::Check, choice("decision", None, None, Some("https://decide.example.com:9003/decide")));
         let (_, check) = both(&d);
         assert_eq!((check.key, check.provider.value), (None, JobProvider::Decision));
-        assert!(check.problem.unwrap().contains("Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9003/decide and REVIEWER_CHECK_API_KEY"));
+        assert!(check.problem.unwrap().contains("Set REVIEWER_CHECK_BASE_URL=https://decide.example.com:9003/decide and REVIEWER_CHECK_API_KEY"));
     }
 
     #[test]
@@ -873,7 +894,7 @@ mod tests {
         assert!(save(Job::Review, choice("decision", None, None, None)).contains("cannot write findings"));
         assert!(save(Job::Check, choice("claude-cli", None, None, None)).contains("needs Claude Code installed on the server's machine"));
         assert!(save(Job::Check, choice("api", None, Some("xhigh"), None)).contains("`xhigh` is not an effort the provider api takes"));
-        assert!(save(Job::Check, choice("api", None, None, Some("http://10.0.0.1/v1"))).contains("only https is taken"));
+        assert!(save(Job::Check, choice("api", None, None, Some("http://10.0.0.1/v1"))).contains("must be https"));
         assert!(save(Job::Check, choice("api", None, None, Some("https://u:p@x.example/v1"))).contains("holds a user name or password"));
         assert!(save(Job::Check, choice("api", None, None, Some("https://x.example/v1"))).starts_with("No key in the environment is given for x.example:443"));
         assert!(save(Job::Check, choice("chat", Some("m"), None, None)).contains("leave the model, effort and base URL empty"));

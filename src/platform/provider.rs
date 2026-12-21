@@ -183,6 +183,11 @@ pub struct OpenAiCompatChat {
 
 impl ChatModel for OpenAiCompatChat {
     fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+        // No key, no request: nothing is ever sent without the key chosen
+        // for this place (`JobSettings::key_for`).
+        if self.api_key.trim().is_empty() {
+            bail!("no key for {}: nothing was sent", place_of(&self.base_url));
+        }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut body = json!({
             "model": self.model,
@@ -194,7 +199,8 @@ impl ChatModel for OpenAiCompatChat {
             "temperature": 0.2,
             "max_tokens": max_output_tokens(),
         });
-        let effort = self.effort.clone();
+        // `default` (or `none`) means no effort is sent, wherever it came from.
+        let effort = self.effort.clone().filter(|e| !matches!(e.trim(), "" | "default" | "none"));
         if let Some(effort) = &effort {
             body["reasoning_effort"] = json!(effort);
         }
@@ -208,7 +214,7 @@ impl ChatModel for OpenAiCompatChat {
         // sent once more without the setting, so such a model works with
         // no configuration.
         if effort.is_some() && refuses_effort(status.as_u16(), &text) {
-            eprintln!("  the model does not take a reasoning effort: asking without it (set REVIEWER_REASONING_EFFORT=default to skip this)");
+            eprintln!("  the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)");
             body.as_object_mut().expect("the body is an object").remove("reasoning_effort");
             (status, text) = send(&body)?;
         }
@@ -229,6 +235,9 @@ impl ChatModel for OpenAiCompatChat {
     }
 
     fn token_prices(&self) -> Option<(f64, f64)> {
+        if self.api_key.trim().is_empty() {
+            return None;
+        }
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
         let list: serde_json::Value = http().ok()?.get(url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
         let model = list["data"].as_array()?.iter().find(|m| m["id"] == self.model.as_str())?;
@@ -447,19 +456,25 @@ impl std::fmt::Display for JobProvider {
     }
 }
 
-/// Where an address's calls go, as `host:port` in lower case (the scheme's
-/// port when none is written): what a key is bound to. Two servers on the
-/// same machine on different ports are different places. Empty when the
-/// address cannot be read.
+/// Where an address's calls go, as `scheme://host:port` in lower case (the
+/// scheme's port when none is written): what a key is bound to. Two servers
+/// on the same machine on different ports are different places, and so are
+/// http and https on the same port. Empty when the address cannot be read.
 pub fn origin_of(url: &str) -> String {
     match reqwest::Url::parse(url.trim()) {
         Ok(u) => match (u.host_str(), u.port_or_known_default()) {
-            (Some(h), Some(p)) => format!("{}:{p}", h.to_ascii_lowercase()),
-            (Some(h), None) => h.to_ascii_lowercase(),
+            (Some(h), Some(p)) => format!("{}://{}:{p}", u.scheme(), h.to_ascii_lowercase()),
             _ => String::new(),
         },
         Err(_) => String::new(),
     }
+}
+
+/// An address's place as said to a person: `host:port`, or `http://host:port`
+/// when it is not https (so two places that differ only by scheme read apart).
+pub fn place_of(url: &str) -> String {
+    let o = origin_of(url);
+    o.strip_prefix("https://").map(str::to_string).unwrap_or(o)
 }
 
 /// A base URL a job may be sent to, checked: `https`, or `http` only to this
@@ -487,6 +502,16 @@ pub fn check_base_url(url: &str) -> Result<String, String> {
         return Err(format!("`{given}` has a query or fragment: give the base address alone"));
     }
     Ok(given.trim_end_matches('/').to_string())
+}
+
+/// A base URL stored on the server (the Settings page), checked: as
+/// `check_base_url`, and `https` only. `http` to this machine is taken only
+/// from the server's environment, never from a stored setting.
+pub fn check_stored_base_url(url: &str) -> Result<String, String> {
+    if reqwest::Url::parse(url.trim()).is_ok_and(|u| u.scheme() != "https") {
+        return Err(format!("`{}` is not https: a base URL saved here must be https (http to this machine only from the server's environment)", url.trim()));
+    }
+    check_base_url(url)
 }
 
 /// Whether a program can be started: a path that is a file, or a name found
@@ -1174,6 +1199,9 @@ fn short(text: &str) -> String {
 
 impl Classifier for NovitaClassifier {
     fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
+        if self.api_key.trim().is_empty() {
+            bail!("no key for the decision endpoint at {}: nothing was sent", place_of(&self.url));
+        }
         let body = decide_body(&self.model, content, question, ask, thinking)?;
         let timeout = if thinking.is_some() { 180 } else { 60 };
         let resp = http()?
@@ -1678,6 +1706,27 @@ mod tests {
             String::from_utf8_lossy(&got).to_string()
         });
         (url, handle)
+    }
+
+    #[test]
+    fn without_a_key_nothing_is_sent_and_default_effort_is_never_sent() {
+        // A listener nobody may reach: no key, no connection at all.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let chat = OpenAiCompatChat { base_url: base.clone(), api_key: String::new(), model: "m".into(), effort: None };
+        assert!(chat.complete_json("s", "u").unwrap_err().to_string().contains("nothing was sent"));
+        assert_eq!(chat.token_prices(), None);
+        let decide = NovitaClassifier { url: base, api_key: " ".into(), model: "d".into() };
+        assert!(decide.decide(&[Part::Text("x".into())], "q", &Ask::YesNo, None).unwrap_err().to_string().contains("nothing was sent"));
+        assert_eq!(listener.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "no connection was made");
+        // `default` is never sent as a reasoning effort.
+        let (url, seen) = serve_once("200 OK", r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#);
+        let base = url.trim_end_matches("/v3/autotrust/v1/decide").to_string() + "/v1";
+        let chat = OpenAiCompatChat { base_url: base, api_key: "k".into(), model: "m".into(), effort: Some("default".into()) };
+        chat.complete_json("s", "u").unwrap();
+        let req = seen.join().unwrap();
+        assert!(!req.contains("reasoning_effort") && req.to_ascii_lowercase().contains("authorization: bearer k"), "{req}");
     }
 
     fn classifier_at(url: String) -> NovitaClassifier {

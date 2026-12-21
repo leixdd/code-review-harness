@@ -388,6 +388,16 @@ mod tests {
         FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None }
     }
 
+    #[test]
+    fn the_model_group_is_the_combination_when_recorded_else_the_old_key() {
+        let mut r = rec(1, "2026-12-20T10:00:00Z", "done", Some("complete"), None, None, None, vec![]);
+        assert_eq!(model_key(&r).as_deref(), Some("api · m"));
+        r.decision_model = Some("d".into());
+        assert_eq!(model_key(&r).as_deref(), Some("api · m · decision: d"));
+        r.models = Some("review: api m (effort high) · check: decision d at api.novita.ai".into());
+        assert_eq!(model_key(&r).as_deref(), Some("review: api m (effort high) · check: decision d at api.novita.ai"));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rec(n: u128, finished: &str, status: &str, outcome: Option<&str>, repo: Option<&str>, cost: Option<f64>, secs: Option<f64>, findings: Vec<FindingRecord>) -> ReviewRecord {
         ReviewRecord {

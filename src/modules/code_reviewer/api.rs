@@ -162,18 +162,34 @@ pub async fn settings(State(state): AppState) -> Result<Json<serde_json::Value>,
 /// stopped); the sources to the next review that starts.
 pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model::NewSettings>) -> Result<Json<serde_json::Value>, ApiError> {
     let change = model::check_settings_change(&new).map_err(ApiError::bad_request)?;
-    // The models per job, checked against the server's environment and the
-    // other jobs as saved now; never a key. Checked before anything is written.
+    // One transaction: the models per job are checked against the stored
+    // ones read under a lock, and everything is written in one statement,
+    // so the change is applied whole or not at all, and the check saw what
+    // it is written over. A read that fails is the server's failure (500);
+    // a value refused is the request's (400).
+    let mut tx = state.pool.begin().await?;
     let jobs = match &new.job_models {
         Some(v) => {
-            let now = super::job_models::settings_now(&state).await.map_err(ApiError::bad_request)?;
+            let stored = db::job_models_for_update(&mut tx).await?;
+            let mut now = state.config.jobs.clone();
+            now.saved = match model::saved_jobs(&stored) {
+                Ok(saved) => saved,
+                // Unreadable: only a change that replaces every job can be checked.
+                Err(_) if model::names_every_job(v) => Default::default(),
+                Err(why) => {
+                    eprintln!("the stored models per job cannot be read: {why}");
+                    return Err(ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("The stored models per job cannot be read ({why}). Give every job (null for the defaults) to replace them."),
+                    ));
+                }
+            };
             Some(model::check_job_models(v, &now, &super::job_models::found(&state.config)).map_err(ApiError::bad_request)?)
         }
         None => None,
     };
-    // One statement: the change is applied whole or not at all, and the
-    // values published are the ones it wrote.
-    let (limit, sources) = db::change_settings(&state.pool, change.max_concurrent_reviews, change.vulnerability_sources.as_deref(), jobs.as_ref()).await?;
+    let (limit, sources) = db::change_settings(&mut tx, change.max_concurrent_reviews, change.vulnerability_sources.as_deref(), jobs.as_ref()).await?;
+    tx.commit().await?;
     if change.max_concurrent_reviews.is_some() {
         // Idle workers look again now, in case the limit went up.
         state.queued.notify_waiters();

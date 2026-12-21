@@ -99,6 +99,7 @@ export function drawSettings(main) {
   const check = h("p", { id: "check-source" }, "");
 
   const jobs = modelsPerJob((s) => show(s));
+  let refreshes = 0; // the settings.changed refreshes asked for so far
 
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
@@ -147,8 +148,12 @@ export function drawSettings(main) {
     ["settings.changed", (d) => {
       fromServer(d.max_concurrent_reviews);
       sourcesFromServer(null, d.vulnerability_sources);
-      // The models per job are not in the event: read them again.
-      get("/settings").then((s) => { if (!stopped) show(s); }, () => {});
+      // The models per job are not in the event: read them again. Only the
+      // newest answer is shown, so a slow older one never lands last.
+      const asked = ++refreshes;
+      get("/settings").then(
+        (s) => { if (!stopped && asked === refreshes) show(s); },
+        (err) => { if (!stopped && asked === refreshes) clear(queue).append(h("span", { class: "error" }, err.message)); });
     }],
     ["live.resync", () => load()],
     ["live.state", poll.state],

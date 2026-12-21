@@ -298,7 +298,7 @@ impl ReviewJson {
             ran_on: usage.as_ref().and_then(ran_on),
             usage_note: usage.as_ref().and_then(usage_note),
             second_look: usage.as_ref().and_then(crate::pipeline::second_look),
-            models: usage.as_ref().and_then(Usage::combination),
+            models: usage.as_ref().and_then(crate::pipeline::usage_combination),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -661,6 +661,11 @@ pub fn saved_jobs(v: &serde_json::Value) -> Result<BTreeMap<Job, JobChoice>, Str
     let obj = v.as_object().ok_or("the stored models per job are not an object")?;
     let mut out = BTreeMap::new();
     for (name, choice) in obj {
+        // A removed job (`null`) is no choice: the merge strips them, and
+        // one left behind never stops a review.
+        if choice.is_null() {
+            continue;
+        }
         if let Some(job) = Job::parse(name) {
             let c: JobChoice = serde_json::from_value(choice.clone()).map_err(|e| format!("the stored model of the {name} job cannot be read: {e}"))?;
             out.insert(job, c);
@@ -674,7 +679,7 @@ pub fn saved_jobs(v: &serde_json::Value) -> Result<BTreeMap<Job, JobChoice>, Str
 /// in job order so the check's `chat` sees the review as it will be: the
 /// object to merge into the stored one (a job's `null` removes it). Each
 /// error is a sentence. Keys are never taken here.
-pub fn check_job_models(v: &serde_json::Value, settings: &JobSettings, found: &dyn Fn(Provider) -> bool) -> Result<serde_json::Value, String> {
+pub fn check_job_models(v: &serde_json::Value, settings: &JobSettings, found: &dyn Fn(Provider) -> bool) -> Result<CheckedJobs, String> {
     let names: Vec<&str> = Job::ALL.iter().map(|j| j.name()).collect();
     let obj = v.as_object().ok_or_else(|| format!("job_models must be an object keyed by job ({}).", names.join(", ")))?;
     let mut s = settings.clone();
@@ -712,7 +717,26 @@ pub fn check_job_models(v: &serde_json::Value, settings: &JobSettings, found: &d
     }
     // The jobs together, as a run would resolve them.
     s.resolve().map_err(|e| format!("{e}."))?;
-    Ok(serde_json::Value::Object(out))
+    Ok(CheckedJobs(out))
+}
+
+/// Models per job as `check_job_models` checked them: an object keyed by
+/// job, each a checked choice or `null` (removed). The only thing the
+/// settings' `job_models` is ever written from (`db::change_settings`), so
+/// nothing unchecked, and never anything but an object, can be stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedJobs(serde_json::Map<String, serde_json::Value>);
+
+impl CheckedJobs {
+    pub fn as_json(&self) -> serde_json::Value {
+        serde_json::Value::Object(self.0.clone())
+    }
+}
+
+/// Whether a `job_models` given names every job (so a stored value that
+/// cannot be read can be replaced whole).
+pub fn names_every_job(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| Job::ALL.iter().all(|j| o.contains_key(j.name())))
 }
 
 /// The vulnerability sources asked for: a list of known ids (in the known
@@ -729,6 +753,13 @@ pub fn check_vulnerability_sources(v: &serde_json::Value) -> Result<Vec<String>,
 pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String> {
     if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() && new.job_models.is_none() {
         return Err("Give max_concurrent_reviews, vulnerability_sources or job_models to change.".into());
+    }
+    // The models per job are checked against the server's environment and
+    // the stored jobs (`check_job_models`, in the same transaction as the
+    // write); here only that they are an object.
+    if new.job_models.as_ref().is_some_and(|v| !v.is_object()) {
+        let names: Vec<&str> = Job::ALL.iter().map(|j| j.name()).collect();
+        return Err(format!("job_models must be an object keyed by job ({}), each a model or null.", names.join(", ")));
     }
     Ok(SettingsChange {
         max_concurrent_reviews: new.max_concurrent_reviews.as_ref().map(|_| check_concurrency(new)).transpose()?,
@@ -951,19 +982,96 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_base_url_elsewhere_never_gets_a_key_from_the_environment() {
+        use crate::pipeline::{apply_jobs, Globals, KeySources};
+        // Every key the environment can give, each for its own place.
+        let env = [
+            ("REVIEWER_API_KEY", "k-api"),
+            ("NOVITA_API_KEY", "k-novita"),
+            ("REVIEWER_CLASSIFIER_KEY", "k-classifier"),
+            ("REVIEWER_REVIEW_API_KEY", "k-review"),
+            ("REVIEWER_CHECK_API_KEY", "k-check"),
+        ];
+        let lookup = |name: &str| env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let s = JobSettings {
+            // Nothing fixed by the environment, so every base URL can be saved:
+            // every key is then given for Novita's host (the defaults' place).
+            globals: Globals::default(),
+            keys: KeySources::read(None, None, &lookup),
+            ..JobSettings::default()
+        };
+        let all = |_: Provider| true;
+        let elsewhere = [
+            "https://evil.example.com/v1",
+            "https://api.novita.ai:8443/v1",  // the keys' host on another port
+            "https://169.254.169.254/latest", // link-local, the cloud metadata address
+            "https://10.0.0.5/v1",            // private
+            "https://127.0.0.1/v1",           // loopback over https
+            "https://[::1]/v1",
+        ];
+        for url in elsewhere {
+            for (job, provider) in [("review", "api"), ("check", "api"), ("check", "decision")] {
+                let body = serde_json::json!({ job: {"provider": provider, "base_url": url} });
+                let e = check_job_models(&body, &s, &all).unwrap_err();
+                assert!(e.contains("No key in the environment is given for"), "{job} {provider} {url}: {e}");
+                // Even stored directly, past the API's check: no key is attached,
+                // and a run that needs one refuses before any request.
+                let mut stored = s.clone();
+                stored.saved = saved_jobs(&body).unwrap();
+                let m = stored.resolve().unwrap().into_iter().find(|m| m.job.name() == job).unwrap();
+                assert_eq!((m.key.as_deref(), m.base_url.as_ref().map(|b| b.value.as_str())), (None, Some(url.trim_end_matches('/'))), "{job} {provider} {url}");
+                let mut config = crate::pipeline::tests_config();
+                config.jobs = stored;
+                assert!(apply_jobs(&mut config, true).is_err(), "{job} {provider} {url}");
+            }
+        }
+        // The same host and port over another scheme is another place.
+        let mut local = s.clone();
+        local.globals.llm_url = Some("http://127.0.0.1:9101/v1".into());
+        let e = check_job_models(&serde_json::json!({"check": {"provider": "api", "base_url": "https://127.0.0.1:9101/v1"}}), &local, &all).unwrap_err();
+        assert!(e.contains("No key in the environment is given for 127.0.0.1:9101"), "{e}");
+        // http from the page, even to this machine: refused (only the environment may).
+        let e = check_job_models(&serde_json::json!({"check": {"provider": "api", "base_url": "http://127.0.0.1:9101/v1"}}), &s, &all).unwrap_err();
+        assert!(e.contains("must be https"), "{e}");
+        // The places the environment gave a key for are accepted, each with its own key.
+        let ok = |job: &str, provider: &str, url: &str| {
+            let body = serde_json::json!({ job: {"provider": provider, "base_url": url} });
+            check_job_models(&body, &s, &all).unwrap();
+            let mut stored = s.clone();
+            stored.saved = saved_jobs(&body).unwrap();
+            stored.resolve().unwrap().into_iter().find(|m| m.job.name() == job).unwrap().key
+        };
+        assert_eq!(ok("check", "api", "https://api.novita.ai/other/v1").as_deref(), Some("k-check"));
+        assert_eq!(ok("review", "api", "https://api.novita.ai/v2").as_deref(), Some("k-review"));
+        assert_eq!(ok("check", "decision", "https://api.novita.ai/other/decide").as_deref(), Some("k-classifier"));
+    }
+
+    #[test]
+    fn job_models_that_are_not_an_object_are_refused_and_a_stored_null_is_no_choice() {
+        let change = |v: serde_json::Value| check_settings_change(&NewSettings { job_models: Some(v), ..NewSettings::default() });
+        for bad in [serde_json::json!([1]), serde_json::json!("review"), serde_json::json!(3)] {
+            assert!(change(bad).unwrap_err().starts_with("job_models must be an object"));
+        }
+        assert!(change(serde_json::json!({"review": null})).is_ok());
+        assert!(saved_jobs(&serde_json::json!({"review": null, "check": {"provider": "chat"}})).unwrap().len() == 1);
+        assert!(saved_jobs(&serde_json::json!([{"review": {}}, null])).is_err());
+        assert!(names_every_job(&serde_json::json!({"review": null, "check": null})) && !names_every_job(&serde_json::json!({"review": null})));
+    }
+
+    #[test]
     fn models_per_job_are_stored_without_keys_and_checked_against_the_environment() {
         use crate::pipeline::{Globals, KeySources};
         let keys = KeySources { novita_key: Some("n".into()), ..KeySources::default() };
         let s = JobSettings { globals: Globals::default(), keys, ..JobSettings::default() };
         let all = |_: Provider| true;
-        let ok = check_job_models(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": {"provider": "decision"}}), &s, &all).unwrap();
+        let ok = check_job_models(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": {"provider": "decision"}}), &s, &all).unwrap().as_json();
         assert_eq!(ok, serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": {"provider": "decision"}}));
-        assert_eq!(check_job_models(&serde_json::json!({"check": null}), &s, &all).unwrap(), serde_json::json!({"check": null}));
+        assert_eq!(check_job_models(&serde_json::json!({"check": null}), &s, &all).unwrap().as_json(), serde_json::json!({"check": null}));
         let e = |v: serde_json::Value| check_job_models(&v, &s, &all).unwrap_err();
         assert!(e(serde_json::json!({"review": {"provider": "api", "api_key": "sk-x"}})).starts_with("Keys are never stored: set the review job's key in the server's environment (REVIEWER_REVIEW_API_KEY)"));
         assert!(e(serde_json::json!({"summary": {"provider": "api"}})).starts_with("There is no job \"summary\""));
         assert!(e(serde_json::json!({"review": {"provider": "decision"}})).contains("cannot write findings"));
-        assert!(e(serde_json::json!({"check": {"provider": "api", "base_url": "http://example.com/v1"}})).contains("only https is taken"));
+        assert!(e(serde_json::json!({"check": {"provider": "api", "base_url": "http://example.com/v1"}})).contains("must be https"));
         assert!(check_job_models(&serde_json::json!({"review": {"provider": "claude-cli"}}), &s, &|_| false).unwrap_err().contains("needs Claude Code installed"));
         // As stored, read back; a job this build does not know is left out.
         let saved = saved_jobs(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "summary": {"provider": "api"}})).unwrap();

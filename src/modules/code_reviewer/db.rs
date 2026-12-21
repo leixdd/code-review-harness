@@ -1,7 +1,7 @@
 //! The code reviewer's queries: the `reviews` and `repositories` tables,
 //! which it owns.
 
-use super::model::{Progress, QueuedPull, StoredRequest};
+use super::model::{CheckedJobs, Progress, QueuedPull, StoredRequest};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
 use crate::shared::types::{CalibrationPoint, PointLabel, Review};
@@ -259,24 +259,39 @@ pub async fn vulnerability_sources(pool: &PgPool) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar("SELECT vulnerability_sources FROM settings WHERE id").fetch_one(pool).await
 }
 
-/// Changes the settings given (`None` keeps a value) in one statement, and
-/// answers the values now: (limit, vulnerability sources). `jobs` changes
-/// the stored models per job given (a job's `null` removes it; the others
-/// are kept), merged in the same statement.
-pub async fn change_settings(pool: &PgPool, limit: Option<i32>, sources: Option<&[String]>, jobs: Option<&serde_json::Value>) -> sqlx::Result<(i32, Vec<String>)> {
+/// Changes the settings given (`None` keeps a value) in one statement, in
+/// the caller's transaction, and answers the values now: (limit,
+/// vulnerability sources). `jobs` (only ever as `check_job_models` checked
+/// it: an object) is merged into the stored models per job: a job given
+/// replaces its own, a job's `null` removes it, the others are kept; a
+/// stored value that is not an object is replaced whole.
+pub async fn change_settings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    limit: Option<i32>,
+    sources: Option<&[String]>,
+    jobs: Option<&CheckedJobs>,
+) -> sqlx::Result<(i32, Vec<String>)> {
     sqlx::query_as(
         "UPDATE settings SET max_concurrent_reviews = COALESCE($1, max_concurrent_reviews),
                              vulnerability_sources = COALESCE($2, vulnerability_sources),
-                             job_models = CASE WHEN $3::jsonb IS NULL THEN job_models
+                             job_models = CASE WHEN $3::jsonb IS NULL OR jsonb_typeof($3::jsonb) <> 'object' THEN job_models
+                                               WHEN jsonb_typeof(job_models) <> 'object' THEN jsonb_strip_nulls($3::jsonb)
                                                ELSE jsonb_strip_nulls(job_models || $3::jsonb) END,
                              updated_at = now()
          WHERE id RETURNING max_concurrent_reviews, vulnerability_sources",
     )
     .bind(limit)
     .bind(sources)
-    .bind(jobs.map(|j| sqlx::types::Json(j.clone())))
-    .fetch_one(pool)
+    .bind(jobs.map(|j| Json(j.as_json())))
+    .fetch_one(&mut **tx)
     .await
+}
+
+/// The stored models per job, the settings row locked until the caller's
+/// transaction ends: a change is checked against what it is written over.
+pub async fn job_models_for_update(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> sqlx::Result<serde_json::Value> {
+    let v: Json<serde_json::Value> = sqlx::query_scalar("SELECT job_models FROM settings WHERE id FOR UPDATE").fetch_one(&mut **tx).await?;
+    Ok(v.0)
 }
 
 /// The models per job saved on the Settings page (migration 1007): a JSON
@@ -645,6 +660,47 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one: the stored models per job are merged per job, a `null` removes
+    /// one, the others are kept, and a stored value that is not an object
+    /// is replaced whole.
+    #[test]
+    fn the_models_per_job_are_merged_per_job_and_never_stored_as_anything_but_an_object() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        use crate::pipeline::{JobSettings, KeySources};
+        let jobs = JobSettings { keys: KeySources { novita_key: Some("n".into()), ..KeySources::default() }, ..JobSettings::default() };
+        let checked = |v: serde_json::Value| super::super::model::check_job_models(&v, &jobs, &|_| true).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            let write = |v: Option<CheckedJobs>| {
+                let pool = pool.clone();
+                async move {
+                    let mut tx = pool.begin().await.unwrap();
+                    change_settings(&mut tx, None, None, v.as_ref()).await.unwrap();
+                    tx.commit().await.unwrap();
+                    job_models(&pool).await.unwrap()
+                }
+            };
+            sqlx::query("UPDATE settings SET job_models = '{}'::jsonb WHERE id").execute(&pool).await.unwrap();
+            let both = write(Some(checked(serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "check": {"provider": "chat"}})))).await;
+            assert_eq!(both, serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "check": {"provider": "chat"}}));
+            // One job changed, the other kept; nothing given, nothing changed.
+            let one = write(Some(checked(serde_json::json!({"check": {"provider": "decision"}})))).await;
+            assert_eq!(one, serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "check": {"provider": "decision"}}));
+            assert_eq!(write(None).await, one);
+            // null removes a job: no null is left behind.
+            assert_eq!(write(Some(checked(serde_json::json!({"review": null})))).await, serde_json::json!({"check": {"provider": "decision"}}));
+            // A stored value that is not an object (written by hand) is replaced whole.
+            sqlx::query("UPDATE settings SET job_models = '[1, null]'::jsonb WHERE id").execute(&pool).await.unwrap();
+            assert_eq!(write(Some(checked(serde_json::json!({"review": null, "check": {"provider": "chat"}})))).await, serde_json::json!({"check": {"provider": "chat"}}));
+            sqlx::query("UPDATE settings SET job_models = '{}'::jsonb WHERE id").execute(&pool).await.unwrap();
+        });
     }
 
     /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
