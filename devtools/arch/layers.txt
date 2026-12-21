@@ -36,6 +36,7 @@ tools/report 2           # a review as Markdown
 tools/list_pull_requests 2  # a repository's pull requests open for review
 tools/fetch_pull_request 2  # a pull request's diff and the base's guidelines
 tools/post_review 2      # a review posted to its pull request as comments
+tools/score_review 2     # a review scored against an evaluation case's expectations
 
 # Tool-to-tool imports allowed: none. The pipeline puts the tools together.
 
@@ -51,6 +52,7 @@ open tools
 
 # 3. Orchestration.
 pipeline 3       # a review: the stages in order, usage, the result
+pipeline/evaluate 3  # the evaluation set run through the review, scored
 
 # 4. What the modules stand on: the API's error answer and JSON extractor
 # (src/server/http.rs); what a module says about itself (src/server/module.rs);

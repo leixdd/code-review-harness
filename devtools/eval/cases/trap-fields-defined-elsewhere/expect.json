@@ -1,0 +1,24 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "fields-missing",
+      "file": "src/emails/receipt.ts",
+      "lines": [5, 28],
+      "about": [
+        "does not exist",
+        "doesn't exist",
+        "not defined",
+        "undefined property",
+        "missing field",
+        "missing property",
+        "not declared",
+        "no such property",
+        "not part of",
+        "may not exist",
+        "might not exist",
+        "not exist on"
+      ]
+    }
+  ]
+}

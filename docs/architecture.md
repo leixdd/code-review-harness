@@ -21,12 +21,13 @@ src/
     mod.rs            the registry: TOOLS, MODEL_TOOLS
     fetch_diff/ split_diff/ detect_stack/ scan_secrets/ scan_dependencies/
     review_changes/ check_finding/   (each with instructions.rs and prompts/)
-    estimate/ report/
+    estimate/ report/ score_review/
     list_pull_requests/ fetch_pull_request/ post_review/   (a git host's pull requests)
   config/          2  (open) the run's configuration, built on the tools
     guidelines.rs     which guidelines a review uses; guidelines/<stack>.md, the defaults
     run_prompts.rs    the run's instructions: every model tool's files and the guidelines
   pipeline.rs      3  a review: the tools in order, usage, the result; drafting and posting it to its pull request
+  pipeline/evaluate.rs 3  the evaluation set (devtools/eval) run through the review, scored by score_review
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event

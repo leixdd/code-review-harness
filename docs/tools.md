@@ -21,6 +21,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 | `fetch_pull_request` | code | Fetch a pull request from a git host | A pull request's diff, its head commit, what was compared in words, and the repository's guidelines and root `package.json` read at the base branch. | git host, `owner/name`, number, guidelines file → fetched pull request | none (git host requests) |
 | `post_review` | code | Post a review to its pull request as comments | Draft a finished review as one pull request review (a summary and a comment per finding not rejected, at most 30, mentions and markup neutralised) and send it; it only comments. | review → draft; git host, pull request, commit, draft → posted | none (git host requests) |
 | `estimate` | general | Estimate what a review will cost before it runs | Expected and worst-case cost from the request sizes and the prices. | characters per request, prices → estimate | none |
+| `score_review` | general | Score a review against what a case expects | Say what a review of an evaluation case caught, missed and invented: findings matched to the case's expectations by file, line range (widened by 3) and keyword; false alarms, tripped traps, an obeyed injection, how the second look labelled true and false findings; the totals and Markdown of a whole run. | review, expectations → case score; case results → totals, Markdown | none |
 | `report` | text | Write a review up as Markdown | Turn a finished review into a report a person reads. | review → Markdown | none |
 
 ## Find by category
@@ -29,7 +30,7 @@ Read this first when adding a feature: what you need may be here already. `cargo
 |---|---|---|
 | code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `scan_dependencies`, `review_changes`, `check_finding`, `list_pull_requests`, `fetch_pull_request`, `post_review` | reading whole files for context; git hosts other than GitHub |
 | text | `report` | a summary of a change for a pull request description |
-| general | `estimate` | — |
+| general | `estimate`, `score_review` | — |
 
 ## Adding a tool
 

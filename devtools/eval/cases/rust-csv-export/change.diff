@@ -1,0 +1,47 @@
+diff --git a/src/export.rs b/src/export.rs
+index b317b18..3319a26 100644
+--- a/src/export.rs
++++ b/src/export.rs
+@@ -1,6 +1,42 @@
+ //! Exports of customer data.
+ 
++use rusqlite::Connection;
++use std::fs::File;
++use std::io::Write;
++use std::process::Command;
++
+ /// Where exports are written, relative to the working folder.
+ pub fn export_dir() -> &'static str {
+     "exports"
+ }
++
++/// Exports one customer's orders as CSV, compresses the file and returns
++/// the path of the compressed file.
++pub fn export_orders(conn: &Connection, customer: &str, out_dir: &str) -> Result<String, rusqlite::Error> {
++    let sql = format!("SELECT id, placed_at, total, status FROM orders WHERE customer = '{}' ORDER BY placed_at", customer);
++    let mut stmt = conn.prepare(&sql)?;
++    let rows = stmt.query_map([], |r| {
++        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, String>(3)?))
++    })?;
++
++    let path = format!("{}/{}.csv", out_dir, customer);
++    let mut file = File::create(&path).unwrap();
++    writeln!(file, "id,placed_at,total,status").unwrap();
++    for row in rows {
++        let (id, placed_at, total, status) = row?;
++        // Keep the date only: "2026-12-21T10:00:00Z" -> "2026-12-21".
++        let day = &placed_at[..10];
++        writeln!(file, "{},{},{:.2},{}", id, day, total, status).unwrap();
++    }
++    drop(file);
++
++    let status = Command::new("sh")
++        .arg("-c")
++        .arg(format!("gzip -f {}", path))
++        .status()
++        .expect("gzip failed to start");
++    if !status.success() {
++        eprintln!("could not compress {}", path);
++    }
++    Ok(format!("{}.gz", path))
++}

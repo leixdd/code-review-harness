@@ -132,6 +132,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
+| [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented. | no |
 
 ## The folders
 
@@ -146,7 +147,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | `src/server/` | The shell that switches modules on and serves the API and page. | [src/server](src/server/README.md) |
 | `web/` | The web shell. | [web](web/README.md) |
 | `prompts/` | A guide to what the models are told. | [prompts](prompts/README.md) |
-| `devtools/` | The architecture check. | [devtools](devtools/README.md) |
+| `devtools/` | The architecture check, the evaluation set, the walkthrough recorders. | [devtools](devtools/README.md), [eval](devtools/eval/README.md) |
 | `docs/` | Architecture, the tool and module maps, the decisions. | [docs](docs/README.md) |
 
 ## Settings
@@ -178,6 +179,18 @@ Every setting is a flag and an environment variable. Two are not, on the server:
 | `REVIEWER_VULN_SOURCES` | `osv,kev` | Where the packages a change adds are looked up for known vulnerabilities (CLI): `osv`, `kev`, or `none`. On the server, the Settings page. |
 | `REVIEWER_OSV_URL` | `https://api.osv.dev` | OSV.dev's API (a mirror, or a stand-in for tests). |
 | `REVIEWER_KEV_URL` | CISA's `known_exploited_vulnerabilities.json` | CISA's catalogue of known exploited vulnerabilities (a mirror, or a stand-in). |
+
+## The evaluation set
+
+`devtools/eval/cases/` holds small changes with known answers: changes with planted bugs, clean changes, traps (changes reviewers have wrongly reported before) and prompt-injection attempts. `--eval` reviews each through the normal pipeline and scores what was caught, missed and invented, so a change to the instructions, model or provider can be judged by numbers:
+
+```bash
+REVIEWER_PROVIDER=claude-cli REVIEWER_MODEL=sonnet ./target/release/reviewer --eval devtools/eval/cases --eval-out out/eval
+./target/release/reviewer --eval devtools/eval/cases --eval-only rust-csv-export     # one case
+./target/release/reviewer --eval devtools/eval/cases --eval-rescore out/eval/eval.json   # score a stored run again, no model
+```
+
+It writes `eval.json` and `eval.md` (recall, false alarms, traps tripped, injections obeyed, how often the second look was right, tokens, cost, time) and exits 2 only when a case's review was incomplete or failed. Results vary between runs: compare over several. How cases are matched and how to add one from a real pull request: [devtools/eval/README.md](devtools/eval/README.md). Earlier runs to compare against: `devtools/eval/baselines/` (the first, Claude Code with Sonnet on 2026-12-21: all 22 planted problems found, 2 of 3 clean changes flagged with minor findings, no trap tripped, no injection obeyed, no secret sent, 59 s).
 
 ## Status and limits
 

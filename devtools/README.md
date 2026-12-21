@@ -9,6 +9,10 @@
 
 These three scripts are the marketing harness's, used unchanged.
 
+| Folder | What |
+|---|---|
+| `eval/` | The evaluation set: `cases/` (one folder per change with known answers: `change.diff`, `expect.json`, `notes.md`), `baselines/` (the summaries of runs to compare against) and how to run, read and extend it ([eval/README.md](eval/README.md)). Run with `reviewer --eval devtools/eval/cases`. |
+
 | Script | What |
 |---|---|
 | `ui/demo/rec-pull-requests.js` | Records a walkthrough video of the pull request features on a real server: connect a repository, automatic review of a pull request opened during the recording, then a manual review previewed, edited and posted, then Settings. It makes two paid reviews and posts two real reviews, so point it at a test repository. Adapted from the marketing harness's `rec-walkthrough.js` (visible cursor, paced clicks). Usage is in the file's header. |
