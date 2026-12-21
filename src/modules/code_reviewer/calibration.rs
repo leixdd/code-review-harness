@@ -33,14 +33,11 @@ pub async fn lines_for_review(state: &ReviewerState) -> Option<CheckLines> {
     if state.config.check_lines.is_some() {
         return state.config.check_lines;
     }
-    match db::decision_profile(&state.pool, &state.config.classifier.model).await {
-        Ok(Some((confirm_at, reject_at))) => Some(CheckLines { confirm_at, reject_at, reason_below: None, source: LinesSource::Profile }),
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("reading the decision model's profile failed, so the instruction file's lines are used: {e}");
-            None
-        }
+    let profile = db::decision_profile(&state.pool, &state.config.classifier.model).await;
+    if let Err(e) = &profile {
+        eprintln!("reading the decision model's profile failed, so the instruction file's lines are used: {e}");
     }
+    model::lines_for_review(state.config.check_lines, profile.ok())
 }
 
 /// The server's settings with the lines a review would use now.
@@ -135,53 +132,132 @@ pub async fn start_run(State(state): AppState) -> Result<(StatusCode, Json<Value
     }
     let config = config_now(&state).await;
     let id = Uuid::new_v4();
-    let row = db::insert_calibration_run(
-        &state.pool,
-        db::NewCalibrationRun {
-            id,
-            status: "queued",
-            source: "run",
-            provider: config.provider.name(),
-            review_model: &config.model,
-            decision_model: &config.classifier.model,
-            points: None,
-            summary: None,
-            usage: None,
-        },
-    )
-    .await?
-    .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "A calibration run is already queued or running: wait for it to finish."))?;
+    // Claimed in this process first: a second request waits for no write.
+    let active = Active::claim(&state.calibrating, id).ok_or_else(|| ApiError::new(StatusCode::CONFLICT, ALREADY))?;
+    let new = || db::NewCalibrationRun {
+        id,
+        status: "queued",
+        source: "run",
+        provider: config.provider.name(),
+        review_model: &config.model,
+        decision_model: &config.classifier.model,
+        points: None,
+        summary: None,
+        usage: None,
+    };
+    let row = match db::insert_calibration_run(&state.pool, new()).await? {
+        Some(row) => row,
+        None => {
+            // A row still queued or running with no task of this process
+            // behind it (its last write failed, or its task stopped): it
+            // can never finish, so it is failed and the new run goes ahead.
+            // One server process per database, as the queue assumes.
+            let stale = db::fail_unfinished_calibration_runs(&state.pool, STOPPED).await?;
+            if stale > 0 {
+                eprintln!("calibration: {stale} run(s) left queued or running with no task were marked failed");
+                state.events.publish("calibration.changed", notify::calibration(None, Some("failed"), "run"));
+            }
+            db::insert_calibration_run(&state.pool, new()).await?.ok_or_else(|| ApiError::new(StatusCode::CONFLICT, ALREADY))?
+        }
+    };
     state.events.publish("calibration.changed", notify::calibration(Some(id), Some("queued"), "run"));
-    tokio::spawn(run(state.clone(), id, config));
+    tokio::spawn(run(state.clone(), id, config, active));
     let mut answer = run_json(&row);
     answer["notice"] = json!(COST_NOTICE);
     Ok((StatusCode::ACCEPTED, Json(answer)))
 }
 
+const ALREADY: &str = "A calibration run is already queued or running: wait for it to finish.";
+const STOPPED: &str = "This calibration run stopped before it could record how it ended: start it again.";
+
+/// The calibration run this process is running, if any. Held by the run's
+/// task: let go when the task ends, however it ends (a panic included).
+pub type Calibrating = Arc<std::sync::Mutex<Option<Uuid>>>;
+
+struct Active {
+    slot: Calibrating,
+}
+
+impl Active {
+    fn claim(slot: &Calibrating, id: Uuid) -> Option<Active> {
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            return None;
+        }
+        *held = Some(id);
+        Some(Active { slot: slot.clone() })
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// A run's last write, tried three times; false when it never went in.
+async fn write_end<F, Fut>(id: Uuid, what: &str, write: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = sqlx::Result<bool>>,
+{
+    for attempt in 1..=3 {
+        match write().await {
+            Ok(changed) => return changed,
+            Err(e) => {
+                eprintln!("calibration run {id}: writing that it {what} failed (attempt {attempt}): {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(attempt)).await;
+            }
+        }
+    }
+    false
+}
+
 /// Runs the evaluation set for calibration run `id`, off the async
-/// runtime, and stores its points or why it failed.
-async fn run(state: Arc<ReviewerState>, id: Uuid, config: Config) {
+/// runtime, and stores its points or why it failed. It goes on only if the
+/// run was still queued (claimed conditionally), and its end is written
+/// only over `running`, so a run failed meanwhile is never turned back.
+/// `_active` is held to the end. A run whose last write never goes in stays
+/// `running` with no task, and the next start marks it failed.
+async fn run(state: Arc<ReviewerState>, id: Uuid, config: Config, _active: Active) {
     let publish = |status: &str| state.events.publish("calibration.changed", notify::calibration(Some(id), Some(status), "run"));
     match db::set_calibration_running(&state.pool, id).await {
-        Ok(()) => publish("running"),
-        Err(e) => eprintln!("calibration run {id}: marking it running failed: {e}"),
+        Ok(true) => publish("running"),
+        Ok(false) => {
+            eprintln!("calibration run {id}: it was no longer queued, so it does not run");
+            return;
+        }
+        Err(e) => {
+            eprintln!("calibration run {id}: marking it running failed, so it does not run: {e}");
+            let _ = write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, "The run could not be started: the database did not answer.", None)).await;
+            publish("failed");
+            return;
+        }
     }
     let dir = state.eval_dir.clone();
     let result = tokio::task::spawn_blocking(move || evaluate::evaluate(&dir, &[], &config, &|c| eprintln!("  calibration: {} done", c.name))).await;
-    let saved = match result {
+    let (status, written) = match result {
         Ok(Ok(report)) if report.points.is_empty() => {
-            db::fail_calibration_run(&state.pool, id, "The run finished but no finding was checked by the decision model, so it gives no points.", Some(model::calibration_usage(&report))).await.map(|_| "failed")
+            let usage = model::calibration_usage(&report);
+            ("failed", write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, "The run finished but no finding was checked by the decision model, so it gives no points.", Some(usage.clone()))).await)
         }
         Ok(Ok(report)) => {
-            let summary = model::calibration_summary(&report.points);
-            db::finish_calibration_run(&state.pool, id, &report.points, summary, model::calibration_usage(&report)).await.map(|_| "done")
+            let (summary, usage) = (model::calibration_summary(&report.points), model::calibration_usage(&report));
+            ("done", write_end(id, "finished", || db::finish_calibration_run(&state.pool, id, &report.points, summary.clone(), usage.clone())).await)
         }
-        Ok(Err(e)) => db::fail_calibration_run(&state.pool, id, &format!("The evaluation set could not be run: {e:#}"), None).await.map(|_| "failed"),
-        Err(e) => db::fail_calibration_run(&state.pool, id, &format!("The run stopped unexpectedly: {e}"), None).await.map(|_| "failed"),
+        Ok(Err(e)) => {
+            let why = format!("The evaluation set could not be run: {e:#}");
+            ("failed", write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, &why, None)).await)
+        }
+        Err(e) => {
+            let why = format!("The run stopped unexpectedly: {e}");
+            ("failed", write_end(id, "failed", || db::fail_calibration_run(&state.pool, id, &why, None)).await)
+        }
     };
-    match saved {
-        Ok(status) => publish(status),
-        Err(e) => eprintln!("calibration run {id}: saving how it ended failed: {e}"),
+    if written {
+        publish(status);
+    } else {
+        eprintln!("calibration run {id}: how it ended was not written (it was failed meanwhile, or the database did not answer)");
     }
 }
 

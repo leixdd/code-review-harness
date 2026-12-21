@@ -55,16 +55,21 @@ const CURSOR = () => {
     await pause(ms);
   };
   // Drags a slider's thumb from its value to `to` (whole percent), slowly.
-  const slide = async (id, to) => {
+  const slide = async (id, target) => {
+    let to = target;
     const loc = p.locator("#" + id);
     const b = await hover(loc);
-    const from = Number(await loc.inputValue());
-    const max = Number(await loc.getAttribute("max"));
+    // Whole percents, as the page's sliders are; checked, so a slider
+    // without a usable end fails plainly instead of moving the mouse to NaN.
+    const from = Math.round(Number(await loc.inputValue()));
+    const max = Number((await loc.getAttribute("max")) ?? 100);
+    if (!Number.isFinite(from) || !(max > 0)) throw new Error(`#${id} has no usable value (${from}) or end (${max})`);
+    to = Math.max(0, Math.min(max, Math.round(to)));
     const at = (v) => b.x + 8 + (b.width - 16) * (v / max);
     await p.mouse.move(at(from), b.y + b.height / 2, { steps: 8 });
     await p.mouse.down();
     const step = to > from ? 1 : -1;
-    for (let v = from; v !== to; v += step) {
+    for (let v = from; step > 0 ? v < to : v > to; v += step) {
       await p.mouse.move(at(v + step), b.y + b.height / 2);
       await pause(90);
     }

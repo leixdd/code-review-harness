@@ -82,6 +82,8 @@ pub struct ReviewerState {
     pub events: Events,
     /// The evaluation set a calibration run reviews (`REVIEWER_EVAL_DIR`).
     pub eval_dir: PathBuf,
+    /// The calibration run this process is running, if any.
+    pub calibrating: calibration::Calibrating,
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
@@ -129,7 +131,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
         eprintln!("Marked {stopped} calibration run(s) left unfinished by a previous process as failed");
     }
     let github = config.github_token.is_some();
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf() });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default() });
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
     }

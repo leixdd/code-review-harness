@@ -583,8 +583,9 @@ pub enum PointLabel {
 }
 
 impl PointLabel {
-    pub const NAMES: [&'static str; 3] = ["real", "false", "unlabelled"];
+    pub const ALL: [PointLabel; 3] = [PointLabel::Real, PointLabel::False, PointLabel::Unlabelled];
 
+    /// Its name, as serde writes it (a test holds the two together).
     pub fn name(self) -> &'static str {
         match self {
             PointLabel::Real => "real",
@@ -594,12 +595,7 @@ impl PointLabel {
     }
 
     pub fn parse(s: &str) -> Option<PointLabel> {
-        match s {
-            "real" => Some(PointLabel::Real),
-            "false" => Some(PointLabel::False),
-            "unlabelled" => Some(PointLabel::Unlabelled),
-            _ => None,
-        }
+        PointLabel::ALL.into_iter().find(|l| l.name() == s)
     }
 }
 
@@ -712,5 +708,15 @@ mod tests {
         assert_eq!(Check { probability: Some(0.913), ..new.clone() }.how_sure(), " (91% likely real · decision model)");
         assert_eq!(old.how_sure(), " (90% sure)");
         assert_eq!(Check { confidence: None, ..old }.how_sure(), "");
+    }
+
+    #[test]
+    fn a_point_label_has_one_name_everywhere() {
+        for l in PointLabel::ALL {
+            assert_eq!(serde_json::to_string(&l).unwrap(), format!("\"{}\"", l.name()));
+            assert_eq!(PointLabel::parse(l.name()), Some(l));
+            assert_eq!(serde_json::from_str::<PointLabel>(&format!("\"{}\"", l.name())).unwrap(), l);
+        }
+        assert_eq!(PointLabel::parse("Real"), None);
     }
 }

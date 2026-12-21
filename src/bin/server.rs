@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, CheckChoice, CheckLines, ClassifierConfig, Config, KeySources, LinesSource};
+use reviewer::pipeline::{self, CheckChoice, CheckLines, ClassifierConfig, Config, KeySources};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
@@ -93,10 +93,12 @@ struct Args {
     #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
     classifier_price: f64,
     /// The decision check's confirm line for every review, over the decision model's profile and the instruction file (95% or 0.95). Give --reject-at with it.
-    #[arg(long, env = "REVIEWER_CONFIRM_AT")]
+    /// Else REVIEWER_CONFIRM_AT (both lines from the flags, or both from the environment).
+    #[arg(long)]
     confirm_at: Option<String>,
     /// The decision check's reject line (30% or 0.3), below the confirm line. Give --confirm-at with it.
-    #[arg(long, env = "REVIEWER_REJECT_AT")]
+    /// Else REVIEWER_REJECT_AT.
+    #[arg(long)]
     reject_at: Option<String>,
     /// The evaluation set a calibration run reviews (the Calibration page's "Run the evaluation set now").
     #[arg(long, env = "REVIEWER_EVAL_DIR", default_value = "devtools/eval/cases")]
@@ -148,11 +150,7 @@ async fn main() -> Result<()> {
             model: args.classifier_model,
             price: args.classifier_price,
         },
-        check_lines: match (args.confirm_at.filter(|v| !v.trim().is_empty()), args.reject_at.filter(|v| !v.trim().is_empty())) {
-            (None, None) => None,
-            (Some(c), Some(r)) => Some(CheckLines::parse(&c, &r, ("REVIEWER_CONFIRM_AT", "REVIEWER_REJECT_AT"), LinesSource::Flag).map_err(|e| anyhow::anyhow!("{e}"))?),
-            _ => bail!("give both REVIEWER_CONFIRM_AT and REVIEWER_REJECT_AT (--confirm-at, --reject-at), or neither to use each decision model's profile"),
-        },
+        check_lines: CheckLines::from_flags_or_env(args.confirm_at, args.reject_at, &|name| std::env::var(name).ok()).map_err(|e| anyhow::anyhow!("{e}"))?,
     };
     pipeline::check_settings(&config)?;
     eprintln!("{}", pipeline::describe_checks(&config));

@@ -3,7 +3,7 @@
 
 use super::db::{RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{Draft, PullInfo};
+use crate::pipeline::{CheckLines, Draft, LinesSource, PullInfo};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
@@ -590,6 +590,14 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
     Ok(draft)
 }
 
+/// The lines a review started now uses: the server's flag or environment
+/// (`flag`), else the decision model's profile as read (`profile`: `None`
+/// when it could not be read, `Some(None)` when there is none), else none,
+/// which is the instruction file's.
+pub fn lines_for_review(flag: Option<CheckLines>, profile: Option<Option<(f64, f64)>>) -> Option<CheckLines> {
+    flag.or_else(|| profile.flatten().map(|(confirm_at, reject_at)| CheckLines { confirm_at, reject_at, source: LinesSource::Profile }))
+}
+
 /// What `PUT /api/calibration/lines` takes: fractions from 0 to 1.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewLines {
@@ -649,10 +657,18 @@ pub fn points_json(points: &[CalibrationPoint]) -> Vec<serde_json::Value> {
     sorted
         .into_iter()
         .map(|p| {
-            let mut v = serde_json::to_value(p).unwrap_or_default();
-            v["key"] = serde_json::Value::String(p.key());
-            v["relabelled"] = serde_json::Value::Bool(p.relabelled);
-            v
+            serde_json::json!({
+                "key": p.key(),
+                "case": p.case,
+                "finding_id": p.finding_id,
+                "file": p.file,
+                "line": p.line,
+                "severity": p.severity,
+                "title": p.title,
+                "probability": p.probability,
+                "label": p.label,
+                "relabelled": p.relabelled,
+            })
         })
         .collect()
 }
@@ -687,7 +703,11 @@ pub fn check_import(report: &EvalReport, decision_points: usize, model: &str) ->
 /// What a calibration run cost, from its report: kept as the run's usage.
 pub fn calibration_usage(report: &EvalReport) -> serde_json::Value {
     let t = &report.totals;
-    let decision_usd: Option<f64> = report.cases.iter().filter_map(|c| c.decision_cost_usd).reduce(|a, b| a + b);
+    // The decision model's cost: the sum over the cases that called it, or
+    // none when any of them has no figure (a partial sum would read as the
+    // whole). No case called it: none either.
+    let called: Vec<Option<f64>> = report.cases.iter().filter(|c| c.decision_calls > 0).map(|c| c.decision_cost_usd).collect();
+    let decision_usd: Option<f64> = if called.is_empty() { None } else { called.into_iter().sum() };
     let decision_calls: u64 = report.cases.iter().map(|c| c.decision_calls).sum();
     serde_json::json!({
         "on_login": report.on_login,
@@ -1032,5 +1052,32 @@ mod tests {
         assert!(check_import(&other, 3, "autotrust/jev-27b-vl").unwrap_err().starts_with("This run's second look was taken by the decision model other/model"));
         let u = calibration_usage(&report);
         assert_eq!((u["cases"].as_u64(), u["decision_calls"].as_u64(), u["on_login"].as_bool()), (Some(15), Some(0), Some(true)));
+    }
+
+    #[test]
+    fn a_review_takes_the_flag_then_the_profile_then_the_file() {
+        let flag = CheckLines { confirm_at: 0.9, reject_at: 0.2, source: LinesSource::Env };
+        // The flag (or environment) wins over a profile.
+        assert_eq!(lines_for_review(Some(flag), Some(Some((0.95, 0.3)))), Some(flag));
+        // The profile, marked as the profile's.
+        assert_eq!(lines_for_review(None, Some(Some((0.95, 0.3)))), Some(CheckLines { confirm_at: 0.95, reject_at: 0.3, source: LinesSource::Profile }));
+        // No profile, or one that could not be read: the file's (none given).
+        assert_eq!(lines_for_review(None, Some(None)), None);
+        assert_eq!(lines_for_review(None, None), None);
+    }
+
+    #[test]
+    fn a_partly_priced_run_shows_no_decision_cost() {
+        let stored = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("devtools/eval/baselines/2026-12-21-claude-cli-sonnet.json")).unwrap();
+        let mut report: EvalReport = serde_json::from_str(&stored).unwrap();
+        for c in report.cases.iter_mut() {
+            (c.decision_calls, c.decision_cost_usd) = (2, Some(0.001));
+        }
+        assert!((calibration_usage(&report)["decision_cost_usd"].as_f64().unwrap() - 0.015).abs() < 1e-12);
+        report.cases[3].decision_cost_usd = None;
+        assert!(calibration_usage(&report)["decision_cost_usd"].is_null());
+        // A case that did not call it does not count.
+        report.cases[3].decision_calls = 0;
+        assert!((calibration_usage(&report)["decision_cost_usd"].as_f64().unwrap() - 0.014).abs() < 1e-12);
     }
 }

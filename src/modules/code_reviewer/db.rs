@@ -415,23 +415,34 @@ pub async fn newest_calibration_run(pool: &PgPool, model: &str, done_only: bool)
         .await
 }
 
-pub async fn set_calibration_running(pool: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE calibration_runs SET status = 'running' WHERE id = $1 AND status = 'queued'").bind(id).execute(pool).await.map(|_| ())
+/// Claims a queued run: true when it was still queued and is now running.
+pub async fn set_calibration_running(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE calibration_runs SET status = 'running' WHERE id = $1 AND status = 'queued'").bind(id).execute(pool).await?.rows_affected() == 1)
 }
 
-pub async fn finish_calibration_run(pool: &PgPool, id: Uuid, points: &[CalibrationPoint], summary: serde_json::Value, usage: serde_json::Value) -> sqlx::Result<()> {
-    sqlx::query("UPDATE calibration_runs SET status = 'done', points = $2, summary = $3, usage = $4, error = NULL WHERE id = $1")
+/// Writes a running run's points: true when it was still running.
+pub async fn finish_calibration_run(pool: &PgPool, id: Uuid, points: &[CalibrationPoint], summary: serde_json::Value, usage: serde_json::Value) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE calibration_runs SET status = 'done', points = $2, summary = $3, usage = $4, error = NULL WHERE id = $1 AND status = 'running'")
         .bind(id)
         .bind(Json(points))
         .bind(Json(summary))
         .bind(Json(usage))
         .execute(pool)
-        .await
-        .map(|_| ())
+        .await?
+        .rows_affected()
+        == 1)
 }
 
-pub async fn fail_calibration_run(pool: &PgPool, id: Uuid, error: &str, usage: Option<serde_json::Value>) -> sqlx::Result<()> {
-    sqlx::query("UPDATE calibration_runs SET status = 'failed', error = $2, usage = $3 WHERE id = $1").bind(id).bind(error).bind(usage.map(Json)).execute(pool).await.map(|_| ())
+/// Fails a run that has not ended: true when it was queued or running.
+pub async fn fail_calibration_run(pool: &PgPool, id: Uuid, error: &str, usage: Option<serde_json::Value>) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE calibration_runs SET status = 'failed', error = $2, usage = $3 WHERE id = $1 AND status IN ('queued', 'running')")
+        .bind(id)
+        .bind(error)
+        .bind(usage.map(Json))
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 /// Runs a previous process left queued or running: failed, with `why`.

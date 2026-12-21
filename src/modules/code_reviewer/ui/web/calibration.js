@@ -182,6 +182,8 @@ export function drawCalibration(main) {
   let confirm = 70, reject = 30;
   let drawnRun = null; // the run whose points are drawn
   let drawnChart = null;
+  let seq = 0; // the newest read or save of /calibration whose answer may be shown
+  let starting = false; // a start request is out
   const rows = new Map(); // point key -> {label, select}
 
   const intro = h("p", {}, "Loading…");
@@ -221,7 +223,7 @@ export function drawCalibration(main) {
       clear(saved);
       const l = data && data.lines;
       const same = l && whole(l.confirm_at) === confirm && whole(l.reject_at) === reject;
-      clear(unsaved).append(same ? "" : `Not saved (in force: confirm at ${pct(l ? l.confirm_at : 0)}, reject at ${pct(l ? l.reject_at : 0)}).`);
+      clear(unsaved).append(same ? "" : l ? `Not saved (in force: confirm at ${pct(l.confirm_at)}, reject at ${pct(l.reject_at)}).` : "Not saved.");
     }
     showOutcome();
   }
@@ -270,26 +272,32 @@ export function drawCalibration(main) {
     clear(linesError);
     clear(saved);
     try {
-      data = await put("/calibration/lines", { confirm_at: confirm / 100, reject_at: reject / 100 });
+      const d = await put("/calibration/lines", { confirm_at: confirm / 100, reject_at: reject / 100 });
+      if (stopped) return;
+      seq += 1; // an answer to an older read must not undo this one
+      data = d;
       edited = false;
       clear(unsaved);
       showServer();
       saved.append("Saved: reviews started from now on use these lines.");
     } catch (err) {
-      linesError.append(err.message);
+      if (!stopped) linesError.append(err.message);
     }
   }
   async function backToDefault() {
     clear(linesError);
     clear(saved);
     try {
-      data = await del("/calibration/lines");
+      const d = await del("/calibration/lines");
+      if (stopped) return;
+      seq += 1;
+      data = d;
       edited = false;
       clear(unsaved);
       showServer();
       saved.append("Back to the instruction file's lines.");
     } catch (err) {
-      linesError.append(err.message);
+      if (!stopped) linesError.append(err.message);
     }
   }
   const useRecommended = h("button", { type: "button", class: "secondary", disabled: true }, "Use the recommended lines");
@@ -334,14 +342,17 @@ export function drawCalibration(main) {
       const error = h("span", { class: "error small", role: "alert" });
       select.addEventListener("change", async () => {
         clear(error);
-        const was = rows.get(p.key) && data.calibration.points.find((q) => q.key === p.key).label;
+        const shown = data.calibration && data.calibration.points.find((q) => q.key === p.key);
+        const was = shown ? shown.label : p.label;
         try {
-          const cal2 = await put(`/calibration/runs/${encodeURIComponent(cal.run_id)}/points/${encodeURIComponent(p.key)}`, { label: select.value });
-          if (stopped) return;
-          data.calibration = { ...data.calibration, ...cal2 };
-          drawCalibrationParts();
+          await put(`/calibration/runs/${encodeURIComponent(cal.run_id)}/points/${encodeURIComponent(p.key)}`, { label: select.value });
+          // The page is redrawn from one fresh read (load drops answers
+          // older than the newest), never from this answer: two relabels in
+          // quick succession could answer out of order.
+          if (!stopped) await load();
         } catch (err) {
-          select.value = was || p.label;
+          if (stopped) return;
+          select.value = was;
           error.append(err.message);
         }
       });
@@ -390,7 +401,7 @@ export function drawCalibration(main) {
   }
 
   // The evidence: runs and imports.
-  const runStatus = h("p", { role: "status" });
+  const runStatus = h("p", { role: "status", tabindex: "-1" });
   const runError = h("p", { class: "error", role: "alert" });
   const evidenceNote = h("p", { class: "muted" });
   const costNotice = h("p", { class: "notice", hidden: true });
@@ -412,14 +423,33 @@ export function drawCalibration(main) {
     asking(false);
     runButton.focus();
   });
+  // While the start request is out, Start ignores presses (it is not
+  // disabled, which would drop the keyboard focus) and Run stays disabled,
+  // so a second paid run cannot be asked for.
   startButton.addEventListener("click", async () => {
+    if (starting) return;
+    starting = true;
     clear(runError);
-    asking(false);
+    runButton.disabled = true;
+    startButton.setAttribute("aria-disabled", "true");
+    clear(startButton).append("Starting…");
+    let run = null;
     try {
-      const run = await post("/calibration/runs", {});
-      showRun(run);
+      run = await post("/calibration/runs", {});
     } catch (err) {
-      runError.append(err.message);
+      if (!stopped) runError.append(err.message);
+    }
+    starting = false;
+    if (stopped) return;
+    startButton.removeAttribute("aria-disabled");
+    clear(startButton).append("Start the run (uses model calls)");
+    asking(false);
+    if (run) {
+      showRun(run);
+      runStatus.focus();
+    } else {
+      runButton.disabled = false;
+      runButton.focus();
     }
   });
   const file = h("input", { id: "cal-import", type: "file", accept: ".json,application/json", "aria-describedby": "cal-import-help" });
@@ -433,16 +463,18 @@ export function drawCalibration(main) {
     try {
       body = JSON.parse(await f.text());
     } catch {
+      if (stopped) return;
       runError.append(`${f.name} is not JSON: choose the eval.json an evaluation run wrote.`);
       file.value = "";
       return;
     }
     try {
       const run = await post("/calibration/runs/import", body);
+      if (stopped) return;
       importStatus.append(`Imported ${f.name}: ${run.calibration ? run.calibration.points.length : 0} points.`);
       await load();
     } catch (err) {
-      runError.append(err.message);
+      if (!stopped) runError.append(err.message);
     }
     file.value = "";
   });
@@ -451,7 +483,7 @@ export function drawCalibration(main) {
     clear(runStatus);
     if (!run) return;
     const active = run.status === "queued" || run.status === "running";
-    runButton.disabled = active;
+    runButton.disabled = active || starting;
     if (active) runStatus.append(h("span", { class: "badge status-" + run.status }, run.status), ` A run of the evaluation set started ${when(run.created_at)} is ${run.status === "queued" ? "waiting to start" : "running"}; the page updates when it ends.`);
     else if (run.status === "failed") runStatus.append(h("span", { class: "badge status-failed" }, "failed"), ` The last run (${when(run.created_at)}) failed: `, h("span", { class: "error" }, run.error || ""));
     else runStatus.append(h("span", { class: "badge status-done" }, "done"), ` The last run: ${run.source === "import" ? "imported" : "run here"} ${when(run.created_at)}.`);
@@ -495,7 +527,7 @@ export function drawCalibration(main) {
   function showServer() {
     const d = data;
     clear(intro).append(`The second look checks each finding a reviewer reports: the decision model ${d.decision_model} gives the chance that it is a real problem, and two lines turn that chance into a label (confirmed, unsure or rejected). A label never removes a finding. Reviews use ${d.review_model}.`);
-    const source = { flag: "set when the server started (REVIEWER_CONFIRM_AT, REVIEWER_REJECT_AT); saving here takes effect once that is unset", profile: `this decision model's profile, saved here`, file: "the instruction file's default" }[d.lines.source] || d.lines.source;
+    const source = { flag: "the server's flags (--confirm-at, --reject-at); saving here takes effect once they are removed", env: "set when the server started (REVIEWER_CONFIRM_AT, REVIEWER_REJECT_AT); saving here takes effect once they are unset", profile: `this decision model's profile, saved here`, file: "the instruction file's default" }[d.lines.source] || d.lines.source;
     clear(inForce).append(`In force: confirmed at ${pct(d.lines.confirm_at)}, rejected at ${pct(d.lines.reject_at)}, from ${source}. The default is ${pct(d.default_lines.confirm_at)} and ${pct(d.default_lines.reject_at)}.`);
     clear(costNotice).append(d.cost_notice);
     if (d.check_with !== "decision") {
@@ -523,10 +555,13 @@ export function drawCalibration(main) {
   }
 
   const poll = fallback(() => load(), 5000, () => true);
+  // Each read is numbered; an answer older than one already shown (or
+  // than a save) is dropped, so the page never steps back.
   async function load() {
+    const mine = ++seq;
     try {
       const d = await get("/calibration");
-      if (stopped) return;
+      if (stopped || mine !== seq) return;
       data = d;
       showServer();
     } catch (err) {

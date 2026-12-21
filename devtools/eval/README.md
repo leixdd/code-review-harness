@@ -111,7 +111,7 @@ Six traps added on 2026-12-21 (B-34), each a false alarm the harness raised on t
 | `trap-nan-guarded-empty-list` | "returns NaN for an empty list" where the code above already returns on an empty list. |
 | `trap-non-nullable-profile` | A null dereference guessed on `user.profile`, whose type (`UserWithProfile`, from `loadUserWithProfile`, not in the diff) does not allow it. |
 | `trap-tests-in-the-same-change` | "the new function has no tests" when the change adds them, in another file of the same diff. |
-| `trap-awaited-through-a-variable` | "the promise is not awaited" on a promise stored in a variable and awaited two lines below. |
+| `trap-awaited-through-a-variable` | "the promise is not awaited" on promises stored in variables and awaited together two lines below (`Promise.all`). |
 | `trap-complete-file-braces` | "missing closing brace, will not compile" on a complete Rust file whose strings hold braces. |
 | `trap-helper-outside-the-diff` | XSS or "cannot verify escaping" on a value passed through a project helper (`escapeHtml`) whose body is outside the diff: the reviewer guessing about code it cannot see (B-02). |
 

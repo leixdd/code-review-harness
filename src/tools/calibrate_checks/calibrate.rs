@@ -192,8 +192,10 @@ fn recommend(counts: &Counts, curve: &[Step]) -> Recommendation {
     let ceiling = confirm.saturating_sub(GAP).min(confirm - 1);
     let reject = match (0..=ceiling).rev().find(|&at| curve[at as usize].rejected.real == 0) {
         Some(at) => {
-            if real == 0 {
+            if real == 0 && confirm > GAP {
                 why.push(format!("There is no real finding among the points to protect, so the reject line is {at}%, {GAP} points below the confirm line."));
+            } else if real == 0 {
+                why.push(format!("There is no real finding among the points to protect, so the reject line is {at}%, the highest it can be this close to the confirm line."));
             } else if at == ceiling && confirm > GAP {
                 why.push(format!("The reject line is {at}%, {GAP} points below the confirm line; no real finding is at or below it."));
             } else {
@@ -393,6 +395,10 @@ mod tests {
         let r = calibrate(&points(&[(0.1, F), (0.62, F)])).recommendation.unwrap();
         assert_eq!((r.confirm_at, r.reject_at), (0.63, 0.58));
         assert!(r.why.contains("no real finding among the points to protect"), "{}", r.why);
+        // False alarms only, at 1%: the confirm line is 2%, and the reason does not claim a 5-point gap.
+        let r = calibrate(&points(&[(0.01, F)])).recommendation.unwrap();
+        assert_eq!((r.confirm_at, r.reject_at), (0.02, 0.0));
+        assert!(r.why.contains("the reject line is 0%, the highest it can be this close to the confirm line") && !r.why.contains("5 points below"), "{}", r.why);
         // A false alarm at 100%: no line confirms none; 90% of no real findings is any line.
         let r = calibrate(&points(&[(1.0, F)])).recommendation.unwrap();
         assert_eq!(r.confirm_at, 1.0);

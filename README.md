@@ -175,7 +175,7 @@ Every setting is a flag and an environment variable. Two are not, on the server:
 | `REVIEWER_CLASSIFIER_KEY` | none | The decision model's key. Without it: `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the endpoint is on `REVIEWER_LLM_URL`'s host (never under `claude-cli` or `opencode-cli`). |
 | `REVIEWER_CLASSIFIER_URL` | `https://api.novita.ai/v3/autotrust/v1/decide` | The decision endpoint. |
 | `REVIEWER_CLASSIFIER_MODEL` | `autotrust/jev-27b-vl` | The decision model. |
-| `REVIEWER_CONFIRM_AT`, `REVIEWER_REJECT_AT` (`--confirm-at`, `--reject-at`) | none | The decision check's lines for every review, over the decision model's profile and the instruction file: `95%` or `0.95`, the reject line below the confirm line, both or neither. |
+| `REVIEWER_CONFIRM_AT`, `REVIEWER_REJECT_AT` (`--confirm-at`, `--reject-at`) | none | The decision check's lines for every review, over the decision model's profile and the instruction file: `95%` or `0.95`, the reject line below the confirm line, both or neither; both from the flags or both from the environment, never one of each. |
 | `REVIEWER_EVAL_DIR` | `devtools/eval/cases` | The evaluation set a calibration run reviews (server). |
 | `REVIEWER_CLASSIFIER_PRICE` | 0.03 | Dollars per million input tokens of the decision model (its output is not billed); the price the marketing harness measured. |
 | `REVIEWER_PROMPTS_DIR` | `prompts` | A copy of the instructions to use instead of the committed ones. |
@@ -208,7 +208,7 @@ It writes `eval.json` and `eval.md` (recall, false alarms, traps tripped, inject
 
 ## Calibration
 
-The decision model's chance that a finding is real becomes a label through two lines: confirmed at or above the confirm line, rejected at or below the reject line, unsure between (a label never removes a finding). The lines are ours, per decision model, whatever provider serves it (decision 0026). They come, in this order, from a flag (`--confirm-at 95% --reject-at 30%`, or `REVIEWER_CONFIRM_AT` and `REVIEWER_REJECT_AT`), the decision model's profile saved on the server's **Calibration** page, or the instruction file's default (70% and 30%). Every review says which lines labelled it, on its page and in its report: "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)".
+The decision model's chance that a finding is real becomes a label through two lines: confirmed at or above the confirm line, rejected at or below the reject line, unsure between (a label never removes a finding). The lines are ours, per decision model, whatever provider serves it (decision 0026). They come, in this order, from the flags (`--confirm-at 95% --reject-at 30%`) or else the environment (`REVIEWER_CONFIRM_AT` and `REVIEWER_REJECT_AT`; both lines from one or the other, never mixed, recorded as `flag` or `env`), the decision model's profile saved on the server's **Calibration** page, or the instruction file's default (70% and 30%). Every review says which lines labelled it, on its page and in its report: "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)".
 
 The evidence is the evaluation set. A run with the decision model keeps, in its `eval.json`, every finding's chance and whether its case says it is real (`real`), a false alarm (`false`) or says nothing (`unlabelled`):
 

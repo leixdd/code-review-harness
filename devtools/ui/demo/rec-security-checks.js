@@ -2,11 +2,15 @@
 // OWASP default guidelines, the dependency lookup stage, findings tagged by
 // OWASP category and CWE, known vulnerabilities with fixed versions, the
 // second look by the decision model, then Settings.
-//   node rec-security.js <base> <outdir> <diff file>
+//   node rec-security-checks.js <base> <outdir> <diff file>   (samples/security-change.diff)
 // One real review (the server's provider) and free OSV/CISA lookups.
 const { chromium } = require("playwright");
 const fs = require("fs");
 const [base, out, diffFile] = process.argv.slice(2);
+if (!base || !out || !diffFile) {
+  console.error("usage: node rec-security-checks.js <base> <outdir> <diff file>");
+  process.exit(2);
+}
 const CURSOR = () => {
   addEventListener("DOMContentLoaded", () => {
     const d = document.createElement("div");

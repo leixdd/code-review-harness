@@ -48,7 +48,6 @@ pub fn parse(text: &str) -> Result<DecisionSettings, String> {
     let reject_at = reject.ok_or_else(|| missing(NAMES[1]))?;
     let reasoning = reasoning.ok_or_else(|| missing(NAMES[2]))?;
     let (reason_low, reason_high) = band.ok_or_else(|| missing(NAMES[3]))?;
-    let pct = |p: f64| format!("{}%", (p * 1000.0).round() / 10.0);
     if let Some(why) = lines_problem(confirm_at, reject_at, "\"Rejected at\"", "\"Confirmed at\"") {
         return Err(why);
     }
@@ -81,20 +80,13 @@ pub fn lines_problem(confirm_at: f64, reject_at: f64, reject: &str, confirm: &st
 }
 
 /// The lines given in place of the file's (a flag, or the decision
-/// model's profile): `confirm_at` and `reject_at` replace the file's, and
-/// `reason_below`, when given, moves the band where the model reasons to
-/// between `1 - reason_below` and `reason_below` (above 50%). The file's
-/// other settings are kept.
-pub fn with_lines(base: DecisionSettings, confirm_at: f64, reject_at: f64, reason_below: Option<f64>) -> Result<DecisionSettings, String> {
+/// model's profile): `confirm_at` and `reject_at` replace the file's two
+/// lines. Everything else, the reasoning band included, stays the file's.
+pub fn with_lines(base: DecisionSettings, confirm_at: f64, reject_at: f64) -> Result<DecisionSettings, String> {
     if let Some(why) = lines_problem(confirm_at, reject_at, "the reject line", "the confirm line") {
         return Err(why);
     }
-    let (reason_low, reason_high) = match reason_below {
-        Some(b) if b.is_finite() && b > 0.5 && b <= 1.0 => (1.0 - b, b),
-        Some(b) => return Err(format!("the reasoning band's upper line ({}) must be above 50% and at most 100%", pct(b))),
-        None => (base.reason_low, base.reason_high),
-    };
-    Ok(DecisionSettings { confirm_at, reject_at, reason_low, reason_high, ..base })
+    Ok(DecisionSettings { confirm_at, reject_at, ..base })
 }
 
 /// The prompt engine's check of the file.
@@ -179,14 +171,13 @@ mod tests {
     #[test]
     fn lines_given_in_place_of_the_files_replace_its_lines_and_keep_the_rest() {
         let base = built_in();
-        let s = with_lines(base, 0.95, 0.3, None).unwrap();
+        // The band where the model reasons stays the file's.
+        let s = with_lines(base, 0.95, 0.3).unwrap();
         assert_eq!(s, DecisionSettings { confirm_at: 0.95, reject_at: 0.3, ..base });
-        let s = with_lines(base, 0.95, 0.3, Some(0.8)).unwrap();
-        assert!((s.reason_low - 0.2).abs() < 1e-12 && s.reason_high == 0.8 && s.reasoning);
-        assert_eq!(with_lines(base, 0.3, 0.3, None).unwrap_err(), "the reject line (30%) must be lower than the confirm line (30%)");
-        assert!(with_lines(base, 1.2, 0.3, None).unwrap_err().contains("from 0% to 100%"));
-        assert!(with_lines(base, 0.9, f64::NAN, None).unwrap_err().contains("from 0% to 100%"));
-        assert!(with_lines(base, 0.9, 0.3, Some(0.4)).unwrap_err().contains("above 50%"));
+        assert_eq!((s.reason_low, s.reason_high, s.reasoning), (base.reason_low, base.reason_high, base.reasoning));
+        assert_eq!(with_lines(base, 0.3, 0.3).unwrap_err(), "the reject line (30%) must be lower than the confirm line (30%)");
+        assert!(with_lines(base, 1.2, 0.3).unwrap_err().contains("from 0% to 100%"));
+        assert!(with_lines(base, 0.9, f64::NAN).unwrap_err().contains("from 0% to 100%"));
         assert!(lines_problem(1.0, 0.0, "a", "b").is_none());
     }
 }
