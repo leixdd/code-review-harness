@@ -41,11 +41,13 @@ Request, one of:
 Response:
 
 ```json
-{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172},
+{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172, "priced": true, "no_price": null},
  "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "react"], "notice": "This repository has no review guidelines of its own ..."}}
 ```
 
 `guidelines.source` is `request`, `repository` or `default`; `notice` is set when the defaults are used.
+
+`estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
 
 Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit, guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff.
 
@@ -71,7 +73,7 @@ One review:
              "findings": [{"id": "f-1", "file": "app/page.tsx", "line": 3, "severity": "critical", "title": "…", "comment": "…", "suggestion": "…" , "source": "review-changes",
                            "check": {"verdict": "confirmed", "confidence": 0.9, "reason": "…"}}],
              "skipped": [{"file": "package-lock.json", "reason": "…", "by_design": true}], "dropped": 0, "checked": true, "guidelines": {…}},
-  "usage": {…}, "actual_usd": 0.0008, "prompts": {…}, "error": null,
+  "usage": {…}, "actual_usd": 0.0008, "provider": "api", "ran_on": null, "usage_note": null, "prompts": {…}, "error": null,
   "created_at": "…", "started_at": "…", "finished_at": "…",
   "pull": {"repo": "ann/shop", "number": 12, "head_sha": "9f2c…", "html_url": "https://github.com/ann/shop/pull/12"},
   "repository_id": "…", "trigger": "manual", "post": true,
@@ -80,6 +82,11 @@ One review:
 ```
 
 - `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching`, `splitting`, `reviewing`, `checking`, `reporting`.
+- `provider` (also in the list, and as `usage.provider`): where the calls went, `api`, `claude-cli` or `opencode-cli`; null until the review has used something. Stored usage from before there was a choice (no `provider` key) is `api`. Any other stored name, an empty one included, is not recognised: it is shown as it was stored, never read as the API.
+- `actual_usd` is a number only when the provider is `api` (the cost billed per call, `usage.cost_usd`). It is null on a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), and null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
+- On a command-line agent's login: `usage.cost_usd` is null, `usage.prices.from` is `subscription` (both prices 0), and `usage.reported_cost_usd` (and `reported_cost_usd` per tool in `usage.by_tool`) is the dollar figure the tool itself reported, which is the tool's and not a charge. `ran_on` (also in the list) is `"ran on the Claude Code login"` or `"ran on the OpenCode login"`; `usage_note` is a sentence with the tokens used and the tool's figure, e.g. `"It ran on the Claude Code login: 3512 input and 250 output tokens in 2 call(s); $0.0421 reported by the tool, not a charge."`.
+- For a provider that is not recognised: `ran_on` is `"provider not recognised: cost not shown"` and `usage_note` says the same with the tokens used; no dollar figure is shown.
+- On the API, `ran_on` and `usage_note` are null.
 - `review.status`: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings is a clean result; `headline` says so in words.
 - A finding whose `check.verdict` is `rejected` is a likely false positive: it is kept, never removed. Severities are `critical`, `major`, `minor`, `trivial`, `info`.
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
@@ -129,11 +136,15 @@ Errors: 400 for any of the preview's reasons, a bad edit (each a sentence naming
 
 ### `GET /api/settings`
 
-How many reviews may run at the same time, and the queue now:
+How many reviews may run at the same time, the queue now, and (read-only) which model the server uses:
 
 ```json
-{"max_concurrent_reviews": 3, "running": 2, "queued": 5}
+{"max_concurrent_reviews": 3, "running": 2, "queued": 5,
+ "provider": "api", "model": "deepseek/deepseek-v4.1-flash",
+ "model_source": "deepseek/deepseek-v4.1-flash through the OpenAI-compatible API, paid per call"}
 ```
+
+`provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. They are set when the server starts (`REVIEWER_PROVIDER`, `REVIEWER_MODEL`) and cannot be changed here.
 
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 

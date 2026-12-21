@@ -6,6 +6,8 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use reviewer::pipeline::{self, Config, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
+use reviewer::platform::usage::Usage;
+use reviewer::platform::provider::{CliSettings, Provider, StoredProvider, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::report;
@@ -49,15 +51,30 @@ struct Args {
     show_prompt: bool,
 
     #[command(flatten)]
-    provider: Provider,
+    provider: ModelArgs,
 }
 
 /// The provider's settings, shared with the server.
 #[derive(clap::Args, Debug, Clone)]
-pub struct Provider {
-    /// The chat model. Any model the server at --llm-url offers.
-    #[arg(long, env = "REVIEWER_MODEL", default_value = "deepseek/deepseek-v4.1-flash")]
-    model: String,
+pub struct ModelArgs {
+    /// Where the model calls go: api (an OpenAI-compatible API, paid per call), claude-cli (Claude Code headless on this machine's login) or opencode-cli (OpenCode headless on this machine's login).
+    #[arg(long, env = "REVIEWER_PROVIDER", default_value = "api")]
+    provider: Provider,
+    /// The chat model. With api: any model the server at --llm-url offers (default deepseek/deepseek-v4.1-flash). With a command-line agent: passed as its --model only when set.
+    #[arg(long, env = "REVIEWER_MODEL")]
+    model: Option<String>,
+    /// The Claude Code program (for --provider claude-cli).
+    #[arg(long, env = "REVIEWER_CLAUDE_BIN", default_value = "claude")]
+    claude_bin: String,
+    /// The OpenCode program (for --provider opencode-cli).
+    #[arg(long, env = "REVIEWER_OPENCODE_BIN", default_value = "opencode")]
+    opencode_bin: String,
+    /// The OpenCode agent to answer as (for --provider opencode-cli): define one with every tool denied.
+    #[arg(long, env = "REVIEWER_OPENCODE_AGENT")]
+    opencode_agent: Option<String>,
+    /// Seconds one call to a command-line agent may take before it is stopped.
+    #[arg(long, env = "REVIEWER_CLI_TIMEOUT_SECS", default_value_t = DEFAULT_CLI_TIMEOUT_SECS)]
+    cli_timeout_secs: u64,
     /// An OpenAI-compatible API: Novita by default; OpenRouter, Gemini's OpenAI endpoint or a local server work the same way.
     #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
     llm_url: String,
@@ -84,18 +101,21 @@ pub struct Provider {
     github_token: Option<String>,
 }
 
-impl Provider {
+impl ModelArgs {
+    /// `need_key`: whether an API key is required (only the API needs one).
     /// `need_github`: whether a GitHub token is looked for (only a pull
     /// request needs one, so `gh` is not asked otherwise).
     fn config(self, need_key: bool, need_github: bool) -> Result<Config> {
         let api_key = self.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
-        if need_key && api_key.is_none() {
+        if need_key && self.provider == Provider::Api && api_key.is_none() {
             bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
         }
         Ok(Config {
+            provider: self.provider,
+            cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs),
             llm_url: self.llm_url,
             api_key: api_key.unwrap_or_default(),
-            model: self.model,
+            model: self.provider.model(self.model.as_deref()),
             input_price: self.llm_input_price,
             output_price: self.llm_output_price,
             prompts_dir: self.prompts_dir,
@@ -115,6 +135,24 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
         return std::io::read_to_string(std::io::stdin()).context("reading standard input");
     }
     std::fs::read_to_string(path).with_context(|| format!("reading the {what} {}", path.display()))
+}
+
+/// What a run used, in one line: the cost on the API; on a login, the
+/// tokens and the tool's own figure, which is not a charge; for a provider
+/// name this build does not know, no cost at all.
+fn spent(usage: &Usage) -> String {
+    let u = usage.total();
+    let tokens = format!("{} call(s), {} input and {} output tokens", u.calls, u.prompt_tokens, u.completion_tokens);
+    match Provider::from_stored(&usage.provider) {
+        StoredProvider::Known(p) => match p.tool() {
+            Some(tool) => {
+                let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
+                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).")
+            }
+            None => format!("Actual cost: ${:.4} ({tokens}).", usage.cost_usd.unwrap_or(0.0)),
+        },
+        StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens})."),
+    }
 }
 
 fn main() -> Result<()> {
@@ -143,10 +181,16 @@ fn main() -> Result<()> {
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
     }
-    eprintln!(
-        "Estimate: ${:.4} ({} request(s), about {} input tokens; checks ${:.4}); up to ${:.4} if every request has to be asked again.",
-        estimate.total_usd, estimate.batches, estimate.review_input_tokens, estimate.checks_usd, estimate.up_to_usd
-    );
+    match config.provider.tool() {
+        Some(tool) => eprintln!(
+            "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).",
+            estimate.batches, estimate.review_input_tokens, estimate.check_tokens
+        ),
+        None => eprintln!(
+            "Estimate: ${:.4} ({} request(s), about {} input tokens; checks ${:.4}); up to ${:.4} if every request has to be asked again.",
+            estimate.total_usd, estimate.batches, estimate.review_input_tokens, estimate.checks_usd, estimate.up_to_usd
+        ),
+    }
     if args.estimate {
         eprintln!("Nothing was paid for.");
         return Ok(());
@@ -169,8 +213,7 @@ fn main() -> Result<()> {
     let done = match result {
         Ok(done) => done,
         Err(failure) => {
-            let u = failure.usage.total();
-            eprintln!("Actual cost: ${:.4} ({} call(s))", failure.usage.cost_usd.unwrap_or(0.0), u.calls);
+            eprintln!("{}", spent(&failure.usage));
             bail!("the review failed: {}", failure.error);
         }
     };
@@ -188,16 +231,7 @@ fn main() -> Result<()> {
     for s in done.review.skipped.iter().filter(|s| !s.by_design) {
         println!("  NOT REVIEWED {}: {}", s.file, s.reason);
     }
-    let u = done.usage.total();
-    eprintln!(
-        "Actual cost: ${:.4} ({} call(s), {} input and {} output tokens, {:.1} s). Instructions {}.",
-        done.usage.cost_usd.unwrap_or(0.0),
-        u.calls,
-        u.prompt_tokens,
-        u.completion_tokens,
-        done.usage.run_secs,
-        done.prompts.fingerprint
-    );
+    eprintln!("{} {:.1} s. Instructions {}.", spent(&done.usage), done.usage.run_secs, done.prompts.fingerprint);
     eprintln!("Wrote {} and {}", args.out.join("review.md").display(), args.out.join("review.json").display());
     if args.post {
         let pull = done.pull.as_ref().context("the review has no pull request to post to")?;
@@ -227,5 +261,28 @@ mod tests {
         assert!(Args::try_parse_from(["reviewer", "--pr", "ann/shop#12", "--diff", "x.diff"]).is_err());
         assert!(Args::try_parse_from(["reviewer", "checkout", "--pr", "ann/shop#12"]).is_err());
         assert!(!Args::try_parse_from(["reviewer", "--pr", "ann/shop#12"]).unwrap().post);
+    }
+
+    #[test]
+    fn a_command_line_agent_needs_no_key_and_gets_no_default_model() {
+        let args = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--estimate"]).unwrap();
+        let config = args.provider.config(true, false).unwrap();
+        assert_eq!((config.provider, config.model.as_str(), config.cli.claude_bin.as_str()), (Provider::ClaudeCli, "", "claude"));
+        let args = Args::try_parse_from(["reviewer", "--provider", "opencode-cli", "--model", "anthropic/claude-x", "--opencode-agent", "review", "--cli-timeout-secs", "30"]).unwrap();
+        let config = args.provider.config(true, false).unwrap();
+        assert_eq!((config.model.as_str(), config.cli.opencode_agent.as_deref(), config.cli.timeout.as_secs()), ("anthropic/claude-x", Some("review"), 30));
+        assert!(Args::try_parse_from(["reviewer", "--provider", "gpt-cli"]).is_err());
+        let usage = Usage { provider: "claude-cli".into(), reported_cost_usd: Some(0.5), ..Usage::new("") };
+        assert!(spent(&usage).starts_with("Ran on the Claude Code login: no per-call price") && spent(&usage).contains("reported by the tool, not a charge"));
+        assert!(spent(&Usage::new("m")).starts_with("Actual cost: $0.0000"));
+        // An unknown or empty stored name is never shown as an API charge.
+        for name in ["", "gemini-cli"] {
+            let usage = Usage { provider: name.into(), cost_usd: Some(0.25), ..Usage::new("m") };
+            let line = spent(&usage);
+            assert!(line.starts_with("Provider not recognised") && line.contains("cost not shown") && !line.contains('$'), "{line}");
+        }
+        // Usage stored before providers (no name) is still the API.
+        let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
+        assert_eq!(spent(&old), "Actual cost: $0.2500 (0 call(s), 0 input and 0 output tokens).");
     }
 }

@@ -31,6 +31,18 @@ pub struct Estimate {
     pub total_usd: f64,
     /// The total if every request is asked all three times.
     pub up_to_usd: f64,
+    /// Whether the dollar figures apply: `true` on the API, priced per
+    /// call; `false` on a login with no per-call price, where every `*_usd`
+    /// figure is 0 and means nothing (the token figures still apply).
+    #[serde(default = "priced")]
+    pub priced: bool,
+    /// When `priced` is false: why, in a sentence.
+    #[serde(default)]
+    pub no_price: Option<String>,
+}
+
+fn priced() -> bool {
+    true
 }
 
 /// `request_chars`: the characters of each batch's whole request (system,
@@ -54,6 +66,8 @@ pub fn estimate(request_chars: &[usize], checks: bool, prices: (f64, f64)) -> Es
         checks_usd,
         total_usd: review_usd + checks_usd,
         up_to_usd: (review_usd + checks_usd) * MAX_ATTEMPTS,
+        priced: true,
+        no_price: None,
     }
 }
 

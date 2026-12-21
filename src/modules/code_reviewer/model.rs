@@ -5,6 +5,7 @@ use super::db::{RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
 use crate::pipeline::{Draft, PullInfo};
 use crate::platform::prompts::PromptsUsed;
+use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
 use crate::shared::types::{GuidelinesUsed, PullRequest, Review};
@@ -133,7 +134,20 @@ pub struct ReviewJson {
     pub headline: Option<String>,
     pub review: Option<Review>,
     pub usage: Option<Usage>,
+    /// The cost billed per call (the API); null on a login with no
+    /// per-call price, and for a provider this build does not know.
     pub actual_usd: Option<f64>,
+    /// Where the calls went (`api`, `claude-cli`, `opencode-cli`, or a
+    /// name this build does not know), once it has used something.
+    pub provider: Option<String>,
+    /// What is shown in place of a cost: on a command-line agent "ran on
+    /// the Claude Code login"; for an unknown provider "provider not
+    /// recognised: cost not shown"; null on the API.
+    pub ran_on: Option<String>,
+    /// On a command-line agent: the tokens used and the figure the tool
+    /// reported, labelled as the tool's and not a charge, in a sentence;
+    /// for an unknown provider, that no cost is shown, with the tokens.
+    pub usage_note: Option<String>,
     pub prompts: Option<PromptsUsed>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -155,6 +169,38 @@ pub struct ReviewJson {
     /// For a queued review shown alone: how many were queued before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_ahead: Option<i64>,
+}
+
+/// What a run on a command-line agent used, in a sentence; `None` for the
+/// API, whose cost is `actual_usd`. For a provider this build does not
+/// know, that no cost is shown, with the tokens.
+pub fn usage_note(usage: &Usage) -> Option<String> {
+    let u = usage.total();
+    let tokens = format!("{} input and {} output tokens in {} call(s)", u.prompt_tokens, u.completion_tokens, u.calls);
+    match Provider::from_stored(&usage.provider) {
+        StoredProvider::Known(p) => {
+            let ran_on = p.ran_on()?;
+            let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
+            Some(format!("It {ran_on}: {tokens}{reported}."))
+        }
+        StoredProvider::Unknown(name) => Some(format!("Provider not recognised: cost not shown (stored as {name:?}; {tokens}).")),
+    }
+}
+
+/// The cost billed per call: only on the API.
+pub fn actual_usd(usage: &Usage) -> Option<f64> {
+    match Provider::from_stored(&usage.provider) {
+        StoredProvider::Known(Provider::Api) => usage.cost_usd,
+        _ => None,
+    }
+}
+
+/// What is shown in place of a cost; `None` on the API.
+pub fn ran_on(usage: &Usage) -> Option<String> {
+    match Provider::from_stored(&usage.provider) {
+        StoredProvider::Known(p) => p.ran_on(),
+        StoredProvider::Unknown(_) => Some(UNKNOWN_PROVIDER.to_string()),
+    }
 }
 
 /// A pull request a review was of.
@@ -217,7 +263,10 @@ impl ReviewJson {
             post_error: row.post_error,
             queued_ahead: None,
             headline: review.as_ref().map(Review::headline),
-            actual_usd: usage.as_ref().and_then(|u| u.cost_usd),
+            actual_usd: usage.as_ref().and_then(actual_usd),
+            provider: usage.as_ref().map(|u| u.provider.clone()),
+            ran_on: usage.as_ref().and_then(ran_on),
+            usage_note: usage.as_ref().and_then(usage_note),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -653,5 +702,53 @@ mod tests {
             let e = apply_edit(draft(), Some(edit)).unwrap_err();
             assert!(e.contains(says), "{e}");
         }
+    }
+
+    #[test]
+    fn a_review_on_a_login_shows_its_tokens_and_the_tools_figure_never_as_a_cost() {
+        use crate::platform::usage::TokenUsage;
+        let mut usage = Usage::new("");
+        usage.provider = "opencode-cli".into();
+        usage.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1200, completion_tokens: 300 }));
+        usage.tool("review-changes").add_reported_cost(Some(0.0123));
+        usage.on_login();
+        assert_eq!(usage_note(&usage).unwrap(), "It ran on the OpenCode login: 1200 input and 300 output tokens in 1 call(s); $0.0123 reported by the tool, not a charge.");
+        assert_eq!(ran_on(&usage).unwrap(), "ran on the OpenCode login");
+        assert!(usage_note(&Usage::new("m")).is_none());
+    }
+
+    #[test]
+    fn actual_usd_is_a_number_only_on_the_api() {
+        use crate::platform::usage::{Prices, TokenUsage};
+        let used = |provider: &str| {
+            let mut usage = Usage::new("m");
+            usage.provider = provider.into();
+            usage.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+            usage.tool("review-changes").add_reported_cost(Some(0.5));
+            usage
+        };
+        let mut api = used("api");
+        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+        assert!((actual_usd(&api).unwrap() - 0.3).abs() < 1e-12);
+        assert_eq!((ran_on(&api), usage_note(&api)), (None, None));
+        for cli in ["claude-cli", "opencode-cli"] {
+            let mut login = used(cli);
+            login.on_login();
+            assert_eq!(actual_usd(&login), None, "{cli}");
+            assert!(ran_on(&login).unwrap().starts_with("ran on the "), "{cli}");
+        }
+        // A name this build does not know, even with a cost stored, is
+        // never shown as an API charge nor as $0.
+        for name in ["", "gemini-cli"] {
+            let mut unknown = used(name);
+            unknown.cost_usd = Some(0.3);
+            assert_eq!(actual_usd(&unknown), None, "{name:?}");
+            assert_eq!(ran_on(&unknown).unwrap(), "provider not recognised: cost not shown");
+            let note = usage_note(&unknown).unwrap();
+            assert!(note.starts_with("Provider not recognised: cost not shown") && note.contains("1000000 input") && !note.contains('$'), "{note}");
+        }
+        // Usage stored before providers (no name) is the API.
+        let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
+        assert_eq!(actual_usd(&old), Some(0.25));
     }
 }

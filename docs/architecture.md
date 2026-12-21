@@ -8,7 +8,7 @@ The layering is the same as the marketing harness (artisan), whose checker this 
 src/
   lib.rs, main.rs (the CLI), bin/server.rs
   platform/        0  knows no code, no diff, no finding, no tool by name
-    provider.rs       the ChatModel trait and the OpenAI-compatible cloud model
+    provider.rs       the ChatModel trait; the OpenAI-compatible API; Claude Code and OpenCode headless
     prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
     usage.rs          counting what calls used; prices and cost
   shared/          1  plain data and running git

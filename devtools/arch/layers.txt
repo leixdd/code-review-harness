@@ -13,7 +13,7 @@
 
 # 0. Platform (src/platform/): knows no code, no diff, no finding, no tool.
 platform/usage 0       # counting what calls used; prices and cost
-platform/provider 0    # the model trait and the cloud model
+platform/provider 0    # the model trait, the API model, the command-line agents
 platform/prompts 0     # the prompt engine: files, comments, placeholders, fingerprint
 
 # 1. Shared (src/shared/): plain data types, running git, a git host's API.

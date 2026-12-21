@@ -88,7 +88,7 @@ function done(r) {
       h("p", { class: "headline" }, r.headline),
       h("p", { class: "muted" }, `Compared: ${review.scope}. Guidelines: ${source}.` + (g.stacks.length ? ` Stack detected: ${g.stacks.join(", ")}.` : "")),
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
-      h("p", { class: "muted" }, r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
+      h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
   if (kept.length) out.push(h("section", {}, h("h2", {}, `Findings (${kept.length})`), kept.map(finding)));
   if (doubtful.length) {
@@ -129,7 +129,8 @@ export function drawReview(main, id) {
       if (r.status === "done") body.append(...done(r));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
-          r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`)));
+          r.usage_note ? h("p", { class: "muted" }, r.usage_note)
+            : r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`)));
       } else {
         card = running(r);
         body.append(card);
