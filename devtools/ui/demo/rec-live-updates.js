@@ -13,7 +13,10 @@
 // The repository must not be connected on this server yet. The script
 // counts page loads and fails if anything reloaded.
 const { chromium } = require("playwright");
-const { execSync } = require("child_process");
+const { exec } = require("child_process");
+// Runs the command without blocking the event loop, so the browser keeps
+// being watched and recorded while it runs; gives up after a minute.
+const run = (cmd) => new Promise((resolve, reject) => exec(cmd, { timeout: 60000 }, (err) => (err ? reject(err) : resolve())));
 const [base = "http://127.0.0.1:8090", out = "rec-live-updates", repo, pr] = process.argv.slice(2);
 if (!repo || !pr || !process.env.OPEN_PR_CMD) {
   console.error("usage: OPEN_PR_CMD=... node rec-live-updates.js <base> <outdir> <owner/name> <pr number>");
@@ -66,7 +69,7 @@ const CURSOR = () => {
   // 2. Automatic review on, then a pull request is opened on GitHub.
   await click(p.locator("#auto-review"));
   await pause(2500);
-  execSync(process.env.OPEN_PR_CMD, { stdio: "ignore" });
+  await run(process.env.OPEN_PR_CMD);
   mark("pull request opened on GitHub");
 
   // 3. No reload: the row appears by itself, and the header names the job.

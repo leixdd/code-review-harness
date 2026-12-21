@@ -14,7 +14,10 @@
 // Writes <outdir>/*.webm; convert with
 //   ffmpeg -i in.webm -c:v libx264 -pix_fmt yuv420p -movflags +faststart out.mp4
 const { chromium } = require("playwright");
-const { execSync } = require("child_process");
+const { exec } = require("child_process");
+// Runs the command without blocking the event loop, so the browser keeps
+// being watched and recorded while it runs; gives up after a minute.
+const run = (cmd) => new Promise((resolve, reject) => exec(cmd, { timeout: 60000 }, (err) => (err ? reject(err) : resolve())));
 const [base = "http://127.0.0.1:8090", out = "rec-pull-requests", repo, manualPr = "1", autoPr = "2"] = process.argv.slice(2);
 if (!repo || !process.env.OPEN_PR_CMD) {
   console.error("usage: OPEN_PR_CMD=... node rec-pull-requests.js <base> <outdir> <owner/name> <manual pr> <auto pr>");
@@ -70,7 +73,7 @@ const CURSOR = () => {
   mark("auto review on");
 
   // 4. A pull request is opened on GitHub now, outside the page.
-  execSync(process.env.OPEN_PR_CMD, { stdio: "ignore" });
+  await run(process.env.OPEN_PR_CMD);
   mark("pull request opened");
   // The table reloads by itself only while a review runs: reload until the
   // server's poller has queued the new pull request.
