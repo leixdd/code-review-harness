@@ -11,7 +11,8 @@
 //   node rec-re-review.js <base> <outdir> <repository id> <pr number>
 //
 // The repository must be connected with automatic review on, and the pull
-// request must have a finished review. It makes two reviews on the
+// request must have a finished review. The "Review new commits" switch is
+// put back as it was at the start when the recording ends. It makes two reviews on the
 // server's provider and, with automatic posting on, posts two reviews to
 // the pull request: point it at a test repository, or at stand-ins.
 // Writes <outdir>/*.webm; convert with
@@ -46,6 +47,7 @@ const CURSOR = () => {
   const click = async (loc) => {
     await loc.scrollIntoViewIfNeeded();
     const b = await loc.boundingBox();
+    if (!b) throw new Error(`not visible, so it cannot be clicked: ${loc}`);
     await p.mouse.move(b.x + Math.min(b.width / 2, 60), b.y + b.height / 2, { steps: 15 });
     await pause(350);
     await loc.click();
@@ -79,6 +81,8 @@ const CURSOR = () => {
   await row().waitFor();
   await pause(3000);
   const before = await history().count();
+  // The switch as it was, put back at the end (step 4 turns it off).
+  const wasOn = await p.locator("#review-new-commits").isChecked();
   mark(`repository page, ${before} review(s) listed`);
 
   // 2. "Review new commits" on, then a commit is pushed outside the page.
@@ -120,6 +124,17 @@ const CURSOR = () => {
   await pause(3000);
   await click(history().last().locator("a[href^='/reviews/']").first());
   await readReview();
+
+  // The switch back as it was before the recording.
+  await p.goto(base + "/repositories/" + repoId);
+  const toggle = p.locator("#review-new-commits");
+  await toggle.waitFor();
+  if ((await toggle.isChecked()) !== wasOn) {
+    await toggle.click();
+    await p.waitForFunction((on) => document.getElementById("review-new-commits").checked === on && !document.getElementById("review-new-commits").hasAttribute("aria-busy"), wasOn);
+    await pause(1000);
+  }
+  mark(`"Review new commits" left ${wasOn ? "on" : "off"}, as it was`);
 
   console.log("page errors:", errors);
   await ctx.close();

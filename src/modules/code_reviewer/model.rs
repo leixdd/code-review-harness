@@ -407,19 +407,16 @@ pub struct QueuedPull {
     pub trigger: Trigger,
     /// Posted when it finishes: the repository's `auto_post` now.
     pub post: bool,
-    /// A follow-up: the earlier review and the head it covered.
-    pub follows: Option<Uuid>,
-    pub since_sha: Option<String>,
+    /// A follow-up of the newest finished review of the same pull request,
+    /// if there is one: chosen when it is queued, under the queue's lock
+    /// (`db::insert_pull`, `follow_from`).
+    pub follow: bool,
 }
 
 impl QueuedPull {
-    /// A follow-up of `earlier`, a finished review of the same pull request:
-    /// it reviews the commits since the head that one covered.
-    pub fn following(mut self, earlier: Option<(Uuid, String)>) -> QueuedPull {
-        if let Some((id, head)) = earlier {
-            self.follows = Some(id);
-            self.since_sha = Some(head);
-        }
+    /// Queued as a follow-up of the newest finished review, if any.
+    pub fn following(mut self) -> QueuedPull {
+        self.follow = true;
         self
     }
 }
@@ -442,8 +439,7 @@ pub fn queue_pull(repository: &RepositoryRow, pull: &PullRequest, trigger: Trigg
         head_sha: pull.head_sha.clone(),
         trigger,
         post: repository.auto_post,
-        follows: None,
-        since_sha: None,
+        follow: false,
     }
 }
 
@@ -460,12 +456,9 @@ pub fn to_auto_review<'a>(pulls: &'a [PullRequest], reviewed: &[i32], auto_since
 /// One review of a pull request as its repository's page lists it: what it
 /// covered (the whole pull request, or the commits since the head of the
 /// review it follows), how it ended, and a follow-up's counts. No findings.
-pub fn pull_review_json(r: &ReviewRow) -> serde_json::Value {
+pub fn pull_review_json(r: &super::db::PullReviewRow) -> serde_json::Value {
     let review = r.result.as_ref().map(|j| &j.0);
-    let follow_up = review.and_then(|v| v.follow_up.as_ref().map(|u| (u, &v.findings))).map(|(u, findings)| {
-        let (new, already) = u.counts(findings);
-        serde_json::json!({ "new": new, "already_reported": already, "lines_changed": u.lines_changed.len(), "whole": u.whole })
-    });
+    let follow_up_counts = review.and_then(|v| v.follow_up.as_ref().map(|u| follow_up_counts(u, &v.findings)));
     serde_json::json!({
         "id": r.id,
         "status": r.status,
@@ -475,7 +468,7 @@ pub fn pull_review_json(r: &ReviewRow) -> serde_json::Value {
         "follows": r.follows,
         "since_sha": r.since_sha,
         "headline": review.map(Review::headline),
-        "follow_up": follow_up,
+        "follow_up_counts": follow_up_counts,
         "post": r.post,
         "posted_url": r.posted_url,
         "post_error": r.post_error,
@@ -483,30 +476,52 @@ pub fn pull_review_json(r: &ReviewRow) -> serde_json::Value {
     })
 }
 
+/// A follow-up's counts, as the list and the events give them:
+/// `{new, already_reported, lines_changed, whole}` (numbers, and the reason
+/// a whole review was done instead, or null).
+pub fn follow_up_counts(u: &crate::shared::types::FollowUp, findings: &[Finding]) -> serde_json::Value {
+    let (new, already) = u.counts(findings);
+    serde_json::json!({ "new": new, "already_reported": already, "lines_changed": u.lines_changed.len(), "whole": u.whole })
+}
+
 /// The sentence when a review of the pull request is queued or running.
 pub const IN_FLIGHT: &str = "A review of this pull request is queued or running already; commits that arrive meanwhile are reviewed after it.";
 
-/// What a manual review of a pull request now at `head` follows: the newest
-/// finished review (`earlier`), if any, and the head it covered; an error
-/// sentence when that head is `head` (no new commits). A review with no
-/// head it covered, or one that is no commit id, is not followed: the
-/// whole pull request is reviewed.
-pub fn follow_from(earlier: Option<&ReviewRow>, head: &str) -> Result<Option<(Uuid, String)>, String> {
-    let Some(e) = earlier else { return Ok(None) };
-    let Some(covered) = e.head_sha.as_deref().filter(|h| commit_id(h)) else { return Ok(None) };
+/// What a follow-up of a pull request now at `head` follows: the newest
+/// finished review (`earlier`: its id and the head it covered), if any, and
+/// that head; an error sentence when that head is `head` (no new commits).
+/// A review with no head it covered, or one that is no full commit id, is
+/// not followed: the whole pull request is reviewed.
+pub fn follow_from(earlier: Option<(Uuid, Option<String>)>, head: &str) -> Result<Option<(Uuid, String)>, String> {
+    let Some((id, covered)) = earlier else { return Ok(None) };
+    let Some(covered) = covered.filter(|h| commit_id(h)) else { return Ok(None) };
     if covered == head {
         return Err(format!(
             "There are no new commits since the last review ({}), so there is nothing to review again; send {{\"full\": true}} to review the whole pull request again.",
-            crate::shared::types::short_sha(covered)
+            crate::shared::types::short_sha(&covered)
         ));
     }
-    Ok(Some((e.id, covered.to_string())))
+    Ok(Some((id, covered)))
 }
 
-/// A head as a follow-up may compare from: a commit id (hex), as GitHub
-/// gives them; anything else is never used as a revision.
+/// A head as a follow-up may compare from: a full commit id (40 hex
+/// characters, or 64 for SHA-256), as GitHub gives them; anything else
+/// (a branch, a tag, a short id) is never used as a revision.
 pub fn commit_id(sha: &str) -> bool {
-    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    crate::shared::git::is_commit_id(sha)
+}
+
+/// Whether `earlier`, the review a follow-up row names (`follows`), may be
+/// compared against: a finished review of the same connected repository
+/// and pull request, at the head the follow-up says it covered. Otherwise
+/// the sentence the follow-up fails with.
+pub fn check_followed(row: &ReviewRow, earlier: &ReviewRow) -> Result<(), &'static str> {
+    let same_pull = row.repository_id.is_some() && earlier.repository_id == row.repository_id && earlier.pr_number == row.pr_number && row.pr_number.is_some();
+    let same_head = earlier.head_sha.is_some() && earlier.head_sha == row.since_sha && row.since_sha.as_deref().is_some_and(commit_id);
+    if !same_pull || earlier.status != "done" || !same_head {
+        return Err("The earlier review this one follows is not a finished review of the same pull request at the head it names, so its findings were not used.");
+    }
+    Ok(())
 }
 
 /// The pull requests whose new commits automatic review should review
@@ -945,34 +960,42 @@ mod tests {
         PullHistory { pr_number: number, in_flight, newest_head: Some(newest.into()), done_id: done.map(|_| Uuid::from_u128(number as u128)), done_head: done.map(Into::into) }
     }
 
+    /// A full commit id made from a short name.
+    fn sha(name: &str) -> String {
+        format!("{:0>40}", name.bytes().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
     #[test]
     fn new_commits_get_one_follow_up_at_the_newest_head_never_while_one_runs() {
         let mut pulls: Vec<PullRequest> = (1..=6).map(|n| pull(n, "2026-12-21T10:00:00Z")).collect();
         for p in &mut pulls {
-            p.head_sha = format!("{:07x}f", p.number + 0xbeef00);
+            p.head_sha = sha(&format!("head{}", p.number));
         }
         let head = |n: usize| pulls[n - 1].head_sha.clone();
-        let old = "aaaaaaa1";
+        let old = sha("old");
         let h = [
             // Reviewed at an older head: a follow-up since it.
-            history(1, false, old, Some(old)),
+            history(1, false, &old, Some(&old)),
             // Reviewed at this head already.
             history(2, false, &head(2), Some(&head(2))),
             // A review of it is queued or running: wait for it.
-            history(3, true, old, Some(old)),
-            // Its newest review failed at this head: not retried each look.
-            history(4, false, &head(4), Some(old)),
+            history(3, true, &old, Some(&old)),
+            // Its newest review (a follow-up) failed at this head: not
+            // queued again on every look; the next commit is.
+            history(4, false, &head(4), Some(&old)),
             // Never finished a review: the Review button's (or a first auto review's) job.
-            history(5, false, old, None),
+            history(5, false, &old, None),
         ];
         let got: Vec<(u64, Uuid, String)> = to_follow_up(&pulls, &h).into_iter().map(|(p, id, s)| (p.number, id, s)).collect();
-        assert_eq!(got, [(1, Uuid::from_u128(1), old.to_string())]);
-        // A stored head that is no commit id is never compared from.
+        assert_eq!(got, [(1, Uuid::from_u128(1), old.clone())]);
+        // Its failed follow-up was at an older head (the head moved while it waited): tried once more at the new one.
+        assert_eq!(to_follow_up(&pulls, &[history(4, false, &sha("between"), Some(&old))]).len(), 1);
+        // A stored head that is no full commit id is never compared from.
         assert!(to_follow_up(&pulls, &[history(1, false, "main", Some("main"))]).is_empty());
-        assert!(commit_id("0123abc") && !commit_id("--x") && !commit_id("abc") && !commit_id("HEAD~1xx"));
-        // Queued as a follow-up: what it follows and since which head.
-        let q = queue_pull(&repository(true), &pulls[0], Trigger::Auto, None, true).following(Some((Uuid::from_u128(1), old.into())));
-        assert_eq!((q.follows, q.since_sha.as_deref()), (Some(Uuid::from_u128(1)), Some(old)));
+        assert!(to_follow_up(&pulls, &[history(1, false, "0123abc", Some("0123abc"))]).is_empty());
+        assert!(commit_id(&old) && commit_id(&"a".repeat(64)) && !commit_id("0123abc") && !commit_id("--x") && !commit_id(&"g".repeat(40)) && !commit_id(&"a".repeat(41)));
+        let q = queue_pull(&repository(true), &pulls[0], Trigger::Auto, None, true);
+        assert!(!q.follow && q.following().follow);
     }
 
     fn done_row(head: Option<&str>) -> ReviewRow {
@@ -989,7 +1012,7 @@ mod tests {
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,
-            repository_id: None,
+            repository_id: Some(Uuid::from_u128(100)),
             pr_number: Some(1),
             head_sha: head.map(Into::into),
             trigger: "manual".into(),
@@ -1004,13 +1027,35 @@ mod tests {
 
     #[test]
     fn review_again_follows_the_last_finished_review_and_refuses_when_nothing_is_new() {
-        assert_eq!(follow_from(None, "bbbbbbb"), Ok(None));
-        assert_eq!(follow_from(Some(&done_row(Some("aaaaaaa"))), "bbbbbbb"), Ok(Some((Uuid::from_u128(7), "aaaaaaa".into()))));
-        let same = follow_from(Some(&done_row(Some("aaaaaaa"))), "aaaaaaa").unwrap_err();
-        assert!(same.contains("no new commits since the last review (aaaaaaa)") && same.contains("\"full\": true"), "{same}");
+        let (a, b) = (sha("a"), sha("b"));
+        let id = Uuid::from_u128(7);
+        assert_eq!(follow_from(None, &b), Ok(None));
+        assert_eq!(follow_from(Some((id, Some(a.clone()))), &b), Ok(Some((id, a.clone()))));
+        let same = follow_from(Some((id, Some(a.clone()))), &a).unwrap_err();
+        assert!(same.contains(&format!("no new commits since the last review ({})", &a[..7])) && same.contains("\"full\": true"), "{same}");
         // A review with no usable head: the whole pull request.
-        assert_eq!(follow_from(Some(&done_row(None)), "bbbbbbb"), Ok(None));
-        assert_eq!(follow_from(Some(&done_row(Some("-x"))), "bbbbbbb"), Ok(None));
+        assert_eq!(follow_from(Some((id, None)), &b), Ok(None));
+        assert_eq!(follow_from(Some((id, Some("-x".into()))), &b), Ok(None));
+        assert_eq!(follow_from(Some((id, Some("aaaaaaa".into()))), &b), Ok(None));
+    }
+
+    #[test]
+    fn a_follow_up_uses_only_a_finished_review_of_the_same_pull_request_at_the_head_it_names() {
+        let a = sha("a");
+        let earlier = done_row(Some(&a));
+        let row = ReviewRow { id: Uuid::from_u128(8), status: "running".into(), follows: Some(earlier.id), since_sha: Some(a.clone()), head_sha: Some(sha("b")), ..done_row(None) };
+        assert!(check_followed(&row, &earlier).is_ok());
+        let refused = |e: ReviewRow| check_followed(&row, &e).is_err();
+        // Another pull request, another repository, a removed repository.
+        assert!(refused(ReviewRow { pr_number: Some(2), ..done_row(Some(&a)) }));
+        assert!(refused(ReviewRow { repository_id: Some(Uuid::from_u128(101)), ..done_row(Some(&a)) }));
+        assert!(refused(ReviewRow { repository_id: None, ..done_row(Some(&a)) }));
+        let orphan = ReviewRow { repository_id: None, follows: Some(earlier.id), since_sha: Some(a.clone()), ..done_row(None) };
+        assert!(check_followed(&orphan, &ReviewRow { repository_id: None, ..done_row(Some(&a)) }).is_err());
+        // Not finished, or at another head than the follow-up names.
+        assert!(refused(ReviewRow { status: "failed".into(), ..done_row(Some(&a)) }));
+        assert!(refused(done_row(Some(&sha("c")))));
+        assert!(refused(done_row(None)));
     }
 
     #[test]

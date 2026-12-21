@@ -107,7 +107,7 @@ mod tests {
         }
         fn pull(&self, _: &str, number: u64) -> Result<PullRequest> {
             let now = chrono::Utc::now();
-            Ok(PullRequest { number, title: "Page".into(), author: "ann".into(), draft: false, head_sha: "head2".into(), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now })
+            Ok(PullRequest { number, title: "Page".into(), author: "ann".into(), draft: false, head_sha: HEAD2.into(), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now })
         }
         fn pull_diff(&self, _: &str, _: u64) -> Result<String> {
             Ok(WHOLE.into())
@@ -121,11 +121,18 @@ mod tests {
         fn compare(&self, _: &str, base: &str, head: &str) -> Result<Comparison> {
             self.compared.lock().unwrap().push(format!("{base}...{head}"));
             Ok(match base {
-                "head1" => Comparison { status: "ahead".into(), diff: RANGE.into() },
+                HEAD1 => Comparison { status: "ahead".into(), diff: RANGE.into() },
                 _ => Comparison { status: "diverged".into(), diff: String::new() },
             })
         }
+        fn merge_base(&self, _: &str, _: &str, _: &str) -> Result<String> {
+            Ok("base0".into())
+        }
     }
+
+    const HEAD1: &str = "1111111111111111111111111111111111111111";
+    const HEAD2: &str = "2222222222222222222222222222222222222222";
+    const GONE: &str = "9999999999999999999999999999999999999999";
 
     /// Finds the XSS on line 3 and the debug flag on line 5; records what
     /// it was shown.
@@ -144,13 +151,13 @@ mod tests {
         Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting { on: false, ..ContextSetting::default() } }
     }
 
-    fn earlier(file: &str, line: u32, title: &str) -> EarlierFinding {
-        let finding = Finding { id: "f-1".into(), file: file.into(), line, severity: Severity::Critical, title: title.into(), comment: "c".into(), suggestion: None, source: "review-changes".into(), check: None, owasp: None, cwe: None };
+    fn earlier(id: &str, file: &str, line: u32, title: &str) -> EarlierFinding {
+        let finding = Finding { id: id.into(), file: file.into(), line, severity: Severity::Critical, title: title.into(), comment: "c".into(), suggestion: None, source: "review-changes".into(), check: None, owasp: None, cwe: None };
         EarlierFinding { review_id: "r1".into(), finding }
     }
 
     fn request(head: &str) -> Request {
-        let since = Since { head: head.into(), earlier: vec![earlier("app/page.tsx", 2, "XSS via raw HTML"), earlier("app/other.ts", 9, "Unused import")] };
+        let since = Since { head: head.into(), earlier: vec![earlier("f-7", "app/page.tsx", 2, "XSS via raw HTML"), earlier("f-8", "app/other.ts", 9, "Unused import")] };
         Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: Some(since) }, guidelines: None, checks: false }
     }
 
@@ -158,20 +165,21 @@ mod tests {
     fn a_follow_up_reviews_only_the_new_commits_and_posts_only_what_is_new() {
         let host = Host { compared: Mutex::new(Vec::new()) };
         let model = Model(Mutex::new(Vec::new()));
-        let r = run_with_host(&request("head1"), &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap();
-        assert_eq!(*host.compared.lock().unwrap(), ["head1...head2"]);
+        let r = run_with_host(&request(HEAD1), &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(*host.compared.lock().unwrap(), [format!("{HEAD1}...{HEAD2}")]);
         // The model was shown the range, not the whole file as added.
         let shown = model.0.lock().unwrap().join("\n");
         assert!(shown.contains("+     1 | // header") && shown.contains("      3 |   return"), "{shown}");
-        assert_eq!(r.review.scope, "pull request #12 of ann/shop: Page (the commits head1..head2)");
+        assert_eq!(r.review.scope, "pull request #12 of ann/shop: Page (the commits 1111111..2222222)");
         let u = r.review.follow_up.clone().unwrap();
-        assert_eq!((u.since.as_str(), u.head.as_str(), u.whole.as_deref(), u.earlier), ("head1", "head2", None, 2));
+        assert_eq!((u.since.as_str(), u.head.as_str(), u.whole.as_deref(), u.earlier), (HEAD1, HEAD2, None, 2));
         // The XSS moved from line 2 to 3: reported before. The flag is new.
         assert_eq!(u.already_reported.len(), 1);
-        assert_eq!((u.already_reported[0].finding_id.as_str(), u.already_reported[0].review_id.as_str()), ("f-1", "r1"));
+        let same = &u.already_reported[0];
+        assert_eq!((same.finding_id.as_str(), same.review_id.as_str(), same.earlier_id.as_str()), ("f-1", "r1", "f-7"));
         assert!(u.lines_changed.is_empty());
         // The earlier finding not found again is carried, where it is now.
-        assert_eq!(u.carried.iter().map(|c| (c.finding.file.as_str(), c.finding.line)).collect::<Vec<_>>(), [("app/other.ts", 9)]);
+        assert_eq!(u.carried.iter().map(|c| (c.finding.id.as_str(), c.finding.file.as_str(), c.finding.line)).collect::<Vec<_>>(), [("f-8", "app/other.ts", 9)]);
         let d = draft(&r.review);
         assert_eq!(d.comments.iter().map(|c| c.line).collect::<Vec<_>>(), [5]);
         assert!(d.body.contains("1 new finding, 1 already reported (not repeated)"), "{}", d.body);
@@ -184,17 +192,17 @@ mod tests {
         let line = |kind, old: Option<u32>, new: Option<u32>| DiffLine { kind, old, new, text: "x".into() };
         let hunk = Hunk { old_start: 1, new_start: 1, header: String::new(), lines: vec![line(LineKind::Context, Some(1), Some(1)), line(LineKind::Removed, Some(2), None), line(LineKind::Added, None, Some(2))] };
         let files = vec![DiffFile { path: "app/page.tsx".into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![hunk] }];
-        let since = Since { head: "head1".into(), earlier: vec![earlier("app/page.tsx", 2, "XSS via raw HTML"), earlier("app/page.tsx", 9, "Slow loop")] };
-        let u = super::Pending { since, head: "head2".into(), whole: None, files }.finish(&[]);
-        assert_eq!(u.lines_changed.iter().map(|c| c.finding.line).collect::<Vec<_>>(), [2]);
-        assert_eq!(u.carried.iter().map(|c| c.finding.title.as_str()).collect::<Vec<_>>(), ["Slow loop"]);
+        let since = Since { head: HEAD1.into(), earlier: vec![earlier("f-3", "app/page.tsx", 2, "XSS via raw HTML"), earlier("f-4", "app/page.tsx", 9, "Slow loop")] };
+        let u = super::Pending { since, head: HEAD2.into(), whole: None, files }.finish(&[]);
+        assert_eq!(u.lines_changed.iter().map(|c| c.finding.id.as_str()).collect::<Vec<_>>(), ["f-3"]);
+        assert_eq!(u.carried.iter().map(|c| c.finding.id.as_str()).collect::<Vec<_>>(), ["f-4"]);
     }
 
     #[test]
     fn a_rewritten_history_is_reviewed_whole_and_says_so() {
         let host = Host { compared: Mutex::new(Vec::new()) };
         let model = Model(Mutex::new(Vec::new()));
-        let r = run_with_host(&request("gone"), &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap();
+        let r = run_with_host(&request(GONE), &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap();
         let u = r.review.follow_up.clone().unwrap();
         assert!(u.whole.as_deref().is_some_and(|w| w.contains("history was rewritten")), "{u:?}");
         assert!(r.review.scope.ends_with("(the whole pull request again)"));

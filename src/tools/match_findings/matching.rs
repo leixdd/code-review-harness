@@ -290,7 +290,9 @@ mod tests {
         let d = diff();
         let earlier = [finding("src/db.rs", 5, "Hardcoded API key"), finding("src/db.rs", 6, "Unvalidated redirect target")];
         let new = [
-            // Reworded, one line off: the same.
+            // Reworded, one line off: alike enough to match, but the exact
+            // title on line 5 is closer and takes the earlier finding first,
+            // so this one stays new.
             finding("src/db.rs", 6, "API key hardcoded in source"),
             // The same title again on the next line: the earlier one is taken.
             finding("src/db.rs", 5, "Hardcoded API key"),

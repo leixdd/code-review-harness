@@ -9,6 +9,11 @@ import { statusBadge, when } from "./parts.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+// A posted review's address: only a GitHub https address is made a link.
+function postedLink(url) {
+  return typeof url === "string" && /^https:\/\/[^\s"<>]+$/.test(url) ? h("a", { href: url, target: "_blank", rel: "noopener" }, "posted") : null;
+}
+
 function short(sha) {
   return typeof sha === "string" ? sha.slice(0, 7) : "";
 }
@@ -79,21 +84,25 @@ export function linesChangedSection(follow) {
 }
 
 // For the repository page: a pull request's reviews in order, the first
-// and then each follow-up with the range of commits it covered.
+// and then each follow-up with the range of commits it covered. Each item
+// is the API's PullReview: `follow_up_counts` holds numbers
+// ({new, already_reported, lines_changed, whole}), never the arrays a
+// review's own `follow_up` has.
 export function reviewHistory(reviews) {
   if (!reviews || !reviews.length) return null;
+  const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0);
   return h("ol", { class: "review-history" }, reviews.map((v, i) => {
+    const c = v.follow_up_counts && typeof v.follow_up_counts === "object" ? v.follow_up_counts : null;
     const at = v.head_sha ? ` at ${short(v.head_sha)}` : "";
     const range = v.follows
-      ? (v.follow_up && v.follow_up.whole ? `follow-up, whole again${at}` : `follow-up ${short(v.since_sha)}..${short(v.head_sha)}`)
+      ? (c && c.whole ? `follow-up, whole again${at}` : `follow-up ${short(v.since_sha)}..${short(v.head_sha)}`)
       : i === 0 ? `first review${at}` : `whole review again${at}`;
-    const counts = v.follow_up
-      ? `${v.follow_up.new} new, ${v.follow_up.already_reported} already reported, ${v.follow_up.lines_changed} with lines changed`
-      : null;
+    const counts = c ? `${count(c.new)} new, ${count(c.already_reported)} already reported, ${count(c.lines_changed)} with lines changed` : null;
+    const posted = postedLink(v.posted_url);
     return h("li", {},
-      h("a", { href: "/reviews/" + v.id }, range), " ", statusBadge(v.status),
+      reviewLink(v.id, range), " ", statusBadge(v.status),
       v.trigger === "auto" ? [" ", h("span", { class: "badge" }, "auto")] : null,
-      v.posted_url ? [" ", h("a", { href: v.posted_url, target: "_blank", rel: "noopener" }, "posted")] : null,
+      posted ? [" ", posted] : null,
       h("span", { class: "muted small block" }, when(v.created_at), counts ? ` · ${counts}` : ""));
   }));
 }

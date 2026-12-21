@@ -38,11 +38,8 @@ pub fn progress(id: Uuid, p: &Progress) -> Value {
 
 pub fn finished(id: Uuid, review: &Review, posted_url: Option<&str>) -> Value {
     // A follow-up's counts: new, already reported, earlier lines changed.
-    let follow_up = review.follow_up.as_ref().map(|u| {
-        let (new, already) = u.counts(&review.findings);
-        json!({ "new": new, "already_reported": already, "lines_changed": u.lines_changed.len() })
-    });
-    json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url, "follow_up": follow_up })
+    let counts = review.follow_up.as_ref().map(|u| super::model::follow_up_counts(u, &review.findings));
+    json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url, "follow_up_counts": counts })
 }
 
 pub fn failed(id: Uuid) -> Value {
@@ -142,8 +139,8 @@ mod tests {
         }))
         .unwrap();
         let v = finished(Uuid::nil(), &review, None);
-        assert_eq!(keys(&v), ["findings", "follow_up", "headline", "id", "posted_url", "status"]);
-        assert_eq!((v["findings"].as_u64(), &v["follow_up"]), (Some(1), &Value::Null));
+        assert_eq!(keys(&v), ["findings", "follow_up_counts", "headline", "id", "posted_url", "status"]);
+        assert_eq!((v["findings"].as_u64(), &v["follow_up_counts"]), (Some(1), &Value::Null));
         assert!(!v.to_string().contains("COMMENT-TEXT") && !v.to_string().contains("TITLE-TEXT"), "{v}");
     }
 }

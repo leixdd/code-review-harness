@@ -17,6 +17,7 @@
 
 use super::model::{self, Trigger};
 use super::{db, notify, ReviewerState};
+use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,27 +72,25 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
         eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
         "Reading this repository's reviews failed.".to_string()
     })?;
-    let mut to_queue: Vec<model::QueuedPull> = model::to_auto_review(&pulls, &reviewed, since).into_iter().map(|p| model::queue_pull(repository, p, Trigger::Auto, None, true)).collect();
-    // New commits on pull requests reviewed here: a follow-up each.
-    if repository.review_new_commits {
-        let history = db::pull_history(&state.pool, repository.id).await.map_err(|e| {
+    let history = if repository.review_new_commits {
+        db::pull_history(&state.pool, repository.id).await.map_err(|e| {
             eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
             "Reading this repository's reviews failed.".to_string()
-        })?;
-        for (pull, follows, head) in model::to_follow_up(&pulls, &history) {
-            to_queue.push(model::queue_pull(repository, pull, Trigger::Auto, None, true).following(Some((follows, head))));
-        }
-    }
+        })?
+    } else {
+        Vec::new()
+    };
     let mut queued = 0;
     let mut failed = None;
-    for q in to_queue {
+    for q in to_queue(repository, &pulls, &reviewed, &history, since) {
         match db::insert_pull(&state.pool, Uuid::new_v4(), &q).await {
-            Ok(Some(row)) => {
+            Ok(db::Queued::Inserted(row)) => {
                 queued += 1;
-                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), q.follows).await;
+                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows).await;
             }
-            // One was queued meanwhile (the Review button): it covers it.
-            Ok(None) => {}
+            // One was queued meanwhile (the Review button), or a review
+            // finished at this head meanwhile: nothing to do.
+            Ok(db::Queued::InFlight | db::Queued::NothingNew(_)) => {}
             Err(e) => {
                 eprintln!("automatic review: queueing #{} of {} failed: {e}", q.number, repository.full_name);
                 failed = Some(format!("Queueing pull request #{} failed.", q.number));
@@ -110,6 +109,22 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
     failed.map_or(Ok(queued), Err)
 }
 
+/// What one look queues: a first review of each pull request opened since
+/// `auto_since` with none (`model::to_auto_review`), and, with the
+/// repository's `review_new_commits` on, a follow-up of each pull request
+/// reviewed here whose head moved (`model::to_follow_up`; the review it
+/// follows is chosen when it is inserted). `history` is empty when the
+/// switch is off.
+fn to_queue(repository: &db::RepositoryRow, pulls: &[PullRequest], reviewed: &[i32], history: &[db::PullHistory], since: chrono::DateTime<chrono::Utc>) -> Vec<model::QueuedPull> {
+    let mut out: Vec<model::QueuedPull> = model::to_auto_review(pulls, reviewed, since).into_iter().map(|p| model::queue_pull(repository, p, Trigger::Auto, None, true)).collect();
+    if repository.review_new_commits {
+        for (pull, _, _) in model::to_follow_up(pulls, history) {
+            out.push(model::queue_pull(repository, pull, Trigger::Auto, None, true).following());
+        }
+    }
+    out
+}
+
 /// Whether a look changed what the repository shows, apart from the time
 /// of the look: its first look, its error, or reviews queued.
 fn worth_telling(before: &db::RepositoryRow, error: Option<&str>, queued: usize) -> bool {
@@ -119,6 +134,24 @@ fn worth_telling(before: &db::RepositoryRow, error: Option<&str>, queued: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_queues_first_reviews_and_follow_ups_only_with_the_switch_on() {
+        let now = chrono::Utc::now();
+        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true };
+        let pull = |number: u64, head: char| PullRequest { number, title: "t".into(), author: "a".into(), draft: false, head_sha: head.to_string().repeat(40), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now };
+        let old = "a".repeat(40);
+        // #1 new since the switch; #2 reviewed at an older head; #3 reviewed, a review running; #4 reviewed and failed at this head.
+        let pulls = [pull(1, 'b'), pull(2, 'c'), pull(3, 'd'), pull(4, 'e')];
+        let h = |n: i32, in_flight: bool, newest: String| db::PullHistory { pr_number: n, in_flight, newest_head: Some(newest), done_id: Some(Uuid::nil()), done_head: Some(old.clone()) };
+        let history = [h(2, false, old.clone()), h(3, true, old.clone()), h(4, false, "e".repeat(40))];
+        let got: Vec<(i32, bool)> = to_queue(&r, &pulls, &[2, 3, 4], &history, now).iter().map(|q| (q.number, q.follow)).collect();
+        assert_eq!(got, [(1, false), (2, true)]);
+        // The switch off: first reviews only, never a follow-up.
+        r.review_new_commits = false;
+        let got: Vec<(i32, bool)> = to_queue(&r, &pulls, &[2, 3, 4], &history, now).iter().map(|q| (q.number, q.follow)).collect();
+        assert_eq!(got, [(1, false)]);
+    }
 
     #[test]
     fn a_look_that_changed_only_its_time_is_not_published() {

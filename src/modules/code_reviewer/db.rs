@@ -72,23 +72,49 @@ pub async fn insert(pool: &PgPool, id: Uuid, request: &StoredRequest) -> sqlx::R
     sqlx::query_as(concat!("INSERT INTO reviews (id, request) VALUES ($1, $2) RETURNING ", columns!())).bind(id).bind(Json(request)).fetch_one(pool).await
 }
 
-/// The advisory lock every queueing of a pull request review takes.
-const QUEUE_PULL_LOCK: i64 = 1_000_002;
+/// How queueing a pull request review went.
+#[derive(Debug)]
+pub enum Queued {
+    Inserted(Box<ReviewRow>),
+    /// A review of the same pull request is queued or running.
+    InFlight,
+    /// A follow-up was asked for and there are no new commits (the sentence).
+    NothingNew(String),
+}
 
 /// Queues a review of a pull request, unless one of the same pull request
-/// is queued or running (`None`). The check and the insert are one
-/// transaction under one advisory lock, so two cannot both pass it.
-pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Result<Option<ReviewRow>> {
+/// is queued or running. For a follow-up (`q.follow`), the review it
+/// follows is the newest finished one of the same pull request, read here
+/// (`model::follow_from`). The check, the choice and the insert are one
+/// transaction under an advisory lock for this repository and pull request,
+/// so two cannot both pass the check and a review finishing meanwhile
+/// cannot leave a follow-up of an older one.
+pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Result<Queued> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(QUEUE_PULL_LOCK).execute(&mut *tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text), $2)").bind(q.repository_id).bind(q.number).execute(&mut *tx).await?;
     let busy: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status IN ('queued', 'running'))")
         .bind(q.repository_id)
         .bind(q.number)
         .fetch_one(&mut *tx)
         .await?;
     if busy {
-        return Ok(None);
+        return Ok(Queued::InFlight);
     }
+    let (follows, since_sha) = if q.follow {
+        let latest: Option<(Uuid, Option<String>)> =
+            sqlx::query_as("SELECT id, head_sha FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1")
+                .bind(q.repository_id)
+                .bind(q.number)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match super::model::follow_from(latest, &q.head_sha) {
+            Ok(Some((id, head))) => (Some(id), Some(head)),
+            Ok(None) => (None, None),
+            Err(why) => return Ok(Queued::NothingNew(why)),
+        }
+    } else {
+        (None, None)
+    };
     let row = sqlx::query_as(concat!(
         "INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post, follows, since_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
         columns!()
@@ -100,30 +126,49 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
     .bind(&q.head_sha)
     .bind(q.trigger.name())
     .bind(q.post)
-    .bind(q.follows)
-    .bind(&q.since_sha)
+    .bind(follows)
+    .bind(&since_sha)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Some(row))
+    Ok(Queued::Inserted(Box::new(row)))
 }
 
-/// The newest finished review of a pull request.
-pub async fn latest_done(pool: &PgPool, repository_id: Uuid, number: i32) -> sqlx::Result<Option<ReviewRow>> {
-    sqlx::query_as(concat!("SELECT ", columns!(), " FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1"))
-        .bind(repository_id)
-        .bind(number)
-        .fetch_optional(pool)
-        .await
+/// A review as a pull request's list of reviews shows it: no request,
+/// usage or prompts, and its result without the findings' text and the
+/// carried findings (enough for its headline and follow-up counts).
+#[derive(Debug, sqlx::FromRow)]
+pub struct PullReviewRow {
+    pub id: Uuid,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub pr_number: Option<i32>,
+    pub trigger: String,
+    pub head_sha: Option<String>,
+    pub follows: Option<Uuid>,
+    pub since_sha: Option<String>,
+    pub post: bool,
+    pub posted_url: Option<String>,
+    pub post_error: Option<String>,
+    pub error: Option<String>,
+    pub result: Option<Json<Review>>,
 }
 
-/// The reviews of these pull requests of a repository, oldest first.
-pub async fn reviews_of_pulls(pool: &PgPool, repository_id: Uuid, numbers: &[i32]) -> sqlx::Result<Vec<ReviewRow>> {
-    sqlx::query_as(concat!("SELECT ", columns!(), " FROM reviews WHERE repository_id = $1 AND pr_number = ANY($2) ORDER BY created_at"))
-        .bind(repository_id)
-        .bind(numbers)
-        .fetch_all(pool)
-        .await
+/// The reviews of these pull requests of a repository, oldest first, in
+/// the list's form (`PullReviewRow`).
+pub async fn reviews_of_pulls(pool: &PgPool, repository_id: Uuid, numbers: &[i32]) -> sqlx::Result<Vec<PullReviewRow>> {
+    sqlx::query_as(
+        "SELECT id, status, created_at, pr_number, trigger, head_sha, follows, since_sha, post, posted_url, post_error, error,
+                CASE WHEN result IS NULL THEN NULL ELSE jsonb_set(
+                    result #- '{follow_up,carried}', '{findings}',
+                    COALESCE((SELECT jsonb_agg((f - 'suggestion') || jsonb_build_object('comment', '')) FROM jsonb_array_elements(result->'findings') f), '[]'::jsonb))
+                END AS result
+         FROM reviews WHERE repository_id = $1 AND pr_number = ANY($2) ORDER BY created_at",
+    )
+    .bind(repository_id)
+    .bind(numbers)
+    .fetch_all(pool)
+    .await
 }
 
 /// What the poller needs to know of each reviewed pull request of a
@@ -545,4 +590,92 @@ pub async fn relabel_point(
     sqlx::query("UPDATE calibration_runs SET points = $2, summary = $3 WHERE id = $1").bind(id).bind(Json(&points)).bind(Json(summary(&points))).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Some(Some(points)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::types::PullRequest;
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+
+    fn queued(repository_id: Uuid, number: i32, head: &str, follow: bool) -> QueuedPull {
+        let pull = PullRequest {
+            number: number as u64,
+            title: "t".into(),
+            author: "ann".into(),
+            draft: false,
+            head_sha: head.into(),
+            base_ref: "main".into(),
+            head_ref: "f".into(),
+            html_url: "u".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let repository = RepositoryRow { id: repository_id, full_name: "test/db".into(), auto_review: true, auto_since: None, auto_post: false, last_polled_at: None, last_error: None, created_at: Utc::now(), reviews: 0, review_new_commits: true };
+        let q = super::super::model::queue_pull(&repository, &pull, super::super::model::Trigger::Manual, None, true);
+        if follow {
+            q.following()
+        } else {
+            q
+        }
+    }
+
+    async fn finish_at(pool: &PgPool, id: Uuid, head: &str) {
+        sqlx::query("UPDATE reviews SET status = 'done', head_sha = $2, finished_at = now(), result = $3 WHERE id = $1")
+            .bind(id)
+            .bind(head)
+            .bind(serde_json::json!({"status": "complete", "scope": "s", "files_reviewed": ["a.rs"], "dropped": 0, "checked": true, "skipped": [],
+                "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+                "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "LONG COMMENT", "suggestion": "S", "source": "review-changes", "check": null}]}))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one (a scratch database: the module's migrations are run on it).
+    #[test]
+    fn one_review_of_a_pull_request_at_a_time_and_a_follow_up_follows_the_newest_finished_one() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            let repo = Uuid::new_v4();
+            sqlx::query("INSERT INTO repositories (id, full_name) VALUES ($1, $2)").bind(repo).bind(format!("test/{repo}")).execute(&pool).await.unwrap();
+            let (a, b) = (sha('a'), sha('b'));
+            // The first review: nothing to follow.
+            let Queued::Inserted(first) = insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &a, true)).await.unwrap() else { panic!("not queued") };
+            assert_eq!((first.follows, first.since_sha.as_deref()), (None, None));
+            // While it is queued, neither another review of it nor a follow-up.
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &b, true)).await.unwrap(), Queued::InFlight));
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &b, false)).await.unwrap(), Queued::InFlight));
+            // Another pull request of the same repository is not held up.
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &queued(repo, 2, &a, false)).await.unwrap(), Queued::Inserted(_)));
+            finish_at(&pool, first.id, &a).await;
+            // At the same head: nothing new; a full review is still taken.
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &a, true)).await.unwrap(), Queued::NothingNew(w) if w.contains("no new commits")));
+            // New commits: a follow-up of the newest finished review, chosen here.
+            let Queued::Inserted(second) = insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &b, true)).await.unwrap() else { panic!("not queued") };
+            assert_eq!((second.follows, second.since_sha.as_deref()), (Some(first.id), Some(a.as_str())));
+            finish_at(&pool, second.id, &b).await;
+            let Queued::Inserted(third) = insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &sha('c'), true)).await.unwrap() else { panic!("not queued") };
+            assert_eq!((third.follows, third.since_sha.as_deref()), (Some(second.id), Some(b.as_str())));
+            // The list's form: in order, the findings' text left out.
+            let list = reviews_of_pulls(&pool, repo, &[1]).await.unwrap();
+            assert_eq!(list.iter().map(|r| r.id).collect::<Vec<_>>(), [first.id, second.id, third.id]);
+            let f = &list[0].result.as_ref().unwrap().0.findings[0];
+            assert_eq!((f.comment.as_str(), f.suggestion.as_deref(), f.title.as_str()), ("", None, "T"));
+            assert!(list[2].result.is_none());
+            let history = pull_history(&pool, repo).await.unwrap();
+            let one = history.iter().find(|h| h.pr_number == 1).unwrap();
+            assert_eq!((one.in_flight, one.done_id, one.done_head.as_deref()), (true, Some(second.id), Some(b.as_str())));
+            sqlx::query("DELETE FROM repositories WHERE id = $1").bind(repo).execute(&pool).await.unwrap();
+        });
+    }
 }

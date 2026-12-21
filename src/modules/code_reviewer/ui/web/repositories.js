@@ -166,7 +166,7 @@ export function drawRepository(main, id) {
       toggle("review-new-commits", NEW_COMMITS, repo.review_new_commits, async (on) => {
         repo = await put("/repositories/" + id, { review_new_commits: on });
         drawInfo();
-      }, "With automatic review on: when a pull request reviewed here gets new commits, only what changed since is reviewed, and findings already reported are not posted again. Review again does the same by hand."),
+      }, "With automatic review on: when a pull request reviewed here gets new commits, only what changed since is reviewed, and findings already reported are not posted again. This covers every pull request reviewed here, also ones opened before automatic review was switched on (unlike first reviews). Review again does the same by hand."),
       toggle("auto-post", AUTO_POST, repo.auto_post, async (on) => {
         repo = await put("/repositories/" + id, { auto_post: on });
         drawInfo();

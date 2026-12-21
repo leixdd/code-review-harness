@@ -282,6 +282,12 @@ fn short_follow_up(review: &Review, mut body: String) -> Draft {
             body.push_str(&format!("- {}: {}\n", code(&s.file), neutralise(&s.reason)));
         }
     }
+    if review.dropped > 0 {
+        body.push_str(&format!("\n{} the reviewer proposed pointed at no line of the diff and {} dropped.\n", plural(review.dropped as usize, "finding", "findings"), if review.dropped == 1 { "was" } else { "were" }));
+    }
+    if !review.checked && review.findings.iter().any(|f| f.source == "review-changes") {
+        body.push_str("\nThe findings were not checked a second time.\n");
+    }
     if body.chars().count() > MAX_BODY_CHARS {
         body = body.chars().take(MAX_BODY_CHARS).collect::<String>() + "\n\n(The rest was cut: GitHub takes no longer summary.)\n";
     }
@@ -302,7 +308,9 @@ pub fn draft(review: &Review) -> Draft {
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
     if let Some(u) = follow {
         body.push_str(&format!("\n{}\n", neutralise(&u.line(&review.findings))));
-        if kept.is_empty() {
+        // The summary alone only when nothing at all is new: a new finding
+        // the check thinks is wrong is still listed, as in any review.
+        if kept.is_empty() && !review.findings.iter().any(|f| f.rejected() && !reported_before(f)) {
             return short_follow_up(review, body);
         }
     }
@@ -469,8 +477,8 @@ mod tests {
         assert!(d.body.contains("Follow-up of the commits since aaaaaaa (now bbbbbbb): 1 new finding, 1 already reported (not repeated), 1 earlier finding whose lines were changed."), "{}", d.body);
         assert!(d.body.contains("Findings: 1 minor (1 comment on the lines below)."));
         assert!(d.body.contains("### Earlier findings whose lines were changed") && d.body.contains("Whether the problem is gone was not checked."));
-        // Nothing new: the summary alone.
-        r.follow_up = Some(follow_up(&["f-1", "f-2"]));
+        // Nothing new (the doubtful one reported before too): the summary alone.
+        r.follow_up = Some(follow_up(&["f-1", "f-2", "f-3"]));
         let d = draft(&r);
         assert!(d.comments.is_empty() && d.listed_in_body.is_empty());
         assert!(d.body.contains("0 new findings, 2 already reported (not repeated)") && !d.body.contains("### "), "{}", d.body);
@@ -481,8 +489,20 @@ mod tests {
         let d = draft(&r);
         assert!(d.body.contains("This is not a clean result.") && d.body.contains("### Not reviewed\n\n- `x.ts`"), "{}", d.body);
         assert!(!d.body.contains("package-lock.json"));
+        // A new finding the check thinks is wrong is never dropped: the
+        // full summary, with it under likely false positives.
+        let mut doubtful = review(vec![finding("f-1", Severity::Minor, Some(Verdict::Confirmed)), finding("f-3", Severity::Major, Some(Verdict::Rejected))]);
+        doubtful.follow_up = Some(follow_up(&["f-1"]));
+        doubtful.dropped = 2;
+        let d = draft(&doubtful);
+        assert!(d.comments.is_empty() && d.body.contains("### Likely false positives") && d.body.contains("title f-3"), "{}", d.body);
+        assert!(d.body.contains("2 findings the reviewer proposed pointed at no line"));
+        // Nothing new at all, but some dropped: the short summary says so.
+        doubtful.findings.pop();
+        let d = draft(&doubtful);
+        assert!(!d.body.contains("### ") && d.body.contains("2 findings the reviewer proposed pointed at no line"), "{}", d.body);
         // History rewritten: said, and no claim about earlier lines.
-        let mut u = follow_up(&["f-1", "f-2"]);
+        let mut u = follow_up(&["f-1", "f-2", "f-3"]);
         u.whole = Some("its history was rewritten (force-pushed): aaaaaaa is no longer part of it, so the whole pull request was reviewed".into());
         u.lines_changed.clear();
         r.follow_up = Some(u);

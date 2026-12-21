@@ -103,7 +103,7 @@ One review:
 - `usage.classifier_by_tool` (present only when the decision model was used) has its calls per tool: `{"check-finding": {"calls", "failed_calls", "calls_without_usage", "prompt_tokens", "completion_tokens"}}` (input tokens are billed; `completion_tokens` is its thinking, not billed); `usage.classifier_model` the model, `usage.classifier_price_per_m` its price (dollars per million input tokens), `usage.classifier_cost_usd` what its calls cost. On the API that cost is also part of `usage.cost_usd` and `actual_usd`. On a command-line agent's login, `usage.cost_usd` stays null and `actual_usd` is the decision model's cost alone (it is billed per call there too), and `usage_note` ends with "The second look used the decision model: $0.0001."; a login review checked with the chat model still has `actual_usd` null. `usage.by_tool` has no `check-finding` entry when the decision model checked.
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
 - `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed.
-- A **follow-up** (decision 0029) reviews the commits a pull request got since an earlier review: `follows` is that review's id and `since_sha` the head it covered (both null for a first review, and for a review of the whole pull request asked for with `full`). Its `review.follow_up`:
+- A **follow-up** (decision 0029) reviews the commits a pull request got since an earlier review: `follows` is that review's id and `since_sha` the head it covered (a full commit id). Both are null only for a first review and for a review of the whole pull request asked for with `full`; a follow-up that fell back to the whole pull request keeps them, and its `review.follow_up.whole` says why. The worker uses the earlier review only after checking that it is a finished review of the same repository and pull request at `since_sha`; otherwise the follow-up fails with a sentence. Its `review.follow_up`:
 
   ```json
   {"since": "c1aa…", "head": "c2bb…", "whole": null, "earlier": 3,
@@ -112,7 +112,7 @@ One review:
    "carried": [{"review_id": "…", "finding": Finding}]}
   ```
 
-  - `review.scope` ends with `(the commits c1aaaaa..c2bbbbb)`: the diff reviewed is from `since` to `head` (GitHub's comparison), and the context beyond the diff is read at `head`. When `head` does not descend from `since` (the history was rewritten: a force-push) or the comparison failed, the whole pull request was reviewed instead: `whole` says why in a sentence, the scope ends with `(the whole pull request again)`, and nothing is said about which earlier lines changed.
+  - `review.scope` ends with `(the commits c1aaaaa..c2bbbbb)`: the diff reviewed is from `since` to `head` (GitHub's comparison), and the context beyond the diff is read at `head`. When `head` does not descend from `since` (the history was rewritten: a force-push), when the base branch was merged into the pull request since (its merge base with the base branch moved, so the range would hold the base's changes), or when the comparison failed, the whole pull request (its own diff, from its merge base) was reviewed instead: `whole` says why in a sentence, the scope ends with `(the whole pull request again)`, the findings are still matched against the earlier ones (lines not moved), and nothing is said about which earlier lines changed.
   - `already_reported`: this review's findings that an earlier review of the pull request already reported (`review_id` and `earlier_id`: the review and finding that first reported it). The rule is `match_findings`' (docs/tools.md): same file, the earlier line moved through the new commits and within 3 lines (15 after a rewrite), similar title words or a shared CWE/OWASP tag, same source; unsure means new. Every other finding is new. A front end labels each finding "new" or "already reported".
   - `lines_changed`: earlier findings (as they were reported, at the earlier head) whose line the new commits changed or removed (or whose file they deleted), and that this review did not find again: "addressed?". A statement about the lines, never a claim that the problem is fixed.
   - `earlier`: how many earlier findings were compared against (the earlier review's findings not rejected, and those it carried). `carried`: earlier findings not found again whose lines the new commits left as they were, moved to `head`, for the next follow-up (none after a whole review).
@@ -235,8 +235,8 @@ Changes its settings; only the keys given change.
 {"auto_review": true, "auto_post": false, "review_new_commits": true}
 ```
 
-- `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before are left alone. Off clears `auto_since`.
-- `review_new_commits` (on by default; it acts only while `auto_review` is on): when a pull request reviewed here (by hand or automatically) has a head other than the one its newest finished review covered, a follow-up of the commits since is queued (`trigger: "auto"`), never while a review of it is queued or running; commits that arrive meanwhile are reviewed once, at the newest head, after it. A head whose newest review failed is not tried again on every look (the next commit is). Off: new commits are reviewed only with Review again.
+- `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
+- `review_new_commits` (on by default; it acts only while `auto_review` is on): when a pull request reviewed here (by hand or automatically) has a head other than the one its newest finished review covered, a follow-up of the commits since is queued (`trigger: "auto"`), never while a review of it is queued or running; commits that arrive meanwhile are reviewed once, at the newest head, after it. A head whose newest review failed is not tried again on every look (the next commit is). Not limited by `auto_since`: a pull request opened before automatic review was switched on and reviewed by hand gets follow-ups too. Off: new commits are reviewed only with Review again.
 - `auto_post` (on by default): each review of its pull requests, asked for or automatic, is posted when it finishes. Off: a finished review waits to be posted with `POST /api/reviews/{id}/post`. A review takes the setting as it is when the review is queued.
 
 Answers `200` with the repository. Errors: 400 when no key is given or a value is not true or false; 404.
@@ -262,11 +262,11 @@ Its open pull requests from GitHub now, drafts left out, newest first, each with
 
 ```json
 {"id": "…", "status": "done", "created_at": "…", "trigger": "auto", "head_sha": "c2bb…", "follows": "…", "since_sha": "c1aa…",
- "headline": "…", "follow_up": {"new": 1, "already_reported": 2, "lines_changed": 0, "whole": null},
+ "headline": "…", "follow_up_counts": {"new": 1, "already_reported": 2, "lines_changed": 0, "whole": null},
  "post": true, "posted_url": "…", "post_error": null, "error": null}
 ```
 
-`follows`, `since_sha` and `follow_up` are null for a review of the whole pull request; `follow_up` is null until a follow-up has finished.
+`follows` and `since_sha` are null only for a first review and for one asked for with `full: true`; a follow-up that fell back to the whole pull request keeps them, and its `follow_up_counts.whole` holds the reason. `follow_up_counts` (numbers, not the arrays of a review's `follow_up`) is null for a review that is no follow-up, and until a follow-up has finished. The list carries no findings' text.
 
 Errors: 404; 502 with the sentence when GitHub refused or could not be reached.
 
@@ -276,7 +276,7 @@ Errors: 404; 502 with the sentence when GitHub refused or could not be reached.
 
 ### `POST /api/repositories/{id}/pulls/{number}/reviews`
 
-Queues a review of the pull request now (the Review and Review again buttons). When a review of it has finished here before, it is a follow-up of the commits since the head the newest finished one covered (`follows`, `since_sha`); `"full": true` reviews the whole pull request instead (Review whole again). Whether it is posted when it finishes is the repository's `auto_post` at this moment.
+Queues a review of the pull request now (the Review and Review again buttons). When a review of it has finished here before, it is a follow-up of the commits since the head the newest finished one covered (`follows`, `since_sha`; that review is chosen in the same transaction and under the same per-pull-request lock as the check that none is queued or running); `"full": true` reviews the whole pull request instead (Review whole again). Whether it is posted when it finishes is the repository's `auto_post` at this moment.
 
 Request (all optional): `{"guidelines": "text that wins over the repository's own", "checks": true, "full": false}`. Answers `201` with the review (`trigger: "manual"`).
 
@@ -424,7 +424,7 @@ Every frame from the server is one JSON text message:
 | `review.started` | `{id}` | A worker claimed it: it is `running`. |
 | `review.stage` | `{id, stage}` | `fetching`, `splitting`, `dependencies` (only when packages are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff), `reviewing`, `checking`, `reporting`. |
 | `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
-| `review.finished` | `{id, status: "done", headline, findings, posted_url \| null, follow_up}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. `follow_up`: for a follow-up, its counts `{new, already_reported, lines_changed}`, else null. |
+| `review.finished` | `{id, status: "done", headline, findings, posted_url \| null, follow_up_counts}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. `follow_up_counts`: for a follow-up, `{new, already_reported, lines_changed, whole}`, else null. |
 | `review.failed` | `{id}` | It is `failed`; the sentence is the review's `error` (`GET /reviews/{id}`). |
 | `review.posted` | `{id, posted_url}` | Posted to its pull request (as it finished, or by `POST /reviews/{id}/post`). |
 | `review.post_failed` | `{id}` | Posting failed; the review stays done, and the sentence is its `post_error`. |
@@ -440,5 +440,5 @@ New kinds may be added; a client ignores kinds it does not know.
 ## How a pull request review runs
 
 1. Queued (by the button, the API, or automatic review) with the pull request's current head; at most one review of a pull request is queued or running at a time. A follow-up is queued with the earlier review it follows and the head that one covered.
-2. A worker fetches the pull request's diff from GitHub (for a follow-up: the comparison of the earlier head and the head now, or the whole pull request when the history was rewritten), reads `.reviewer/guidelines.md` and `package.json` at its base branch (never its head), redacts secrets, reviews and checks, as for any review. A follow-up's findings are then matched against the earlier ones (`review.follow_up`).
+2. A worker fetches the pull request's diff from GitHub (for a follow-up: the comparison of the earlier head and the head now, or the whole pull request when the history was rewritten or the base branch was merged in), reads `.reviewer/guidelines.md` and `package.json` at its base branch (never its head), redacts secrets, reviews and checks, as for any review. A follow-up's findings are then matched against the earlier ones (`review.follow_up`).
 3. When it is `done` and `post` is true, it is posted, and only then is it marked done, with `posted_url` or `post_error`. A failed review posts nothing; posting failing never fails the review. It is posted only if its repository is still connected at that moment. A follow-up posts one comment-only review with only its new findings as line comments and a summary with the counts; with nothing new, the summary alone (still saying when the review is incomplete). The preview and the edited post (`post-preview`, `post`) are the same draft.

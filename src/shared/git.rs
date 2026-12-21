@@ -22,6 +22,12 @@ pub fn check_revision(rev: &str) -> Result<()> {
     Ok(())
 }
 
+/// A full commit id: 40 hex characters (SHA-1), or 64 (SHA-256). Never a
+/// branch, a tag or a short id, so it names one commit that cannot move.
+pub fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Runs `git -C <repo> <args>` and returns its standard output. The repo's
 /// own configuration cannot start programs through this call: no pager, no
 /// external diff, no text conversion filters.

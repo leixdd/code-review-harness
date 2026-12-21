@@ -7,7 +7,7 @@
 //! The token is sent only in the `Authorization` header and never appears
 //! in an error or a log line.
 
-use super::types::{Comparison, FileEntry, PostedReview, PullRequest, RepoInfo, ReviewPost, Tree};
+use super::types::{short_sha, Comparison, FileEntry, PostedReview, PullRequest, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
@@ -47,6 +47,13 @@ pub trait GitHost: Sync {
     fn compare(&self, full_name: &str, base: &str, head: &str) -> Result<Comparison> {
         let _ = (full_name, base, head);
         bail!("this git host cannot compare two commits")
+    }
+    /// The merge base of `base` (a branch or commit) and `head` (a commit):
+    /// the commit id where they last met. A host that cannot say so
+    /// answers an error.
+    fn merge_base(&self, full_name: &str, base: &str, head: &str) -> Result<String> {
+        let _ = (full_name, base, head);
+        bail!("this git host cannot find a merge base")
     }
 }
 
@@ -237,8 +244,12 @@ fn comparison_status(v: &Value) -> Result<String> {
     }
 }
 
-fn short(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
+/// The merge base in GitHub's comparison JSON (`merge_base_commit.sha`).
+fn merge_base_of(v: &Value) -> Result<String> {
+    match v["merge_base_commit"]["sha"].as_str() {
+        Some(s) if !s.is_empty() => Ok(s.to_string()),
+        _ => bail!("GitHub's comparison did not say where the two met (no merge base)"),
+    }
 }
 
 /// Each `/`-separated part of a path, percent-encoded where needed.
@@ -407,7 +418,7 @@ impl GitHost for GitHubApi {
         crate::shared::git::check_revision(base)?;
         crate::shared::git::check_revision(head)?;
         let path = format!("/repos/{full_name}/compare/{}...{}", encode(base), encode(head));
-        let what = format!("the comparison of {} and {} in {full_name}", short(base), short(head));
+        let what = format!("the comparison of {} and {} in {full_name}", short_sha(base), short_sha(head));
         // `per_page=1`: only the status is read, not the commits listed.
         let v = self.json(&format!("{path}?per_page=1"), &what)?;
         let status = comparison_status(&v)?;
@@ -416,6 +427,14 @@ impl GitHost for GitHubApi {
         }
         let resp = self.send(Self::client()?.get(self.url(&path)), "application/vnd.github.v3.diff", &what)?;
         Ok(Comparison { status, diff: resp.text().with_context(|| format!("reading {what}"))? })
+    }
+
+    fn merge_base(&self, full_name: &str, base: &str, head: &str) -> Result<String> {
+        crate::shared::git::check_revision(base)?;
+        crate::shared::git::check_revision(head)?;
+        let what = format!("the merge base of {base} and {} in {full_name}", short_sha(head));
+        let v = self.json(&format!("/repos/{full_name}/compare/{}...{}?per_page=1", encode(base), encode(head)), &what)?;
+        merge_base_of(&v)
     }
 
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
@@ -573,6 +592,8 @@ mod tests {
         assert_eq!(comparison_status(&serde_json::json!({"status": "diverged"})).unwrap(), "diverged");
         assert!(comparison_status(&serde_json::json!({"status": "weird"})).is_err());
         assert!(comparison_status(&serde_json::json!({"message": "Not Found"})).is_err());
+        assert_eq!(merge_base_of(&serde_json::json!({"status": "ahead", "merge_base_commit": {"sha": "abc"}})).unwrap(), "abc");
+        assert!(merge_base_of(&serde_json::json!({"status": "ahead"})).is_err());
         // Checked before anything is sent: the address is never reached.
         let api = GitHubApi { api_url: "http://127.0.0.1:9".into(), token: None };
         assert!(api.compare("a/b", "--upload-pack=x", "abc").is_err());

@@ -435,10 +435,14 @@ pub enum Source {
     /// A pull request on GitHub: `repo` is `owner/name`. With `since`, a
     /// follow-up: only the commits since an earlier review's head, its
     /// findings matched against the earlier ones (`Review.follow_up`).
+    /// `since` is never read from or written to JSON (`serde(skip)`), as
+    /// `folder` is not: only code sets it (the code reviewer's worker, from
+    /// a review it has checked), so no request can name the range or the
+    /// earlier findings.
     Pull {
         repo: String,
         number: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip)]
         since: Option<Since>,
     },
 }
@@ -1826,6 +1830,15 @@ diff --git a/Cargo.lock b/Cargo.lock
         let mut old = serde_json::to_value(&r.review).unwrap();
         old.as_object_mut().unwrap().remove("context");
         assert_eq!(serde_json::from_value::<Review>(old).unwrap().context, None);
+    }
+
+    #[test]
+    fn a_requests_earlier_head_and_findings_are_never_read_from_or_written_to_json() {
+        let json = r#"{"source": {"kind": "pull", "repo": "ann/shop", "number": 12, "since": {"head": "main", "earlier": []}}, "guidelines": null, "checks": true}"#;
+        let req: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(req.source, Source::Pull { repo: "ann/shop".into(), number: 12, since: None });
+        let set = Request { source: Source::Pull { repo: "a/b".into(), number: 1, since: Some(Since { head: "f".repeat(40), earlier: Vec::new() }) }, guidelines: None, checks: true };
+        assert!(!serde_json::to_string(&set).unwrap().contains("since"));
     }
 
     #[test]

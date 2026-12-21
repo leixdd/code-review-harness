@@ -303,16 +303,18 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     let (guidelines, checks) = model::check_pull_review(&new).map_err(ApiError::bad_request)?;
     let name = row.full_name.clone();
     let pull = on_host(&state, "reading the pull request", move |host| host.pull(&name, number)).await?.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    let queued = model::queue_pull(&row, &pull, Trigger::Manual, guidelines, checks);
-    let earlier = if new.full == Some(true) { None } else { db::latest_done(&state.pool, row.id, queued.number).await? };
-    let earlier = model::follow_from(earlier.as_ref(), &pull.head_sha).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
-    let queued = queued.following(earlier);
-    let Some(review) = db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await? else {
-        return Err(ApiError::new(StatusCode::CONFLICT, model::IN_FLIGHT));
+    let mut queued = model::queue_pull(&row, &pull, Trigger::Manual, guidelines, checks);
+    if new.full != Some(true) {
+        queued = queued.following();
+    }
+    let review = match db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await? {
+        db::Queued::Inserted(review) => *review,
+        db::Queued::InFlight => return Err(ApiError::new(StatusCode::CONFLICT, model::IN_FLIGHT)),
+        db::Queued::NothingNew(why) => return Err(ApiError::new(StatusCode::CONFLICT, why)),
     };
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
-    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), queued.follows).await;
+    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), review.follows).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
