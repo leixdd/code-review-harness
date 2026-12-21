@@ -42,6 +42,18 @@ fn one(f: &Finding) -> String {
     out
 }
 
+/// A finding with its follow-up label: "already reported" when an earlier
+/// review of the pull request reported it, "new" otherwise.
+fn labelled(f: &Finding, review: &Review) -> String {
+    match &review.follow_up {
+        Some(u) => {
+            let label = if u.already(&f.id) { "already reported" } else { "new" };
+            one(f).replacen("\n\n", &format!("\n\n_{label}_\n\n"), 1)
+        }
+        None => one(f),
+    }
+}
+
 pub fn markdown(review: &Review) -> String {
     let mut out = format!("# Code review\n\n**{}**\n\nCompared: {}.\n", headline(review), review.scope);
     let g = &review.guidelines;
@@ -60,6 +72,9 @@ pub fn markdown(review: &Review) -> String {
     }
     if let Some(c) = &review.context {
         out.push_str(&format!("\n{}\n", plain(&c.line())));
+    }
+    if let Some(u) = &review.follow_up {
+        out.push_str(&format!("\n{}\n", plain(&u.line(&review.findings))));
     }
 
     let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !rejected(f)).collect();
@@ -80,12 +95,19 @@ pub fn markdown(review: &Review) -> String {
             }
         }
         out.push_str(&format!("\n## Findings ({})\n\n", counts.join(", ")));
-        out.push_str(&kept.iter().map(|f| one(f)).collect::<Vec<_>>().join("\n"));
+        out.push_str(&kept.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
     }
     let doubtful: Vec<&Finding> = review.findings.iter().filter(|f| rejected(f)).collect();
     if !doubtful.is_empty() {
         out.push_str("\n## Likely false positives\n\nThe check disagreed with these. They are kept so you can judge.\n\n");
-        out.push_str(&doubtful.iter().map(|f| one(f)).collect::<Vec<_>>().join("\n"));
+        out.push_str(&doubtful.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
+    }
+    if let Some(u) = review.follow_up.as_ref().filter(|u| !u.lines_changed.is_empty()) {
+        out.push_str("\n## Earlier findings whose lines were changed\n\nThe new commits changed or removed the lines these point at. Whether the problem is gone was not checked.\n\n");
+        for c in &u.lines_changed {
+            let f = &c.finding;
+            out.push_str(&format!("- {} `{}:{}` {}\n", f.severity.name().to_uppercase(), f.file.replace('`', "'"), f.line, plain(&f.title)));
+        }
     }
     if !review.skipped.is_empty() {
         out.push_str("\n## Not reviewed\n\n");
@@ -121,6 +143,7 @@ mod tests {
             checked: true,
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()) },
             context: None,
+            follow_up: None,
         }
     }
 
@@ -144,6 +167,26 @@ mod tests {
             let h = headline(&r);
             assert!(h.contains("not a clean result") && !h.contains("no problems"), "{h}");
         }
+    }
+
+    #[test]
+    fn a_follow_up_labels_each_finding_and_lists_the_earlier_lines_changed() {
+        use crate::shared::types::{FollowUp, LinesChanged, SameAs};
+        let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Minor, Verdict::Confirmed)], 0);
+        assert!(!markdown(&r).contains("_new_"));
+        r.follow_up = Some(FollowUp {
+            since: "1111111aaa".into(),
+            head: "2222222bbb".into(),
+            whole: None,
+            already_reported: vec![SameAs { finding_id: "f-2".into(), review_id: "r1".into(), earlier_id: "f-5".into() }],
+            lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-9", Severity::Critical, Verdict::Confirmed) }],
+            earlier: 4,
+            carried: Vec::new(),
+        });
+        let md = markdown(&r);
+        assert!(md.contains("\nFollow-up of the commits since 1111111 (now 2222222): 1 new finding, 1 already reported (not repeated), 1 earlier finding whose lines were changed.\n"), "{md}");
+        assert!(md.contains("### MAJOR `a.ts:3` title f-1\n\n_new_\n\n") && md.contains("### MINOR `a.ts:3` title f-2\n\n_already reported_\n\n"), "{md}");
+        assert!(md.contains("## Earlier findings whose lines were changed") && md.contains("- CRITICAL `a.ts:3` title f-9"));
     }
 
     #[test]

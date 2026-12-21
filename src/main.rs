@@ -366,7 +366,7 @@ fn main() -> Result<()> {
         (Some(file), _) => Source::Diff { text: read(file, "diff")?, folder: None },
         (None, Some(pr)) => {
             let (repo, number) = github::parse_pull(pr)?;
-            Source::Pull { repo, number }
+            Source::Pull { repo, number, since: None }
         }
         (None, None) => Source::Repo { path: args.repo.clone().unwrap_or_else(|| PathBuf::from(".")), base: args.base.clone(), head: args.head.clone() },
     };

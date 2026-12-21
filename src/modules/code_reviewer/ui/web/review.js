@@ -8,6 +8,7 @@ import { get } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
+import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
@@ -153,16 +154,23 @@ function done(r) {
       r.second_look ? h("p", { class: "muted second-look" }, r.second_look + ". ", h("a", { href: "/calibration" }, "Calibration")) : null,
       h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
+  // A follow-up: what it follows, its labels, the earlier lines changed.
+  const follow = review.follow_up || null;
+  const card = followsCard(r);
+  if (card) out.push(card);
+  const findingOf = (f) => labelFinding(finding(f), f, follow);
   const security = byOwasp(kept);
   if (security.length) {
     out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),
       h("ul", {}, security.map(([id, n]) => h("li", {}, `${id} ${OWASP[id]}: ${n}`)))));
   }
-  if (kept.length) out.push(h("section", {}, h("h2", {}, `Findings (${kept.length})`), kept.map(finding)));
+  if (kept.length) out.push(h("section", {}, h("h2", {}, `Findings (${kept.length})`), kept.map(findingOf)));
   if (doubtful.length) {
     out.push(h("section", {}, h("h2", {}, `Likely false positives (${doubtful.length})`),
-      h("p", { class: "muted" }, "The check disagreed with these. They are kept so you can judge."), doubtful.map(finding)));
+      h("p", { class: "muted" }, "The check disagreed with these. They are kept so you can judge."), doubtful.map(findingOf)));
   }
+  const changed = linesChangedSection(follow);
+  if (changed) out.push(changed);
   if (review.skipped.length) {
     out.push(h("section", {}, h("h2", {}, "Not reviewed"),
       h("ul", {}, review.skipped.map((s) => h("li", { class: s.by_design ? "" : "error" }, h("code", {}, s.file), ": " + s.reason)))));

@@ -484,6 +484,121 @@ pub struct Review {
     /// of files (a pasted diff), and in reviews stored before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsed>,
+    /// A follow-up review of a pull request: what it covered since an
+    /// earlier review and which findings were reported before; `None` for
+    /// a first review and in reviews stored before follow-ups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUp>,
+}
+
+/// A finding of an earlier review of the same pull request, at the head
+/// that review covered (a follow-up's `carried` ones: moved to its head).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EarlierFinding {
+    /// The review that first reported it (an id the caller gives).
+    pub review_id: String,
+    pub finding: Finding,
+}
+
+/// What a follow-up review is asked to do: review the commits since
+/// `head` (the head an earlier review covered), and say which of its
+/// findings the earlier ones already reported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Since {
+    /// The head the earlier review covered (a commit id).
+    pub head: String,
+    /// The earlier findings, at that head, the check did not reject.
+    pub earlier: Vec<EarlierFinding>,
+}
+
+/// A finding of this review that an earlier one already reported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SameAs {
+    /// This review's finding.
+    pub finding_id: String,
+    /// The earlier review and its finding.
+    pub review_id: String,
+    pub earlier_id: String,
+}
+
+/// An earlier finding whose line the new commits changed: a statement
+/// about the lines, never a claim that it is fixed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesChanged {
+    pub review_id: String,
+    /// The earlier finding as it was reported (its file and line at the
+    /// earlier head).
+    pub finding: Finding,
+}
+
+/// What a follow-up review covered and how its findings relate to the
+/// earlier ones (`match_findings`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowUp {
+    /// The head the earlier review covered.
+    pub since: String,
+    /// The head reviewed now.
+    pub head: String,
+    /// Set when the whole pull request was reviewed instead of the new
+    /// commits: why (its history was rewritten, or the comparison failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<String>,
+    /// This review's findings an earlier review already reported.
+    pub already_reported: Vec<SameAs>,
+    /// Earlier findings whose line the new commits changed or removed.
+    pub lines_changed: Vec<LinesChanged>,
+    /// Earlier findings compared against.
+    pub earlier: u32,
+    /// The earlier findings not found again whose lines the new commits
+    /// left as they were, moved to the head reviewed now, for the next
+    /// follow-up to compare against (none after a whole review).
+    #[serde(default)]
+    pub carried: Vec<EarlierFinding>,
+}
+
+/// A short commit id for a sentence.
+pub fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+impl FollowUp {
+    /// Whether this review's finding was already reported.
+    pub fn already(&self, finding_id: &str) -> bool {
+        self.already_reported.iter().any(|s| s.finding_id == finding_id)
+    }
+
+    /// The findings not rejected, as (new, already reported).
+    pub fn counts(&self, findings: &[Finding]) -> (usize, usize) {
+        let kept: Vec<&Finding> = findings.iter().filter(|f| !f.rejected()).collect();
+        let already = kept.iter().filter(|f| self.already(&f.id)).count();
+        (kept.len() - already, already)
+    }
+
+    /// The follow-up in one line: "Follow-up of the commits since abc1234
+    /// (now def5678): 1 new finding, 2 already reported (not repeated), 1
+    /// earlier finding whose lines were changed."
+    pub fn line(&self, findings: &[Finding]) -> String {
+        let (new, already) = self.counts(findings);
+        let what = match &self.whole {
+            Some(why) => format!("Follow-up of {}, reviewed whole: {why}", short_sha(&self.head)),
+            None => format!("Follow-up of the commits since {} (now {})", short_sha(&self.since), short_sha(&self.head)),
+        };
+        let changed = match (&self.whole, self.lines_changed.len()) {
+            (Some(_), _) => "which earlier lines changed is not known".to_string(),
+            (None, n) => format!("{} whose lines were changed", plural(n, "earlier finding", "earlier findings")),
+        };
+        format!("{what}: {}, {} already reported (not repeated), {changed}.", plural(new, "new finding", "new findings"), already)
+    }
+}
+
+/// How two commits of a repository compare (`GitHost::compare`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comparison {
+    /// The host's word: `ahead` (the head descends from the base),
+    /// `identical`, `behind` or `diverged`.
+    pub status: String,
+    /// The unified diff from the base to the head; empty unless `ahead`.
+    pub diff: String,
 }
 
 /// What the context beyond the diff was built from and what it gave.

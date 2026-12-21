@@ -1,0 +1,211 @@
+//! A follow-up review of a pull request: the commits since an earlier
+//! review (or the whole pull request when its history was rewritten), its
+//! findings matched against the earlier ones (`match_findings`), and what
+//! the new commits changed of the earlier findings' lines. The run calls
+//! `Pending::new` when it fetches, `Pending::keep` once the diff is parsed,
+//! and `Pending::finish` when the review is put together.
+
+use crate::shared::types::{DiffFile, EarlierFinding, Finding, FollowUp, LinesChanged, SameAs, Since};
+use crate::tools::fetch_pull_request::Covered;
+use crate::tools::match_findings::{self, Changes};
+
+/// What a follow-up needs between fetching and reporting.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    since: Since,
+    head: String,
+    /// Why the whole pull request was reviewed instead, if it was.
+    whole: Option<String>,
+    /// The diff between the two heads, parsed and redacted (redaction keeps
+    /// every line where it is).
+    files: Vec<DiffFile>,
+}
+
+impl Pending {
+    /// For a pull request fetched with an earlier head (`since`); `None`
+    /// for a first review.
+    pub(crate) fn new(since: Option<&Since>, covered: &Covered, head: &str) -> Option<Pending> {
+        let since = since?.clone();
+        let whole = match covered {
+            Covered::WholeInstead { why, .. } => Some(why.clone()),
+            Covered::Whole => Some("the earlier head was not compared".to_string()),
+            Covered::Since(_) => None,
+        };
+        Some(Pending { since, head: head.to_string(), whole, files: Vec::new() })
+    }
+
+    /// Keeps the parsed diff between the heads (not when the whole pull
+    /// request was reviewed: its lines say nothing about the earlier head).
+    pub(crate) fn keep(&mut self, files: &[DiffFile]) {
+        if self.whole.is_none() {
+            self.files = files.to_vec();
+        }
+    }
+
+    /// The follow-up's record: which findings were reported before, which
+    /// earlier lines the new commits changed, and the earlier findings not
+    /// found again, moved to the new head, for the next follow-up.
+    pub(crate) fn finish(self, findings: &[Finding]) -> FollowUp {
+        let earlier: Vec<Finding> = self.since.earlier.iter().map(|e| e.finding.clone()).collect();
+        let changes = if self.whole.is_some() { Changes::Unknown } else { Changes::Diff(&self.files) };
+        let m = match_findings::match_findings(findings, &earlier, changes);
+        let already_reported = m
+            .same
+            .iter()
+            .map(|&(i, j)| SameAs { finding_id: findings[i].id.clone(), review_id: self.since.earlier[j].review_id.clone(), earlier_id: earlier[j].id.clone() })
+            .collect();
+        let lines_changed = m.lines_changed.iter().map(|&j| LinesChanged { review_id: self.since.earlier[j].review_id.clone(), finding: earlier[j].clone() }).collect();
+        // Carried: an earlier finding not found again whose line the new
+        // commits left as it was (it may be outside what this review was
+        // shown). Not one whose line changed ("addressed?"), and nothing
+        // after a whole review, which saw every line: what it did not find
+        // again is not kept, so a problem that comes back is new.
+        let carried = if self.whole.is_some() {
+            Vec::new()
+        } else {
+            self.since
+                .earlier
+                .iter()
+                .zip(&m.moved)
+                .enumerate()
+                .filter(|(j, (_, moved))| !moved.changed && !m.same.iter().any(|&(_, b)| b == *j))
+                .filter_map(|(_, (e, moved))| {
+                    let path = moved.path.clone()?;
+                    Some(EarlierFinding { review_id: e.review_id.clone(), finding: Finding { file: path, line: moved.line, ..e.finding.clone() } })
+                })
+                .collect()
+        };
+        FollowUp { since: self.since.head, head: self.head, whole: self.whole, already_reported, lines_changed, earlier: earlier.len() as u32, carried }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pipeline::{draft, run_with_host, ClassifierConfig, Config, ContextSetting, Request, Source};
+    use crate::platform::provider::{ChatModel, ChatReply, CliSettings, Provider};
+    use crate::platform::usage::TokenUsage;
+    use crate::shared::github::GitHost;
+    use crate::shared::types::{Comparison, EarlierFinding, Finding, PostedReview, PullRequest, RepoInfo, ReviewPost, Severity, Since, Status};
+    use anyhow::Result;
+    use std::sync::Mutex;
+
+    /// The whole pull request: the page as it is at `head2`.
+    const WHOLE: &str = "diff --git a/app/page.tsx b/app/page.tsx\nnew file mode 100644\n--- /dev/null\n+++ b/app/page.tsx\n@@ -0,0 +1,5 @@\n+// header\n+export default function Page() {\n+  return <div dangerouslySetInnerHTML={{__html: q}} />;\n+}\n+const debug = true;\n";
+    /// The commits since `head1`: a line put above, one added below.
+    const RANGE: &str = "diff --git a/app/page.tsx b/app/page.tsx\n--- a/app/page.tsx\n+++ b/app/page.tsx\n@@ -1,3 +1,5 @@\n+// header\n export default function Page() {\n   return <div dangerouslySetInnerHTML={{__html: q}} />;\n }\n+const debug = true;\n";
+
+    /// A pull request at `head2`; `head1` is an ancestor, `gone` is not.
+    struct Host {
+        compared: Mutex<Vec<String>>,
+    }
+    impl GitHost for Host {
+        fn repository(&self, _: &str) -> Result<RepoInfo> {
+            unreachable!()
+        }
+        fn open_pulls(&self, _: &str) -> Result<Vec<PullRequest>> {
+            unreachable!()
+        }
+        fn pull(&self, _: &str, number: u64) -> Result<PullRequest> {
+            let now = chrono::Utc::now();
+            Ok(PullRequest { number, title: "Page".into(), author: "ann".into(), draft: false, head_sha: "head2".into(), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now })
+        }
+        fn pull_diff(&self, _: &str, _: u64) -> Result<String> {
+            Ok(WHOLE.into())
+        }
+        fn file_at(&self, _: &str, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn post_review(&self, _: &str, _: u64, _: &ReviewPost) -> Result<PostedReview> {
+            unreachable!()
+        }
+        fn compare(&self, _: &str, base: &str, head: &str) -> Result<Comparison> {
+            self.compared.lock().unwrap().push(format!("{base}...{head}"));
+            Ok(match base {
+                "head1" => Comparison { status: "ahead".into(), diff: RANGE.into() },
+                _ => Comparison { status: "diverged".into(), diff: String::new() },
+            })
+        }
+    }
+
+    /// Finds the XSS on line 3 and the debug flag on line 5; records what
+    /// it was shown.
+    struct Model(Mutex<Vec<String>>);
+    impl ChatModel for Model {
+        fn complete_json(&self, _: &str, user: &str) -> Result<ChatReply> {
+            self.0.lock().unwrap().push(user.to_string());
+            let content = r#"{"findings": [
+                {"file": "app/page.tsx", "line": 3, "severity": "critical", "title": "XSS through raw HTML", "comment": "q is raw HTML.", "suggestion": null},
+                {"file": "app/page.tsx", "line": 5, "severity": "minor", "title": "Debug flag left on", "comment": "Remove it.", "suggestion": null}]}"#;
+            Ok(ChatReply { content: Some(content.into()), usage: Some(TokenUsage { prompt_tokens: 10, completion_tokens: 10 }), cost_usd: None })
+        }
+    }
+
+    fn config() -> Config {
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting { on: false, ..ContextSetting::default() } }
+    }
+
+    fn earlier(file: &str, line: u32, title: &str) -> EarlierFinding {
+        let finding = Finding { id: "f-1".into(), file: file.into(), line, severity: Severity::Critical, title: title.into(), comment: "c".into(), suggestion: None, source: "review-changes".into(), check: None, owasp: None, cwe: None };
+        EarlierFinding { review_id: "r1".into(), finding }
+    }
+
+    fn request(head: &str) -> Request {
+        let since = Since { head: head.into(), earlier: vec![earlier("app/page.tsx", 2, "XSS via raw HTML"), earlier("app/other.ts", 9, "Unused import")] };
+        Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: Some(since) }, guidelines: None, checks: false }
+    }
+
+    #[test]
+    fn a_follow_up_reviews_only_the_new_commits_and_posts_only_what_is_new() {
+        let host = Host { compared: Mutex::new(Vec::new()) };
+        let model = Model(Mutex::new(Vec::new()));
+        let r = run_with_host(&request("head1"), &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(*host.compared.lock().unwrap(), ["head1...head2"]);
+        // The model was shown the range, not the whole file as added.
+        let shown = model.0.lock().unwrap().join("\n");
+        assert!(shown.contains("+     1 | // header") && shown.contains("      3 |   return"), "{shown}");
+        assert_eq!(r.review.scope, "pull request #12 of ann/shop: Page (the commits head1..head2)");
+        let u = r.review.follow_up.clone().unwrap();
+        assert_eq!((u.since.as_str(), u.head.as_str(), u.whole.as_deref(), u.earlier), ("head1", "head2", None, 2));
+        // The XSS moved from line 2 to 3: reported before. The flag is new.
+        assert_eq!(u.already_reported.len(), 1);
+        assert_eq!((u.already_reported[0].finding_id.as_str(), u.already_reported[0].review_id.as_str()), ("f-1", "r1"));
+        assert!(u.lines_changed.is_empty());
+        // The earlier finding not found again is carried, where it is now.
+        assert_eq!(u.carried.iter().map(|c| (c.finding.file.as_str(), c.finding.line)).collect::<Vec<_>>(), [("app/other.ts", 9)]);
+        let d = draft(&r.review);
+        assert_eq!(d.comments.iter().map(|c| c.line).collect::<Vec<_>>(), [5]);
+        assert!(d.body.contains("1 new finding, 1 already reported (not repeated)"), "{}", d.body);
+        assert_eq!(r.review.status, Status::Complete);
+    }
+
+    #[test]
+    fn an_earlier_finding_whose_line_changed_is_said_and_not_carried() {
+        use crate::shared::types::{DiffFile, DiffLine, FileStatus, Hunk, LineKind};
+        let line = |kind, old: Option<u32>, new: Option<u32>| DiffLine { kind, old, new, text: "x".into() };
+        let hunk = Hunk { old_start: 1, new_start: 1, header: String::new(), lines: vec![line(LineKind::Context, Some(1), Some(1)), line(LineKind::Removed, Some(2), None), line(LineKind::Added, None, Some(2))] };
+        let files = vec![DiffFile { path: "app/page.tsx".into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![hunk] }];
+        let since = Since { head: "head1".into(), earlier: vec![earlier("app/page.tsx", 2, "XSS via raw HTML"), earlier("app/page.tsx", 9, "Slow loop")] };
+        let u = super::Pending { since, head: "head2".into(), whole: None, files }.finish(&[]);
+        assert_eq!(u.lines_changed.iter().map(|c| c.finding.line).collect::<Vec<_>>(), [2]);
+        assert_eq!(u.carried.iter().map(|c| c.finding.title.as_str()).collect::<Vec<_>>(), ["Slow loop"]);
+    }
+
+    #[test]
+    fn a_rewritten_history_is_reviewed_whole_and_says_so() {
+        let host = Host { compared: Mutex::new(Vec::new()) };
+        let model = Model(Mutex::new(Vec::new()));
+        let r = run_with_host(&request("gone"), &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap();
+        let u = r.review.follow_up.clone().unwrap();
+        assert!(u.whole.as_deref().is_some_and(|w| w.contains("history was rewritten")), "{u:?}");
+        assert!(r.review.scope.ends_with("(the whole pull request again)"));
+        // Lines not moved: the XSS on line 3 is near the earlier line 2 still.
+        assert_eq!(u.already_reported.len(), 1);
+        assert!(u.lines_changed.is_empty());
+        // A whole review saw every line: nothing it did not find again is carried.
+        assert!(u.carried.is_empty());
+        assert!(draft(&r.review).body.contains("reviewed whole: its history was rewritten"));
+        // A first review has no follow-up.
+        let first = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: false };
+        assert!(run_with_host(&first, &config(), &model, &host, &mut |_| {}, &|_| {}).unwrap().review.follow_up.is_none());
+    }
+}

@@ -9,6 +9,8 @@
 use super::model::{Progress, StoredRequest};
 use super::{db, model, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
+use crate::shared::types::Since;
+use uuid::Uuid;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -39,10 +41,24 @@ pub async fn run(state: Arc<ReviewerState>) {
     }
 }
 
+/// What a follow-up compares against: the head the earlier review covered
+/// and its findings (`model::earlier_findings`), read when it starts.
+async fn since_of(state: &ReviewerState, follows: Option<Uuid>, since_sha: Option<&str>) -> Result<Option<Since>, String> {
+    let (Some(earlier), Some(head)) = (follows, since_sha) else { return Ok(None) };
+    let unreadable = "The earlier review this one follows could not be read, so its findings could not be compared.".to_string();
+    let row = db::get(&state.pool, earlier).await.map_err(|e| {
+        eprintln!("review: reading the earlier review {earlier} failed: {e}");
+        unreadable.clone()
+    })?;
+    let review = row.and_then(|r| r.result).ok_or(unreadable)?;
+    Ok(Some(Since { head: head.to_string(), earlier: model::earlier_findings(earlier, &review.0) }))
+}
+
 /// The pipeline's request for a stored one, read when the review starts.
-async fn request_of(state: &ReviewerState, stored: &StoredRequest) -> Result<Request, String> {
+async fn request_of(state: &ReviewerState, stored: &StoredRequest, follows: Option<Uuid>, since_sha: Option<&str>) -> Result<Request, String> {
     if let (Some(repo), Some(number)) = (&stored.pull_repo, stored.pull_number) {
-        return Ok(Request { source: Source::Pull { repo: repo.clone(), number }, guidelines: stored.guidelines.clone(), checks: stored.checks });
+        let since = since_of(state, follows, since_sha).await?;
+        return Ok(Request { source: Source::Pull { repo: repo.clone(), number, since }, guidelines: stored.guidelines.clone(), checks: stored.checks });
     }
     let source = match (&stored.repo, &stored.diff_file) {
         (Some(name), _) => {
@@ -60,7 +76,7 @@ async fn request_of(state: &ReviewerState, stored: &StoredRequest) -> Result<Req
 
 async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     let (id, stored, post) = (row.id, row.request.0, row.post);
-    let request = match request_of(state, &stored).await {
+    let request = match request_of(state, &stored, row.follows, row.since_sha.as_deref()).await {
         Ok(r) => r,
         Err(why) => {
             match db::fail(&state.pool, id, &why, None, None).await {

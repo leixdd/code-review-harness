@@ -11,6 +11,7 @@
 //! findings means the code came back clean.
 
 pub mod evaluate;
+mod follow_up;
 
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};
@@ -23,7 +24,7 @@ use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
 use crate::shared::symbols::{Index, MemoryCache, SymbolCache};
-use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesUsed, Review, Skipped, Status};
+use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesUsed, Review, Since, Skipped, Status};
 use crate::shared::vulns::{self, VulnSource};
 use crate::tools::detect_stack::{self, Manifests};
 use crate::tools::estimate::{self, Estimate};
@@ -430,8 +431,15 @@ pub enum Source {
         #[serde(skip)]
         folder: Option<PathBuf>,
     },
-    /// A pull request on GitHub: `repo` is `owner/name`.
-    Pull { repo: String, number: u64 },
+    /// A pull request on GitHub: `repo` is `owner/name`. With `since`, a
+    /// follow-up: only the commits since an earlier review's head, its
+    /// findings matched against the earlier ones (`Review.follow_up`).
+    Pull {
+        repo: String,
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<Since>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -523,6 +531,8 @@ struct Prepared {
     pull: Option<PullInfo>,
     /// Where the files for the context beyond the diff come from, if anywhere.
     files: Option<FilesFrom>,
+    /// A follow-up review's earlier findings and the diff between the heads.
+    follow: Option<follow_up::Pending>,
 }
 
 /// Where a review's files come from, for its context beyond the diff.
@@ -588,6 +598,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     let mut has_repo = false;
     let mut checkout: Option<&Path> = None;
     let mut pull = None;
+    let mut follow = None;
     let files_from;
     let (diff, scope) = match &req.source {
         Source::Repo { path, base, head } => {
@@ -603,8 +614,9 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
             files_from = folder.clone().map(|root| FilesFrom::Folder(Folder::new(root)));
             (text.clone(), "a pasted diff".to_string())
         }
-        Source::Pull { repo, number } => {
-            let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE)?;
+        Source::Pull { repo, number, since } => {
+            let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE, since.as_ref().map(|s| s.head.as_str()))?;
+            follow = follow_up::Pending::new(since.as_ref(), &fetched.covered, &fetched.head_sha);
             if fetched.diff.len() > fetch_diff::MAX_DIFF_BYTES {
                 bail!("the pull request's diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
             }
@@ -620,6 +632,9 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     let mut files = split_diff::parse(&diff);
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
+    if let Some(f) = &mut follow {
+        f.keep(&files);
+    }
     // Read here, looked up in the run: lock files are not sent to the
     // model, so their packages are taken before batching.
     let dependencies = scan_dependencies::extract(&files);
@@ -634,7 +649,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     // change under review cannot rewrite the rules it is reviewed by.
     let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, has_repo);
     let plan = split_diff::plan(files, config.batch_chars);
-    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from })
+    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow })
 }
 
 /// The files a review's context is read from: the ones given (the tests'
@@ -959,7 +974,7 @@ fn stages(
         lap(usage, Stage::Fetching.name());
         on_stage(Stage::Splitting);
     };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
     on_progress(Progress::Guidelines(guidelines_used.clone()));
     lap(usage, Stage::Splitting.name());
 
@@ -1115,7 +1130,9 @@ fn stages(
     } else {
         Status::Complete
     };
-    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used) }, pull))
+    // A follow-up: which findings were reported before, which earlier lines changed.
+    let follow_up = follow.map(|f| f.finish(&findings));
+    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used), follow_up }, pull))
 }
 
 /// A finished review as Markdown (`report::markdown`), with the second
@@ -1343,7 +1360,7 @@ diff --git a/package-lock.json b/package-lock.json
     fn a_pull_request_is_reviewed_with_its_bases_guidelines_and_posted_only_when_asked() {
         let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
         let host = Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) };
-        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12 }, guidelines: None, checks: true };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: true };
         let r = run_with_host(&req, &config(), &llm, &host, &mut |_| {}, &|_| {}).unwrap();
         assert_eq!(r.review.status, Status::Complete);
         assert_eq!(r.review.scope, "pull request #12 of ann/shop: Show the query");
@@ -1925,7 +1942,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let host = TreeHost(host());
         let cache = Arc::new(MemoryCache::default());
         let c = Config { context: ContextSetting { cache: Some(cache.clone()), ..ContextSetting::default() }, ..config() };
-        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12 }, guidelines: None, checks: false };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: false };
         let r = run_with_host(&req, &c, &llm, &host, &mut |_| {}, &|_| {}).unwrap();
         assert!(llm.seen.lock().unwrap()[0].contains("      1 | export const key = \"<b>trusted</b>\";"));
         let used = r.review.context.unwrap();

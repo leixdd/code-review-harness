@@ -42,6 +42,7 @@ tools/score_review 2     # a review scored against an evaluation case's expectat
 tools/calibrate_checks 2 # the decision model's lines calibrated on labelled findings
 tools/index_repository 2  # a repository's names and definitions, by line rules
 tools/read_context 2     # the unchanged code a batch needs: enclosing definitions, names used
+tools/match_findings 2   # the same finding across two reviews of a pull request
 
 # Tool-to-tool imports allowed: none. The pipeline puts the tools together.
 
@@ -58,6 +59,7 @@ open tools
 # 3. Orchestration.
 pipeline 3       # a review: the stages in order, usage, the result
 pipeline/evaluate 3  # the evaluation set run through the review, scored
+pipeline/follow_up 3  # a follow-up review: the earlier findings matched, what changed said
 
 # 4. What the modules stand on: the API's error answer and JSON extractor
 # (src/server/http.rs); what a module says about itself (src/server/module.rs);

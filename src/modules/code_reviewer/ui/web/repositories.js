@@ -10,10 +10,12 @@ import { get, post, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { field, statusBadge, toggle, when } from "./parts.js";
 import { postPanel } from "./post-preview.js";
+import { reviewHistory } from "./follow-up.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const AUTO_REVIEW = "Review new pull requests automatically";
 const AUTO_POST = "Post reviews to the pull request automatically";
+const NEW_COMMITS = "Review new commits on pull requests already reviewed";
 
 async function githubNotice(into) {
   try {
@@ -71,7 +73,8 @@ export function drawRepositories(main, go) {
         h("span", { class: "muted small" }, `${r.reviews} review${r.reviews === 1 ? "" : "s"}`)),
       h("div", { class: "toggles" },
         toggle(`auto-review-${r.id}`, "Auto review", r.auto_review, (on) => put("/repositories/" + r.id, { auto_review: on }), null, `Auto review for ${r.full_name}`),
-        toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }), null, `Auto post for ${r.full_name}`)),
+        toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }), null, `Auto post for ${r.full_name}`),
+        toggle(`new-commits-${r.id}`, "New commits", r.review_new_commits, (on) => put("/repositories/" + r.id, { review_new_commits: on }), null, `Review new commits for ${r.full_name}`)),
       h("p", { class: "muted small" }, r.last_polled_at ? `Last checked ${when(r.last_polled_at)}.` : r.auto_review ? "Not checked yet." : "Automatic review is off."),
       r.last_error ? h("p", { class: "error small" }, r.last_error) : null,
       removeArea);
@@ -160,6 +163,10 @@ export function drawRepository(main, id) {
         repo = await put("/repositories/" + id, { auto_review: on });
         drawInfo();
       }, "When on, each pull request opened from now on is reviewed once, as soon as the server sees it."),
+      toggle("review-new-commits", NEW_COMMITS, repo.review_new_commits, async (on) => {
+        repo = await put("/repositories/" + id, { review_new_commits: on });
+        drawInfo();
+      }, "With automatic review on: when a pull request reviewed here gets new commits, only what changed since is reviewed, and findings already reported are not posted again. Review again does the same by hand."),
       toggle("auto-post", AUTO_POST, repo.auto_post, async (on) => {
         repo = await put("/repositories/" + id, { auto_post: on });
         drawInfo();
@@ -173,6 +180,7 @@ export function drawRepository(main, id) {
     clear(info).append(h("div", {},
       h("p", { class: "muted small" },
         repo.auto_review && repo.auto_since ? `Pull requests opened after ${when(repo.auto_since)} are reviewed automatically. ` : "",
+        repo.auto_review && repo.review_new_commits ? "New commits on reviewed pull requests are reviewed too. " : "",
         repo.last_polled_at ? `Last checked ${when(repo.last_polled_at)}.` : ""),
       repo.last_error ? h("p", { class: "error" }, repo.last_error) : null));
   }
@@ -198,11 +206,11 @@ export function drawRepository(main, id) {
     panelArea.scrollIntoView({ block: "start" });
   }
 
-  async function startReview(number, button) {
+  async function startReview(number, button, body) {
     button.disabled = true;
     clear(note);
     try {
-      await post(`/repositories/${id}/pulls/${number}/reviews`, {});
+      await post(`/repositories/${id}/pulls/${number}/reviews`, body || {});
       // One refetch with the "pulls.changed" this causes.
       refreshPulls();
     } catch (err) {
@@ -220,8 +228,13 @@ export function drawRepository(main, id) {
       const table = h("table", { class: "pulls" },
         h("thead", {}, h("tr", {}, ["Pull request", "Author", "Branch", "Updated", "Review", ""].map((t) => h("th", { scope: "col" }, t)))),
         h("tbody", {}, pulls.map((p) => {
-          const button = h("button", { type: "button", class: "primary small-button", "aria-label": `Review pull request #${p.number}` }, "Review");
-          button.addEventListener("click", () => startReview(p.number, button));
+          // Never reviewed: Review. New commits since: Review again (only
+          // what changed). Reviewed at this head: the whole pull request again.
+          const reviewed = (p.reviews || []).some((v) => v.status === "done");
+          const again = reviewed && p.review && p.review.stale;
+          const label = !reviewed ? "Review" : again ? "Review again" : "Review whole again";
+          const button = h("button", { type: "button", class: (reviewed && !again ? "secondary" : "primary") + " small-button", "aria-label": `${label}: pull request #${p.number}` }, label);
+          button.addEventListener("click", () => startReview(p.number, button, reviewed && !again ? { full: true } : {}));
           const busy = p.review && (p.review.status === "queued" || p.review.status === "running");
           if (busy) button.disabled = true;
           return h("tr", {},
@@ -229,7 +242,8 @@ export function drawRepository(main, id) {
             h("td", { "data-label": "Author" }, p.author),
             h("td", { "data-label": "Branch" }, h("code", {}, p.head_ref), " → ", h("code", {}, p.base_ref)),
             h("td", { "data-label": "Updated" }, when(p.updated_at)),
-            h("td", { "data-label": "Review" }, reviewCell(p.review, (opener) => openPost(p.review.id, opener), panelFor)),
+            h("td", { "data-label": "Review" }, reviewCell(p.review, (opener) => openPost(p.review.id, opener), panelFor),
+              (p.reviews || []).length > 1 ? reviewHistory(p.reviews) : null),
             h("td", { "data-label": "" }, button));
         })));
       clear(pullsArea).append(
@@ -254,7 +268,7 @@ export function drawRepository(main, id) {
       const next = await get("/repositories/" + id);
       if (stopped || !repo) return;
       repo = next;
-      for (const [inputId, on] of [["auto-review", repo.auto_review], ["auto-post", repo.auto_post]]) {
+      for (const [inputId, on] of [["auto-review", repo.auto_review], ["auto-post", repo.auto_post], ["review-new-commits", repo.review_new_commits]]) {
         const input = document.getElementById(inputId);
         if (input && !input.disabled) input.checked = on;
       }

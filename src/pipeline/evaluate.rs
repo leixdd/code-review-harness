@@ -238,6 +238,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     checked: true,
                     guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None },
                     context: None,
+                    follow_up: None,
                 };
                 score_review::score(&review, &case.expect)
             }

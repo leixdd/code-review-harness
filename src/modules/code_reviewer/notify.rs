@@ -15,12 +15,13 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub fn queued(id: Uuid, stored: &StoredRequest, trigger: &str, queued_ahead: i64) -> Value {
+/// `follows`: the earlier review a follow-up follows (null for a first review).
+pub fn queued(id: Uuid, stored: &StoredRequest, trigger: &str, queued_ahead: i64, follows: Option<Uuid>) -> Value {
     let pull = match (&stored.pull_repo, stored.pull_number) {
         (Some(repo), Some(number)) => json!({ "repo": repo, "number": number }),
         _ => Value::Null,
     };
-    json!({ "id": id, "pull": pull, "trigger": trigger, "queued_ahead": queued_ahead })
+    json!({ "id": id, "pull": pull, "trigger": trigger, "queued_ahead": queued_ahead, "follows": follows })
 }
 
 pub fn id(id: Uuid) -> Value {
@@ -36,7 +37,12 @@ pub fn progress(id: Uuid, p: &Progress) -> Value {
 }
 
 pub fn finished(id: Uuid, review: &Review, posted_url: Option<&str>) -> Value {
-    json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url })
+    // A follow-up's counts: new, already reported, earlier lines changed.
+    let follow_up = review.follow_up.as_ref().map(|u| {
+        let (new, already) = u.counts(&review.findings);
+        json!({ "new": new, "already_reported": already, "lines_changed": u.lines_changed.len() })
+    });
+    json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url, "follow_up": follow_up })
 }
 
 pub fn failed(id: Uuid) -> Value {
@@ -85,14 +91,14 @@ pub async fn queue_changed(pool: &PgPool, events: &Events) {
 }
 
 /// `review.queued` alone, with how many wait before it.
-pub async fn queued_only(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
+pub async fn queued_only(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str, follows: Option<Uuid>) {
     let ahead = db::queued_ahead(pool, id).await.unwrap_or(0);
-    events.publish("review.queued", queued(id, stored, trigger, ahead));
+    events.publish("review.queued", queued(id, stored, trigger, ahead, follows));
 }
 
 /// `review.queued` (with how many wait before it), then `queue.changed`.
-pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
-    queued_only(pool, events, id, stored, trigger).await;
+pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str, follows: Option<Uuid>) {
+    queued_only(pool, events, id, stored, trigger, follows).await;
     queue_changed(pool, events).await;
 }
 
@@ -110,12 +116,12 @@ mod tests {
     fn each_payload_has_exactly_the_documented_keys() {
         let id = Uuid::nil();
         let pull = StoredRequest { pull_repo: Some("o/n".into()), pull_number: Some(12), guidelines: Some("SECRET GUIDELINES".into()), ..StoredRequest::default() };
-        let q = queued(id, &pull, "auto", 2);
-        assert_eq!(keys(&q), ["id", "pull", "queued_ahead", "trigger"]);
+        let q = queued(id, &pull, "auto", 2, Some(id));
+        assert_eq!(keys(&q), ["follows", "id", "pull", "queued_ahead", "trigger"]);
         assert_eq!(q["pull"], json!({"repo": "o/n", "number": 12}));
         assert!(!q.to_string().contains("SECRET"), "the guidelines never travel: {q}");
         let pasted = StoredRequest { diff_file: Some("x.diff".into()), ..StoredRequest::default() };
-        assert_eq!(queued(id, &pasted, "manual", 0)["pull"], Value::Null);
+        assert_eq!(queued(id, &pasted, "manual", 0, None)["pull"], Value::Null);
         assert_eq!(keys(&stage(id, "reviewing")), ["id", "stage"]);
         assert_eq!(keys(&progress(id, &Progress::default())), ["batches_done", "batches_total", "checks_done", "checks_total", "id"]);
         assert_eq!(keys(&failed(id)), ["id"]);
@@ -136,8 +142,8 @@ mod tests {
         }))
         .unwrap();
         let v = finished(Uuid::nil(), &review, None);
-        assert_eq!(keys(&v), ["findings", "headline", "id", "posted_url", "status"]);
-        assert_eq!(v["findings"], 1);
+        assert_eq!(keys(&v), ["findings", "follow_up", "headline", "id", "posted_url", "status"]);
+        assert_eq!((v["findings"].as_u64(), &v["follow_up"]), (Some(1), &Value::Null));
         assert!(!v.to_string().contains("COMMENT-TEXT") && !v.to_string().contains("TITLE-TEXT"), "{v}");
     }
 }

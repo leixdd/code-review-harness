@@ -92,7 +92,7 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
     let row = db::insert(&state.pool, id, &stored).await?;
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
-    notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger).await;
+    notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger, None).await;
     state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(row, true))))
 }
@@ -233,6 +233,9 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
     if let Some(on) = settings.auto_post {
         db::set_auto_post(&state.pool, row.id, on).await?;
     }
+    if let Some(on) = settings.review_new_commits {
+        db::set_review_new_commits(&state.pool, row.id, on).await?;
+    }
     state.events.publish("repository.changed", notify::repository(row.id));
     Ok(Json(find_repository(&state, &id).await?.into()))
 }
@@ -257,9 +260,13 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
     let name = row.full_name.clone();
     let pulls = on_host(&state, "listing the pull requests", move |host| list_pull_requests::list(host, &name)).await?.map_err(bad_gateway)?;
     let latest = db::latest_per_pull(&state.pool, row.id).await?;
+    let numbers: Vec<i32> = pulls.iter().map(|p| p.number.min(i32::MAX as u64) as i32).collect();
+    let all = db::reviews_of_pulls(&state.pool, row.id, &numbers).await?;
     let list: Vec<serde_json::Value> = pulls
         .into_iter()
         .map(|p| {
+            // Every review of it, oldest first: the first, then follow-ups.
+            let reviews: Vec<serde_json::Value> = all.iter().filter(|r| r.pr_number.is_some_and(|n| n as u64 == p.number)).map(model::pull_review_json).collect();
             let review = latest.iter().find(|r| r.pr_number.is_some_and(|n| n as u64 == p.number)).map(|r| {
                 json!({
                     "id": r.id,
@@ -277,6 +284,7 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
             });
             let mut v = serde_json::to_value(&p).unwrap_or_default();
             v["review"] = review.unwrap_or(serde_json::Value::Null);
+            v["reviews"] = serde_json::Value::Array(reviews);
             v
         })
         .collect();
@@ -284,8 +292,11 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
 }
 
 /// `POST /api/repositories/{id}/pulls/{number}/reviews`: queues a review
-/// of the pull request (the Review button). Whether it is posted when it
-/// finishes is the repository's `auto_post`.
+/// of the pull request (the Review and Review again buttons). When an
+/// earlier review of it finished, only the commits since its head are
+/// reviewed (a follow-up), unless `full` is true; 409 when there are none,
+/// or when a review of it is queued or running. Whether it is posted when
+/// it finishes is the repository's `auto_post`.
 pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(String, String)>, ApiJson(new): ApiJson<NewPullReview>) -> Result<impl IntoResponse, ApiError> {
     let row = find_repository(&state, &id).await?;
     let number: u64 = number.parse().ok().filter(|n| *n > 0).ok_or_else(|| ApiError::not_found("pull request"))?;
@@ -293,13 +304,27 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     let name = row.full_name.clone();
     let pull = on_host(&state, "reading the pull request", move |host| host.pull(&name, number)).await?.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     let queued = model::queue_pull(&row, &pull, Trigger::Manual, guidelines, checks);
-    let review = db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await?;
+    let earlier = if new.full == Some(true) { None } else { db::latest_done(&state.pool, row.id, queued.number).await? };
+    let earlier = model::follow_from(earlier.as_ref(), &pull.head_sha).map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+    let queued = queued.following(earlier);
+    let Some(review) = db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await? else {
+        return Err(ApiError::new(StatusCode::CONFLICT, model::IN_FLIGHT));
+    };
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
-    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name()).await;
+    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), queued.follows).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
+}
+
+/// `GET /api/repositories/{id}/pulls/{number}/reviews`: every review of
+/// one pull request here, oldest first (no GitHub request).
+pub async fn pull_reviews(State(state): AppState, Path((id, number)): Path<(String, String)>) -> Result<Json<serde_json::Value>, ApiError> {
+    let row = find_repository(&state, &id).await?;
+    let number: i32 = number.parse().ok().filter(|n| *n > 0).ok_or_else(|| ApiError::not_found("pull request"))?;
+    let rows = db::reviews_of_pulls(&state.pool, row.id, &[number]).await?;
+    Ok(Json(json!({ "number": number, "reviews": rows.iter().map(model::pull_review_json).collect::<Vec<_>>() })))
 }
 
 /// `GET /api/reviews/{id}/post-preview`: the words the review would be

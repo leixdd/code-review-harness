@@ -26,12 +26,13 @@ src/
     index_repository/ read_context/   (the context beyond the diff, no model)
     review_changes/ check_finding/   (each with instructions.rs and prompts/)
     estimate/ report/ score_review/ calibrate_checks/
-    list_pull_requests/ fetch_pull_request/ post_review/   (a git host's pull requests)
+    list_pull_requests/ fetch_pull_request/ post_review/ match_findings/   (a git host's pull requests; follow-ups)
   config/          2  (open) the run's configuration, built on the tools
     guidelines.rs     which guidelines a review uses; guidelines/<stack>.md, the defaults
     run_prompts.rs    the run's instructions: every model tool's files and the guidelines
   pipeline.rs      3  a review: the tools in order, usage, the result; drafting and posting it to its pull request
   pipeline/evaluate.rs 3  the evaluation set (devtools/eval) run through the review, scored by score_review
+  pipeline/follow_up.rs 3 a follow-up review of a pull request: its findings matched against the earlier ones (match_findings)
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
@@ -58,13 +59,13 @@ web/                  the web shell: index.html, app.css, js/shell/ (app, regist
 
 ## A review, stage by stage (`pipeline::run`)
 
-1. **Fetching.** `fetch_diff` (a checkout), the pasted text, or `fetch_pull_request` (a pull request on GitHub: its diff and head commit, and the repository's guidelines and root `package.json` read at its base branch).
+1. **Fetching.** `fetch_diff` (a checkout), the pasted text, or `fetch_pull_request` (a pull request on GitHub: its diff and head commit, and the repository's guidelines and root `package.json` read at its base branch; for a follow-up, only the commits since an earlier head when the head descends from it, else the whole pull request with the reason, decision 0029).
 2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `scan_dependencies::extract` reads the packages the change adds from the dependency files (lock files stay out of the model's batches); `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
    Then, when the change adds a package and a source is on, the stage `dependencies` is reported and `scan_dependencies::scan` looks them up in the sources of known vulnerabilities (OSV.dev, CISA KEV; no model, `usage.stages["dependencies"]`); a source not reached lists the dependency file as not checked (decision 0025).
    Then, when the context is on (`--context`, `REVIEWER_CONTEXT`, on by default) and the review has a repository to read (a checkout at the head reviewed or its working tree, a pull request's head commit on GitHub, an evaluation case's `repo/`), the stage `indexing` is reported: `index_repository` indexes the repository's names and definitions (each file's symbols cached by content id: the server's `symbols` table, or memory), `read_context` chooses each batch's unchanged code within a budget, and `scan_secrets::redact_lines` redacts it like the diff (`usage.stages["indexing"]`; decision 0027). A failure to index never fails the review: it goes on without context and `review.context` says why.
 3. **Reviewing.** `review_changes` per batch, three at a time, with its context when there is some (a marked block after the diff). A batch with no usable answer after three attempts is listed as not reviewed.
 4. **Checking.** `check_finding` per finding, four at a time, on the decision model when there is a key for it (`pipeline::checker`; decision 0023), else on the chat model, each with its own smaller context when there is an index. Labels only. The decision model's lines are `config.check_lines` when given (a flag, or the decision model's profile the server reads; decision 0026), else the instruction file's; the run records them in `usage.decision_lines`.
-5. **Reporting.** The `Review` is put together: `complete`, `incomplete` (anything that should have been looked at and was not) or `nothing_to_review`. Only `complete` with no findings means clean.
+5. **Reporting.** The `Review` is put together: `complete`, `incomplete` (anything that should have been looked at and was not) or `nothing_to_review`. Only `complete` with no findings means clean. A follow-up's findings are matched against the earlier ones (`match_findings`, `pipeline/follow_up.rs`): `review.follow_up` says which were already reported and which earlier lines the new commits changed; the posted draft leaves the reported ones out.
 
 `pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 (the context included) and stop: no model is called.
 

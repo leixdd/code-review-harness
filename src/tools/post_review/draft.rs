@@ -266,14 +266,46 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+fn footer(body: &mut String) {
+    body.push_str(FOOTER_START);
+    body.push_str(" the in-house reviewer. It only comments: it never approves or requests changes.</sub>\n");
+}
+
+/// A follow-up with nothing new to post: the summary alone (how it ended,
+/// the follow-up's counts, and what could not be reviewed, so an
+/// incomplete review never reads as clean), no line comments.
+fn short_follow_up(review: &Review, mut body: String) -> Draft {
+    let missed: Vec<_> = review.skipped.iter().filter(|s| !s.by_design).collect();
+    if !missed.is_empty() {
+        body.push_str("\n### Not reviewed\n\n");
+        for s in missed {
+            body.push_str(&format!("- {}: {}\n", code(&s.file), neutralise(&s.reason)));
+        }
+    }
+    if body.chars().count() > MAX_BODY_CHARS {
+        body = body.chars().take(MAX_BODY_CHARS).collect::<String>() + "\n\n(The rest was cut: GitHub takes no longer summary.)\n";
+    }
+    footer(&mut body);
+    Draft { body, comments: Vec::new(), listed_in_body: Vec::new() }
+}
+
 /// The review as one pull request review: a summary and a comment per
 /// finding the check did not reject. Pure: nothing is sent.
 pub fn draft(review: &Review) -> Draft {
-    let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !f.rejected()).collect();
+    // A follow-up posts only what an earlier review did not report.
+    let follow = review.follow_up.as_ref();
+    let reported_before = |f: &Finding| follow.is_some_and(|u| u.already(&f.id));
+    let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f)).collect();
     kept.sort_by_key(|f| f.severity);
     let (inline, over) = kept.split_at(kept.len().min(MAX_INLINE));
 
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
+    if let Some(u) = follow {
+        body.push_str(&format!("\n{}\n", neutralise(&u.line(&review.findings))));
+        if kept.is_empty() {
+            return short_follow_up(review, body);
+        }
+    }
     let g = &review.guidelines;
     let source = match g.source {
         GuidelinesSource::Request => "given with the request".to_string(),
@@ -316,7 +348,14 @@ pub fn draft(review: &Review) -> Draft {
             body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f)));
         }
     }
-    let doubtful: Vec<&Finding> = review.findings.iter().filter(|f| f.rejected()).collect();
+    if let Some(u) = follow.filter(|u| !u.lines_changed.is_empty()) {
+        body.push_str("\n### Earlier findings whose lines were changed\n\nThe new commits changed or removed the lines these point at. Whether the problem is gone was not checked.\n\n");
+        for c in &u.lines_changed {
+            let f = &c.finding;
+            body.push_str(&format!("- **{}** {} {}\n", f.severity.name().to_uppercase(), code(&format!("{}:{}", f.file, f.line)), title(&f.title)));
+        }
+    }
+    let doubtful: Vec<&Finding> = review.findings.iter().filter(|f| f.rejected() && !reported_before(f)).collect();
     if !doubtful.is_empty() {
         body.push_str("\n### Likely false positives\n\nThe check disagreed with these, so they are not posted on lines. They are kept so you can judge.\n\n");
         for f in doubtful {
@@ -339,8 +378,7 @@ pub fn draft(review: &Review) -> Draft {
     if body.chars().count() > MAX_BODY_CHARS {
         body = body.chars().take(MAX_BODY_CHARS).collect::<String>() + "\n\n(The rest was cut: GitHub takes no longer summary.)\n";
     }
-    body.push_str(FOOTER_START);
-    body.push_str(" the in-house reviewer. It only comments: it never approves or requests changes.</sub>\n");
+    footer(&mut body);
 
     Draft {
         body,
@@ -381,6 +419,7 @@ mod tests {
             checked: true,
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()) },
             context: None,
+            follow_up: None,
         }
     }
 
@@ -406,6 +445,49 @@ mod tests {
         decided.check = Some(Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.55), by: CheckedBy::Decision });
         assert!(comment(&decided).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided));
         assert!(d.listed_in_body.is_empty());
+    }
+
+    fn follow_up(already: &[&str]) -> crate::shared::types::FollowUp {
+        use crate::shared::types::{FollowUp, LinesChanged, SameAs};
+        FollowUp {
+            since: "aaaaaaa1".into(),
+            head: "bbbbbbb2".into(),
+            whole: None,
+            already_reported: already.iter().map(|id| SameAs { finding_id: id.to_string(), review_id: "r1".into(), earlier_id: "f-9".into() }).collect(),
+            lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-7", Severity::Major, None) }],
+            earlier: 3,
+            carried: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_follow_up_posts_only_new_findings_and_says_what_it_left_out() {
+        let mut r = review(vec![finding("f-1", Severity::Minor, Some(Verdict::Confirmed)), finding("f-2", Severity::Critical, Some(Verdict::Confirmed)), finding("f-3", Severity::Major, Some(Verdict::Rejected))]);
+        r.follow_up = Some(follow_up(&["f-2"]));
+        let d = draft(&r);
+        assert_eq!(d.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-1"]);
+        assert!(d.body.contains("Follow-up of the commits since aaaaaaa (now bbbbbbb): 1 new finding, 1 already reported (not repeated), 1 earlier finding whose lines were changed."), "{}", d.body);
+        assert!(d.body.contains("Findings: 1 minor (1 comment on the lines below)."));
+        assert!(d.body.contains("### Earlier findings whose lines were changed") && d.body.contains("Whether the problem is gone was not checked."));
+        // Nothing new: the summary alone.
+        r.follow_up = Some(follow_up(&["f-1", "f-2"]));
+        let d = draft(&r);
+        assert!(d.comments.is_empty() && d.listed_in_body.is_empty());
+        assert!(d.body.contains("0 new findings, 2 already reported (not repeated)") && !d.body.contains("### "), "{}", d.body);
+        assert!(d.body.contains("Posted by the in-house reviewer"));
+        // Still honest when incomplete: what was not reviewed is said.
+        r.status = Status::Incomplete;
+        r.skipped.push(Skipped { file: "x.ts".into(), reason: "the review request got no usable answer".into(), by_design: false });
+        let d = draft(&r);
+        assert!(d.body.contains("This is not a clean result.") && d.body.contains("### Not reviewed\n\n- `x.ts`"), "{}", d.body);
+        assert!(!d.body.contains("package-lock.json"));
+        // History rewritten: said, and no claim about earlier lines.
+        let mut u = follow_up(&["f-1", "f-2"]);
+        u.whole = Some("its history was rewritten (force-pushed): aaaaaaa is no longer part of it, so the whole pull request was reviewed".into());
+        u.lines_changed.clear();
+        r.follow_up = Some(u);
+        let body = draft(&r).body;
+        assert!(body.contains("Follow-up of bbbbbbb, reviewed whole: its history was rewritten") && body.contains("which earlier lines changed is not known"), "{body}");
     }
 
     #[test]

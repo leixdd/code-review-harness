@@ -7,7 +7,7 @@
 //! The token is sent only in the `Authorization` header and never appears
 //! in an error or a log line.
 
-use super::types::{FileEntry, PostedReview, PullRequest, RepoInfo, ReviewPost, Tree};
+use super::types::{Comparison, FileEntry, PostedReview, PullRequest, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
@@ -40,6 +40,13 @@ pub trait GitHost: Sync {
     fn tree(&self, full_name: &str, sha: &str) -> Result<Tree> {
         let _ = (full_name, sha);
         bail!("this git host cannot list a repository's files")
+    }
+    /// How `head` compares with `base` (two commit ids), and, when `head`
+    /// descends from `base` (`ahead`), the unified diff between them. A
+    /// host that cannot compare says so as an error.
+    fn compare(&self, full_name: &str, base: &str, head: &str) -> Result<Comparison> {
+        let _ = (full_name, base, head);
+        bail!("this git host cannot compare two commits")
     }
 }
 
@@ -222,6 +229,18 @@ fn tree_of(v: &Value) -> Result<Tree> {
     Ok(Tree { files, truncated: v["truncated"].as_bool().unwrap_or(false) })
 }
 
+/// The status of GitHub's comparison JSON: one of the four words it uses.
+fn comparison_status(v: &Value) -> Result<String> {
+    match v["status"].as_str() {
+        Some(s @ ("ahead" | "behind" | "diverged" | "identical")) => Ok(s.to_string()),
+        _ => bail!("GitHub's answer is not a comparison of two commits"),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
 /// Each `/`-separated part of a path, percent-encoded where needed.
 fn encode_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
@@ -331,6 +350,21 @@ impl GitHost for GitHubApi {
         crate::shared::git::check_revision(sha)?;
         let v = self.json(&format!("/repos/{full_name}/git/trees/{}?recursive=1", encode(sha)), &format!("the files of {full_name} at {sha}"))?;
         tree_of(&v)
+    }
+
+    fn compare(&self, full_name: &str, base: &str, head: &str) -> Result<Comparison> {
+        crate::shared::git::check_revision(base)?;
+        crate::shared::git::check_revision(head)?;
+        let path = format!("/repos/{full_name}/compare/{}...{}", encode(base), encode(head));
+        let what = format!("the comparison of {} and {} in {full_name}", short(base), short(head));
+        // `per_page=1`: only the status is read, not the commits listed.
+        let v = self.json(&format!("{path}?per_page=1"), &what)?;
+        let status = comparison_status(&v)?;
+        if status != "ahead" {
+            return Ok(Comparison { status, diff: String::new() });
+        }
+        let resp = self.send(Self::client()?.get(self.url(&path)), "application/vnd.github.v3.diff", &what)?;
+        Ok(Comparison { status, diff: resp.text().with_context(|| format!("reading {what}"))? })
     }
 
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
@@ -451,5 +485,17 @@ mod tests {
         assert_eq!(tree.files, [FileEntry { path: "src/a.rs".into(), blob: Some("b1".into()), size: 120 }]);
         assert!(tree.truncated && tree_of(&serde_json::json!({"message": "x"})).is_err());
         assert!(!format!("{api:?}").contains("ghp_secret"));
+    }
+
+    #[test]
+    fn a_comparison_is_read_by_its_status_and_a_revision_that_could_be_an_option_is_refused() {
+        assert_eq!(comparison_status(&serde_json::json!({"status": "ahead", "ahead_by": 2})).unwrap(), "ahead");
+        assert_eq!(comparison_status(&serde_json::json!({"status": "diverged"})).unwrap(), "diverged");
+        assert!(comparison_status(&serde_json::json!({"status": "weird"})).is_err());
+        assert!(comparison_status(&serde_json::json!({"message": "Not Found"})).is_err());
+        // Checked before anything is sent: the address is never reached.
+        let api = GitHubApi { api_url: "http://127.0.0.1:9".into(), token: None };
+        assert!(api.compare("a/b", "--upload-pack=x", "abc").is_err());
+        assert!(api.compare("a/b", "abc", "-x").unwrap_err().to_string().contains("-x"));
     }
 }

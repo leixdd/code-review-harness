@@ -32,11 +32,14 @@ pub struct ReviewRow {
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_url: Option<String>,
     pub post_error: Option<String>,
+    /// The earlier review a follow-up follows, and the head it covered.
+    pub follows: Option<Uuid>,
+    pub since_sha: Option<String>,
 }
 
 macro_rules! columns {
     () => {
-        "id, status, stage, progress, request, result, usage, prompts, error, created_at, started_at, finished_at, repository_id, pr_number, head_sha, trigger, post, posted_at, posted_url, post_error"
+        "id, status, stage, progress, request, result, usage, prompts, error, created_at, started_at, finished_at, repository_id, pr_number, head_sha, trigger, post, posted_at, posted_url, post_error, follows, since_sha"
     };
 }
 
@@ -52,11 +55,14 @@ pub struct RepositoryRow {
     pub created_at: DateTime<Utc>,
     /// Reviews of its pull requests kept.
     pub reviews: i64,
+    /// Review the new commits of a pull request reviewed here (with
+    /// automatic review on).
+    pub review_new_commits: bool,
 }
 
 macro_rules! repository {
     () => {
-        "SELECT r.id, r.full_name, r.auto_review, r.auto_since, r.auto_post, r.last_polled_at, r.last_error, r.created_at,
+        "SELECT r.id, r.full_name, r.auto_review, r.auto_since, r.auto_post, r.last_polled_at, r.last_error, r.created_at, r.review_new_commits,
                 (SELECT count(*) FROM reviews v WHERE v.repository_id = r.id) AS reviews
          FROM repositories r "
     };
@@ -66,10 +72,25 @@ pub async fn insert(pool: &PgPool, id: Uuid, request: &StoredRequest) -> sqlx::R
     sqlx::query_as(concat!("INSERT INTO reviews (id, request) VALUES ($1, $2) RETURNING ", columns!())).bind(id).bind(Json(request)).fetch_one(pool).await
 }
 
-/// Queues a review of a pull request.
-pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Result<ReviewRow> {
-    sqlx::query_as(concat!(
-        "INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+/// The advisory lock every queueing of a pull request review takes.
+const QUEUE_PULL_LOCK: i64 = 1_000_002;
+
+/// Queues a review of a pull request, unless one of the same pull request
+/// is queued or running (`None`). The check and the insert are one
+/// transaction under one advisory lock, so two cannot both pass it.
+pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Result<Option<ReviewRow>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(QUEUE_PULL_LOCK).execute(&mut *tx).await?;
+    let busy: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status IN ('queued', 'running'))")
+        .bind(q.repository_id)
+        .bind(q.number)
+        .fetch_one(&mut *tx)
+        .await?;
+    if busy {
+        return Ok(None);
+    }
+    let row = sqlx::query_as(concat!(
+        "INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post, follows, since_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
         columns!()
     ))
     .bind(id)
@@ -79,8 +100,61 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
     .bind(&q.head_sha)
     .bind(q.trigger.name())
     .bind(q.post)
-    .fetch_one(pool)
+    .bind(q.follows)
+    .bind(&q.since_sha)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
+/// The newest finished review of a pull request.
+pub async fn latest_done(pool: &PgPool, repository_id: Uuid, number: i32) -> sqlx::Result<Option<ReviewRow>> {
+    sqlx::query_as(concat!("SELECT ", columns!(), " FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1"))
+        .bind(repository_id)
+        .bind(number)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The reviews of these pull requests of a repository, oldest first.
+pub async fn reviews_of_pulls(pool: &PgPool, repository_id: Uuid, numbers: &[i32]) -> sqlx::Result<Vec<ReviewRow>> {
+    sqlx::query_as(concat!("SELECT ", columns!(), " FROM reviews WHERE repository_id = $1 AND pr_number = ANY($2) ORDER BY created_at"))
+        .bind(repository_id)
+        .bind(numbers)
+        .fetch_all(pool)
+        .await
+}
+
+/// What the poller needs to know of each reviewed pull request of a
+/// repository (`model::to_follow_up`).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct PullHistory {
+    pub pr_number: i32,
+    /// A review of it is queued or running.
+    pub in_flight: bool,
+    /// The head of its newest review of any status (what was last tried).
+    pub newest_head: Option<String>,
+    /// Its newest finished review and the head it covered.
+    pub done_id: Option<Uuid>,
+    pub done_head: Option<String>,
+}
+
+pub async fn pull_history(pool: &PgPool, repository_id: Uuid) -> sqlx::Result<Vec<PullHistory>> {
+    sqlx::query_as(
+        "SELECT n.pr_number,
+                EXISTS (SELECT 1 FROM reviews b WHERE b.repository_id = $1 AND b.pr_number = n.pr_number AND b.status IN ('queued', 'running')) AS in_flight,
+                n.head_sha AS newest_head, d.id AS done_id, d.head_sha AS done_head
+         FROM (SELECT DISTINCT ON (pr_number) pr_number, head_sha FROM reviews WHERE repository_id = $1 AND pr_number IS NOT NULL ORDER BY pr_number, created_at DESC) n
+         LEFT JOIN LATERAL (SELECT id, head_sha FROM reviews WHERE repository_id = $1 AND pr_number = n.pr_number AND status = 'done' ORDER BY created_at DESC LIMIT 1) d ON true",
+    )
+    .bind(repository_id)
+    .fetch_all(pool)
     .await
+}
+
+pub async fn set_review_new_commits(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+    sqlx::query("UPDATE repositories SET review_new_commits = $2 WHERE id = $1").bind(id).bind(on).execute(pool).await.map(|_| ())
 }
 
 pub async fn get(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<ReviewRow>> {

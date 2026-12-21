@@ -9,7 +9,8 @@
 //! `GET|PUT /settings` (reviews running at once); GitHub:
 //! `GET /github`, `POST|GET /repositories`, `GET|PUT|DELETE
 //! /repositories/{id}`, `GET /repositories/{id}/pulls`,
-//! `POST /repositories/{id}/pulls/{number}/reviews`; the decision model's
+//! `GET|POST /repositories/{id}/pulls/{number}/reviews` (a pull request's
+//! reviews; a review, or a follow-up of the commits since the last); the decision model's
 //! calibration (`calibration.rs`): `GET /calibration`,
 //! `POST /calibration/runs`, `POST /calibration/runs/import`,
 //! `PUT|DELETE /calibration/lines`,
@@ -103,7 +104,7 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/repositories", post(api::connect).get(api::repositories))
         .route("/repositories/{id}", get(api::repository).put(api::update_repository).delete(api::remove_repository))
         .route("/repositories/{id}/pulls", get(api::pulls))
-        .route("/repositories/{id}/pulls/{number}/reviews", post(api::review_pull))
+        .route("/repositories/{id}/pulls/{number}/reviews", post(api::review_pull).get(api::pull_reviews))
         .route("/calibration", get(calibration::get))
         .route("/calibration/runs", post(calibration::start_run))
         .route("/calibration/runs/import", post(calibration::import))

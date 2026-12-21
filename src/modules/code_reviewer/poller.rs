@@ -2,8 +2,12 @@
 //! automatic review on is asked for its open pull requests, and each one
 //! opened since automatic review was switched on that has no review yet is
 //! queued (trigger `auto`; posted when it finishes if the repository's
-//! `auto_post` is on). Which ones is `model::to_auto_review`. One
-//! repository's failure is recorded on it and never stops the others.
+//! `auto_post` is on). Which ones is `model::to_auto_review`. With the
+//! repository's `review_new_commits` on, a pull request reviewed here whose
+//! head moved since its newest finished review gets a follow-up review of
+//! the commits since (`model::to_follow_up`), never while another review
+//! of it is queued or running (`db::insert_pull`). One repository's
+//! failure is recorded on it and never stops the others.
 //! Each queued review is published (`review.queued`), then, once per
 //! repository per look, `queue.changed` and `pulls.changed`; a worker is
 //! woken only after that, so `review.queued` comes before `review.started`.
@@ -67,18 +71,30 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
         eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
         "Reading this repository's reviews failed.".to_string()
     })?;
+    let mut to_queue: Vec<model::QueuedPull> = model::to_auto_review(&pulls, &reviewed, since).into_iter().map(|p| model::queue_pull(repository, p, Trigger::Auto, None, true)).collect();
+    // New commits on pull requests reviewed here: a follow-up each.
+    if repository.review_new_commits {
+        let history = db::pull_history(&state.pool, repository.id).await.map_err(|e| {
+            eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
+            "Reading this repository's reviews failed.".to_string()
+        })?;
+        for (pull, follows, head) in model::to_follow_up(&pulls, &history) {
+            to_queue.push(model::queue_pull(repository, pull, Trigger::Auto, None, true).following(Some((follows, head))));
+        }
+    }
     let mut queued = 0;
     let mut failed = None;
-    for pull in model::to_auto_review(&pulls, &reviewed, since) {
-        let q = model::queue_pull(repository, pull, Trigger::Auto, None, true);
+    for q in to_queue {
         match db::insert_pull(&state.pool, Uuid::new_v4(), &q).await {
-            Ok(row) => {
+            Ok(Some(row)) => {
                 queued += 1;
-                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name()).await;
+                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), q.follows).await;
             }
+            // One was queued meanwhile (the Review button): it covers it.
+            Ok(None) => {}
             Err(e) => {
-                eprintln!("automatic review: queueing #{} of {} failed: {e}", pull.number, repository.full_name);
-                failed = Some(format!("Queueing pull request #{} failed.", pull.number));
+                eprintln!("automatic review: queueing #{} of {} failed: {e}", q.number, repository.full_name);
+                failed = Some(format!("Queueing pull request #{} failed.", q.number));
                 break;
             }
         }
@@ -117,6 +133,7 @@ mod tests {
             last_error: None,
             created_at: now,
             reviews: 0,
+            review_new_commits: true,
         };
         assert!(!worth_telling(&r, None, 0));
         assert!(worth_telling(&r, None, 1));
