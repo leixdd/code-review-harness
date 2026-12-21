@@ -6,7 +6,7 @@
 |---|---|
 | Category | general |
 | In | The characters of each batch's whole request, whether findings are checked, the prices per million tokens. |
-| Out | `Estimate`: tokens and dollars for the review and the checks, `total_usd`, and `up_to_usd` (every request asked three times). |
+| Out | `Estimate`: tokens and dollars for the review and the checks, `total_usd`, and `up_to_usd` (every request asked three times), `priced` (true on the API; set false by the run on a login with no per-call price, where the dollars are then 0 and mean nothing) and `no_price`, the sentence saying why. |
 | Model | None. Costs nothing. |
 | Used by | `src/pipeline.rs` |
 

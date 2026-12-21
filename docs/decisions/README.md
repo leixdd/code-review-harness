@@ -25,6 +25,8 @@ One record per decision, in [MADR](https://adr.github.io/madr/) format. A decisi
 | [0017](0017-the-backend-is-a-rest-api-independent-of-its-front-ends.md) | The backend is a REST API independent of its front ends | Owner |
 | [0018](0018-a-queue-with-a-configurable-limit-on-reviews-running-at-once.md) | A queue with a configurable limit on reviews running at once | Owner (3 by default, set in the page); enforcement by the implementer, not yet reviewed |
 | [0019](0019-changes-are-reviewed-by-the-harness-itself.md) | Changes to the harness are reviewed by the harness itself | Owner |
+| [0020](0020-command-line-coding-agents-in-headless-mode-as-model-providers.md) | Command-line coding agents (Claude Code, OpenCode) in headless mode as model providers | Owner (the providers); how they are run (stdin, empty folder, no tools, honest cost) by the implementer, not yet reviewed |
+| [0021](0021-real-time-updates-over-a-websocket-as-notifications-on-an-in-process-bus.md) | Real-time updates over a WebSocket, as notifications on an in-process bus | Owner (real time over a WebSocket, top priority); notification payloads with a REST refetch, the in-process bus and polling as the fallback by the implementer, not yet reviewed |
 
 ## Not decided yet
 

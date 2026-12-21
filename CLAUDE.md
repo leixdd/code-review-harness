@@ -16,6 +16,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 devtools/arch/check-deps.sh            # before committing
 NOVITA_API_KEY=... ./target/release/reviewer <checkout> --base main [--head <branch>]
+REVIEWER_PROVIDER=claude-cli ./target/release/reviewer <checkout> --base main   # or opencode-cli: the machine's login, no key
 ./target/release/reviewer <checkout> --base main --show-prompt     # no key, no model
 ./target/release/reviewer --pr owner/name#12 [--post]              # a GitHub pull request (token: env or `gh auth login`)
 DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... ./target/release/reviewer-server
@@ -23,7 +24,7 @@ DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... 
 
 ## Rules
 
-- All AI calls go through `ChatModel` in `src/platform/provider.rs`, and each is counted in a `ChatUsage`. Nothing else names a provider or a model.
+- All AI calls go through `ChatModel` in `src/platform/provider.rs`, and each is counted in a `ChatUsage`. Nothing else names a provider or a model. A command-line agent (Claude Code, OpenCode) gets the prompt on stdin, never in its arguments, and runs in an empty folder with no tools.
 - What a model is told lives in Markdown with its owner (`src/tools/<tool>/prompts/`, `src/config/guidelines/`), never as a string in code, except the reply formats the parsers depend on. A new model call is a new tool.
 - The diff is untrusted data: it goes to a model only inside the marked block, after `scan_secrets` has redacted it; nothing from a diff or a reply is executed; model and repository text reaches the page only as text.
 - A review never reports more than it did: a failed batch makes it `incomplete`; only `complete` with no findings is clean. Checks label findings and never remove them. Severities are kept as given.
@@ -52,4 +53,8 @@ Also one real review through the server and page (9 findings, $0.0071). Not yet 
 
 GitHub pull requests (2026-12-21): connecting a repository, listing its open pull requests, reviewing one with a button, automatic review of new pull requests (polling), posting the review as one GitHub review that only comments (a per-repository toggle, with a preview-and-edit step when it is off), the token from the environment or the machine's `gh` login, an API-only server mode (`REVIEWER_WEB_DIR=none`; every route in `docs/api.md`), and a queue with a limit on reviews running at once set on the Settings page (default 3). 64 unit tests; run end to end against a stand-in GitHub API and model (connect, list, manual review posted, auto post off with an edited post from the page, automatic review of pull requests opened after the switch, the 422 fallback, the `gh` token source, no token, API-only, the concurrency limit; the pages at 1280 light and 390 dark). Run against GitHub itself on 2026-12-21, on this repository's own test pull requests #1 and #2 (closed since): in API-only mode, a pull request opened after automatic review was switched on was reviewed and posted about 30 s later (one comment-only review, 5 line comments); through the page, a second one the same way (6 line comments), and a manual review with automatic posting off, previewed, edited and posted with one comment left out (7 of 8 line comments, the edited summary). All planted bugs in both test changes were found. Recorded with `devtools/ui/demo/rec-pull-requests.js`.
 
-Not built yet: a page for editing each stack's guidelines; whole-file context beyond the diff; Japanese for the page; a costs module and budget.
+Claude Code and OpenCode in headless mode as model providers (B-31, decision 0020, 2026-12-21): `REVIEWER_PROVIDER=claude-cli` or `opencode-cli` runs each call as the program on the machine's login (prompt on stdin, a fresh empty folder, no tools, a timeout); usage records the provider, no cost on a login, and the tool's own dollar figure kept apart as "reported by the tool"; the page and `GET /api/settings` show which model source is used. 79 unit tests; tested with a fake program runner, harmless real programs (cat, pwd, sleep) and the CLI end to end against a stand-in `claude` script; Claude Code's flags read from `claude --help` 2.1.353, OpenCode's from its source; neither run end to end with a real prompt yet (the owner will try OpenCode on their machine).
+
+Real-time updates (B-32, 2026-12-21, decision 0021): the server publishes what its jobs do on an in-process event bus (`server/events`), served as a WebSocket at `GET /api/events` (also API-only); the page keeps one connection (`web/js/shell/live.js`), shows the review running now in its header and updates every view from events, polling only while the socket is down. 76 unit tests (one connects a real WebSocket client). Run against the stand-ins: the event sequences of a manual and an automatic pull request review, a pull request picked up by the poller appearing on the open repository page without a reload, no API requests over 20 s idle with the socket up, polling resuming while the server was stopped and the page recovering on its own when it restarted; 1280 light and 390 dark without overflow.
+
+Not built yet: a page for editing each stack's guidelines; the subscription's remaining limits on the page; whole-file context beyond the diff; Japanese for the page; a costs module and budget.

@@ -1,18 +1,50 @@
-// The Settings page: how many reviews run at the same time. The limit is
-// the server's (GET/PUT /api/settings); this page shows and sends it.
+// The Settings page: how many reviews run at the same time, and which
+// model the server uses. The limit is the server's (GET/PUT /api/settings);
+// this page shows and sends it. The queue line follows "queue.changed"; the
+// field follows "settings.changed" only while the person is not editing
+// it. Leaving the field with the server's value in it ends the editing;
+// leaving it with another value keeps the person's text and says it is not
+// saved. The model is read-only: it is set where the server is started.
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { fallback, listen } from "./live.js";
 
 export function drawSettings(main) {
-  const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-error" });
+  const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-unsaved max-concurrent-error" });
   const error = h("p", { id: "max-concurrent-error", class: "error", role: "alert" });
   const queue = h("p", { class: "muted", role: "status" }, "Loading…");
   const saved = h("span", { class: "muted", role: "status" });
-  let timer = null;
+  const unsaved = h("span", { id: "max-concurrent-unsaved", class: "help", role: "status" });
+  let stopped = false;
+  let edited = false;
+  let server = null; // the last value from the server
+  function fromServer(value) {
+    server = value;
+    if (!edited && document.activeElement !== input) input.value = value;
+  }
+  input.addEventListener("input", () => {
+    edited = true;
+    clear(unsaved);
+  });
+  input.addEventListener("blur", () => {
+    clear(unsaved);
+    if (server === null) return;
+    if (!edited || Number(input.value) === server) {
+      edited = false;
+      input.value = server;
+    } else {
+      unsaved.append(`Not saved (the saved value is ${server}).`);
+    }
+  });
+  const poll = fallback(() => load(), 5000, () => true);
+  const model = h("p", {}, "Loading…");
 
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
+    // A queue event carries the counts only: the model line keeps what the
+    // settings answer said.
+    if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`);
   }
 
   async function save(event) {
@@ -21,7 +53,10 @@ export function drawSettings(main) {
     clear(saved);
     try {
       const s = await put("/settings", { max_concurrent_reviews: Number(input.value) });
-      input.value = s.max_concurrent_reviews;
+      edited = false;
+      clear(unsaved);
+      server = s.max_concurrent_reviews;
+      input.value = server;
       show(s);
       saved.append("Saved.");
     } catch (err) {
@@ -29,16 +64,23 @@ export function drawSettings(main) {
     }
   }
 
-  async function load(first) {
+  async function load() {
     try {
       const s = await get("/settings");
-      if (first) input.value = s.max_concurrent_reviews;
+      if (stopped) return;
+      fromServer(s.max_concurrent_reviews);
       show(s);
     } catch (err) {
-      clear(queue).append(h("span", { class: "error" }, err.message));
+      if (!stopped) clear(queue).append(h("span", { class: "error" }, err.message));
     }
-    timer = setTimeout(() => load(false), 5000);
+    if (!stopped) poll.arm();
   }
+  const unlisten = listen([
+    ["queue.changed", show],
+    ["settings.changed", (d) => fromServer(d.max_concurrent_reviews)],
+    ["live.resync", () => load()],
+    ["live.state", poll.state],
+  ]);
 
   main.append(
     h("h1", {}, "Settings"),
@@ -47,10 +89,19 @@ export function drawSettings(main) {
       h("div", { class: "field narrow" },
         h("label", { for: "max-concurrent" }, "Reviews running at the same time"),
         input,
+        unsaved,
         h("p", { id: "max-concurrent-help", class: "help" }, "From 1 to 16. More than this wait in the queue and start as others finish."),
         error),
       h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), saved),
-      queue));
-  load(true);
-  return () => clearTimeout(timer);
+      queue),
+    h("section", { class: "card" },
+      h("h2", {}, "Model"),
+      model,
+      h("p", { class: "help" }, "Set when the server starts (REVIEWER_PROVIDER, REVIEWER_MODEL). On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")));
+  load();
+  return () => {
+    stopped = true;
+    poll.stop();
+    unlisten();
+  };
 }

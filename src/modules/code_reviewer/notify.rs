@@ -1,0 +1,135 @@
+//! What the code reviewer tells the event bus, right after each change is
+//! written, so a listener that refetches on an event sees the new state.
+//! Notifications only: ids, counts, a stage, a headline; never a review's
+//! findings, an error's text, a diff, guidelines or a token (a client that
+//! wants the error refetches the review, where the stored sentence is).
+//! Publishing never changes what a review does: it is called after the
+//! write, ignores whether anyone listens, and a failed count is skipped.
+//! The kinds and their payloads are listed in docs/api.md ("Events").
+
+use super::db;
+use super::model::{Progress, StoredRequest};
+use crate::server::events::Events;
+use crate::shared::types::Review;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+pub fn queued(id: Uuid, stored: &StoredRequest, trigger: &str, queued_ahead: i64) -> Value {
+    let pull = match (&stored.pull_repo, stored.pull_number) {
+        (Some(repo), Some(number)) => json!({ "repo": repo, "number": number }),
+        _ => Value::Null,
+    };
+    json!({ "id": id, "pull": pull, "trigger": trigger, "queued_ahead": queued_ahead })
+}
+
+pub fn id(id: Uuid) -> Value {
+    json!({ "id": id })
+}
+
+pub fn stage(id: Uuid, stage: &str) -> Value {
+    json!({ "id": id, "stage": stage })
+}
+
+pub fn progress(id: Uuid, p: &Progress) -> Value {
+    json!({ "id": id, "batches_done": p.batches_done, "batches_total": p.batches_total, "checks_done": p.checks_done, "checks_total": p.checks_total })
+}
+
+pub fn finished(id: Uuid, review: &Review, posted_url: Option<&str>) -> Value {
+    json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url })
+}
+
+pub fn failed(id: Uuid) -> Value {
+    json!({ "id": id })
+}
+
+pub fn posted(id: Uuid, url: &str) -> Value {
+    json!({ "id": id, "posted_url": url })
+}
+
+pub fn post_failed(id: Uuid) -> Value {
+    json!({ "id": id })
+}
+
+pub fn queue(running: i64, queued: i64, limit: i32) -> Value {
+    json!({ "running": running, "queued": queued, "max_concurrent_reviews": limit })
+}
+
+pub fn repository(id: Uuid) -> Value {
+    json!({ "id": id })
+}
+
+pub fn pulls(repository_id: Uuid) -> Value {
+    json!({ "repository_id": repository_id })
+}
+
+pub fn settings(limit: i32) -> Value {
+    json!({ "max_concurrent_reviews": limit })
+}
+
+/// `queue.changed` with the counts now (the settings query). A failed
+/// count publishes nothing: the next change will.
+pub async fn queue_changed(pool: &PgPool, events: &Events) {
+    match db::settings(pool).await {
+        Ok((limit, running, queued)) => events.publish("queue.changed", queue(running, queued, limit)),
+        Err(e) => eprintln!("counting the queue for its event failed: {e}"),
+    }
+}
+
+/// `review.queued` alone, with how many wait before it.
+pub async fn queued_only(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
+    let ahead = db::queued_ahead(pool, id).await.unwrap_or(0);
+    events.publish("review.queued", queued(id, stored, trigger, ahead));
+}
+
+/// `review.queued` (with how many wait before it), then `queue.changed`.
+pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str) {
+    queued_only(pool, events, id, stored, trigger).await;
+    queue_changed(pool, events).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(v: &Value) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn each_payload_has_exactly_the_documented_keys() {
+        let id = Uuid::nil();
+        let pull = StoredRequest { pull_repo: Some("o/n".into()), pull_number: Some(12), guidelines: Some("SECRET GUIDELINES".into()), ..StoredRequest::default() };
+        let q = queued(id, &pull, "auto", 2);
+        assert_eq!(keys(&q), ["id", "pull", "queued_ahead", "trigger"]);
+        assert_eq!(q["pull"], json!({"repo": "o/n", "number": 12}));
+        assert!(!q.to_string().contains("SECRET"), "the guidelines never travel: {q}");
+        let pasted = StoredRequest { diff_file: Some("x.diff".into()), ..StoredRequest::default() };
+        assert_eq!(queued(id, &pasted, "manual", 0)["pull"], Value::Null);
+        assert_eq!(keys(&stage(id, "reviewing")), ["id", "stage"]);
+        assert_eq!(keys(&progress(id, &Progress::default())), ["batches_done", "batches_total", "checks_done", "checks_total", "id"]);
+        assert_eq!(keys(&failed(id)), ["id"]);
+        assert_eq!(keys(&posted(id, "u")), ["id", "posted_url"]);
+        assert_eq!(keys(&post_failed(id)), ["id"]);
+        assert_eq!(keys(&queue(1, 2, 3)), ["max_concurrent_reviews", "queued", "running"]);
+        assert_eq!(keys(&pulls(id)), ["repository_id"]);
+        assert_eq!(keys(&settings(3)), ["max_concurrent_reviews"]);
+    }
+
+    #[test]
+    fn a_finished_review_travels_as_a_count_and_its_headline_never_its_findings() {
+        let review: Review = serde_json::from_value(json!({
+            "status": "complete", "scope": "x", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": false,
+            "guidelines": {"source": "default", "stacks": [], "defaults": ["general"], "notice": null},
+            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "TITLE-TEXT", "comment": "COMMENT-TEXT",
+                          "suggestion": null, "source": "review-changes", "check": null}],
+        }))
+        .unwrap();
+        let v = finished(Uuid::nil(), &review, None);
+        assert_eq!(keys(&v), ["findings", "headline", "id", "posted_url", "status"]);
+        assert_eq!(v["findings"], 1);
+        assert!(!v.to_string().contains("COMMENT-TEXT") && !v.to_string().contains("TITLE-TEXT"), "{v}");
+    }
+}

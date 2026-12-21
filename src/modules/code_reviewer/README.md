@@ -3,7 +3,7 @@
 Ask for a review of a change, watch it run, read its findings; connect GitHub repositories, review their pull requests by hand or automatically, and post the reviews back to them as comments.
 
 - **What you give it:** a checkout in the server's repos folder with a base (and a head, or the working tree), a pasted unified diff, or a pull request of a connected GitHub repository. Optionally your own guidelines.
-- **What you get:** findings by severity, each pointing at a line, each checked a second time (confirmed, unsure or rejected; rejected ones are set apart, never removed), what was not reviewed and why, the guidelines used, and the actual cost. For a pull request, the review posted to it as one GitHub review that only comments.
+- **What you get:** findings by severity, each pointing at a line, each checked a second time (confirmed, unsure or rejected; rejected ones are set apart, never removed), what was not reviewed and why, the guidelines used, and the actual cost (on a command-line agent's login: the tokens used and the tool's own figure, which is not a charge). For a pull request, the review posted to it as one GitHub review that only comments.
 
 ## API (under `/api`)
 
@@ -19,7 +19,7 @@ Every route, with its request and answer shapes and errors: [docs/api.md](../../
 | `GET /reviews/{id}/report` | The finished review as Markdown. |
 | `GET /reviews/{id}/post-preview` | The words a finished pull request review would be posted with (`{body, comments, listed_in_body}`). 400 when it is no pull request review, not finished, failed, or already posted. |
 | `POST /reviews/{id}/post` | Posts it now, as drafted or with `{body?, comments?: [{finding_id, body}]}`. At most once; 502 when GitHub refuses. |
-| `GET /settings`, `PUT /settings` | `{max_concurrent_reviews, running, queued}`; `PUT` takes `{max_concurrent_reviews}`, a whole number from 1 to 16. |
+| `GET /settings`, `PUT /settings` | `{max_concurrent_reviews, running, queued, provider, model, model_source}` (the last three read-only: set when the server starts); `PUT` takes `{max_concurrent_reviews}`, a whole number from 1 to 16. |
 | `GET /github` | `{configured, source}`: whether the server has a GitHub token and where from (`environment`, `gh`). |
 | `POST /repositories` | `{url}` → 201 the repository; 409 when connected already; 400 for a bad address, no access, or GitHub not connected. |
 | `GET /repositories`, `GET /repositories/{id}` | Each with `auto_review`, `auto_since`, `auto_post`, `last_polled_at`, `last_error`, `reviews`. |
@@ -29,6 +29,8 @@ Every route, with its request and answer shapes and errors: [docs/api.md](../../
 | `POST /repositories/{id}/pulls/{number}/reviews` | `{guidelines?, checks?}` → 201 a review, queued (the Review button). Posted when it finishes if the repository's `auto_post` is on. |
 
 Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
+
+**Events.** What the module's jobs do is published to the shell's event bus and reaches any front end over `GET /api/events` (a WebSocket; [docs/api.md](../../../docs/api.md#events)): `review.queued`, `review.started`, `review.stage`, `review.progress`, `review.finished`, `review.failed`, `review.posted`, `review.post_failed`, `queue.changed`, `repository.changed`, `pulls.changed`, `settings.changed`. They are published from where the change is written (the worker and its writer task, the poller, the handlers), right after the write succeeds, so a client that refetches on an event sees the new state. Payloads are notifications (`notify.rs`): ids, counts, a stage, a headline, never findings, error text, diffs, guidelines or tokens. The poller publishes `repository.changed` only when a look changed more than its time (its first look, an error appearing or going, reviews queued).
 
 ## Tables (migrations 1000-1999)
 
@@ -43,22 +45,24 @@ Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 - **The queue and its limit:** at most `settings.max_concurrent_reviews` reviews run at once (3 by default, 1 to 16, set on the Settings page or `PUT /settings`); the rest wait, oldest first. There are always 16 workers; a worker claims a review only while fewer than the limit are running, and every claim takes the same Postgres advisory lock in its transaction, so the check and the claim cannot interleave and the limit cannot be exceeded (`db::claim`). A new limit applies to the next claim; running reviews are never stopped.
 - **Workers** (`worker.rs`) claim the oldest queued review and run the pipeline. A pull request review with `post` set is posted as it finishes, and marked done with the posted address or the reason it could not be posted, in one update. A failed review posts nothing; posting failing never fails the review.
 - **Automatic review** (`poller.rs`) starts only when GitHub is connected. Every `REVIEWER_POLL_SECS` (60, at least 15) it lists the open, non-draft pull requests of each repository with `auto_review` on and queues those opened at or after `auto_since` that have no review yet (`model::to_auto_review`), with trigger `auto`. Each pull request is reviewed automatically once; new commits are left to the Review button. Each repository's look is recorded (`last_polled_at`, `last_error` as a sentence); one failing never stops the others.
-- **Removing a repository** fails its queued reviews and turns `post` off on its running ones in the same transaction as the delete (`db::delete_repository`), and a review is posted by itself only while its repository is still connected and its `post` is still on, both read again right before posting (`model::may_post_automatically`); otherwise `post_error` is "The repository was removed, so the review was not posted." One window remains and is accepted: a repository removed after that last read and before GitHub answers; that review is posted. A person can still post such a review with `POST /reviews/{id}/post`: they chose it.
+- **Removing a repository** fails its queued reviews and turns `post` off on its running ones in the same transaction as the delete (`db::delete_repository`), and a review is posted by itself only while its repository is still connected and its `post` is still on, both read again right before posting (`model::may_post_automatically`); otherwise `post_error` is "The repository was removed, so the review was not posted." Once committed, the removal publishes `repository.changed`, `review.failed` for each queued review it failed, and one `queue.changed`. One window remains and is accepted: a repository removed after that last read and before GitHub answers; that review is posted. A person can still post such a review with `POST /reviews/{id}/post`: they chose it.
 - **Posting** follows the repository's `auto_post` as it was when the review was queued (`model::queue_pull`). With it off, `post-preview` and `post` let a person read and edit the AI's draft first; the file and line of each comment always come from the stored review.
 
 ## The page (`ui/web/`)
 
 | File | What |
 |---|---|
-| `index.js` | Registers three pages: Reviews (`/reviews`), Repositories (`/repositories`) and Settings (`/settings`). |
-| `settings.js` | Reviews running at the same time, and how many run and wait now. |
-| `reviews.js` | Ask for a review of a checkout or a diff; the recent reviews (a pull request one shows `owner/name #12`, an `auto` badge, `posted`). |
-| `review.js` | One review: its place in the queue or its progress, then findings; for a pull request, which one, and whether it was posted (link), why not, or a Post button. |
-| `repositories.js` | Connect a repository; the connected ones with their two switches and Remove (confirmed in the page); one repository's configuration and open pull requests with Review and Post buttons, refreshed every 5 s while a review runs. |
+| `index.js` | Registers three pages: Reviews (`/reviews`), Repositories (`/repositories`) and Settings (`/settings`), and the header's "now running" widget. |
+| `now.js` | The header widget: "Reviewing owner/name #12 · checking 3 of 8 · 2 waiting" linking to that review, "3 reviews running · 2 waiting" linking to the list, nothing while idle. Counts from `queue.changed`, stage and progress from the review's events; it asks the API when a review starts and on a resync. |
+| `live.js` | The views' side of the events: `listen` (subscribe, and a function that unsubscribes), `debounced` (one request per burst, 300 ms), `fallback` (ask on a timer only while the live connection is down). |
+| `settings.js` | Reviews running at the same time, how many run and wait now (from `queue.changed`), and which model the server uses. The field follows `settings.changed` only while nobody is editing it. |
+| `reviews.js` | Ask for a review of a checkout or a diff; the recent reviews (a pull request one shows `owner/name #12`, an `auto` badge, `posted`), refetched when any review's status or stage changes. The form is never redrawn. |
+| `review.js` | One review: its place in the queue or its progress (stage and progress events patch the card in place), then findings; for a pull request, which one, and whether it was posted (link), why not, or a Post button. An open post preview is never redrawn by an event. |
+| `repositories.js` | Connect a repository; the connected ones with their two switches and Remove (confirmed in the page); one repository's configuration and open pull requests with Review and Post buttons. Both follow `repository.changed`, `pulls.changed` (a pull request the poller picked up appears without a reload) and the status of the reviews the table shows. |
 | `post-preview.js` | The preview before posting: the summary and each line comment as text fields, "Leave this one out", a count, Post and Cancel. |
 | `parts.js` | Small shared pieces: money, times, badges, fields, switches. |
 
-All text from GitHub, a repository or a model is set as text, never as HTML.
+Views update from events, never on a timer while the page's live connection is up; while it is down they ask every few seconds instead (2 s for a review, 3 s for the list and 5 s for a repository while a review is under way; 5 s for Settings). All text from GitHub, a repository, a model or an event is set as text, never as HTML.
 
 ## Limits
 

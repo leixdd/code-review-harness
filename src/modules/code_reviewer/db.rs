@@ -192,8 +192,10 @@ pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str) -> sqlx::Result<bool
         == 1)
 }
 
-pub async fn set_post_error(pool: &PgPool, id: Uuid, error: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE reviews SET post_error = $2 WHERE id = $1 AND posted_at IS NULL").bind(id).bind(error).execute(pool).await.map(|_| ())
+/// Records why posting failed; whether a row was changed (false once the
+/// review is posted or removed).
+pub async fn set_post_error(pool: &PgPool, id: Uuid, error: &str) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE reviews SET post_error = $2 WHERE id = $1 AND posted_at IS NULL").bind(id).bind(error).execute(pool).await?.rows_affected() == 1)
 }
 
 /// The newest review of each of a repository's pull requests.
@@ -259,20 +261,21 @@ pub async fn set_auto_post(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()
 
 /// Removes a repository; its reviews are kept, no longer linked to it. Its
 /// queued reviews fail first with `queued_error`, in the same transaction,
-/// so none of them runs (or is posted) after it is gone.
-pub async fn delete_repository(pool: &PgPool, id: Uuid, queued_error: &str) -> sqlx::Result<bool> {
+/// so none of them runs (or is posted) after it is gone. Answers the ids of
+/// the reviews it failed, for their events once committed.
+pub async fn delete_repository(pool: &PgPool, id: Uuid, queued_error: &str) -> sqlx::Result<Vec<Uuid>> {
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE reviews SET status = 'failed', finished_at = now(), error = $2 WHERE repository_id = $1 AND status = 'queued'")
+    let failed: Vec<Uuid> = sqlx::query_scalar("UPDATE reviews SET status = 'failed', finished_at = now(), error = $2 WHERE repository_id = $1 AND status = 'queued' RETURNING id")
         .bind(id)
         .bind(queued_error)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
     // A running review of it (one claimed in the same instant included)
     // no longer posts by itself; set before the delete nulls `repository_id`.
     sqlx::query("UPDATE reviews SET post = false WHERE repository_id = $1 AND status = 'running'").bind(id).execute(&mut *tx).await?;
-    let deleted = sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&mut *tx).await?.rows_affected() == 1;
+    sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(deleted)
+    Ok(failed)
 }
 
 /// A review's repository now (null once the repository is removed) and

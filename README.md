@@ -49,6 +49,10 @@ Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`). The ser
 
 Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.
 
+## Live updates
+
+The page never needs a refresh to show what the background jobs are doing. The server publishes each change (a review queued, started, its stage and progress, finished, failed, posted; the queue's counts; a repository's look; a pull request the poller picked up) as a small notification over a WebSocket, `GET /api/events` ([docs/api.md](docs/api.md#events)); the page keeps one connection, shows the review running now in its header ("Reviewing owner/name #12 · checking 3 of 8 · 2 waiting") and refetches what an event says has changed. While the connection is down the header says "Reconnecting…" and the views ask every few seconds instead. Any other front end can subscribe the same way, also in API-only mode. The events come from the one server process (an in-process bus).
+
 ## Review guidelines
 
 The first that exists wins:
@@ -62,6 +66,27 @@ When the defaults are used the review says so and how to override them.
 ## Another provider
 
 `--llm-url` and `--model` (or `REVIEWER_LLM_URL`, `REVIEWER_MODEL`) with `REVIEWER_API_KEY`: OpenRouter (`https://openrouter.ai/api/v1`), Gemini's OpenAI endpoint (`https://generativelanguage.googleapis.com/v1beta/openai`) or a local server. Prices come from the provider's model list where it has them, else `--llm-input-price` and `--llm-output-price`.
+
+### Claude Code or OpenCode headless, on this machine's login
+
+`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format json`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed. It is meant for your own use on your own machine, not for a server others share.
+
+```bash
+REVIEWER_PROVIDER=claude-cli ./target/release/reviewer <checkout> --base main
+REVIEWER_PROVIDER=opencode-cli REVIEWER_OPENCODE_AGENT=review ./target/release/reviewer-server   # with DATABASE_URL
+```
+
+- **Model.** `--model` is passed to the tool only when you set it (Claude Code: an alias such as `sonnet` or a full name; OpenCode: `provider/model`, optionally `#variant`). Without it the tool uses its own default; the API's default model does not apply.
+- **What the agent can do.** The request goes on the program's standard input, never in its arguments, and the program runs in a fresh empty folder that is removed afterwards, so it has no repository to read or change. Claude Code is run with no tools (`--tools ""`), no MCP servers (`--strict-mcp-config`) and nothing saved to resume (`--no-session-persistence`). OpenCode's `run` has no switch for tools, and its default agent may use them; it is never given `--auto`, so its permission requests are rejected. To be sure, define an agent that denies every tool in OpenCode's config (`~/.config/opencode/opencode.json`) and name it with `REVIEWER_OPENCODE_AGENT`:
+
+  ```json
+  { "agent": { "review": { "description": "Answers only; no tools", "mode": "primary", "permission": { "*": "deny" } } } }
+  ```
+
+  (Check the exact keys against your OpenCode version's documentation; the empty folder is the other safeguard.)
+- **Cost.** A subscription has no per-call price, so no cost is worked out and the configured prices do not apply. The tokens each call used are recorded, with the dollar figure the tool itself reports, labelled as the tool's and never as a charge. The estimate gives the tokens and says it runs on the login.
+- **Limits.** A subscription's usage limits can throttle automatic reviews when many pull requests arrive. The control is the limit on reviews running at once on the **Settings** page; lower it to spread the calls out. A call that takes longer than `REVIEWER_CLI_TIMEOUT_SECS` (600 s) is stopped and counts as a failed attempt.
+- **Not built yet:** showing the subscription's remaining limits and when they reset, switching the provider from the page while the server runs, and a provider per tool.
 
 ## How a review runs
 
@@ -115,13 +140,17 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 
 ## Settings
 
-Every setting is a flag and an environment variable. How many reviews run at the same time is not: it is set on the server's **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16; more wait in the queue and start as others finish.
+Every setting is a flag and an environment variable. How many reviews run at the same time is not: it is set on the server's **Settings** page (`PUT /api/settings`), 3 by default, 1 to 16; more wait in the queue and start as others finish. The Settings page also shows which model the server uses.
 
 | Variable | Default | What |
 |---|---|---|
-| `REVIEWER_API_KEY` (else `NOVITA_API_KEY`) | none | The model provider's key. |
+| `REVIEWER_PROVIDER` | `api` | Where model calls go: `api` (an OpenAI-compatible API, paid per call), `claude-cli` or `opencode-cli` (Claude Code or OpenCode headless on this machine's login). |
+| `REVIEWER_API_KEY` (else `NOVITA_API_KEY`) | none | The model provider's key (only for `api`). |
 | `REVIEWER_LLM_URL` | `https://api.novita.ai/openai/v1` | Any OpenAI-compatible API. |
-| `REVIEWER_MODEL` | `deepseek/deepseek-v4.1-flash` | The chat model. |
+| `REVIEWER_MODEL` | `deepseek/deepseek-v4.1-flash` for `api`; none for the others | The chat model. For `claude-cli` and `opencode-cli`, passed only when set. |
+| `REVIEWER_CLAUDE_BIN`, `REVIEWER_OPENCODE_BIN` | `claude`, `opencode` | The programs for `claude-cli` and `opencode-cli`. |
+| `REVIEWER_OPENCODE_AGENT` | none | The OpenCode agent to answer as: one defined with every tool denied. |
+| `REVIEWER_CLI_TIMEOUT_SECS` | 600 | How long one call to Claude Code or OpenCode may take before it is stopped. |
 | `REVIEWER_LLM_INPUT_PRICE`, `REVIEWER_LLM_OUTPUT_PRICE` | 0.30, 1.20 | Dollars per million tokens, when the provider lists no price. |
 | `REVIEWER_PROMPTS_DIR` | `prompts` | A copy of the instructions to use instead of the committed ones. |
 | `REVIEWER_BATCH_CHARS` | 24000 | The size of one review request's diff. |

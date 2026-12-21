@@ -13,7 +13,7 @@
 
 # 0. Platform (src/platform/): knows no code, no diff, no finding, no tool.
 platform/usage 0       # counting what calls used; prices and cost
-platform/provider 0    # the model trait and the cloud model
+platform/provider 0    # the model trait, the API model, the command-line agents
 platform/prompts 0     # the prompt engine: files, comments, placeholders, fingerprint
 
 # 1. Shared (src/shared/): plain data types, running git, a git host's API.
@@ -51,9 +51,11 @@ open tools
 pipeline 3       # a review: the stages in order, usage, the result
 
 # 4. What the modules stand on: the API's error answer and JSON extractor
-# (src/server/http.rs); what a module says about itself (src/server/module.rs).
+# (src/server/http.rs); what a module says about itself (src/server/module.rs);
+# the in-process event bus a module publishes to (src/server/events.rs).
 server/http 4
 server/module 4
+server/events 4
 
 # 5. Modules (src/modules/<module>/): the features the team uses. Closed
 # and sealed: a module never imports another; where one needs another's
@@ -67,7 +69,9 @@ modules/code_reviewer 5  # reviews: the queue, the workers, the API, the page
 
 # 6. The server shell (src/server/): startup, the pool, the modules switched
 # on, the routers put together (server), the page routes and static files
-# (server/pages), the enabled modules' migrations (server/migrate).
+# (server/pages), the enabled modules' migrations (server/migrate), the
+# event bus over a WebSocket at /api/events (server/live).
 server 6
+server/live 6
 server/pages 6
 server/migrate 6

@@ -1,12 +1,16 @@
 // The Repositories pages: connect a GitHub repository, its settings, its
 // open pull requests with a Review button, and posting a finished review.
 // Everything here is a request to the API and what it answers; GitHub's,
-// a repository's and a model's words are put in as text.
+// a repository's and a model's words are put in as text. Both pages follow
+// the server's events ("repository.changed", "pulls.changed", and the
+// status of the reviews a pull request table shows), refetching once per
+// burst; the forms and an open post preview are never redrawn by an event.
 
 import { get, post, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { field, statusBadge, toggle, when } from "./parts.js";
 import { postPanel } from "./post-preview.js";
+import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const AUTO_REVIEW = "Review new pull requests automatically";
 const AUTO_POST = "Post reviews to the pull request automatically";
@@ -73,16 +77,22 @@ export function drawRepositories(main, go) {
       removeArea);
   }
 
+  let stopped = false;
   async function load() {
     try {
       const { repositories } = await get("/repositories");
+      if (stopped) return;
+      // Redrawn under the person's focus: it goes back to the same control.
+      const focused = list.contains(document.activeElement) ? document.activeElement.id : null;
       clear(list);
       if (!repositories.length) list.append(h("p", { class: "muted" }, "No repository is connected yet."));
       for (const r of repositories) list.append(row(r));
+      if (focused) document.getElementById(focused)?.focus();
     } catch (err) {
-      clear(list).append(h("p", { class: "error" }, err.message));
+      if (!stopped) clear(list).append(h("p", { class: "error" }, err.message));
     }
   }
+  const refresh = debounced(load);
 
   main.append(
     h("h1", {}, "Repositories"),
@@ -95,6 +105,12 @@ export function drawRepositories(main, go) {
     h("section", {}, h("h2", {}, "Connected"), list));
   githubNotice(notice);
   load();
+  const unlisten = listen([[["repository.changed", "pulls.changed", "live.resync"], refresh]]);
+  return () => {
+    stopped = true;
+    refresh.cancel();
+    unlisten();
+  };
 }
 
 // What a pull request's newest review says, and what can be done with it.
@@ -126,10 +142,13 @@ export function drawRepository(main, id) {
   const panelArea = h("div", {});
   const note = h("div", { class: "note", role: "status" });
   let repo = null;
-  let timer = null;
   let stopped = false;
   let panelOpen = false;
   let panelFor = null;
+  let busy = false;
+  // The reviews the table shows: their events refetch it.
+  let shown = new Set();
+  const poll = fallback(() => loadPulls(), 5000, () => busy && !panelOpen);
 
   const info = h("div", {});
   // The switches are drawn once (so focus stays put); the line under them
@@ -163,7 +182,7 @@ export function drawRepository(main, id) {
     panelOpen = true;
     panelFor = reviewId;
     opener.hidden = true;
-    clearTimeout(timer);
+    poll.stop();
     const close = () => {
       panelOpen = false;
       panelFor = null;
@@ -184,7 +203,8 @@ export function drawRepository(main, id) {
     clear(note);
     try {
       await post(`/repositories/${id}/pulls/${number}/reviews`, {});
-      loadPulls();
+      // One refetch with the "pulls.changed" this causes.
+      refreshPulls();
     } catch (err) {
       clear(note).append(h("p", { class: "error" }, err.message));
       button.disabled = false;
@@ -192,7 +212,7 @@ export function drawRepository(main, id) {
   }
 
   async function loadPulls() {
-    clearTimeout(timer);
+    poll.stop();
     try {
       const { pulls, repository } = await get(`/repositories/${id}/pulls`);
       if (stopped) return;
@@ -218,12 +238,32 @@ export function drawRepository(main, id) {
           : "When a review finishes, preview it and post it with the Post button."),
         pulls.length ? table : h("p", { class: "muted" }, "No open pull requests (drafts are not listed)."));
       drawInfo();
-      const busy = pulls.some((p) => p.review && (p.review.status === "queued" || p.review.status === "running"));
-      if (busy && !panelOpen) timer = setTimeout(loadPulls, 5000);
+      shown = new Set(pulls.filter((p) => p.review).map((p) => p.review.id));
+      busy = pulls.some((p) => p.review && (p.review.status === "queued" || p.review.status === "running"));
     } catch (err) {
       if (!stopped) clear(pullsArea).append(h("p", { class: "error" }, err.message));
     }
+    if (!stopped) poll.arm();
   }
+  const refreshPulls = debounced(loadPulls);
+
+  // The repository changed (elsewhere, or its last look): the switches
+  // follow unless one is being changed here, and the line under them.
+  async function loadRepo() {
+    try {
+      const next = await get("/repositories/" + id);
+      if (stopped || !repo) return;
+      repo = next;
+      for (const [inputId, on] of [["auto-review", repo.auto_review], ["auto-post", repo.auto_post]]) {
+        const input = document.getElementById(inputId);
+        if (input && !input.disabled) input.checked = on;
+      }
+      drawInfo();
+    } catch (err) {
+      if (!stopped) clear(note).append(h("p", { class: "error" }, err.message));
+    }
+  }
+  const refreshRepo = debounced(loadRepo);
 
   async function start() {
     try {
@@ -246,8 +286,21 @@ export function drawRepository(main, id) {
     panelArea);
   githubNotice(notice);
   start();
+  const unlisten = listen([
+    ["pulls.changed", (d) => d.repository_id === id && refreshPulls()],
+    ["repository.changed", (d) => d.id === id && refreshRepo()],
+    [REVIEW_STATUS, (d) => shown.has(d.id) && refreshPulls()],
+    ["live.resync", () => {
+      refreshRepo();
+      refreshPulls();
+    }],
+    ["live.state", poll.state],
+  ]);
   return () => {
     stopped = true;
-    clearTimeout(timer);
+    poll.stop();
+    refreshPulls.cancel();
+    refreshRepo.cancel();
+    unlisten();
   };
 }

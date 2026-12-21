@@ -1,8 +1,9 @@
 //! The code reviewer's handlers. Each checks the request, then calls the
-//! pipeline or the module's queries; no review logic lives here.
+//! pipeline or the module's queries; no review logic lives here. A
+//! handler that changes something publishes it (`notify`) once written.
 
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
-use super::{db, ReviewerState};
+use super::{db, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source};
 use crate::server::http::{self, ApiError, ApiJson};
 use crate::shared::github::GitHost;
@@ -88,6 +89,9 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
         }
     };
     let row = db::insert(&state.pool, id, &stored).await?;
+    // Published before a worker is woken, so `review.queued` comes before
+    // its `review.started`.
+    notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger).await;
     state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(row, true))))
 }
@@ -115,7 +119,15 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
 
 async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>, ApiError> {
     let (limit, running, queued) = db::settings(&state.pool).await?;
-    Ok(Json(json!({ "max_concurrent_reviews": limit, "running": running, "queued": queued })))
+    let (provider, model) = (state.config.provider, &state.config.model);
+    Ok(Json(json!({
+        "max_concurrent_reviews": limit,
+        "running": running,
+        "queued": queued,
+        "provider": provider.name(),
+        "model": (!model.is_empty()).then_some(model),
+        "model_source": provider.describe(model),
+    })))
 }
 
 /// `GET /api/settings`: how many reviews may run at once, and the queue now.
@@ -130,6 +142,8 @@ pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model
     db::set_max_concurrent(&state.pool, limit).await?;
     // Idle workers look again now, in case the limit went up.
     state.queued.notify_waiters();
+    state.events.publish("settings.changed", notify::settings(limit));
+    notify::queue_changed(&state.pool, &state.events).await;
     settings_json(&state).await
 }
 
@@ -179,6 +193,7 @@ pub async fn connect(State(state): AppState, ApiJson(new): ApiJson<NewRepository
     let Some(row) = db::insert_repository(&state.pool, Uuid::new_v4(), &info.full_name).await? else {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("{} is already connected.", info.full_name)));
     };
+    state.events.publish("repository.changed", notify::repository(row.id));
     Ok((StatusCode::CREATED, Json(RepositoryJson::from(row))))
 }
 
@@ -204,6 +219,7 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
     if let Some(on) = settings.auto_post {
         db::set_auto_post(&state.pool, row.id, on).await?;
     }
+    state.events.publish("repository.changed", notify::repository(row.id));
     Ok(Json(find_repository(&state, &id).await?.into()))
 }
 
@@ -211,7 +227,12 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
 /// queued fail, so nothing is reviewed or posted for it once it is gone.
 pub async fn remove_repository(State(state): AppState, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let row = find_repository(&state, &id).await?;
-    db::delete_repository(&state.pool, row.id, model::REMOVED_BEFORE_RUN).await?;
+    let failed = db::delete_repository(&state.pool, row.id, model::REMOVED_BEFORE_RUN).await?;
+    state.events.publish("repository.changed", notify::repository(row.id));
+    for id in &failed {
+        state.events.publish("review.failed", notify::failed(*id));
+    }
+    notify::queue_changed(&state.pool, &state.events).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -259,6 +280,10 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     let pull = on_host(&state, "reading the pull request", move |host| host.pull(&name, number)).await?.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     let queued = model::queue_pull(&row, &pull, Trigger::Manual, guidelines, checks);
     let review = db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await?;
+    // Published before a worker is woken, so `review.queued` comes before
+    // its `review.started`.
+    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name()).await;
+    state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
     Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
 }
@@ -340,26 +365,48 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
-        let result = match sent {
+        let attempt = match sent {
             Ok(Ok(posted)) => {
                 if !posted.inline {
                     eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
                 }
-                db::set_posted(&state.pool, row.id, &posted.html_url).await.map(|_| Ok(()))
+                Ok(posted.html_url)
             }
-            Ok(Err(e)) => {
-                let sentence = format!("Posting to the pull request failed: {e:#}");
-                db::set_post_error(&state.pool, row.id, &sentence).await.map(|_| Err(sentence))
-            }
-            Err(e) => Ok(Err(format!("Posting to the pull request stopped unexpectedly: {e}"))),
+            Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
+            Err(e) => return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("Posting to the pull request stopped unexpectedly: {e}"))),
         };
-        match result? {
-            Ok(()) => Ok(()),
-            Err(sentence) => Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence)),
+        // Written while the guard is still held: the review is free to be
+        // posted again only once this is stored.
+        let changed = match &attempt {
+            Ok(url) => db::set_posted(&state.pool, row.id, url).await,
+            Err(sentence) => db::set_post_error(&state.pool, row.id, sentence).await,
+        }?;
+        match post_event(row.id, attempt.as_deref().map_err(|_| ()), changed) {
+            Some((kind, data)) => state.events.publish(kind, data),
+            None => eprintln!("review {}: the post's outcome was not written (posted already or removed meanwhile); nothing published", row.id),
+        }
+        // The answer is what is stored: the failure when it was written,
+        // the review as it now is otherwise.
+        match (changed, attempt) {
+            (true, Err(sentence)) => Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence)),
+            _ => Ok(()),
         }
     })
     .await?;
     Ok(Json(ReviewJson::from_row(find(&state, &id).await?, true)))
+}
+
+/// The event for a post attempt once its write is known: `review.posted`
+/// (with its URL) or `review.post_failed`, and only when the write changed
+/// the row. A row posted already or removed meanwhile publishes nothing.
+fn post_event(id: Uuid, attempt: Result<&str, ()>, changed: bool) -> Option<(&'static str, serde_json::Value)> {
+    if !changed {
+        return None;
+    }
+    Some(match attempt {
+        Ok(url) => ("review.posted", notify::posted(id, url)),
+        Err(()) => ("review.post_failed", notify::post_failed(id)),
+    })
 }
 
 #[cfg(test)]
@@ -367,6 +414,16 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn a_post_is_published_only_when_its_outcome_was_written() {
+        let id = Uuid::nil();
+        let (kind, data) = post_event(id, Ok("https://x/1"), true).unwrap();
+        assert_eq!((kind, data["posted_url"].as_str()), ("review.posted", Some("https://x/1")));
+        assert_eq!(post_event(id, Err(()), true).unwrap().0, "review.post_failed");
+        assert!(post_event(id, Ok("https://x/1"), false).is_none());
+        assert!(post_event(id, Err(()), false).is_none());
+    }
 
     #[tokio::test]
     async fn a_dropped_request_keeps_the_guard_until_the_post_is_written() {

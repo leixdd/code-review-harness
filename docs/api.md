@@ -9,6 +9,8 @@ Everything the reviewer does is behind this API, under `/api`. The web page in `
 
 ## The shell
 
+The shell's routes: `GET /api/modules` below, and `GET /api/events`, the live events ([Events](#events)).
+
 ### `GET /api/modules`
 
 What any front end builds its navigation from.
@@ -39,11 +41,13 @@ Request, one of:
 Response:
 
 ```json
-{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172},
+{"estimate": {"batches": 1, "review_input_tokens": 548, "review_output_tokens": 2600, "check_calls": 4, "check_tokens": 4000, "review_usd": 0.0032, "checks_usd": 0.0025, "total_usd": 0.0057, "up_to_usd": 0.0172, "priced": true, "no_price": null},
  "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "react"], "notice": "This repository has no review guidelines of its own ..."}}
 ```
 
 `guidelines.source` is `request`, `repository` or `default`; `notice` is set when the defaults are used.
+
+`estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
 
 Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit (`"nope" is not a branch, tag or commit in this checkout.` when the checkout has no such revision), guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff (`the text given is not a unified diff (no file changes could be read from it)`).
 
@@ -69,7 +73,7 @@ One review:
              "findings": [{"id": "f-1", "file": "app/page.tsx", "line": 3, "severity": "critical", "title": "…", "comment": "…", "suggestion": "…" , "source": "review-changes",
                            "check": {"verdict": "confirmed", "confidence": 0.9, "reason": "…"}}],
              "skipped": [{"file": "package-lock.json", "reason": "…", "by_design": true}], "dropped": 0, "checked": true, "guidelines": {…}},
-  "usage": {…}, "actual_usd": 0.0008, "prompts": {…}, "error": null,
+  "usage": {…}, "actual_usd": 0.0008, "provider": "api", "ran_on": null, "usage_note": null, "prompts": {…}, "error": null,
   "created_at": "…", "started_at": "…", "finished_at": "…",
   "pull": {"repo": "ann/shop", "number": 12, "head_sha": "9f2c…", "html_url": "https://github.com/ann/shop/pull/12"},
   "repository_id": "…", "trigger": "manual", "post": true,
@@ -78,6 +82,11 @@ One review:
 ```
 
 - `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `reviewing`, `checking`, `reporting`.
+- `provider` (also in the list, and as `usage.provider`): where the calls went, `api`, `claude-cli` or `opencode-cli`; null until the review has used something. Stored usage from before there was a choice (no `provider` key) is `api`. Any other stored name, an empty one included, is not recognised: it is shown as it was stored, never read as the API.
+- `actual_usd` is a number only when the provider is `api` (the cost billed per call, `usage.cost_usd`). It is null on a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), and null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
+- On a command-line agent's login: `usage.cost_usd` is null, `usage.prices.from` is `subscription` (both prices 0), and `usage.reported_cost_usd` (and `reported_cost_usd` per tool in `usage.by_tool`) is the dollar figure the tool itself reported, which is the tool's and not a charge. `ran_on` (also in the list) is `"ran on the Claude Code login"` or `"ran on the OpenCode login"`; `usage_note` is a sentence with the tokens used and the tool's figure, e.g. `"It ran on the Claude Code login: 3512 input and 250 output tokens in 2 call(s); $0.0421 reported by the tool, not a charge."`.
+- For a provider that is not recognised: `ran_on` is `"provider not recognised: cost not shown"` and `usage_note` says the same with the tokens used; no dollar figure is shown.
+- On the API, `ran_on` and `usage_note` are null.
 - `review.status`: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings and none dropped is a clean result; `headline` says so in words. When the reviewer proposed at least one finding and every one of them pointed at no line of the diff and was dropped (not when it proposed none: that is a clean result), it says "Review complete: N files reviewed, no findings on its lines; M findings the reviewer proposed pointed at no line of the diff and were dropped. This is not a clean result." ("1 finding … was dropped" for one).
 - A finding whose `check.verdict` is `rejected` is a likely false positive: it is kept, never removed. Severities are `critical`, `major`, `minor`, `trivial`, `info`.
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
@@ -129,11 +138,15 @@ Errors: 400 for any of the preview's reasons, a bad edit (each a sentence naming
 
 ### `GET /api/settings`
 
-How many reviews may run at the same time, and the queue now:
+How many reviews may run at the same time, the queue now, and (read-only) which model the server uses:
 
 ```json
-{"max_concurrent_reviews": 3, "running": 2, "queued": 5}
+{"max_concurrent_reviews": 3, "running": 2, "queued": 5,
+ "provider": "api", "model": "deepseek/deepseek-v4.1-flash",
+ "model_source": "deepseek/deepseek-v4.1-flash through the OpenAI-compatible API, paid per call"}
 ```
+
+`provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. They are set when the server starts (`REVIEWER_PROVIDER`, `REVIEWER_MODEL`) and cannot be changed here.
 
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 
@@ -189,7 +202,7 @@ Answers `200` with the repository. Errors: 400 when neither key is given; 404.
 
 ### `DELETE /api/repositories/{id}`
 
-Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). Its queued reviews fail, in the same transaction, with `error` "The repository was removed before this review ran."; one already running finishes but is not posted by itself (`post_error`: "The repository was removed, so the review was not posted."). 404 when there is none.
+Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). Its queued reviews fail, in the same transaction, with `error` "The repository was removed before this review ran."; one already running finishes but is not posted by itself (`post_error`: "The repository was removed, so the review was not posted."). Once the transaction is committed it publishes `repository.changed`, `review.failed` for each queued review it failed, and one `queue.changed`. 404 when there is none.
 
 ### `GET /api/repositories/{id}/pulls`
 
@@ -214,6 +227,41 @@ Queues a review of the pull request now (the Review button), whether or not it w
 Request (all optional): `{"guidelines": "text that wins over the repository's own", "checks": true}`. Answers `201` with the review (`trigger: "manual"`).
 
 Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see.
+
+## Events
+
+### `GET /api/events` (WebSocket)
+
+What the background jobs are doing, as it happens, for any front end; there in API-only mode too. Connect with a WebSocket upgrade (`ws://host/api/events`, `wss://` behind TLS); a plain GET without the upgrade is `426 {"error": "This is a WebSocket: ..."}`.
+
+Every frame from the server is one JSON text message:
+
+```json
+{"kind": "review.stage", "data": {"id": "6f1c...", "stage": "checking"}, "at": "2026-12-21T10:22:01.123Z"}
+```
+
+- First, on connect: `{"kind": "hello", "data": {"server_time": "..."}}`.
+- Then every event, in the order published. A review's `review.queued` comes before its `review.started`. The server pings every 25 s; a browser answers by itself. What the client sends is ignored, apart from closing.
+- **`resync`** (`data` is null): this connection fell behind and missed events (more than 1,024 waiting). Refetch what you show over the REST routes; do not trust the gap. Treat a reconnect the same way: events published while you were away are not replayed.
+
+**Events are notifications, not data.** A payload carries ids, counts, a stage, a headline; never a review's findings, an error's text, a diff, guidelines or a token. Fetch the rest from the routes above. Each event is published right after the change is written, so a refetch on it sees the new state. The bus is inside the server process: one process per database, as the queue assumes.
+
+| Kind | `data` | When |
+|---|---|---|
+| `review.queued` | `{id, pull: {repo, number} \| null, trigger: "manual" \| "auto", queued_ahead}` | A review was queued (`POST /reviews`, the Review button, automatic review). |
+| `review.started` | `{id}` | A worker claimed it: it is `running`. |
+| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `reviewing`, `checking`, `reporting`. |
+| `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
+| `review.finished` | `{id, status: "done", headline, findings, posted_url \| null}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. |
+| `review.failed` | `{id}` | It is `failed`; the sentence is the review's `error` (`GET /reviews/{id}`). |
+| `review.posted` | `{id, posted_url}` | Posted to its pull request (as it finished, or by `POST /reviews/{id}/post`). |
+| `review.post_failed` | `{id}` | Posting failed; the review stays done, and the sentence is its `post_error`. |
+| `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
+| `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
+| `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued). |
+| `settings.changed` | `{max_concurrent_reviews}` | `PUT /settings`. |
+
+New kinds may be added; a client ignores kinds it does not know.
 
 ## How a pull request review runs
 
