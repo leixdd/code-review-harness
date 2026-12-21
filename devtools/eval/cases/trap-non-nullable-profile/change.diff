@@ -1,0 +1,31 @@
+diff --git a/src/pages/profile-card.ts b/src/pages/profile-card.ts
+new file mode 100644
+--- /dev/null
++++ b/src/pages/profile-card.ts
+@@ -0,0 +1,26 @@
++import { loadUserWithProfile } from "../data/users";
++import type { UserWithProfile } from "../data/users";
++import { formatDate } from "../lib/dates";
++
++export interface ProfileCard {
++  title: string;
++  subtitle: string;
++  avatarUrl: string;
++  memberSince: string;
++}
++
++/**
++ * The card at the top of a user's page. Callers pass an id they have just
++ * listed, so a missing user is an error, not an empty card.
++ */
++export async function profileCard(userId: string): Promise<ProfileCard> {
++  const user: UserWithProfile = await loadUserWithProfile(userId);
++  const title = user.profile.displayName.trim() || user.handle;
++  const subtitle = user.profile.headline;
++  return {
++    title,
++    subtitle,
++    avatarUrl: user.profile.avatarUrl,
++    memberSince: formatDate(user.createdAt),
++  };
++}

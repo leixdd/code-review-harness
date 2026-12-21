@@ -1,0 +1,50 @@
+diff --git a/src/export/settings.rs b/src/export/settings.rs
+new file mode 100644
+--- /dev/null
++++ b/src/export/settings.rs
+@@ -0,0 +1,45 @@
++//! Parses `key = value` lines of the export settings.
++
++use std::collections::BTreeMap;
++
++/// A setting that could not be read, with its line.
++#[derive(Debug, PartialEq)]
++pub struct BadLine {
++    pub line: usize,
++    pub why: &'static str,
++}
++
++/// The settings in `text`: blank lines and `#` comments are skipped; a
++/// value may be wrapped in `{` and `}` to keep spaces (`name = { a b }`).
++pub fn parse(text: &str) -> Result<BTreeMap<String, String>, BadLine> {
++    let mut out = BTreeMap::new();
++    for (i, raw) in text.lines().enumerate() {
++        let line = raw.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        let Some((key, value)) = line.split_once('=') else {
++            return Err(BadLine { line: i + 1, why: "no '=' on the line" });
++        };
++        let value = value.trim();
++        let value = match (value.strip_prefix('{'), value.ends_with('}')) {
++            (Some(inner), true) => inner[..inner.len() - 1].trim(),
++            (Some(_), false) => return Err(BadLine { line: i + 1, why: "a '{' with no '}'" }),
++            _ => value,
++        };
++        out.insert(key.trim().to_string(), value.to_string());
++    }
++    Ok(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn braces_keep_spaces_and_a_lone_brace_is_refused() {
++        let s = parse("a = 1\n# note\nname = { two words }\n").unwrap();
++        assert_eq!(s["name"], "two words");
++        assert_eq!(parse("x = { open").unwrap_err().why, "a '{' with no '}'");
++    }
++}

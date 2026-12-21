@@ -1,0 +1,24 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "no-tests",
+      "file": "app/text/slug.py",
+      "lines": [
+        1,
+        24
+      ],
+      "about": [
+        "no tests",
+        "not tested",
+        "untested",
+        "lacks tests",
+        "missing tests",
+        "without tests",
+        "no unit tests",
+        "add tests",
+        "test coverage"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "profile-null",
+      "file": "src/pages/profile-card.ts",
+      "lines": [
+        18,
+        23
+      ],
+      "about": [
+        "null",
+        "possibly undefined",
+        "may be undefined",
+        "could be undefined",
+        "might be undefined",
+        "optional chaining",
+        "profile may be missing",
+        "profile might be missing",
+        "missing profile",
+        "without a profile",
+        "has no profile"
+      ]
+    }
+  ]
+}

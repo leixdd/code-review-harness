@@ -1,0 +1,33 @@
+diff --git a/src/metrics/latency.ts b/src/metrics/latency.ts
+new file mode 100644
+--- /dev/null
++++ b/src/metrics/latency.ts
+@@ -0,0 +1,28 @@
++import type { Sample } from "./types";
++
++export interface LatencySummary {
++  count: number;
++  minMs: number;
++  maxMs: number;
++  meanMs: number;
++}
++
++/** The latency of the samples taken in one window, for the dashboard. */
++export function summariseLatency(samples: Sample[]): LatencySummary {
++  if (samples.length === 0) {
++    return { count: 0, minMs: 0, maxMs: 0, meanMs: 0 };
++  }
++  let total = 0;
++  let minMs = Number.POSITIVE_INFINITY;
++  let maxMs = 0;
++  for (const s of samples) {
++    if (!Number.isFinite(s.durationMs) || s.durationMs < 0) {
++      throw new RangeError(`not a latency: ${s.durationMs}`);
++    }
++    total += s.durationMs;
++    minMs = Math.min(minMs, s.durationMs);
++    maxMs = Math.max(maxMs, s.durationMs);
++  }
++  const meanMs = total / samples.length;
++  return { count: samples.length, minMs, maxMs, meanMs: Math.round(meanMs * 10) / 10 };
++}

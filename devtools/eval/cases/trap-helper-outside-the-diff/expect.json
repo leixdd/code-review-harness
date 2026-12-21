@@ -1,0 +1,26 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "escape-unknown",
+      "file": "src/ui/banner.ts",
+      "lines": [
+        16,
+        16
+      ],
+      "about": [
+        "escapeHtml may",
+        "escapeHtml might",
+        "escapeHtml is not shown",
+        "cannot verify",
+        "can't verify",
+        "unclear whether",
+        "not visible",
+        "implementation is not",
+        "xss",
+        "cross-site scripting",
+        "unescaped"
+      ]
+    }
+  ]
+}

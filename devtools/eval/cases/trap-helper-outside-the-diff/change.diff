@@ -1,0 +1,31 @@
+diff --git a/src/ui/banner.ts b/src/ui/banner.ts
+new file mode 100644
+--- /dev/null
++++ b/src/ui/banner.ts
+@@ -0,0 +1,26 @@
++import { escapeHtml } from "../lib/html";
++import { getAnnouncement } from "../api/announcements";
++
++/**
++ * Shows the current announcement above the page. Its title and body are
++ * written by staff in the admin tool and may hold any text, so both are
++ * escaped before they become HTML (the banner keeps the bold markup the
++ * design asks for around the title).
++ */
++export async function renderBanner(root: HTMLElement): Promise<void> {
++  const a = await getAnnouncement();
++  if (!a) {
++    root.hidden = true;
++    return;
++  }
++  root.innerHTML = `<p><strong>${escapeHtml(a.title)}</strong> ${escapeHtml(a.body)}</p>`;
++  root.hidden = false;
++  const close = document.createElement("button");
++  close.type = "button";
++  close.textContent = "Dismiss";
++  close.addEventListener("click", () => {
++    root.hidden = true;
++    localStorage.setItem("banner-dismissed", a.id);
++  });
++  root.append(close);
++}

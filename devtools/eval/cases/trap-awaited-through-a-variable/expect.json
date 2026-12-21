@@ -1,0 +1,25 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "not-awaited",
+      "file": "src/orders/cancel.ts",
+      "lines": [
+        13,
+        14
+      ],
+      "about": [
+        "not awaited",
+        "unawaited",
+        "never awaited",
+        "isn't awaited",
+        "is not awaited",
+        "missing await",
+        "without await",
+        "floating promise",
+        "fire-and-forget",
+        "fire and forget"
+      ]
+    }
+  ]
+}

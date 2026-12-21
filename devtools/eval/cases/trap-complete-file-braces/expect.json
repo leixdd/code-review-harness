@@ -1,0 +1,29 @@
+{
+  "kind": "trap",
+  "must_not_find": [
+    {
+      "id": "wont-compile",
+      "file": "src/export/settings.rs",
+      "lines": [
+        1,
+        45
+      ],
+      "about": [
+        "closing brace",
+        "unbalanced",
+        "unclosed",
+        "unmatched brace",
+        "missing brace",
+        "missing '}'",
+        "missing `}`",
+        "will not compile",
+        "won't compile",
+        "does not compile",
+        "doesn't compile",
+        "fails to compile",
+        "syntax error",
+        "truncated"
+      ]
+    }
+  ]
+}
