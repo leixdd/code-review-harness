@@ -46,6 +46,31 @@ pub fn max_output_tokens() -> u64 {
     std::env::var("REVIEWER_MAX_OUTPUT_TOKENS").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (256..=400_000).contains(n)).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
 }
 
+/// How hard a reasoning model is asked to think before it answers, sent as
+/// the chat API's `reasoning_effort`. Measured on one real review batch
+/// (2026-12-21, a 12,000-character batch of this repository's API
+/// reference): with no setting the model used 20,880 thinking tokens and
+/// 136 s for 2 findings; with `low`, 2,663 and 21 s for 1; with `minimal`,
+/// 1,911 and 14 s for 2; with thinking switched off it found nothing. Left
+/// unset, larger batches used all 32,000 output tokens thinking and never
+/// answered.
+pub const DEFAULT_REASONING_EFFORT: &str = "low";
+
+/// The effort in use: `REVIEWER_REASONING_EFFORT` (`minimal`, `low`,
+/// `medium`, `high`), else the default; `default` sends none, for a model
+/// or server that does not take the setting.
+pub fn reasoning_effort() -> Option<String> {
+    effort_from(std::env::var("REVIEWER_REASONING_EFFORT").ok().as_deref())
+}
+
+fn effort_from(setting: Option<&str>) -> Option<String> {
+    match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("default") | Some("none") => None,
+        Some(v @ ("minimal" | "low" | "medium" | "high")) => Some(v.to_string()),
+        _ => Some(DEFAULT_REASONING_EFFORT.to_string()),
+    }
+}
+
 /// Whether a reply with no text ran out of output tokens: it used at least
 /// the model's limit (a little under counts, as providers stop a few short).
 fn ran_out(limit: Option<u64>, usage: Option<TokenUsage>) -> Option<u64> {
@@ -119,7 +144,7 @@ pub struct OpenAiCompatChat {
 impl ChatModel for OpenAiCompatChat {
     fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system},
@@ -129,11 +154,17 @@ impl ChatModel for OpenAiCompatChat {
             "temperature": 0.2,
             "max_tokens": max_output_tokens(),
         });
+        if let Some(effort) = reasoning_effort() {
+            body["reasoning_effort"] = json!(effort);
+        }
         let resp = http()?.post(&url).bearer_auth(&self.api_key).json(&body).send().with_context(|| format!("calling {url}"))?;
         let status = resp.status();
         let text = resp.text()?;
         if !status.is_success() {
             // Some models allow fewer output tokens than the limit asked for.
+            if status.as_u16() == 400 && text.contains("reasoning_effort") {
+                bail!("chat request failed ({status}): this model does not take a reasoning effort; set REVIEWER_REASONING_EFFORT=default. It said: {text}");
+            }
             if status.as_u16() == 400 && text.contains("max_tokens") {
                 bail!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens());
             }
@@ -238,6 +269,17 @@ mod tests {
         assert_eq!(ran_out(Some(8_000), Some(TokenUsage { prompt_tokens: 1, completion_tokens: 7_990 })), Some(8_000));
         assert_eq!(ran_out(Some(8_000), Some(TokenUsage { prompt_tokens: 1, completion_tokens: 900 })), None);
         assert_eq!(ran_out(None, Some(TokenUsage { prompt_tokens: 1, completion_tokens: 9_000 })), None);
+    }
+
+    #[test]
+    fn the_reasoning_effort_is_low_unless_set_and_can_be_left_out() {
+        assert_eq!(effort_from(None).as_deref(), Some("low"));
+        assert_eq!(effort_from(Some(" Medium ")).as_deref(), Some("medium"));
+        assert_eq!(effort_from(Some("minimal")).as_deref(), Some("minimal"));
+        assert_eq!(effort_from(Some("default")), None);
+        assert_eq!(effort_from(Some("none")), None);
+        // Anything else is not passed on to the provider.
+        assert_eq!(effort_from(Some("extreme")).as_deref(), Some("low"));
     }
 
     #[test]
