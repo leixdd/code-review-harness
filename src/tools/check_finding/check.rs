@@ -112,7 +112,23 @@ pub fn check_all(
     usage: &mut CheckUsage,
     on_done: &(dyn Fn(usize, usize) + Sync),
 ) {
-    let decision = settings(prompts);
+    check_all_with(with, prompts, &settings(prompts), findings, files, source, usage, on_done)
+}
+
+/// `check_all` with the decision check's lines given (`settings::with_lines`:
+/// a flag's or a profile's in place of the file's).
+#[allow(clippy::too_many_arguments)]
+pub fn check_all_with(
+    with: CheckWith,
+    prompts: &Prompts,
+    decision: &DecisionSettings,
+    findings: &mut [Finding],
+    files: &[DiffFile],
+    source: &str,
+    usage: &mut CheckUsage,
+    on_done: &(dyn Fn(usize, usize) + Sync),
+) {
+    let decision = *decision;
     let todo: Vec<&mut Finding> = findings.iter_mut().filter(|f| f.source == source && f.check.is_none()).collect();
     let total = todo.len();
     let mut done = 0;

@@ -67,6 +67,14 @@ pub fn settings(limit: i32, vulnerability_sources: &[String]) -> Value {
     json!({ "max_concurrent_reviews": limit, "vulnerability_sources": vulnerability_sources })
 }
 
+/// `calibration.changed`: a calibration run's status changed (`what`:
+/// `run`), a point of a run was relabelled (`labels`), or the decision
+/// model's lines were saved or put back to the default (`lines`, with no
+/// run id). Ids and a status only.
+pub fn calibration(id: Option<Uuid>, status: Option<&str>, what: &str) -> Value {
+    json!({ "id": id, "status": status, "what": what })
+}
+
 /// `queue.changed` with the counts now (the settings query). A failed
 /// count publishes nothing: the next change will.
 pub async fn queue_changed(pool: &PgPool, events: &Events) {

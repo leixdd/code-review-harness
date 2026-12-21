@@ -107,6 +107,9 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             config.vuln_sources_unreadable = Some("the settings could not be read".into());
         }
     }
+    // The decision check's lines: the server's flag, else the decision
+    // model's profile as it is now, else the instruction file's.
+    config.check_lines = super::calibration::lines_for_review(state).await;
     let result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();
         pipeline::run(

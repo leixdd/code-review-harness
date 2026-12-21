@@ -7,7 +7,7 @@
 
 use crate::pipeline::{classifier, model, run_with_models, Config, Models, Request, Source};
 use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision, Part, Route, Thinking};
-use crate::shared::types::{GuidelinesSource, GuidelinesUsed, Review, Status};
+use crate::shared::types::{CalibrationPoint, GuidelinesSource, GuidelinesUsed, Review, Status};
 use crate::tools::score_review::{self, CaseResult, CaseScore, CaseStatus, EvalReport, Expectations};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -187,6 +187,7 @@ pub fn evaluate_with_models(cases_dir: &Path, only: &[String], config: &Config, 
         instructions = instructions.or(fingerprint);
         results.push(result);
     }
+    let points = cases.iter().zip(&results).flat_map(|(case, r)| score_review::points(&case.name, &r.findings, &case.expect)).collect();
     Ok(EvalReport {
         ran_at,
         provider: config.provider.name().to_string(),
@@ -197,6 +198,8 @@ pub fn evaluate_with_models(cases_dir: &Path, only: &[String], config: &Config, 
         cases: results,
         wall_secs: started.elapsed().as_secs_f64(),
         rescored_at: None,
+        decision_model: models.classifier.is_some().then(|| config.classifier.model.clone()),
+        points,
     })
 }
 
@@ -208,6 +211,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
     let names: Vec<String> = stored.cases.iter().map(|c| c.name.clone()).collect();
     let cases = load_cases(cases_dir, &names)?;
     let mut results = Vec::new();
+    let mut points = Vec::new();
     for old in &stored.cases {
         let Some(case) = cases.iter().find(|c| c.name == old.name) else { bail!("case {} is not in {}", old.name, cases_dir.display()) };
         let status = match old.score.status {
@@ -232,14 +236,30 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                 score_review::score(&review, &case.expect)
             }
         };
+        points.extend(score_review::points(&old.name, &old.findings, &case.expect));
         results.push(CaseResult { kind: case.expect.kind, score, ..old.clone() });
     }
     Ok(EvalReport {
         totals: score_review::totals(&results),
+        points,
         cases: results,
         rescored_at: Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         ..stored.clone()
     })
+}
+
+/// The calibration points of a stored run: its own, or, for a run stored
+/// before points were recorded, those of its findings scored again with
+/// the cases in `cases_dir` (no model). Empty when no finding has a
+/// decision model's chance.
+pub fn points_of(stored: &EvalReport, cases_dir: &Path) -> Result<Vec<CalibrationPoint>> {
+    if !stored.points.is_empty() {
+        return Ok(stored.points.clone());
+    }
+    if !stored.cases.iter().flat_map(|c| &c.findings).any(|f| f.check.as_ref().is_some_and(|c| c.probability.is_some())) {
+        return Ok(Vec::new());
+    }
+    Ok(rescore(stored, cases_dir)?.points)
 }
 
 /// Runs one case so that a panic fails that case only, with a sentence,
@@ -283,7 +303,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {
@@ -488,9 +508,21 @@ mod tests {
         // What the decision model is shown is watched too.
         assert_eq!(cls.0.lock().unwrap().len(), 1);
         assert!(case.secret_sent, "the line shown to the decision model held a never_sent value");
+        // The run carries a calibration point per decided finding: its chance and its label from the match.
+        assert_eq!(report.decision_model.as_deref(), Some("autotrust/jev-27b-vl"));
+        let p = &report.points[0];
+        assert_eq!((report.points.len(), p.key().as_str(), p.probability, p.label), (1, "rust-unwrap:f-1", 0.1, crate::shared::types::PointLabel::Real));
+        // Stored and read back; a stored run without points gets them again from its findings (no model).
+        let back: EvalReport = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(back.points, report.points);
+        let stripped = EvalReport { points: Vec::new(), ..back.clone() };
+        assert!(!serde_json::to_string(&stripped).unwrap().contains("\"points\""));
+        assert_eq!(points_of(&stripped, &dir).unwrap(), report.points);
+        assert_eq!(rescore(&stripped, &dir).unwrap().points, report.points);
         // The same settings with no key for it: the chat model checks, as `run_with` would.
         let report = evaluate_with(&dir, &[], &config(), &Fake, &|_| {}).unwrap();
         assert_eq!((report.cases[0].findings[0].check.as_ref().unwrap().by, report.cases[0].decision_calls), (crate::shared::types::CheckedBy::Chat, 0));
+        assert!(report.points.is_empty() && report.decision_model.is_none());
         // Asked for by name with no key: refused before any case runs.
         let asked = Config { classifier: crate::pipeline::ClassifierConfig { check_with: crate::pipeline::CheckChoice::Decision, ..Default::default() }, ..config() };
         assert!(evaluate_with(&dir, &[], &asked, &Fake, &|_| {}).unwrap_err().to_string().contains("needs a key for the decision model"));
@@ -505,5 +537,8 @@ mod tests {
         assert!(!checks.is_empty());
         assert!(checks.iter().all(|c| c.by == crate::shared::types::CheckedBy::Chat && c.probability.is_none()));
         assert!(report.cases.iter().all(|c| c.decision_calls == 0 && c.decision_cost_usd.is_none()));
+        // No decision model, no points; and none are made up when asked.
+        assert!(report.points.is_empty() && report.decision_model.is_none());
+        assert!(points_of(&report, Path::new("/nonexistent")).unwrap().is_empty());
     }
 }

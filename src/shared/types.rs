@@ -569,6 +569,68 @@ pub struct PostedReview {
     pub html_url: String,
 }
 
+/// Whether a finding of an evaluation run was real, as its case says
+/// (`score_review`) or as a person relabelled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PointLabel {
+    /// It matched a `must_find`.
+    Real,
+    /// It matched a `must_not_find`, or the case counts it as a false alarm.
+    False,
+    /// Its case says nothing about it.
+    Unlabelled,
+}
+
+impl PointLabel {
+    pub const NAMES: [&'static str; 3] = ["real", "false", "unlabelled"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PointLabel::Real => "real",
+            PointLabel::False => "false",
+            PointLabel::Unlabelled => "unlabelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PointLabel> {
+        match s {
+            "real" => Some(PointLabel::Real),
+            "false" => Some(PointLabel::False),
+            "unlabelled" => Some(PointLabel::Unlabelled),
+            _ => None,
+        }
+    }
+}
+
+/// One finding of an evaluation run that the decision model checked: the
+/// chance of yes it gave, and whether the finding was real. Written by
+/// `score_review` (in `eval.json`), read by `calibrate_checks`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPoint {
+    /// The evaluation case (its folder name).
+    pub case: String,
+    /// The finding's id in that case's review (`f-3`).
+    pub finding_id: String,
+    pub file: String,
+    pub line: u32,
+    pub severity: Severity,
+    pub title: String,
+    /// The decision model's chance that the finding is real, 0 to 1.
+    pub probability: f64,
+    pub label: PointLabel,
+    /// A person set the label (the Calibration page), not the case.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relabelled: bool,
+}
+
+impl CalibrationPoint {
+    /// The point's key in a run: `<case>:<finding id>`.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.case, self.finding_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

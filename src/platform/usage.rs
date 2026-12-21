@@ -154,6 +154,22 @@ pub struct Usage {
     /// On the API it is also part of `cost_usd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_cost_usd: Option<f64>,
+    /// The lines the decision model's chance was judged by, and where they
+    /// came from, when the run used it; none in usage stored before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_lines: Option<LinesUsed>,
+}
+
+/// The lines a run's decision checks used: confirmed at or above
+/// `confirm_at`, rejected at or below `reject_at` (fractions), and where
+/// they came from: `flag` (the command line or the environment),
+/// `profile` (the decision model's profile on the server) or `file` (the
+/// instruction file's).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinesUsed {
+    pub confirm_at: f64,
+    pub reject_at: f64,
+    pub source: String,
 }
 
 fn api() -> String {
@@ -178,6 +194,7 @@ impl Default for Usage {
             classifier_by_tool: BTreeMap::new(),
             classifier_price_per_m: None,
             classifier_cost_usd: None,
+            decision_lines: None,
         }
     }
 }

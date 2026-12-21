@@ -15,10 +15,10 @@ mod decide;
 mod instructions;
 mod settings;
 
-pub use check::{check_all, request, CheckUsage, CheckWith, AT_ONCE};
+pub use check::{check_all, check_all_with, request, CheckUsage, CheckWith, AT_ONCE};
 pub use decide::{decision_request, numeric_reason, verdict, DecisionRequest, DECISION_ATTEMPTS};
 pub use instructions::{DECLARATION, QUESTION, SETTINGS, SHOWN, SYSTEM, TASK};
-pub use settings::{settings, DecisionSettings};
+pub use settings::{built_in as built_in_settings, lines_problem, settings, with_lines, DecisionSettings};
 
 use crate::shared::types::Material;
 

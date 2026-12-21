@@ -4,7 +4,7 @@
 use super::model::{Progress, QueuedPull, StoredRequest};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
-use crate::shared::types::Review;
+use crate::shared::types::{CalibrationPoint, PointLabel, Review};
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::PgPool;
@@ -320,4 +320,144 @@ pub async fn fail(pool: &PgPool, id: Uuid, error: &str, usage: Option<&Usage>, p
 /// Reviews left `running` by a process that stopped go back to the queue.
 pub async fn requeue_running(pool: &PgPool) -> sqlx::Result<u64> {
     Ok(sqlx::query("UPDATE reviews SET status = 'queued', stage = NULL, progress = NULL, started_at = NULL WHERE status = 'running'").execute(pool).await?.rows_affected())
+}
+
+// The decision model's profile and the calibration runs (migration 1004).
+
+/// The lines stored for a decision model: `(confirm_at, reject_at)`.
+pub async fn decision_profile(pool: &PgPool, model: &str) -> sqlx::Result<Option<(f64, f64)>> {
+    sqlx::query_as("SELECT confirm_at, reject_at FROM decision_profiles WHERE model = $1").bind(model).fetch_optional(pool).await
+}
+
+pub async fn set_decision_profile(pool: &PgPool, model: &str, confirm_at: f64, reject_at: f64) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO decision_profiles (model, confirm_at, reject_at) VALUES ($1, $2, $3)
+         ON CONFLICT (model) DO UPDATE SET confirm_at = EXCLUDED.confirm_at, reject_at = EXCLUDED.reject_at, updated_at = now()",
+    )
+    .bind(model)
+    .bind(confirm_at)
+    .bind(reject_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+pub async fn delete_decision_profile(pool: &PgPool, model: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM decision_profiles WHERE model = $1").bind(model).execute(pool).await.map(|_| ())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct CalibrationRow {
+    pub id: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub status: String,
+    pub source: String,
+    pub provider: Option<String>,
+    pub review_model: Option<String>,
+    pub decision_model: String,
+    pub points: Option<Json<Vec<CalibrationPoint>>>,
+    pub summary: Option<Json<serde_json::Value>>,
+    pub error: Option<String>,
+    pub usage: Option<Json<serde_json::Value>>,
+}
+
+macro_rules! calibration_columns {
+    () => {
+        "id, created_at, status, source, provider, review_model, decision_model, points, summary, error, usage"
+    };
+}
+
+/// A new calibration run. `None` when another is queued or running (the
+/// one-at-a-time index refused it).
+pub struct NewCalibrationRun<'a> {
+    pub id: Uuid,
+    pub status: &'a str,
+    pub source: &'a str,
+    pub provider: &'a str,
+    pub review_model: &'a str,
+    pub decision_model: &'a str,
+    pub points: Option<&'a [CalibrationPoint]>,
+    pub summary: Option<serde_json::Value>,
+    pub usage: Option<serde_json::Value>,
+}
+
+pub async fn insert_calibration_run(pool: &PgPool, run: NewCalibrationRun<'_>) -> sqlx::Result<Option<CalibrationRow>> {
+    let inserted = sqlx::query_as(concat!(
+        "INSERT INTO calibration_runs (id, status, source, provider, review_model, decision_model, points, summary, usage) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT DO NOTHING RETURNING ",
+        calibration_columns!()
+    ))
+    .bind(run.id)
+    .bind(run.status)
+    .bind(run.source)
+    .bind(run.provider)
+    .bind(run.review_model)
+    .bind(run.decision_model)
+    .bind(run.points.map(Json))
+    .bind(run.summary.map(Json))
+    .bind(run.usage.map(Json))
+    .fetch_optional(pool)
+    .await?;
+    Ok(inserted)
+}
+
+pub async fn calibration_run(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<CalibrationRow>> {
+    sqlx::query_as(concat!("SELECT ", calibration_columns!(), " FROM calibration_runs WHERE id = $1")).bind(id).fetch_optional(pool).await
+}
+
+/// The newest run for a decision model, of any status (`done_only`: the
+/// newest finished one).
+pub async fn newest_calibration_run(pool: &PgPool, model: &str, done_only: bool) -> sqlx::Result<Option<CalibrationRow>> {
+    sqlx::query_as(concat!("SELECT ", calibration_columns!(), " FROM calibration_runs WHERE decision_model = $1 AND (NOT $2 OR status = 'done') ORDER BY created_at DESC LIMIT 1"))
+        .bind(model)
+        .bind(done_only)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn set_calibration_running(pool: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("UPDATE calibration_runs SET status = 'running' WHERE id = $1 AND status = 'queued'").bind(id).execute(pool).await.map(|_| ())
+}
+
+pub async fn finish_calibration_run(pool: &PgPool, id: Uuid, points: &[CalibrationPoint], summary: serde_json::Value, usage: serde_json::Value) -> sqlx::Result<()> {
+    sqlx::query("UPDATE calibration_runs SET status = 'done', points = $2, summary = $3, usage = $4, error = NULL WHERE id = $1")
+        .bind(id)
+        .bind(Json(points))
+        .bind(Json(summary))
+        .bind(Json(usage))
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+pub async fn fail_calibration_run(pool: &PgPool, id: Uuid, error: &str, usage: Option<serde_json::Value>) -> sqlx::Result<()> {
+    sqlx::query("UPDATE calibration_runs SET status = 'failed', error = $2, usage = $3 WHERE id = $1").bind(id).bind(error).bind(usage.map(Json)).execute(pool).await.map(|_| ())
+}
+
+/// Runs a previous process left queued or running: failed, with `why`.
+pub async fn fail_unfinished_calibration_runs(pool: &PgPool, why: &str) -> sqlx::Result<u64> {
+    Ok(sqlx::query("UPDATE calibration_runs SET status = 'failed', error = $1 WHERE status IN ('queued', 'running')").bind(why).execute(pool).await?.rows_affected())
+}
+
+/// Sets one point's label in a finished run, read and written in one
+/// transaction (the row locked), with the summary worked out again by
+/// `summary`. `Ok(None)` when the run is not there or not finished;
+/// `Ok(Some(None))` when it has no such point; else the points as stored.
+pub async fn relabel_point(
+    pool: &PgPool,
+    id: Uuid,
+    key: &str,
+    label: PointLabel,
+    summary: impl Fn(&[CalibrationPoint]) -> serde_json::Value,
+) -> sqlx::Result<Option<Option<Vec<CalibrationPoint>>>> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<Json<Vec<CalibrationPoint>>>,)> = sqlx::query_as("SELECT points FROM calibration_runs WHERE id = $1 AND status = 'done' FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?;
+    let Some((points,)) = row else { return Ok(None) };
+    let mut points = points.map(|j| j.0).unwrap_or_default();
+    if !super::model::relabel(&mut points, key, label) {
+        return Ok(Some(None));
+    }
+    sqlx::query("UPDATE calibration_runs SET points = $2, summary = $3 WHERE id = $1").bind(id).bind(Json(&points)).bind(Json(summary(&points))).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some(Some(points)))
 }

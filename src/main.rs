@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, evaluate, CheckChoice, ClassifierConfig, Config, KeySources, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, evaluate, CheckChoice, CheckLines, ClassifierConfig, Config, KeySources, LinesSource, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{
@@ -13,7 +13,7 @@ use reviewer::platform::provider::{
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::shared::types::{Status, Verdict};
-use reviewer::tools::{report, score_review};
+use reviewer::tools::{calibrate_checks, report, score_review};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +64,9 @@ struct Args {
     /// Score a stored run (its eval.json) again with the cases' current expect.json, without calling a model (only with --eval).
     #[arg(long, requires = "eval", conflicts_with = "eval_only")]
     eval_rescore: Option<PathBuf>,
+    /// Calibrate the decision model's lines on a stored evaluation run (its eval.json): print its points, the recommended lines and what the lines in force do. No model is called.
+    #[arg(long, conflicts_with_all = ["repo", "head", "diff", "pr", "post", "guidelines", "no_checks", "estimate", "show_prompt", "eval"])]
+    calibrate: Option<PathBuf>,
 
     #[command(flatten)]
     provider: ModelArgs,
@@ -141,6 +144,12 @@ pub struct ModelArgs {
     /// US dollars per million input tokens of the decision model (its output is not billed).
     #[arg(long, env = "REVIEWER_CLASSIFIER_PRICE", default_value_t = DEFAULT_CLASSIFIER_PRICE)]
     classifier_price: f64,
+    /// The decision check's confirm line, in place of the instruction file's: a percentage (95%) or a fraction (0.95); else REVIEWER_CONFIRM_AT. Give --reject-at with it.
+    #[arg(long)]
+    confirm_at: Option<String>,
+    /// The decision check's reject line, below the confirm line: 30% or 0.3; else REVIEWER_REJECT_AT. Give --confirm-at with it.
+    #[arg(long)]
+    reject_at: Option<String>,
 }
 
 impl ModelArgs {
@@ -165,6 +174,7 @@ impl ModelArgs {
         let vuln_sources = from(self.vuln_sources, "REVIEWER_VULN_SOURCES", "osv,kev");
         let osv_url = from(self.osv_url, "REVIEWER_OSV_URL", vulns::DEFAULT_OSV_URL);
         let kev_url = from(self.kev_url, "REVIEWER_KEV_URL", vulns::DEFAULT_KEV_URL);
+        let check_lines = check_lines(self.confirm_at, self.reject_at, env)?;
         let classifier = ClassifierConfig {
             check_with: self.check_with,
             url: classifier_url,
@@ -193,11 +203,25 @@ impl ModelArgs {
             osv_url,
             kev_url,
             vuln_sources_unreadable: None,
+            check_lines,
         };
         if need_key {
             pipeline::check_settings(&config)?;
         }
         Ok(config)
+    }
+}
+
+/// The decision check's lines from `--confirm-at` and `--reject-at`, else
+/// `REVIEWER_CONFIRM_AT` and `REVIEWER_REJECT_AT` (read through `env`);
+/// none when neither is given. Both or neither; the strict format of the
+/// settings file; the reject line below the confirm line.
+fn check_lines(confirm: Option<String>, reject: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<CheckLines>> {
+    let given = |flag: Option<String>, name: &str| flag.or_else(|| env(name)).filter(|v| !v.trim().is_empty());
+    match (given(confirm, "REVIEWER_CONFIRM_AT"), given(reject, "REVIEWER_REJECT_AT")) {
+        (None, None) => Ok(None),
+        (Some(c), Some(r)) => CheckLines::parse(&c, &r, ("--confirm-at", "--reject-at"), LinesSource::Flag).map(Some).map_err(|e| anyhow::anyhow!("{e}")),
+        _ => bail!("give both --confirm-at and --reject-at (REVIEWER_CONFIRM_AT and REVIEWER_REJECT_AT), or neither to use the instruction file's lines"),
     }
 }
 
@@ -241,13 +265,14 @@ fn spent(usage: &Usage) -> String {
 /// summary. The numbers are the result: it exits 0 when the set ran, 2
 /// when a case's review was incomplete or failed.
 fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path>, provider: ModelArgs) -> Result<()> {
+    let config = provider.config(rescore.is_none(), false)?;
     let report = match rescore {
         Some(stored) => {
             let stored: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
             eprintln!("Scoring the stored run of {} again with the cases in {}; no model is called.", stored.ran_at, dir.display());
             evaluate::rescore(&stored, dir)?
         }
-        None => run_set(dir, only, &provider.config(true, false)?)?,
+        None => run_set(dir, only, &config)?,
     };
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let md = score_review::markdown(&report);
@@ -257,9 +282,42 @@ fn run_evaluation(dir: &Path, out: &Path, only: &[String], rescore: Option<&Path
         println!("{line}");
     }
     eprintln!("Wrote {} and {}", out.join("eval.md").display(), out.join("eval.json").display());
+    // The decision model took the second look: what its chances say about the lines.
+    if !report.points.is_empty() {
+        println!();
+        print!("{}", calibration_block(&report.points, &config)?);
+    }
     if report.totals.incomplete + report.totals.failed > 0 {
         std::process::exit(2);
     }
+    Ok(())
+}
+
+/// The calibration of a run's points, with what the lines in force do.
+fn calibration_block(points: &[calibrate_checks::Point], config: &Config) -> Result<String> {
+    let (confirm, reject, source) = pipeline::lines_in_force(config)?;
+    let cal = calibrate_checks::calibrate(points);
+    let from = match source {
+        LinesSource::Flag => "from the flags",
+        LinesSource::Profile => "from the profile",
+        LinesSource::File => "from the instruction file",
+    };
+    Ok(calibrate_checks::summary(points, &cal, Some((confirm, reject, from))))
+}
+
+/// `--calibrate <eval.json>`: the stored run's points calibrated, no model.
+fn run_calibration(stored: &Path, provider: ModelArgs) -> Result<()> {
+    let report: score_review::EvalReport = serde_json::from_str(&read(&stored.to_path_buf(), "stored run")?).context("the stored run is not an eval.json")?;
+    if report.points.is_empty() {
+        bail!(
+            "the stored run {} has no calibration points: it was checked by the chat model, or stored before points were recorded. Score it again to make them (no model is called): reviewer --eval devtools/eval/cases --eval-rescore {} --eval-out <folder>",
+            stored.display(),
+            stored.display()
+        );
+    }
+    let config = provider.config(false, false)?;
+    eprintln!("Calibrating on the stored run of {}{}; no model is called.", report.ran_at, report.decision_model.as_deref().map(|m| format!(" (decision model {m})")).unwrap_or_default());
+    print!("{}", calibration_block(&report.points, &config)?);
     Ok(())
 }
 
@@ -284,6 +342,9 @@ fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review:
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(stored) = &args.calibrate {
+        return run_calibration(stored, args.provider);
+    }
     if let Some(dir) = &args.eval {
         return run_evaluation(dir, &args.eval_out, &args.eval_only, args.eval_rescore.as_deref(), args.provider);
     }
@@ -358,7 +419,7 @@ fn main() -> Result<()> {
 
     std::fs::create_dir_all(&args.out).with_context(|| format!("creating {}", args.out.display()))?;
     std::fs::write(args.out.join("review.json"), serde_json::to_string_pretty(&done)?)?;
-    std::fs::write(args.out.join("review.md"), report::markdown(&done.review))?;
+    std::fs::write(args.out.join("review.md"), pipeline::report_markdown(&done.review, Some(&done.usage)))?;
 
     println!("{}", report::headline(&done.review));
     for f in &done.review.findings {
@@ -368,6 +429,9 @@ fn main() -> Result<()> {
     }
     for s in done.review.skipped.iter().filter(|s| !s.by_design) {
         println!("  NOT REVIEWED {}: {}", s.file, s.reason);
+    }
+    if let Some(line) = pipeline::second_look(&done.usage) {
+        eprintln!("{line}.");
     }
     eprintln!("{} {:.1} s. Instructions {}.", spent(&done.usage), done.usage.run_secs, done.prompts.fingerprint);
     eprintln!("Wrote {} and {}", args.out.join("review.md").display(), args.out.join("review.json").display());
@@ -511,5 +575,24 @@ mod tests {
         assert!(e.contains("\"nvd\" is not a known vulnerability source; the known ones are osv, kev."), "{e}");
         let c = config_with(&["--api-key", "k"], &[("REVIEWER_KEV_URL", "http://mirror/kev.json")]).unwrap();
         assert_eq!((c.osv_url.as_str(), c.kev_url.as_str()), ("https://api.osv.dev", "http://mirror/kev.json"));
+    }
+
+    #[test]
+    fn the_decision_lines_come_from_both_flags_or_neither() {
+        let lines = |args: &[&str], env: &[(&str, &str)]| config_with(&[&["--api-key", "k"][..], args].concat(), env).map(|c| c.check_lines);
+        assert_eq!(lines(&[], &[]).unwrap(), None);
+        let l = lines(&["--confirm-at", "95%", "--reject-at", "0.3"], &[]).unwrap().unwrap();
+        assert_eq!((l.confirm_at, l.reject_at, l.reason_below, l.source), (0.95, 0.3, None, LinesSource::Flag));
+        let l = lines(&[], &[("REVIEWER_CONFIRM_AT", "90%"), ("REVIEWER_REJECT_AT", "20%")]).unwrap().unwrap();
+        assert_eq!((l.confirm_at, l.reject_at), (0.9, 0.2));
+        // The flag wins over the environment.
+        assert_eq!(lines(&["--confirm-at", "80%", "--reject-at", "10%"], &[("REVIEWER_CONFIRM_AT", "90%")]).unwrap().unwrap().confirm_at, 0.8);
+        let e = |args: &[&str]| lines(args, &[]).unwrap_err().to_string();
+        assert!(e(&["--confirm-at", "95%"]).contains("give both --confirm-at and --reject-at"));
+        assert!(e(&["--confirm-at", "95", "--reject-at", "30%"]).contains("\"--confirm-at: 95\" is not a chance"));
+        assert_eq!(e(&["--confirm-at", "30%", "--reject-at", "40%"]), "--reject-at (40%) must be lower than --confirm-at (30%)");
+        assert!(e(&["--confirm-at", "120%", "--reject-at", "40%"]).contains("from 0% to 100%"));
+        assert!(Args::try_parse_from(["reviewer", "--calibrate", "x.json", "--eval", "c"]).is_err());
+        assert!(Args::try_parse_from(["reviewer", "--calibrate", "x.json", "--confirm-at", "90%", "--reject-at", "20%"]).is_ok());
     }
 }
