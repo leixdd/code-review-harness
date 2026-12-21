@@ -1,0 +1,145 @@
+use crate::shared::types::{DiffFile, FileStatus, Skipped};
+
+/// The default size of one batch, in characters of rendered diff (about
+/// 6,000 tokens): small enough that a model reads every line with care.
+pub const DEFAULT_BATCH_CHARS: usize = 24_000;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Plan {
+    /// Each batch is sent to the reviewer in one request.
+    pub batches: Vec<Vec<DiffFile>>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// Why a file is not sent for review, by its path alone; `None` to send it.
+fn skip_reason(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    const LOCKS: [&str; 10] = [
+        "cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "composer.lock", "gemfile.lock", "poetry.lock", "go.sum", "uv.lock",
+    ];
+    if LOCKS.contains(&name) {
+        return Some("a lock file (generated)");
+    }
+    let secret_name = name == ".env"
+        || name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample") && !name.ends_with(".template")
+        || [".pem", ".key", ".p12", ".pfx", ".keystore"].iter().any(|e| name.ends_with(e))
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "credentials.json"].contains(&name);
+    if secret_name {
+        return Some("a file that usually holds secrets: not sent to the model");
+    }
+    if [".min.js", ".min.css", ".map", ".snap"].iter().any(|e| name.ends_with(e)) {
+        return Some("a generated or minified file");
+    }
+    let dirs = ["node_modules/", "vendor/", "dist/", "build/", "target/", ".next/", "__pycache__/"];
+    if dirs.iter().any(|d| lower.starts_with(d) || lower.contains(&format!("/{d}"))) {
+        return Some("in a vendored or build folder");
+    }
+    None
+}
+
+/// Groups the files into batches of at most `budget` characters. A file
+/// over the budget is split by hunk into parts; a single hunk over it is
+/// skipped, with the reason. Order is kept.
+pub fn plan(files: Vec<DiffFile>, budget: usize) -> Plan {
+    let budget = budget.max(2_000);
+    let mut out = Plan::default();
+    let mut current: Vec<DiffFile> = Vec::new();
+    let mut size = 0usize;
+    let push = |part: DiffFile, out: &mut Plan, current: &mut Vec<DiffFile>, size: &mut usize| {
+        let chars = part.chars();
+        if !current.is_empty() && *size + chars > budget {
+            out.batches.push(std::mem::take(current));
+            *size = 0;
+        }
+        *size += chars;
+        current.push(part);
+    };
+    for file in files {
+        let skip = |reason: &str| Skipped { file: file.path.clone(), reason: reason.to_string(), by_design: true };
+        if file.binary {
+            out.skipped.push(skip("a binary file"));
+        } else if file.status == FileStatus::Deleted {
+            out.skipped.push(skip("deleted: nothing new to review"));
+        } else if let Some(reason) = skip_reason(&file.path) {
+            out.skipped.push(skip(reason));
+        } else if file.hunks.is_empty() {
+            out.skipped.push(skip("no changed lines (renamed or its mode changed)"));
+        } else if file.chars() <= budget {
+            push(file, &mut out, &mut current, &mut size);
+        } else {
+            let mut part = DiffFile { hunks: Vec::new(), ..file.clone() };
+            for hunk in file.hunks {
+                if hunk.chars() > budget {
+                    out.skipped.push(Skipped {
+                        file: file.path.clone(),
+                        reason: format!("the change at line {} is too large to review in one request ({} lines)", hunk.new_start, hunk.lines.len()),
+                        by_design: false,
+                    });
+                    continue;
+                }
+                if !part.hunks.is_empty() && part.chars() + hunk.chars() > budget {
+                    let mut next = part.clone();
+                    next.hunks.clear();
+                    let done = std::mem::replace(&mut part, next);
+                    push(done, &mut out, &mut current, &mut size);
+                }
+                part.hunks.push(hunk);
+            }
+            if !part.hunks.is_empty() {
+                push(part, &mut out, &mut current, &mut size);
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.batches.push(current);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::types::{DiffLine, Hunk, LineKind};
+
+    fn file(path: &str, hunks: usize, lines: usize) -> DiffFile {
+        let hunk = |n: usize| Hunk {
+            old_start: 1,
+            new_start: (n * 1000 + 1) as u32,
+            header: String::new(),
+            lines: (0..lines).map(|i| DiffLine { kind: LineKind::Added, old: None, new: Some((n * 1000 + i + 1) as u32), text: "x".repeat(88) }).collect(),
+        };
+        DiffFile { path: path.into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: (0..hunks).map(hunk).collect() }
+    }
+
+    #[test]
+    fn what_should_not_be_sent_is_skipped_with_its_reason() {
+        let mut files = vec![file("src/a.rs", 1, 3)];
+        for p in ["Cargo.lock", "web/package-lock.json", ".env", "config/.env.production", "certs/server.pem", "app/dist/x.js", "a.min.js", "node_modules/x/i.js"] {
+            files.push(file(p, 1, 3));
+        }
+        files.push(file(".env.example", 1, 3));
+        files.push(DiffFile { binary: true, ..file("logo.png", 0, 0) });
+        files.push(DiffFile { status: FileStatus::Deleted, ..file("old.rs", 1, 2) });
+        files.push(file("moved.rs", 0, 0));
+        let plan = plan(files, DEFAULT_BATCH_CHARS);
+        let sent: Vec<&str> = plan.batches.iter().flatten().map(|f| f.path.as_str()).collect();
+        assert_eq!(sent, ["src/a.rs", ".env.example"]);
+        assert_eq!(plan.skipped.len(), 11);
+        assert!(plan.skipped.iter().find(|s| s.file == ".env").unwrap().reason.contains("secrets"));
+    }
+
+    #[test]
+    fn batches_stay_under_the_budget_and_a_large_file_is_split_by_hunk() {
+        // Each hunk is 10 lines of 100 characters: about 1,000.
+        let plan = plan(vec![file("a.rs", 1, 10), file("b.rs", 1, 10), file("big.rs", 5, 10), file("huge.rs", 1, 40)], 2_500);
+        for batch in &plan.batches {
+            assert!(batch.iter().map(DiffFile::chars).sum::<usize>() <= 2_500);
+        }
+        let big_hunks: usize = plan.batches.iter().flatten().filter(|f| f.path == "big.rs").map(|f| f.hunks.len()).sum();
+        assert_eq!(big_hunks, 5);
+        assert!(plan.batches.len() >= 3);
+        assert_eq!(plan.skipped.len(), 1);
+        assert!(plan.skipped[0].reason.contains("too large") && !plan.skipped[0].by_design);
+    }
+}

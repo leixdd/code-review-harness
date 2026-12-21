@@ -1,0 +1,69 @@
+# The layers of the reviewer crate (see docs/architecture.md).
+#
+# A module may import modules of its own layer or of a lower one, never of a
+# higher one, and the graph may have no cycle. Layer 2 (the tools) and
+# layer 5 (the modules) are closed: a tool (a module) may not import another
+# unless the pair is on the allow list below. Layer 5 is also sealed: a
+# module is imported only through its mod.rs. Checked by
+# devtools/arch/check-deps.sh; run it before committing. A module is a file
+# path under src/ without .rs (platform/usage, server/http; a mod.rs is its
+# folder: server), except that a tool folder or a module folder is one
+# module (tools/split_diff, modules/code_reviewer): imports inside it are
+# free. A mod.rs that only lists modules is not a module.
+
+# 0. Platform (src/platform/): knows no code, no diff, no finding, no tool.
+platform/usage 0       # counting what calls used; prices and cost
+platform/provider 0    # the model trait and the cloud model
+platform/prompts 0     # the prompt engine: files, comments, placeholders, fingerprint
+
+# 1. Shared (src/shared/): plain data types and running git.
+shared/types 1         # Material, Severity, Stack, the parsed diff, Finding, Review
+shared/git 1           # running git as a program
+
+# 2. Tools (src/tools/<tool>/): one job each.
+closed 2
+tools/fetch_diff 2       # a diff from a git checkout
+tools/split_diff 2       # parse a diff, leave out what is not reviewed, batch the rest
+tools/detect_stack 2     # the stacks a change is built on
+tools/scan_secrets 2     # find and redact secrets in added lines
+tools/review_changes 2   # the chat model reviews a batch
+tools/check_finding 2    # the chat model checks a finding
+tools/estimate 2         # what a review will cost
+tools/report 2           # a review as Markdown
+
+# Tool-to-tool imports allowed: none. The pipeline puts the tools together.
+
+# The run's configuration (src/config/), with the tools: built on them; open,
+# so it may use the tools, while a tool may not use it.
+config/guidelines 2      # the review guidelines: request, repository, defaults per stack
+config/run_prompts 2     # the run's instructions: the tools' files and the guidelines
+open config/guidelines
+open config/run_prompts
+# The registry of the tools (src/tools/mod.rs): open, it lists them.
+tools 2
+open tools
+
+# 3. Orchestration.
+pipeline 3       # a review: the stages in order, usage, the result
+
+# 4. What the modules stand on: the API's error answer and JSON extractor
+# (src/server/http.rs); what a module says about itself (src/server/module.rs).
+server/http 4
+server/module 4
+
+# 5. Modules (src/modules/<module>/): the features the team uses. Closed
+# and sealed: a module never imports another; where one needs another's
+# function it declares the plain function it wants and the shell hands it
+# over when both are on.
+closed 5
+sealed 5
+modules/code_reviewer 5  # reviews: the queue, the workers, the API, the page
+
+# Module-to-module imports allowed: none.
+
+# 6. The server shell (src/server/): startup, the pool, the modules switched
+# on, the routers put together (server), the page routes and static files
+# (server/pages), the enabled modules' migrations (server/migrate).
+server 6
+server/pages 6
+server/migrate 6

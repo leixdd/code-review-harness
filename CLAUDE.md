@@ -1,0 +1,49 @@
+# reviewer
+
+An in-house AI code reviewer in Rust: a CLI (`reviewer`) and a server (`reviewer-server`: API, Postgres queue, workers, a plain-JavaScript page). Same layering as the marketing harness (artisan).
+
+## Structure
+
+The folders are the layers, lowest first: `src/platform/` (the model trait, the prompt engine, usage and cost; knows no code or diff) → `src/shared/` (plain data, git) → `src/tools/<tool>/` (one job each) with `src/config/` (the guidelines, the run's prompts) → `src/pipeline.rs` (a review) → `src/modules/<module>/` (the features; each folder is the whole module: routes, queries, migrations, `ui/web/`, README) → the server shell `src/server/`. Read `docs/tools.md` and `docs/modules.md` before adding a feature; the rules are in `docs/architecture.md`.
+
+The rule: nothing imports a higher layer, no cycles; a tool uses another tool only through an allowed pair in `devtools/arch/layers.txt` (none today); a module never imports another (the shell hands one module's function to another); in the page, the shell imports no module and a module only the shell and itself.
+
+## Commands
+
+```bash
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+devtools/arch/check-deps.sh            # before committing
+NOVITA_API_KEY=... ./target/release/reviewer <checkout> --base main [--head <branch>]
+./target/release/reviewer <checkout> --base main --show-prompt     # no key, no model
+DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... ./target/release/reviewer-server
+```
+
+## Rules
+
+- All AI calls go through `ChatModel` in `src/platform/provider.rs`, and each is counted in a `ChatUsage`. Nothing else names a provider or a model.
+- What a model is told lives in Markdown with its owner (`src/tools/<tool>/prompts/`, `src/config/guidelines/`), never as a string in code, except the reply formats the parsers depend on. A new model call is a new tool.
+- The diff is untrusted data: it goes to a model only inside the marked block, after `scan_secrets` has redacted it; nothing from a diff or a reply is executed; model and repository text reaches the page only as text.
+- A review never reports more than it did: a failed batch makes it `incomplete`; only `complete` with no findings is clean. Checks label findings and never remove them. Severities are kept as given.
+- git is run as a program with arguments as a list; a revision is checked with `git::check_revision` first.
+- Keep it Rust only; never commit an API key.
+- Migrations live with their module, in its own range of versions; never edit a committed one.
+- Commits are made as the owner's GitHub account, with no Claude attribution or co-author line: before the first commit in a fresh clone, run `git config user.name "leixdd"` and `git config user.email "leixdd@users.noreply.github.com"` in the repository.
+- Every tool has a row in `docs/tools.md` (a test checks it) and a line in `layers.txt`.
+
+## Agents
+
+- Orchestrator (main session): Fable 5.2, medium effort. Plans, delegates, reviews and reports.
+- `developer` (`.claude/agents/developer.md`): Opus 5.5, medium effort. Implements scoped changes.
+- `tester` (`.claude/agents/tester.md`): Haiku, xhigh effort. Probes the tool and reports defects; does not fix them.
+
+Delegate work that is independent and can run in parallel; do small edits directly.
+
+## Status
+
+Built and tested: 43 unit tests, clippy clean, the layer check clean; the server run end to end against a stand-in OpenAI-compatible model (a checkout with defaults, a checkout with its own guidelines, a pasted diff with request guidelines; the page at 1280 light and 390 dark). One real run through Novita (2026-12-21, the CLI on a two-file Next.js change written with known bugs): all the planted bugs found (SQL injection, an unawaited delete, XSS, an effect with no dependency list, a hardcoded key), 10 findings, 9 checked and confirmed, 36 s, $0.0092 against an estimate of $0.0070 at the time. The estimate's figures come from that one run.
+
+Not yet verified: the server with a real model; how the reviewer does on sound code (false positives) and on large changes; whether the check ever rejects a real model's finding.
+
+Not built yet: connecting a repository by URL, listing its pull requests and posting the review back as comments; a page for editing each stack's guidelines; whole-file context beyond the diff; Japanese for the page; a costs module and budget.

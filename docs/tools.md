@@ -1,0 +1,35 @@
+# The tools
+
+A tool does one job. Each is a folder in `src/tools/<tool>/`: a `mod.rs` that says its job, what goes in, what comes out and what it costs, then its code files and their tests. The run (`src/pipeline.rs`) puts the tools together in order.
+
+A tool may use the platform (`src/platform/`) and the shared pieces (`src/shared/`), never the configuration (`src/config/`), the run, a module or the server. A tool uses another tool only where `devtools/arch/layers.txt` allows the pair; none is allowed today. That is what keeps them reusable: a new module or a new pipeline picks the tools it needs and wires them itself.
+
+## The map
+
+Read this first when adding a feature: what you need may be here already. `cargo test` checks that every tool folder has a row and that its category and name match the code.
+
+| Tool | Category | Descriptive name | Its one job | In → out | Model it calls |
+|---|---|---|---|---|---|
+| `fetch_diff` | code | Fetch a diff from a git checkout | Turn "this checkout against this base" into unified diff text. | checkout, base, head → diff, scope in words | none |
+| `split_diff` | code | Split a unified diff into reviewable batches | Parse a diff into files and hunks with line numbers, leave out what is not reviewed, batch the rest under a size budget. | diff text, budget → batches, skipped files with reasons | none |
+| `detect_stack` | code | Detect the stacks a change is built on | Say which stacks (Next.js, React, JS/TS, Rust, Python) a change concerns. | touched paths, manifests' text → stacks | none |
+| `scan_secrets` | code | Find and redact secrets in added lines | Report what looks like a credential on an added line and replace its value before anything else sees the diff. | parsed files → findings; files redacted in place | none |
+| `review_changes` | code | Review a batch of changes with the chat model | Put one batch and the guidelines to the chat model; bring back findings that point at lines the diff shows. | batch, guidelines → findings, dropped count | chat (`tools/review-changes/`) |
+| `check_finding` | code | Check a finding against the code it points at | A second, sceptical look at one finding: confirmed, unsure or rejected, with a reason. Labels only. | finding, its hunk → check | chat (`tools/check-finding/`) |
+| `estimate` | general | Estimate what a review will cost before it runs | Expected and worst-case cost from the request sizes and the prices. | characters per request, prices → estimate | none |
+| `report` | text | Write a review up as Markdown | Turn a finished review into a report a person reads. | review → Markdown | none |
+
+## Find by category
+
+| Category | Tools today | Missing today |
+|---|---|---|
+| code | `fetch_diff`, `split_diff`, `detect_stack`, `scan_secrets`, `review_changes`, `check_finding` | fetching a pull request from a git host; posting findings back as comments; reading whole files for context |
+| text | `report` | a summary of a change for a pull request description |
+| general | `estimate` | — |
+
+## Adding a tool
+
+1. A folder `src/tools/<tool>/` with a `mod.rs`: a doc comment (its one job, in, out, cost), `pub const CATEGORY` and `pub const NAME`, and its code in files beside it.
+2. A line in `TOOLS` in `src/tools/mod.rs`, a row in the map above, and a line `tools/<tool> 2` in `devtools/arch/layers.txt`.
+3. If it talks to a model: an `instructions.rs` with a `Declaration` and its `InstructionFile`s, its Markdown files and a `README.md` in `src/tools/<tool>/prompts/`, and a line in `MODEL_TOOLS`. Call the model only through `platform::provider`, and count every call into a `ChatUsage`.
+4. Call it from `src/pipeline.rs` (or a new pipeline). Run `cargo test` and `devtools/arch/check-deps.sh`.

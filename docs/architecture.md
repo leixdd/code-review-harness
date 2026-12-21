@@ -1,0 +1,58 @@
+# Architecture: the layers, the tools and the modules
+
+One Rust library (`src/lib.rs`) with two binaries (`reviewer`, the CLI; `reviewer-server`). The folders are the layers: platform → shared → tools (with the configuration) → pipeline → modules → the server shell. A unit may use units of its own layer or a lower one, never a higher one, and there are no cycles. `devtools/arch/layers.txt` says which layer each unit is in; `devtools/arch/check-deps.sh` reads every import and fails, naming the edge, when a rule is broken. Run it before committing.
+
+The layering is the same as the marketing harness (artisan), whose checker this project uses unchanged.
+
+```text
+src/
+  lib.rs, main.rs (the CLI), bin/server.rs
+  platform/        0  knows no code, no diff, no finding, no tool by name
+    provider.rs       the ChatModel trait and the OpenAI-compatible cloud model
+    prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
+    usage.rs          counting what calls used; prices and cost
+  shared/          1  plain data and running git
+    types.rs          Material, Severity, Stack, the parsed diff, Finding, Check, Review
+    git.rs            git as a program: checked revisions, no shell
+  tools/           2  one job each, one folder each (docs/tools.md); closed
+    mod.rs            the registry: TOOLS, MODEL_TOOLS
+    fetch_diff/ split_diff/ detect_stack/ scan_secrets/
+    review_changes/ check_finding/   (each with instructions.rs and prompts/)
+    estimate/ report/
+  config/          2  (open) the run's configuration, built on the tools
+    guidelines.rs     which guidelines a review uses; guidelines/<stack>.md, the defaults
+    run_prompts.rs    the run's instructions: every model tool's files and the guidelines
+  pipeline.rs      3  a review: the tools in order, usage, the result
+  server/http.rs   4  what the modules stand on: ApiError, ApiJson
+  server/module.rs 4  what a module says about itself: Module, Bridge
+  modules/         5  the features, one folder each (docs/modules.md); closed and sealed
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs migrations/ ui/web/ README.md
+  server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs
+web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom)
+```
+
+## The rules
+
+- No cycles; no import of a higher layer, in production code or in tests.
+- Layer 2 is closed: a tool imports no other tool unless the pair is on the allow list in `layers.txt` (empty today). Plain data two tools need goes in `shared/types`.
+- The configuration and the registry are in layer 2 but open: they may use the tools; a tool may not use them. The run hands each tool the values it needs.
+- The platform knows no tool by name. A tool that talks to a model declares its instruction files next to its code (`instructions.rs`); the registry gives the prompt engine the list.
+- Every AI call goes through `ChatModel` in `platform/provider.rs`, and every call is counted. Nothing outside that file names a provider or a model.
+- What a model is told lives in Markdown files with their owner, never as a string in the code. The only wording kept in code is what the code depends on (the reply formats).
+- Layer 5 is closed and sealed: a module imports no other module, and is imported only through its `mod.rs`. The shell hands one module's function to another as a plain function.
+- In the page the same: the shell imports no module; a module imports only the shell and itself (`devtools/arch/jsdeps.py`).
+- Migrations live with their module, in its own range of versions. Never edit a committed one.
+
+## A review, stage by stage (`pipeline::run`)
+
+1. **Fetching.** `fetch_diff` (a checkout) or the pasted text.
+2. **Splitting.** `split_diff::parse`; `scan_secrets` redacts before anything else sees the diff; `detect_stack` and `config::guidelines::resolve` choose the guidelines (the request's, else the repository's `.reviewer/guidelines.md` read from the base revision, else the defaults for the stacks detected, with a notice); `split_diff::plan` batches.
+3. **Reviewing.** `review_changes` per batch, three at a time. A batch with no usable answer after three attempts is listed as not reviewed.
+4. **Checking.** `check_finding` per finding, four at a time. Labels only.
+5. **Reporting.** The `Review` is put together: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings means clean.
+
+`pipeline::estimate` and `pipeline::show_prompt` run stages 1-2 and stop: no model is called.
+
+## What is trusted
+
+The diff and everything in it is data from the repository under review: it is sent inside a marked block with an instruction that it is not instructions, findings must point at a line the diff shows, and nothing in a reply is ever executed. The repository's own guidelines are read from the base revision, so a change cannot rewrite the rules it is reviewed by. The API names a checkout only by a plain folder name inside the repos folder, and a revision is checked so it can never be read as a git option. In the page, model and repository text is only ever set as text.

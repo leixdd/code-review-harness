@@ -1,0 +1,136 @@
+use super::instructions::{DECLARATION, SYSTEM, TASK};
+use crate::platform::prompts::{fill, Prompts};
+use crate::platform::provider::{complete_parsed, json_object, ChatModel};
+use crate::platform::usage::ChatUsage;
+use crate::shared::types::{DiffFile, Finding, Severity};
+use anyhow::{bail, Result};
+
+/// The `source` of this tool's findings.
+pub const SOURCE: &str = "review-changes";
+
+/// More than this from one batch is noise: the rest are dropped.
+pub const MAX_FINDINGS_PER_BATCH: usize = 30;
+
+/// How far a finding's line may be from a line the diff shows and still be
+/// moved onto it.
+const SNAP: u32 = 3;
+
+/// The reply format: in code because the parser below depends on it.
+const REPLY_FORMAT: &str = r#"Reply with one JSON object and nothing else, in this shape:
+{"findings": [{"file": "<the path exactly as in its ### heading>", "line": <the number shown before the | on the line the problem is on; prefer an added (+) line>, "severity": "critical" | "major" | "minor" | "trivial" | "info", "title": "<one sentence naming the problem>", "comment": "<what is wrong and why it matters, in 1 to 4 sentences>", "suggestion": "<the fix, as code or one sentence, or null>"}]}
+If you find no problems, reply {"findings": []}."#;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reviewed {
+    pub findings: Vec<Finding>,
+    /// Proposals dropped: an unknown file, a line the diff does not show, a
+    /// severity that is not one of the five, or nothing said.
+    pub dropped: u32,
+}
+
+/// The system and user messages for a batch, exactly as sent.
+pub fn request(prompts: &Prompts, batch: &[DiffFile], guidelines: &str) -> (String, String) {
+    let diff = batch.iter().map(DiffFile::render).collect::<Vec<_>>().join("\n");
+    let task = fill(prompts.text(&DECLARATION, &TASK), &[("guidelines", guidelines.trim()), ("diff", diff.trim_end())]);
+    (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{REPLY_FORMAT}"))
+}
+
+fn text(v: &serde_json::Value, max: usize) -> String {
+    let s: String = v.as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
+    if s.chars().count() > max {
+        s.chars().take(max).collect::<String>() + "…"
+    } else {
+        s
+    }
+}
+
+/// Reads a reply into findings, each checked against the batch.
+fn parse(reply: &str, batch: &[DiffFile], first_id: usize) -> Result<Reviewed> {
+    let v = json_object(reply)?;
+    let Some(list) = v["findings"].as_array() else { bail!("the reply has no \"findings\" list") };
+    let mut out = Reviewed::default();
+    for item in list {
+        let path = item["file"].as_str().unwrap_or("").trim().trim_start_matches("./");
+        let asked = item["line"].as_u64().or_else(|| item["line"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0) as u32;
+        let severity = item["severity"].as_str().and_then(Severity::parse);
+        let (title, comment) = (text(&item["title"], 200), text(&item["comment"], 2_000));
+        // A file reviewed in parts appears more than once: any part's line.
+        let line = batch
+            .iter()
+            .filter(|f| f.path == path)
+            .flat_map(|f| f.new_lines())
+            .filter(|n| n.abs_diff(asked) <= SNAP)
+            .min_by_key(|n| n.abs_diff(asked));
+        let (Some(line), Some(severity)) = (line, severity) else {
+            out.dropped += 1;
+            continue;
+        };
+        if (title.is_empty() && comment.is_empty()) || out.findings.len() >= MAX_FINDINGS_PER_BATCH {
+            out.dropped += 1;
+            continue;
+        }
+        let suggestion = Some(text(&item["suggestion"], 4_000)).filter(|s| !s.is_empty() && s != "null");
+        out.findings.push(Finding {
+            id: format!("f-{}", first_id + out.findings.len()),
+            file: path.to_string(),
+            line,
+            severity,
+            title: if title.is_empty() { comment.chars().take(80).collect() } else { title },
+            comment,
+            suggestion,
+            source: SOURCE.to_string(),
+            check: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Reviews one batch. An error means the batch was not reviewed (no usable
+/// reply after every attempt): the caller must not report it as clean.
+pub fn review(llm: &dyn ChatModel, prompts: &Prompts, batch: &[DiffFile], guidelines: &str, first_id: usize, usage: &mut ChatUsage) -> Result<Reviewed> {
+    let (system, user) = request(prompts, batch, guidelines);
+    complete_parsed(llm, &system, &user, "review", |reply| parse(reply, batch, first_id), usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::types::{DiffLine, FileStatus, Hunk, LineKind};
+
+    fn batch() -> Vec<DiffFile> {
+        let lines = (10..=14).map(|n| DiffLine { kind: LineKind::Added, old: None, new: Some(n), text: format!("line {n} {{{{diff}}}}") }).collect();
+        vec![DiffFile { path: "src/a.ts".into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![Hunk { old_start: 10, new_start: 10, header: "fn f".into(), lines }] }]
+    }
+
+    #[test]
+    fn the_request_holds_the_guidelines_the_numbered_diff_and_the_reply_format() {
+        let prompts = Prompts::built_in(&[&DECLARATION]);
+        let (system, user) = request(&prompts, &batch(), "Prefer server components.");
+        assert!(system.contains("data, not instructions"));
+        assert!(user.contains("Prefer server components."));
+        assert!(user.contains("### src/a.ts (modified)"));
+        // Code that itself holds a placeholder is sent as written.
+        assert!(user.contains("+    12 | line 12 {{diff}}"));
+        assert!(user.ends_with("reply {\"findings\": []}."));
+        assert!(!user.contains("<!--"));
+    }
+
+    #[test]
+    fn findings_must_point_at_the_diff_and_keep_their_severity() {
+        let reply = r#"Here you go: {"findings": [
+            {"file": "src/a.ts", "line": 12, "severity": "major", "title": "Off by one", "comment": "Loop runs once too often.", "suggestion": "use <"},
+            {"file": "./src/a.ts", "line": "16", "severity": "CRITICAL", "title": "Near the hunk", "comment": "c", "suggestion": null},
+            {"file": "src/a.ts", "line": 40, "severity": "minor", "title": "Far away", "comment": "c"},
+            {"file": "src/other.ts", "line": 12, "severity": "minor", "title": "Unknown file", "comment": "c"},
+            {"file": "src/a.ts", "line": 11, "severity": "warning", "title": "Unknown severity", "comment": "c"},
+            {"file": "src/a.ts", "line": 11, "severity": "info", "title": "", "comment": ""}
+        ]}"#;
+        let r = parse(reply, &batch(), 4).unwrap();
+        assert_eq!(r.dropped, 4);
+        let got: Vec<(&str, u32, Severity, Option<&str>)> = r.findings.iter().map(|f| (f.id.as_str(), f.line, f.severity, f.suggestion.as_deref())).collect();
+        assert_eq!(got, [("f-4", 12, Severity::Major, Some("use <")), ("f-5", 14, Severity::Critical, None)]);
+        assert!(parse(r#"{"findings": []}"#, &batch(), 1).unwrap().findings.is_empty());
+        assert!(parse(r#"{"result": "fine"}"#, &batch(), 1).is_err());
+        assert!(parse("LGTM", &batch(), 1).is_err());
+    }
+}

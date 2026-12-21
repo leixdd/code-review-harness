@@ -1,0 +1,446 @@
+//! Layer 3, the run: the tools put together in order. Fetch the diff,
+//! split it, take secrets out, choose the guidelines, review each batch,
+//! check each finding, and put the review together with what it used.
+//! The CLI and the code reviewer module's workers both run this.
+//!
+//! A run never reports more than it did: a batch whose request failed is
+//! listed as not reviewed and the review is `incomplete`; a diff with
+//! nothing reviewable is `nothing_to_review`. Only `complete` with no
+//! findings means the code came back clean.
+
+use crate::config::{guidelines, run_prompts};
+use crate::platform::prompts::{Prompts, PromptsUsed};
+use crate::platform::provider::{ChatModel, OpenAiCompatChat};
+use crate::platform::usage::{ChatUsage, Prices, Usage};
+use crate::shared::git;
+use crate::shared::types::{DiffFile, Finding, GuidelinesUsed, Review, Skipped, Status};
+use crate::tools::detect_stack::{self, Manifests};
+use crate::tools::estimate::{self, Estimate};
+use crate::tools::split_diff::{self, Plan};
+use crate::tools::{check_finding, fetch_diff, review_changes, scan_secrets};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Batches reviewed at once.
+pub const BATCHES_AT_ONCE: usize = 3;
+
+/// The provider and the run's settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub llm_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// US dollars per million tokens, used when the provider's model list
+    /// gives no price.
+    pub input_price: f64,
+    pub output_price: f64,
+    pub prompts_dir: PathBuf,
+    pub batch_chars: usize,
+}
+
+/// What to review.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Source {
+    /// A git checkout: `head` against `base`, or the working tree when
+    /// there is no head.
+    Repo { path: PathBuf, base: String, head: Option<String> },
+    /// Unified diff text.
+    Diff { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub source: Source,
+    /// Guidelines for this review; they win over the repository's own and
+    /// the defaults.
+    pub guidelines: Option<String>,
+    /// Whether each finding is checked a second time.
+    pub checks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Fetching,
+    Splitting,
+    Reviewing,
+    Checking,
+    Reporting,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Fetching => "fetching",
+            Stage::Splitting => "splitting",
+            Stage::Reviewing => "reviewing",
+            Stage::Checking => "checking",
+            Stage::Reporting => "reporting",
+        }
+    }
+}
+
+/// What happens within a stage, reported after the fact, for display only.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Progress {
+    Guidelines(GuidelinesUsed),
+    Batch { done: usize, total: usize },
+    Check { done: usize, total: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunResult {
+    pub review: Review,
+    pub usage: Usage,
+    pub prompts: PromptsUsed,
+}
+
+/// A run that failed, with what it used up to the failure.
+#[derive(Debug)]
+pub struct RunFailure {
+    pub error: String,
+    pub usage: Box<Usage>,
+    pub prompts: Box<PromptsUsed>,
+}
+
+/// Everything decided before a model is called.
+struct Prepared {
+    scope: String,
+    plan: Plan,
+    secrets: Vec<Finding>,
+    guidelines: String,
+    guidelines_used: GuidelinesUsed,
+}
+
+/// The `package.json` files that govern the touched paths: the root's and
+/// those in the folders above each touched file (a monorepo's apps).
+fn manifests(repo: &Path, paths: &[&str]) -> Manifests {
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::new()];
+    for p in paths {
+        let mut dir = Path::new(p).parent();
+        while let Some(d) = dir {
+            if !d.as_os_str().is_empty() && !dirs.contains(&d.to_path_buf()) {
+                dirs.push(d.to_path_buf());
+            }
+            dir = d.parent();
+        }
+    }
+    let read = |rel: &Path| std::fs::read_to_string(repo.join(rel)).ok().filter(|s| s.len() < 1_000_000);
+    Manifests {
+        package_jsons: dirs.iter().take(200).filter_map(|d| read(&d.join("package.json"))).collect(),
+        cargo_toml: repo.join("Cargo.toml").is_file(),
+        python: repo.join("pyproject.toml").is_file() || repo.join("requirements.txt").is_file(),
+    }
+}
+
+fn prepare(req: &Request, config: &Config, prompts: &Prompts) -> Result<Prepared> {
+    let (diff, scope, repo) = match &req.source {
+        Source::Repo { path, base, head } => {
+            let fetched = fetch_diff::fetch(path, base, head.as_deref())?;
+            (fetched.diff, fetched.scope, Some((path.as_path(), base.as_str())))
+        }
+        Source::Diff { text } => {
+            if text.len() > fetch_diff::MAX_DIFF_BYTES {
+                bail!("the diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
+            }
+            (text.clone(), "a pasted diff".to_string(), None)
+        }
+    };
+    let mut files = split_diff::parse(&diff);
+    if files.is_empty() && repo.is_none() && !diff.trim().is_empty() {
+        bail!("the text given is not a unified diff (no file changes could be read from it)");
+    }
+    // Before anything else sees the diff: what looks like a secret goes.
+    let secrets = scan_secrets::scan_and_redact(&mut files, 1);
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let stacks = detect_stack::detect(&paths, &repo.map(|(path, _)| manifests(path, &paths)).unwrap_or_default());
+    // The repository's own guidelines come from the base revision, so the
+    // change under review cannot rewrite the rules it is reviewed by.
+    let from_repo = repo.and_then(|(path, base)| git::run(path, &["show", &format!("{base}:{}", guidelines::REPO_FILE)]).ok());
+    let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, repo.is_some());
+    let plan = split_diff::plan(files, config.batch_chars);
+    Ok(Prepared { scope, plan, secrets, guidelines, guidelines_used })
+}
+
+fn cloud(config: &Config) -> OpenAiCompatChat {
+    OpenAiCompatChat { base_url: config.llm_url.clone(), api_key: config.api_key.clone(), model: config.model.clone() }
+}
+
+fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
+    match llm.token_prices() {
+        Some((i, o)) => Prices { input_per_m: i, output_per_m: o, from: "provider".into() },
+        None => Prices { input_per_m: config.input_price, output_per_m: config.output_price, from: "settings".into() },
+    }
+}
+
+/// What the run would cost, and which guidelines it would use, without
+/// calling a model.
+pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed)> {
+    let prompts = run_prompts::load(&config.prompts_dir);
+    let p = prepare(req, config, &prompts)?;
+    let chars: Vec<usize> = p
+        .plan
+        .batches
+        .iter()
+        .map(|b| {
+            let (system, user) = review_changes::request(&prompts, b, &p.guidelines);
+            system.len() + user.len()
+        })
+        .collect();
+    let price = prices(&cloud(config), config);
+    Ok((estimate::estimate(&chars, req.checks, (price.input_per_m, price.output_per_m)), p.guidelines_used))
+}
+
+/// The first review request exactly as the run would send it. No model is
+/// called and no key is needed.
+pub fn show_prompt(req: &Request, config: &Config) -> Result<String> {
+    let prompts = run_prompts::load(&config.prompts_dir);
+    let p = prepare(req, config, &prompts)?;
+    let Some(first) = p.plan.batches.first() else { return Ok("Nothing would be sent: the diff holds no reviewable changes.".to_string()) };
+    let (system, user) = review_changes::request(&prompts, first, &p.guidelines);
+    Ok(format!("Request 1 of {} (instructions {}).\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len(), prompts.used.fingerprint))
+}
+
+/// A whole review with the cloud model.
+pub fn run(req: &Request, config: &Config, on_stage: &mut dyn FnMut(Stage), on_progress: &(dyn Fn(Progress) + Sync)) -> Result<RunResult, RunFailure> {
+    run_with(req, config, &cloud(config), on_stage, on_progress)
+}
+
+/// A whole review with the model given (the seam the tests use).
+pub fn run_with(
+    req: &Request,
+    config: &Config,
+    llm: &dyn ChatModel,
+    on_stage: &mut dyn FnMut(Stage),
+    on_progress: &(dyn Fn(Progress) + Sync),
+) -> Result<RunResult, RunFailure> {
+    let started = Instant::now();
+    let prompts = run_prompts::load(&config.prompts_dir);
+    for problem in &prompts.used.problems {
+        eprintln!("Instructions: {problem}");
+    }
+    let mut usage = Usage::new(&config.model);
+    let result = stages(req, config, llm, &prompts, &mut usage, on_stage, on_progress);
+    usage.run_secs = started.elapsed().as_secs_f64();
+    usage.price(prices(llm, config));
+    match result {
+        Ok(review) => Ok(RunResult { review, usage, prompts: prompts.used }),
+        Err(e) => Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(prompts.used) }),
+    }
+}
+
+fn stages(
+    req: &Request,
+    config: &Config,
+    llm: &dyn ChatModel,
+    prompts: &Prompts,
+    usage: &mut Usage,
+    on_stage: &mut dyn FnMut(Stage),
+    on_progress: &(dyn Fn(Progress) + Sync),
+) -> Result<Review> {
+    let mut clock = Instant::now();
+    let mut lap = |usage: &mut Usage, stage: Stage| {
+        usage.stages.insert(stage.name().to_string(), clock.elapsed().as_secs_f64());
+        clock = Instant::now();
+    };
+
+    on_stage(Stage::Fetching);
+    on_stage(Stage::Splitting);
+    let Prepared { scope, plan, secrets, guidelines, guidelines_used } = prepare(req, config, prompts).context("reading the change")?;
+    on_progress(Progress::Guidelines(guidelines_used.clone()));
+    lap(usage, Stage::Splitting);
+
+    on_stage(Stage::Reviewing);
+    let total = plan.batches.len();
+    let mut findings = secrets;
+    let mut skipped = plan.skipped;
+    let mut dropped = 0;
+    let mut done = 0;
+    for group in plan.batches.chunks(BATCHES_AT_ONCE) {
+        let results: Vec<(Result<review_changes::Reviewed>, ChatUsage)> = std::thread::scope(|s| {
+            let handles: Vec<_> = group
+                .iter()
+                .map(|batch| {
+                    let guidelines = guidelines.as_str();
+                    s.spawn(move || {
+                        let mut used = ChatUsage::default();
+                        let r = review_changes::review(llm, prompts, batch, guidelines, 0, &mut used);
+                        (r, used)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (Err(anyhow!("the review thread panicked")), ChatUsage::default()))).collect()
+        });
+        for (batch, (result, used)) in group.iter().zip(results) {
+            usage.tool("review-changes").add(&used);
+            match result {
+                Ok(reviewed) => {
+                    findings.extend(reviewed.findings);
+                    dropped += reviewed.dropped;
+                }
+                Err(e) => {
+                    eprintln!("  a batch could not be reviewed: {e:#}");
+                    let cause: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(160).collect();
+                    let reason = format!("the review request got no usable answer after {} attempts ({cause})", crate::platform::provider::ATTEMPTS);
+                    skipped.extend(batch.iter().map(|f| Skipped { file: f.path.clone(), reason: reason.clone(), by_design: false }));
+                }
+            }
+            done += 1;
+            on_progress(Progress::Batch { done, total });
+        }
+    }
+    for (n, f) in findings.iter_mut().enumerate() {
+        f.id = format!("f-{}", n + 1);
+    }
+    lap(usage, Stage::Reviewing);
+
+    let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
+    if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
+        on_stage(Stage::Checking);
+        let mut used = ChatUsage::default();
+        check_finding::check_all(llm, prompts, &mut findings, &sent, review_changes::SOURCE, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
+        usage.tool("check-finding").add(&used);
+        lap(usage, Stage::Checking);
+    }
+
+    on_stage(Stage::Reporting);
+    let failed: Vec<&str> = skipped.iter().filter(|s| !s.by_design).map(|s| s.file.as_str()).collect();
+    let mut files_reviewed: Vec<String> = Vec::new();
+    for f in &sent {
+        if !files_reviewed.contains(&f.path) && !failed.contains(&f.path.as_str()) {
+            files_reviewed.push(f.path.clone());
+        }
+    }
+    let status = if total == 0 {
+        Status::NothingToReview
+    } else if failed.is_empty() {
+        Status::Complete
+    } else {
+        Status::Incomplete
+    };
+    Ok(Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::provider::ChatReply;
+    use crate::platform::usage::TokenUsage;
+    use crate::shared::types::{GuidelinesSource, Severity, Verdict};
+    use std::sync::Mutex;
+
+    const DIFF: &str = "diff --git a/app/page.tsx b/app/page.tsx
+--- a/app/page.tsx
++++ b/app/page.tsx
+@@ -1,2 +1,4 @@
+ export default function Page() {
++  const key = \"AKIAIOSFODNN7ABCDEFG\";
++  return <div dangerouslySetInnerHTML={{__html: q}} />;
+ }
+diff --git a/package-lock.json b/package-lock.json
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1 +1 @@
+-a
++b
+";
+
+    fn config() -> Config {
+        Config { llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000 }
+    }
+
+    fn request(text: &str) -> Request {
+        Request { source: Source::Diff { text: text.into() }, guidelines: None, checks: true }
+    }
+
+    /// Answers the review with one finding, and the check with a verdict;
+    /// records every request.
+    struct Fake {
+        seen: Mutex<Vec<String>>,
+        review: Option<&'static str>,
+    }
+    impl ChatModel for Fake {
+        fn complete_json(&self, _: &str, user: &str) -> Result<ChatReply> {
+            self.seen.lock().unwrap().push(user.to_string());
+            let usage = Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 100 });
+            if user.contains("<finding>") {
+                return Ok(ChatReply { content: Some(r#"{"verdict": "confirmed", "confidence": 0.95, "reason": "q is unescaped"}"#.into()), usage });
+            }
+            Ok(ChatReply { content: self.review.map(str::to_owned), usage })
+        }
+    }
+
+    const ONE: &str = r#"{"findings": [{"file": "app/page.tsx", "line": 3, "severity": "critical", "title": "XSS", "comment": "q is raw HTML.", "suggestion": null}]}"#;
+
+    #[test]
+    fn a_review_runs_end_to_end_and_no_secret_reaches_the_model() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let stages = Mutex::new(Vec::new());
+        let r = run_with(&request(DIFF), &config(), &llm, &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+        assert_eq!(*stages.lock().unwrap(), ["fetching", "splitting", "reviewing", "checking", "reporting"]);
+        let review = &r.review;
+        assert_eq!(review.status, Status::Complete);
+        assert_eq!(review.files_reviewed, ["app/page.tsx"]);
+        assert_eq!(review.skipped.iter().map(|s| s.file.as_str()).collect::<Vec<_>>(), ["package-lock.json"]);
+        let got: Vec<(&str, &str, u32, Severity)> = review.findings.iter().map(|f| (f.id.as_str(), f.source.as_str(), f.line, f.severity)).collect();
+        assert_eq!(got, [("f-1", "scan-secrets", 2, Severity::Critical), ("f-2", "review-changes", 3, Severity::Critical)]);
+        assert!(review.findings[0].check.is_none());
+        assert_eq!(review.findings[1].check.as_ref().unwrap().verdict, Verdict::Confirmed);
+        // Defaults for the stack, said so; the secret never sent.
+        assert_eq!(review.guidelines.source, GuidelinesSource::Default);
+        assert_eq!(review.guidelines.defaults, ["general", "typescript", "react"]);
+        assert!(review.guidelines.notice.is_some());
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|s| !s.contains("AKIAIOSFODNN7ABCDEFG")));
+        assert!(seen[0].contains("[REDACTED]") && seen[0].contains("Hooks called conditionally"));
+        // Usage: both calls counted and priced.
+        assert_eq!(r.usage.by_tool["review-changes"].calls, 1);
+        assert_eq!(r.usage.by_tool["check-finding"].calls, 1);
+        assert!((r.usage.cost_usd.unwrap() - (2000.0 * 1.0 + 200.0 * 2.0) / 1e6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn guidelines_given_with_the_request_replace_the_defaults() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let req = Request { guidelines: Some("Only report security problems.".into()), ..request(DIFF) };
+        let r = run_with(&req, &config(), &llm, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!((r.review.guidelines.source, r.review.guidelines.notice.clone()), (GuidelinesSource::Request, None));
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen[0].contains("Only report security problems.") && !seen[0].contains("Hooks called conditionally"));
+    }
+
+    #[test]
+    fn a_batch_with_no_usable_answer_makes_the_review_incomplete_never_clean() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: None };
+        let r = run_with(&request(DIFF), &config(), &llm, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Incomplete);
+        assert!(r.review.files_reviewed.is_empty());
+        assert!(r.review.skipped.iter().any(|s| s.file == "app/page.tsx" && !s.by_design));
+        // All three attempts were made and counted.
+        assert_eq!(r.usage.by_tool["review-changes"].calls, 3);
+        assert!(crate::tools::report::headline(&r.review).contains("not a clean result"));
+    }
+
+    #[test]
+    fn a_diff_with_nothing_reviewable_is_said_and_text_that_is_no_diff_is_refused() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let only_lock = "diff --git a/yarn.lock b/yarn.lock\n--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1 +1 @@\n-a\n+b\n";
+        let r = run_with(&request(only_lock), &config(), &llm, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::NothingToReview);
+        assert!(llm.seen.lock().unwrap().is_empty());
+        let e = run_with(&request("please review my code"), &config(), &llm, &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(e.error.contains("not a unified diff"), "{}", e.error);
+    }
+
+    #[test]
+    fn the_estimate_and_the_prompt_preview_call_no_model() {
+        let (e, used) = estimate(&request(DIFF), &config()).unwrap();
+        assert_eq!((e.batches, e.check_calls), (1, 4));
+        assert!(e.total_usd > 0.0 && used.notice.is_some());
+        let shown = show_prompt(&request(DIFF), &config()).unwrap();
+        assert!(shown.starts_with("Request 1 of 1") && shown.contains("--- user ---") && shown.contains("[REDACTED]"));
+    }
+}

@@ -1,0 +1,177 @@
+//! The `reviewer` CLI: review a git checkout against a base, or a diff
+//! file, and write `review.json` and `review.md`.
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use reviewer::pipeline::{self, Config, Progress, Request, Source, Stage};
+use reviewer::platform::prompts::DEFAULT_DIR;
+use reviewer::shared::types::{Status, Verdict};
+use reviewer::tools::report;
+use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "reviewer", version, about = "Review a code change with an AI model: findings, each checked a second time, as JSON and Markdown")]
+struct Args {
+    /// A git checkout to review (default: the current folder), unless --diff is given.
+    repo: Option<PathBuf>,
+    /// The branch, tag or commit to compare against.
+    #[arg(long, default_value = "main")]
+    base: String,
+    /// The branch or commit to review; without it, the working tree (uncommitted edits to tracked files included).
+    #[arg(long)]
+    head: Option<String>,
+    /// Review a unified diff from this file instead of a checkout ("-" for standard input).
+    #[arg(long, conflicts_with_all = ["repo", "head"])]
+    diff: Option<PathBuf>,
+    /// A file of review guidelines for this run; it wins over the repository's own (.reviewer/guidelines.md) and the defaults.
+    #[arg(long)]
+    guidelines: Option<PathBuf>,
+    /// Do not check each finding a second time.
+    #[arg(long)]
+    no_checks: bool,
+    /// Where review.json and review.md are written.
+    #[arg(long, default_value = "out")]
+    out: PathBuf,
+    /// Print what the review would cost and which guidelines it would use, and stop. Nothing is paid for.
+    #[arg(long)]
+    estimate: bool,
+    /// Print the first review request exactly as it would be sent, and stop. No model is called and no key is needed.
+    #[arg(long)]
+    show_prompt: bool,
+
+    #[command(flatten)]
+    provider: Provider,
+}
+
+/// The provider's settings, shared with the server.
+#[derive(clap::Args, Debug, Clone)]
+pub struct Provider {
+    /// The chat model. Any model the server at --llm-url offers.
+    #[arg(long, env = "REVIEWER_MODEL", default_value = "deepseek/deepseek-v4.1-flash")]
+    model: String,
+    /// An OpenAI-compatible API: Novita by default; OpenRouter, Gemini's OpenAI endpoint or a local server work the same way.
+    #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
+    llm_url: String,
+    /// The API key (REVIEWER_API_KEY, else NOVITA_API_KEY). Never put it in a committed file.
+    #[arg(long, env = "REVIEWER_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// US dollars per million input tokens, when the provider's model list gives no price.
+    #[arg(long, env = "REVIEWER_LLM_INPUT_PRICE", default_value_t = 0.30)]
+    llm_input_price: f64,
+    /// US dollars per million output tokens, when the provider's model list gives no price.
+    #[arg(long, env = "REVIEWER_LLM_OUTPUT_PRICE", default_value_t = 1.20)]
+    llm_output_price: f64,
+    /// A copy of the instructions for the models; else each tool's own folder.
+    #[arg(long, env = "REVIEWER_PROMPTS_DIR", default_value = DEFAULT_DIR)]
+    prompts_dir: PathBuf,
+    /// The size of one review request's diff, in characters.
+    #[arg(long, env = "REVIEWER_BATCH_CHARS", default_value_t = DEFAULT_BATCH_CHARS)]
+    batch_chars: usize,
+}
+
+impl Provider {
+    fn config(self, need_key: bool) -> Result<Config> {
+        let api_key = self.api_key.or_else(|| std::env::var("NOVITA_API_KEY").ok()).filter(|k| !k.trim().is_empty());
+        if need_key && api_key.is_none() {
+            bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
+        }
+        Ok(Config {
+            llm_url: self.llm_url,
+            api_key: api_key.unwrap_or_default(),
+            model: self.model,
+            input_price: self.llm_input_price,
+            output_price: self.llm_output_price,
+            prompts_dir: self.prompts_dir,
+            batch_chars: self.batch_chars,
+        })
+    }
+}
+
+fn read(path: &PathBuf, what: &str) -> Result<String> {
+    if path.as_os_str() == "-" {
+        return std::io::read_to_string(std::io::stdin()).context("reading standard input");
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading the {what} {}", path.display()))
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let source = match &args.diff {
+        Some(file) => Source::Diff { text: read(file, "diff")? },
+        None => Source::Repo { path: args.repo.clone().unwrap_or_else(|| PathBuf::from(".")), base: args.base.clone(), head: args.head.clone() },
+    };
+    let guidelines = args.guidelines.as_ref().map(|f| read(f, "guidelines")).transpose()?;
+    let request = Request { source, guidelines, checks: !args.no_checks };
+
+    if args.show_prompt {
+        print!("{}", pipeline::show_prompt(&request, &args.provider.config(false)?)?);
+        return Ok(());
+    }
+    let config = args.provider.config(!args.estimate)?;
+    let (estimate, guidelines) = pipeline::estimate(&request, &config)?;
+    if let Some(notice) = &guidelines.notice {
+        eprintln!("Guidelines: {notice}");
+    }
+    eprintln!(
+        "Estimate: ${:.4} ({} request(s), about {} input tokens; checks ${:.4}); up to ${:.4} if every request has to be asked again.",
+        estimate.total_usd, estimate.batches, estimate.review_input_tokens, estimate.checks_usd, estimate.up_to_usd
+    );
+    if args.estimate {
+        eprintln!("Nothing was paid for.");
+        return Ok(());
+    }
+
+    let result = pipeline::run(
+        &request,
+        &config,
+        &mut |stage| {
+            if matches!(stage, Stage::Reviewing | Stage::Checking) {
+                eprintln!("{}...", stage.name());
+            }
+        },
+        &|p| match p {
+            Progress::Batch { done, total } => eprintln!("  reviewed {done} of {total}"),
+            Progress::Check { done, total } if done == total => eprintln!("  checked {total} finding(s)"),
+            _ => {}
+        },
+    );
+    let done = match result {
+        Ok(done) => done,
+        Err(failure) => {
+            let u = failure.usage.total();
+            eprintln!("Actual cost: ${:.4} ({} call(s))", failure.usage.cost_usd.unwrap_or(0.0), u.calls);
+            bail!("the review failed: {}", failure.error);
+        }
+    };
+
+    std::fs::create_dir_all(&args.out).with_context(|| format!("creating {}", args.out.display()))?;
+    std::fs::write(args.out.join("review.json"), serde_json::to_string_pretty(&done)?)?;
+    std::fs::write(args.out.join("review.md"), report::markdown(&done.review))?;
+
+    println!("{}", report::headline(&done.review));
+    for f in &done.review.findings {
+        let check = f.check.as_ref().map(|c| format!(" [{}]", c.verdict.name().replace('_', " "))).unwrap_or_default();
+        let doubt = if f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected) { " (likely a false positive)" } else { "" };
+        println!("  {:<8} {}:{}  {}{check}{doubt}", f.severity.name(), f.file, f.line, f.title);
+    }
+    for s in done.review.skipped.iter().filter(|s| !s.by_design) {
+        println!("  NOT REVIEWED {}: {}", s.file, s.reason);
+    }
+    let u = done.usage.total();
+    eprintln!(
+        "Actual cost: ${:.4} ({} call(s), {} input and {} output tokens, {:.1} s). Instructions {}.",
+        done.usage.cost_usd.unwrap_or(0.0),
+        u.calls,
+        u.prompt_tokens,
+        u.completion_tokens,
+        done.usage.run_secs,
+        done.prompts.fingerprint
+    );
+    eprintln!("Wrote {} and {}", args.out.join("review.md").display(), args.out.join("review.json").display());
+    // A review that is not complete must not look like a pass to a script.
+    if done.review.status != Status::Complete {
+        std::process::exit(2);
+    }
+    Ok(())
+}

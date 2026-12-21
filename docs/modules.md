@@ -1,0 +1,26 @@
+# The modules
+
+A module is a feature the team uses. Each is one folder you can carry, `src/modules/<module>/`: its routes and handlers (`api.rs`), its JSON and pure logic (`model.rs`), its queries (`db.rs`), its workers, its tables (`migrations/`), its web page (`ui/web/`) and its README. Logic stays behind the API; the page stays thin. A module uses tools (through the pipeline or directly) and never imports another module.
+
+## The map
+
+| Module | Category | What it is for | Routes | Tables | Uses |
+|---|---|---|---|---|---|
+| `code_reviewer` | code | Ask for a review of a change, watch it run, read its findings. | `/api/repos`, `/api/estimates`, `/api/reviews`, `/api/reviews/{id}`, `/api/reviews/{id}/report`; page `/reviews` | `reviews` (1000-1999) | `pipeline` (all eight tools), `report` |
+
+## Switching modules on and off
+
+`REVIEWER_MODULES` / `--modules`: a comma list of ids (default: all). An unknown id or an empty list stops the server with a message naming the modules. A module that is off has no routes (its paths answer 404 like unknown ones), no migrations run, no page. Switching it off never drops its tables. `GET /api/modules` → `{modules: [{id, enabled, category, order, name}]}` is how any front end learns what is on.
+
+## Module to module
+
+None yet: there is one module. The rule for the second: a module never imports another. Where one needs another's function, it declares the plain function it wants in its own `mod.rs`, and the shell (`src/server/mod.rs`), which sees every module, hands over an adapter when both are on, so each module works with the others off. A foreign key between two modules' tables is a bridge: `migrations/with_<other>/`, run only when both are on.
+
+## Adding a module
+
+1. A folder `src/modules/<module>/` with a `mod.rs`: a doc comment (what it is for, its routes, its tables, what it offers others), a `pub fn router(...) -> Router`, and a `pub static MODULE: Module`.
+2. A line `pub mod <module>;` in `src/modules/mod.rs`, an entry in `server::MODULES`, and where the routers are put together (`server::router`) a `.merge(<module>::router(...))` when it is on. A `start` like the code reviewer's if it has workers.
+3. A line `modules/<module> 5` in `devtools/arch/layers.txt` (no allow line). Run `devtools/arch/check-deps.sh`.
+4. Its tables in `migrations/<version>_<name>.sql`, in the next free thousand (2000-2999). Never edit a committed migration: add one.
+5. Its page in `ui/web/` with an `index.js` (`export default {id, setup(module)}`) that registers in `web/js/shell/registry.js`; its files import only the shell (`../../shell/...`) and themselves.
+6. Its README.md, and a row in the map above.
