@@ -111,7 +111,10 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let pool = rt.block_on(async {
             let pool = PgPool::connect(&url).await.unwrap();
-            super::super::MIGRATIONS.run(&pool).await.unwrap();
+            // Other modules' versions may be applied there too (the shell's rule).
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
             sqlx::query("DELETE FROM symbols WHERE blob LIKE 'test-%'").execute(&pool).await.unwrap();
             pool
         });

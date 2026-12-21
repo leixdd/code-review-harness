@@ -37,6 +37,10 @@ Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 
 **Events.** What the module's jobs do is published to the shell's event bus and reaches any front end over `GET /api/events` (a WebSocket; [docs/api.md](../../../docs/api.md#events)): `review.queued`, `review.started`, `review.stage`, `review.progress`, `review.finished`, `review.failed`, `review.posted`, `review.post_failed`, `queue.changed`, `repository.changed`, `pulls.changed`, `settings.changed`, `calibration.changed`. They are published from where the change is written (the worker and its writer task, the poller, the handlers), right after the write succeeds, so a client that refetches on an event sees the new state. Payloads are notifications (`notify.rs`): ids, counts, a stage, a headline, never findings, error text, diffs, guidelines or tokens. The poller publishes `repository.changed` only when a look changed more than its time (its first look, an error appearing or going, reviews queued).
 
+## Offered to other modules
+
+Through the shell only (decision 0028): `finished_since(pool, since)` and `finished_one(pool, id)` read finished reviews as `pipeline::record::ReviewRecord` (no model text; at most 10,000 at once), and `queue_now(pool)` the queue (queued, running, the limit, the oldest wait). `records.rs`; read only. On the review page, each finding of a done review shows the insights module's mark buttons when `hook("insights.feedback")` is there.
+
 ## Tables (migrations 1000-1999)
 
 | Table | What |

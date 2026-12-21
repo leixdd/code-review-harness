@@ -18,8 +18,10 @@
 //! `decision_profiles`, `calibration_runs`, `symbols` (each source file's
 //! names and definitions by content id, for the context beyond the diff)
 //! (migrations 1000-1999).
-//! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It offers other modules nothing
-//! yet, and uses none.
+//! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
+//! offers other modules, through the shell, each finished review as a
+//! `pipeline::record::ReviewRecord` and the queue now (`records.rs`:
+//! `finished_since`, `finished_one`, `queue_now`), and uses none.
 //!
 //! The logic is the pipeline's; this module queues reviews in Postgres,
 //! runs them on its workers, looks for new pull requests (the poller) and
@@ -33,8 +35,11 @@ mod db;
 pub mod model;
 mod notify;
 mod poller;
+mod records;
 mod symbols;
 mod worker;
+
+pub use records::{finished_one, finished_since, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;
 use crate::server::events::Events;

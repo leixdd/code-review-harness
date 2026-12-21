@@ -140,6 +140,7 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
             Err(e) => {
                 if attempt < DECISION_ATTEMPTS {
                     eprintln!("  decision request failed (attempt {attempt}), retrying: {e}");
+                    usage.retries += 1;
                 }
                 last_error = e;
             }
@@ -256,7 +257,7 @@ mod tests {
         let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
         assert_eq!((c.verdict, c.probability, c.by), (Verdict::NotChecked, None, CheckedBy::Decision));
         assert_eq!(c.reason, "The check could not be made: timed out");
-        assert_eq!((usage.calls, usage.failed_calls, usage.prompt_tokens), (1, 1, 500));
+        assert_eq!((usage.calls, usage.failed_calls, usage.prompt_tokens, usage.retries), (1, 1, 500, 1));
         assert_eq!(cls.seen.lock().unwrap().len(), 2);
     }
 

@@ -1,0 +1,108 @@
+//! The insights module: how the reviewer is doing on real reviews, so the
+//! owner knows what to improve. It adds up each finished review's record
+//! (cost, time per stage, requests without an answer, the second look's
+//! verdicts, the instructions, model and provider used, ...) over a period
+//! and per repository, stack, severity, tool, model and instructions; keeps
+//! a person's mark on a finding (useful or wrong); and answers the
+//! server's health.
+//!
+//! Routes (under `/api`): `GET /insights?days=` (the dashboard),
+//! `GET /insights/reviews?days=` and `GET /insights/reviews/{id}` (the
+//! records, with their marks), `GET /insights/reviews/{id}/feedback`,
+//! `PUT|DELETE /insights/reviews/{id}/findings/{finding}/feedback`,
+//! `GET /metrics`. The whole API is in docs/api.md. Table:
+//! `finding_feedback` (migrations 2000-2999). Page: `/insights`; it also
+//! offers the code reviewer's finding cards their mark buttons, through the
+//! page's registry (`insights.feedback`).
+//!
+//! It imports no other module. The reviews are the code reviewer's: the
+//! shell hands over the plain functions declared here (`Reviews`), built
+//! on the code reviewer's `finished_since`, `finished_one` and `queue_now`,
+//! when both are on. With the code reviewer off it still answers, with no
+//! reviews (`reviews_available: false`). A mark is published to the event
+//! bus as `insights.feedback` (ids and the mark only).
+
+mod api;
+mod db;
+pub mod model;
+
+use crate::pipeline::record::ReviewRecord;
+use crate::server::events::Events;
+use crate::server::module::Module;
+use crate::shared::types::Material;
+use axum::routing::{get, put};
+use axum::Router;
+use chrono::{DateTime, Utc};
+use sqlx::migrate::Migrator;
+use sqlx::PgPool;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// What the shell needs to switch the module on.
+pub static MODULE: Module = Module {
+    id: "insights",
+    material: Material::General,
+    order: 2,
+    name: "Insights",
+    pages: &["/insights"],
+    migrations: &MIGRATIONS,
+    bridges: &[],
+};
+
+/// Its tables: `migrations/*.sql`, versions 2000-2999.
+static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/insights/migrations");
+
+/// A future the handed functions answer with.
+pub type Answer<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
+
+/// The queue as it is now.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct QueueNow {
+    pub queued: i64,
+    pub running: i64,
+    /// Reviews that may run at once.
+    pub limit: i32,
+    /// Seconds the oldest queued review has waited; `null` with none queued.
+    pub oldest_wait_secs: Option<f64>,
+}
+
+/// The reviews finished at or after a time, oldest first, and whether
+/// some were left out.
+pub type FinishedSince = Arc<dyn Fn(DateTime<Utc>) -> Answer<(Vec<ReviewRecord>, bool)> + Send + Sync>;
+
+/// What the module wants from the module that runs reviews, handed over
+/// by the shell when that module is on.
+#[derive(Clone)]
+pub struct Reviews {
+    /// The reviews finished at or after a time, oldest first, and whether
+    /// some were left out (too many to read at once).
+    pub finished_since: FinishedSince,
+    /// One finished review's record.
+    pub finished_one: Arc<dyn Fn(Uuid) -> Answer<Option<ReviewRecord>> + Send + Sync>,
+    pub queue_now: Arc<dyn Fn() -> Answer<QueueNow> + Send + Sync>,
+}
+
+/// The module's own state.
+pub struct InsightsState {
+    pub pool: PgPool,
+    pub events: Events,
+    /// `None` when no module that runs reviews is on.
+    pub reviews: Option<Reviews>,
+}
+
+pub fn start(pool: PgPool, events: Events, reviews: Option<Reviews>) -> Arc<InsightsState> {
+    Arc::new(InsightsState { pool, events, reviews })
+}
+
+pub fn router(state: Arc<InsightsState>) -> Router {
+    Router::new()
+        .route("/insights", get(api::dashboard))
+        .route("/insights/reviews", get(api::records))
+        .route("/insights/reviews/{id}", get(api::record))
+        .route("/insights/reviews/{id}/feedback", get(api::feedback))
+        .route("/insights/reviews/{id}/findings/{finding}/feedback", put(api::mark).delete(api::unmark))
+        .route("/metrics", get(api::metrics))
+        .with_state(state)
+}

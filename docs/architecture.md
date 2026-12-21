@@ -32,11 +32,13 @@ src/
     run_prompts.rs    the run's instructions: every model tool's files and the guidelines
   pipeline.rs      3  a review: the tools in order, usage, the result; drafting and posting it to its pull request
   pipeline/evaluate.rs 3  the evaluation set (devtools/eval) run through the review, scored by score_review
+  pipeline/record.rs 3    one review's record (counts, times, labels; no model text), for adding reviews up
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs migrations/ ui/web/ README.md
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
+    insights/         mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, /api/metrics)
   server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs,
                       live.rs (the bus as a WebSocket at GET /api/events)
 web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom, live)

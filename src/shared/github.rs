@@ -233,6 +233,36 @@ fn encode(part: &str) -> String {
         .collect()
 }
 
+/// GitHub's rate limit as its last answer told it (`x-ratelimit-*`
+/// headers), for the server's health; `None` until an answer carried them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RateLimit {
+    pub remaining: u64,
+    pub limit: Option<u64>,
+    /// When the limit starts again.
+    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the answer that said so came.
+    pub seen_at: chrono::DateTime<chrono::Utc>,
+}
+
+static LAST_RATE_LIMIT: std::sync::Mutex<Option<RateLimit>> = std::sync::Mutex::new(None);
+
+/// The rate limit GitHub's last answer to this process gave, if any.
+pub fn last_rate_limit() -> Option<RateLimit> {
+    LAST_RATE_LIMIT.lock().map(|g| g.clone()).unwrap_or(None)
+}
+
+/// Reads the rate limit from an answer's headers; `None` without them.
+fn rate_limit_of(headers: &reqwest::header::HeaderMap) -> Option<RateLimit> {
+    let number = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    Some(RateLimit {
+        remaining: number("x-ratelimit-remaining")?,
+        limit: number("x-ratelimit-limit"),
+        resets_at: number("x-ratelimit-reset").and_then(|r| chrono::DateTime::from_timestamp(r as i64, 0)),
+        seen_at: chrono::Utc::now(),
+    })
+}
+
 impl GitHubApi {
     fn client() -> Result<Client> {
         Ok(Client::builder().timeout(Duration::from_secs(60)).build()?)
@@ -254,6 +284,9 @@ impl GitHubApi {
     /// asked for ("owner/name", "pull request #3 of owner/name").
     fn send(&self, builder: RequestBuilder, accept: &str, what: &str) -> Result<Response> {
         let resp = self.request(builder, accept).send().map_err(|e| anyhow!("GitHub could not be reached ({}): {}", self.api_url, e.without_url()))?;
+        if let (Some(seen), Ok(mut last)) = (rate_limit_of(resp.headers()), LAST_RATE_LIMIT.lock()) {
+            *last = Some(seen);
+        }
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -349,6 +382,20 @@ impl GitHost for GitHubApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rate_limit_is_read_from_the_headers_or_not_at_all() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert_eq!(rate_limit_of(&h), None);
+        h.insert("x-ratelimit-remaining", HeaderValue::from_static("4987"));
+        h.insert("x-ratelimit-limit", HeaderValue::from_static("5000"));
+        h.insert("x-ratelimit-reset", HeaderValue::from_static("1798000000"));
+        let r = rate_limit_of(&h).unwrap();
+        assert_eq!((r.remaining, r.limit, r.resets_at.map(|t| t.timestamp())), (4987, Some(5000), Some(1_798_000_000)));
+        h.insert("x-ratelimit-remaining", HeaderValue::from_static("many"));
+        assert_eq!(rate_limit_of(&h), None);
+    }
 
     #[test]
     fn a_repository_is_owner_slash_name_or_its_github_address_and_nothing_else() {

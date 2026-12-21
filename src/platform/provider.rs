@@ -130,10 +130,14 @@ pub fn complete_parsed<T>(
                 };
                 match (parsed, out) {
                     (Ok(v), _) => Ok(v),
-                    (Err(_), Some(limit)) => bail!(
-                        "the model used all {limit} output tokens before finishing its answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)"
-                    ),
-                    (Err(e), None) => Err(e),
+                    (Err(_), Some(limit)) => {
+                        usage.out_of_tokens += 1;
+                        bail!("the model used all {limit} output tokens before finishing its answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)")
+                    }
+                    (Err(e), None) => {
+                        usage.unusable_replies += 1;
+                        Err(e)
+                    }
                 }
             }
             Err(e) => {
@@ -145,6 +149,7 @@ pub fn complete_parsed<T>(
             Ok(v) => return Ok(v),
             Err(e) if attempt < ATTEMPTS => {
                 eprintln!("  {what} request failed (attempt {attempt}), retrying: {e:#}");
+                usage.retries += 1;
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -1078,6 +1083,8 @@ mod tests {
         let v = complete_parsed(&llm, "s", "u", "test", json_object, &mut usage).unwrap();
         assert_eq!(v["a"], 1);
         assert_eq!((usage.calls, usage.failed_calls, usage.prompt_tokens), (2, 1, 20));
+        // Two attempts were asked again; one reply had no text.
+        assert_eq!((usage.retries, usage.unusable_replies, usage.out_of_tokens), (2, 1, 0));
     }
 
     /// A model that stops at its output limit with nothing said.
@@ -1100,6 +1107,7 @@ mod tests {
         assert!(e.to_string().contains("used all 4000 output tokens"), "{e}");
         // One call, counted, no retry.
         assert_eq!((*llm.0.lock().unwrap(), usage.calls, usage.completion_tokens), (1, 1, 4_000));
+        assert_eq!((usage.out_of_tokens, usage.retries), (1, 0));
         // An answer cut off part-way by the limit is not asked again either.
         struct CutOff(Mutex<u32>);
         impl ChatModel for CutOff {

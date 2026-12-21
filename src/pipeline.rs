@@ -11,6 +11,7 @@
 //! findings means the code came back clean.
 
 pub mod evaluate;
+pub mod record;
 
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};

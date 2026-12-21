@@ -1,0 +1,322 @@
+//! The record of one review: what a finished (or failed) review already
+//! knows, in one plain, queryable shape, for adding reviews up (the
+//! insights module) without reading the review's own JSON. Built from
+//! what the run stored (`Review`, `Usage`, `PromptsUsed`) and the row's
+//! facts the caller knows (when, where from, what it cost); no model text
+//! is copied in (no title, comment or reason), only ids, labels, counts
+//! and times.
+//!
+//! Layer 3, beside the run: the code reviewer builds records from its
+//! rows, and the shell hands them to the insights module, so neither
+//! module imports the other.
+
+use crate::platform::prompts::PromptsUsed;
+use crate::platform::usage::{LinesUsed, Usage};
+use crate::shared::types::{CheckedBy, Review, Status, Verdict};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// One review as the record has it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewRecord {
+    pub id: Uuid,
+    /// `done` or `failed` (the row's status).
+    pub status: String,
+    /// How a done review ended: `complete`, `incomplete` or
+    /// `nothing_to_review`; `None` for a failed one.
+    pub outcome: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Seconds it waited in the queue.
+    pub wait_secs: Option<f64>,
+    /// Seconds it ran: the run's own clock, else start to finish.
+    pub duration_secs: Option<f64>,
+    /// Seconds per stage (`fetching`, `splitting`, `dependencies`,
+    /// `indexing`, `reviewing`, `checking`).
+    pub stages: BTreeMap<String, f64>,
+    /// `pull`, `checkout` or `pasted`.
+    pub source: String,
+    /// `owner/name` for a pull request, the checkout's folder name for a
+    /// checkout; `None` for a pasted diff.
+    pub repository: Option<String>,
+    pub pull_number: Option<u64>,
+    /// `manual` or `auto`.
+    pub trigger: String,
+    /// `api`, `claude-cli`, `opencode-cli`; `None` when nothing was used.
+    pub provider: Option<String>,
+    /// The chat model asked; `None` when a command-line agent used its own default.
+    pub chat_model: Option<String>,
+    /// The decision model, when the second look used it.
+    pub decision_model: Option<String>,
+    /// The fingerprint of the instructions the run used.
+    pub instructions: Option<String>,
+    /// `request`, `repository` or `default`.
+    pub guidelines: Option<String>,
+    /// The default guideline files used (`general`, `owasp`, `react`, ...).
+    pub guideline_files: Vec<String>,
+    /// The stacks detected.
+    pub stacks: Vec<String>,
+    /// What it was billed (`None` when unknown or on a login with nothing billed).
+    pub cost_usd: Option<f64>,
+    pub requests: Requests,
+    /// Findings the reviewer proposed that pointed at no line of the diff.
+    pub dropped: u32,
+    /// Files (or parts) that should have been reviewed and were not.
+    pub not_reviewed: u32,
+    pub second_look: SecondLook,
+    /// Findings per severity (every severity present, 0 included).
+    pub severities: BTreeMap<String, u32>,
+    pub findings: Vec<FindingRecord>,
+}
+
+/// The model requests of a review, chat and decision.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Requests {
+    /// Chat requests that got a reply.
+    pub chat_calls: u64,
+    /// Chat requests that got no reply at all (network or HTTP error).
+    pub no_answer: u64,
+    /// Chat replies that used every output token before answering.
+    pub out_of_tokens: u64,
+    /// Chat replies that came back but could not be used.
+    pub unusable: u64,
+    /// Chat requests asked again.
+    pub retries: u64,
+    /// Decision-model requests that got a reply.
+    pub decision_calls: u64,
+    /// Decision-model requests that got no reply.
+    pub decision_no_answer: u64,
+    /// Decision-model requests asked again.
+    pub decision_retries: u64,
+}
+
+/// What the second look said, over the review's findings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SecondLook {
+    /// `decision` or `chat`; `None` when no finding was checked.
+    pub by: Option<String>,
+    /// The decision model's lines, when it checked.
+    pub lines: Option<LinesUsed>,
+    pub confirmed: u32,
+    pub unsure: u32,
+    pub rejected: u32,
+    /// Checked, but the check could not be made.
+    pub not_checked: u32,
+    /// Never sent to the second look (secrets, dependencies, checks off).
+    pub unchecked: u32,
+}
+
+/// One finding, without its words.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FindingRecord {
+    /// `f-1`, as in the review.
+    pub id: String,
+    pub severity: String,
+    /// The tool that made it (`review-changes`, `scan-secrets`, `scan-dependencies`).
+    pub tool: String,
+    /// The second look's verdict; `None` when it was not sent to it.
+    pub verdict: Option<String>,
+    /// The decision model's chance that it is real.
+    pub probability: Option<f64>,
+    /// The chat model's own confidence in its verdict.
+    pub confidence: Option<f64>,
+    pub owasp: Option<String>,
+}
+
+/// The row's facts the caller knows.
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub id: Uuid,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub source: String,
+    pub repository: Option<String>,
+    pub pull_number: Option<u64>,
+    pub trigger: String,
+    pub cost_usd: Option<f64>,
+}
+
+fn secs(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Option<f64> {
+    let (a, b) = (from?, to?);
+    Some(((b - a).num_milliseconds() as f64 / 1000.0).max(0.0))
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The record of one review from what was stored with it.
+pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts: Option<&PromptsUsed>) -> ReviewRecord {
+    let mut requests = Requests::default();
+    if let Some(u) = usage {
+        let chat = u.total();
+        let decision = u.classifier_total();
+        requests = Requests {
+            chat_calls: chat.calls,
+            no_answer: chat.failed_calls,
+            out_of_tokens: chat.out_of_tokens,
+            unusable: chat.unusable_replies,
+            retries: chat.retries,
+            decision_calls: decision.calls,
+            decision_no_answer: decision.failed_calls,
+            decision_retries: decision.retries,
+        };
+    }
+    let mut severities: BTreeMap<String, u32> = crate::shared::types::Severity::ALL.iter().map(|s| (s.name().to_string(), 0)).collect();
+    let mut look = SecondLook::default();
+    let mut findings = Vec::new();
+    for f in review.map(|r| r.findings.as_slice()).unwrap_or_default() {
+        *severities.entry(f.severity.name().to_string()).or_default() += 1;
+        match &f.check {
+            None => look.unchecked += 1,
+            Some(c) => {
+                match c.verdict {
+                    Verdict::Confirmed => look.confirmed += 1,
+                    Verdict::Unsure => look.unsure += 1,
+                    Verdict::Rejected => look.rejected += 1,
+                    Verdict::NotChecked => look.not_checked += 1,
+                }
+                if look.by.is_none() {
+                    look.by = Some(match c.by {
+                        CheckedBy::Decision => "decision",
+                        CheckedBy::Chat => "chat",
+                    }
+                    .to_string());
+                }
+            }
+        }
+        findings.push(FindingRecord {
+            id: f.id.clone(),
+            severity: f.severity.name().to_string(),
+            tool: f.source.clone(),
+            verdict: f.check.as_ref().map(|c| c.verdict.name().to_string()),
+            probability: f.check.as_ref().and_then(|c| c.probability),
+            confidence: f.check.as_ref().and_then(|c| c.confidence),
+            owasp: f.owasp.clone(),
+        });
+    }
+    look.lines = usage.and_then(|u| u.decision_lines.clone());
+    let outcome = review.map(|r| {
+        match r.status {
+            Status::Complete => "complete",
+            Status::Incomplete => "incomplete",
+            Status::NothingToReview => "nothing_to_review",
+        }
+        .to_string()
+    });
+    let duration = usage.map(|u| u.run_secs).filter(|s| *s > 0.0).or_else(|| secs(row.started_at, row.finished_at));
+    ReviewRecord {
+        id: row.id,
+        outcome: if row.status == "done" { outcome } else { None },
+        status: row.status,
+        created_at: row.created_at,
+        started_at: row.started_at,
+        finished_at: row.finished_at,
+        wait_secs: secs(Some(row.created_at), row.started_at),
+        duration_secs: duration,
+        stages: usage.map(|u| u.stages.clone()).unwrap_or_default(),
+        source: row.source,
+        repository: row.repository,
+        pull_number: row.pull_number,
+        trigger: row.trigger,
+        provider: usage.map(|u| u.provider.clone()),
+        chat_model: usage.and_then(|u| some(&u.chat_model)),
+        decision_model: usage.and_then(|u| some(&u.classifier_model)),
+        instructions: prompts.and_then(|p| some(&p.fingerprint)),
+        guidelines: review.and_then(|r| serde_json::to_value(r.guidelines.source).ok()).and_then(|v| v.as_str().map(str::to_owned)),
+        guideline_files: review.map(|r| r.guidelines.defaults.clone()).unwrap_or_default(),
+        stacks: review.map(|r| r.guidelines.stacks.clone()).unwrap_or_default(),
+        cost_usd: row.cost_usd,
+        requests,
+        dropped: review.map(|r| r.dropped).unwrap_or(0),
+        not_reviewed: review.map(|r| r.skipped.iter().filter(|s| !s.by_design).count() as u32).unwrap_or(0),
+        second_look: look,
+        severities,
+        findings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::usage::{LinesSource, TokenUsage};
+    use serde_json::json;
+
+    fn row(status: &str) -> Row {
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        Row {
+            id: Uuid::nil(),
+            status: status.into(),
+            created_at: t("2026-12-20T10:00:00Z"),
+            started_at: Some(t("2026-12-20T10:00:05Z")),
+            finished_at: Some(t("2026-12-20T10:00:45Z")),
+            source: "pull".into(),
+            repository: Some("o/n".into()),
+            pull_number: Some(3),
+            trigger: "auto".into(),
+            cost_usd: Some(0.01),
+        }
+    }
+
+    fn review() -> Review {
+        serde_json::from_value(json!({
+            "status": "incomplete", "scope": "x", "files_reviewed": ["a.rs"], "dropped": 2, "checked": true,
+            "skipped": [{"file": "b.rs", "reason": "r", "by_design": false}, {"file": "c.lock", "reason": "r", "by_design": true}],
+            "guidelines": {"source": "default", "stacks": ["Rust"], "defaults": ["general", "owasp", "rust"], "notice": "n"},
+            "findings": [
+                {"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "SECRET-TITLE", "comment": "C", "suggestion": null, "source": "review-changes",
+                 "check": {"verdict": "confirmed", "confidence": null, "reason": "R", "probability": 0.97, "by": "decision"}, "owasp": "A05:2025"},
+                {"id": "f-2", "file": "a.rs", "line": 2, "severity": "minor", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes",
+                 "check": {"verdict": "rejected", "confidence": null, "reason": "R", "probability": 0.01, "by": "decision"}},
+                {"id": "f-3", "file": "a.rs", "line": 3, "severity": "critical", "title": "T", "comment": "C", "suggestion": null, "source": "scan-secrets", "check": null}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_done_review_is_recorded_with_its_counts_and_no_words() {
+        let mut usage = Usage::new("chat-m");
+        usage.run_secs = 38.5;
+        usage.stages.insert("reviewing".into(), 30.0);
+        let c = usage.tool("review-changes");
+        c.add_reply(Some(TokenUsage { prompt_tokens: 1, completion_tokens: 1 }));
+        c.failed_calls = 1;
+        c.retries = 2;
+        c.out_of_tokens = 1;
+        c.unusable_replies = 1;
+        usage.classifier_model = "dec-m".into();
+        let d = usage.classifier_tool("check-finding");
+        d.add_reply(Some(5), None);
+        d.retries = 1;
+        usage.decision_lines = Some(LinesUsed { confirm_at: 0.95, reject_at: 0.3, source: LinesSource::Profile });
+        let mut prompts = crate::platform::prompts::Prompts::built_in(&[]).used;
+        prompts.fingerprint = "abc123".into();
+        let r = record(row("done"), Some(&review()), Some(&usage), Some(&prompts));
+        assert_eq!(r.outcome.as_deref(), Some("incomplete"));
+        assert_eq!((r.wait_secs, r.duration_secs), (Some(5.0), Some(38.5)));
+        assert_eq!(r.requests, Requests { chat_calls: 1, no_answer: 1, out_of_tokens: 1, unusable: 1, retries: 2, decision_calls: 1, decision_no_answer: 0, decision_retries: 1 });
+        assert_eq!((r.dropped, r.not_reviewed), (2, 1));
+        assert_eq!((r.second_look.confirmed, r.second_look.rejected, r.second_look.unchecked, r.second_look.by.as_deref()), (1, 1, 1, Some("decision")));
+        assert_eq!(r.second_look.lines.as_ref().map(|l| l.confirm_at), Some(0.95));
+        assert_eq!((r.severities["major"], r.severities["critical"], r.severities["info"]), (1, 1, 0));
+        assert_eq!((r.guidelines.as_deref(), r.stacks.clone(), r.instructions.as_deref()), (Some("default"), vec!["Rust".to_string()], Some("abc123")));
+        assert_eq!((r.chat_model.as_deref(), r.decision_model.as_deref(), r.provider.as_deref()), (Some("chat-m"), Some("dec-m"), Some("api")));
+        assert_eq!(r.findings[2].tool, "scan-secrets");
+        assert_eq!((r.findings[0].verdict.as_deref(), r.findings[0].probability), (Some("confirmed"), Some(0.97)));
+        let text = serde_json::to_string(&r).unwrap();
+        assert!(!text.contains("SECRET-TITLE"), "no model text in a record: {text}");
+    }
+
+    #[test]
+    fn a_failed_review_with_nothing_stored_still_has_a_record() {
+        let r = record(row("failed"), None, None, None);
+        assert_eq!((r.outcome, r.provider, r.duration_secs), (None, None, Some(40.0)));
+        assert!(r.findings.is_empty() && r.severities.values().all(|n| *n == 0));
+    }
+}

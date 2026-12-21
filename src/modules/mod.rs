@@ -2,3 +2,4 @@
 //! `docs/modules.md`). Each owns its routes, handlers, JSON, queries,
 //! migrations and web page. A module never imports another.
 pub mod code_reviewer;
+pub mod insights;

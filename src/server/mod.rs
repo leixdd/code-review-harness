@@ -3,7 +3,8 @@
 //! routers put together, the page routes. The shell sees every module; a
 //! module sees no other. Where one module needs another's function, it
 //! declares the plain function it wants and the shell hands it over here
-//! when both are on (none yet: there is one module).
+//! when both are on: the insights module gets the code reviewer's records
+//! and queue (`insights::Reviews`, built in `reviews_for_insights`).
 //!
 //! `http`, `module` and `events` (layer 4) are below the modules: every
 //! module's handlers answer with `http`, every module describes itself with
@@ -17,7 +18,7 @@ pub mod migrate;
 pub mod module;
 pub mod pages;
 
-use crate::modules::code_reviewer;
+use crate::modules::{code_reviewer, insights};
 use crate::pipeline::Config;
 use anyhow::{bail, Context, Result};
 use axum::routing::get;
@@ -29,10 +30,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Every module the server knows, in navigation order.
-pub static MODULES: [&Module; 1] = [&code_reviewer::MODULE];
+pub static MODULES: [&Module; 2] = [&code_reviewer::MODULE, &insights::MODULE];
 
 /// The default `REVIEWER_MODULES`: all of them.
-pub const DEFAULT_MODULES: &str = "code_reviewer";
+pub const DEFAULT_MODULES: &str = "code_reviewer,insights";
 
 fn known() -> String {
     MODULES.iter().map(|m| m.id).collect::<Vec<_>>().join(", ")
@@ -118,6 +119,7 @@ pub struct Parts {
     /// The bus the modules publish to; `GET /api/events` forwards it.
     pub events: events::Events,
     pub code_reviewer: Option<Arc<code_reviewer::ReviewerState>>,
+    pub insights: Option<Arc<insights::InsightsState>>,
     /// `None`: the API only.
     pub web_dir: Option<PathBuf>,
     pub modules_dir: PathBuf,
@@ -129,10 +131,13 @@ pub struct Parts {
 /// `index.html`, every other path is a static file. With no web folder
 /// only `/api` is served: the API never depends on the page.
 pub fn router(parts: Parts) -> Router {
-    let Parts { enabled, events, code_reviewer, web_dir, modules_dir } = parts;
+    let Parts { enabled, events, code_reviewer, insights, web_dir, modules_dir } = parts;
     let mut api = Router::new().route("/modules", get(list_modules).with_state(enabled.clone())).merge(live::router(events));
     if let Some(state) = code_reviewer {
         api = api.merge(code_reviewer::router(state));
+    }
+    if let Some(state) = insights {
+        api = api.merge(insights::router(state));
     }
     let no_such_endpoint = || async { ApiError::new(axum::http::StatusCode::NOT_FOUND, "no such endpoint") };
     // `/api/` itself is not inside the nest: it gets the same answer.
@@ -159,18 +164,42 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     } else {
         None
     };
+    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone()))));
     let listener = tokio::net::TcpListener::bind(&settings.bind).await.with_context(|| format!("binding {}", settings.bind))?;
     eprintln!("reviewer-server listening on http://{}, checkouts in {}", listener.local_addr()?, settings.repos_dir.display());
     if settings.web_dir.is_none() {
         eprintln!("Serving the API only (REVIEWER_WEB_DIR=none): no page");
     }
-    axum::serve(listener, router(Parts { enabled, events, code_reviewer, web_dir: settings.web_dir, modules_dir: settings.modules_dir }))
+    axum::serve(listener, router(Parts { enabled, events, code_reviewer, insights, web_dir: settings.web_dir, modules_dir: settings.modules_dir }))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
             eprintln!("Shutting down; running reviews are requeued at the next start");
         })
         .await?;
     Ok(())
+}
+
+/// The code reviewer's records and queue, as the insights module asks for
+/// them (handed over only while the code reviewer is on).
+fn reviews_for_insights(pool: sqlx::PgPool) -> insights::Reviews {
+    let (a, b, c) = (pool.clone(), pool.clone(), pool);
+    insights::Reviews {
+        finished_since: Arc::new(move |since| {
+            let pool = a.clone();
+            Box::pin(async move { Ok(code_reviewer::finished_since(&pool, since).await?) })
+        }),
+        finished_one: Arc::new(move |id| {
+            let pool = b.clone();
+            Box::pin(async move { Ok(code_reviewer::finished_one(&pool, id).await?) })
+        }),
+        queue_now: Arc::new(move || {
+            let pool = c.clone();
+            Box::pin(async move {
+                let (queued, running, limit, oldest_wait_secs) = code_reviewer::queue_now(&pool).await?;
+                Ok(insights::QueueNow { queued, running, limit, oldest_wait_secs })
+            })
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -180,7 +209,9 @@ mod tests {
     #[test]
     fn the_module_list_is_parsed_plainly() {
         assert_eq!(Enabled::parse(" Code-Reviewer, code_reviewer ").unwrap().names(), "code_reviewer");
-        assert!(Enabled::parse("code_reviewer,billing").unwrap_err().to_string().contains("the modules are: code_reviewer"));
+        assert!(Enabled::parse("code_reviewer,billing").unwrap_err().to_string().contains("the modules are: code_reviewer, insights"));
+        assert_eq!(Enabled::parse(DEFAULT_MODULES).unwrap().names(), "code_reviewer, insights");
+        assert_eq!(Enabled::parse("insights").unwrap().names(), "insights");
         assert!(Enabled::parse(" , ").unwrap_err().to_string().contains("no module is enabled"));
     }
 
@@ -189,7 +220,7 @@ mod tests {
         use tower::ServiceExt;
         let web = std::env::temp_dir().join(format!("reviewer-shell-{}", std::process::id()));
         // Only the shell's own route exists with no module state.
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, web_dir: Some(web.clone()), modules_dir: web });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, web_dir: Some(web.clone()), modules_dir: web });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -211,12 +242,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn insights_answers_with_the_code_reviewer_off_and_in_api_only_mode() {
+        use tower::ServiceExt;
+        // No query runs without the code reviewer: the pool is never connected.
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let state = insights::start(pool, events::Events::new(), None);
+        let dir = std::env::temp_dir().join(format!("reviewer-insights-{}", std::process::id()));
+        let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), web_dir: None, modules_dir: dir });
+        let get = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                let status = res.status().as_u16();
+                (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap())
+            }
+        };
+        let (status, m) = get("/api/metrics").await;
+        assert_eq!(status, 200);
+        assert_eq!((m["reviews_available"].clone(), m["queue"].clone()), (serde_json::json!(false), serde_json::Value::Null));
+        assert!(m["github"].as_object().unwrap().contains_key("rate_limit"), "{m}");
+        let (status, d) = get("/api/insights?days=7").await;
+        assert_eq!(status, 200);
+        assert_eq!((d["days"].as_i64(), d["totals"]["reviews"].as_i64(), d["daily"].as_array().map(Vec::len)), (Some(7), Some(0), Some(7)));
+        assert_eq!(get("/api/insights?days=0").await.0, 400);
+        assert_eq!(get("/api/insights/reviews/not-a-uuid").await.0, 404);
+        assert_eq!(get("/api/insights/reviews/00000000-0000-0000-0000-000000000000").await.0, 404);
+        // The code reviewer's routes are not there.
+        assert_eq!(get("/api/reviews").await.0, 404);
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one (a scratch database: both modules' migrations are run on it).
+    /// The code reviewer's rows read as records by the insights module
+    /// through the functions the shell hands over; a mark set, published,
+    /// counted and taken back; the metrics.
+    #[tokio::test]
+    async fn insights_reads_the_code_reviewers_reviews_through_the_shell() {
+        use tower::ServiceExt;
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        migrate::run(&pool, &[&code_reviewer::MODULE, &insights::MODULE]).await.unwrap();
+        let (done, failed) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let result = serde_json::json!({
+            "status": "incomplete", "scope": "x", "files_reviewed": ["a.rs"], "dropped": 1, "checked": true,
+            "skipped": [{"file": "b.rs", "reason": "r", "by_design": false}],
+            "guidelines": {"source": "default", "stacks": ["Rust"], "defaults": ["general"], "notice": null},
+            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes",
+                          "check": {"verdict": "confirmed", "confidence": null, "reason": "R", "probability": 0.9, "by": "decision"}}]
+        });
+        let usage = serde_json::json!({"version": 1, "provider": "api", "chat_model": "m", "by_tool": {"review-changes": {"calls": 3, "failed_calls": 1, "calls_without_usage": 0, "prompt_tokens": 1, "completion_tokens": 1, "retries": 1}},
+                                       "stages": {"reviewing": 2.0}, "run_secs": 4.0, "prices": null, "cost_usd": 0.5});
+        sqlx::query("INSERT INTO reviews (id, status, request, result, usage, prompts, started_at, finished_at) VALUES ($1, 'done', $2, $3, $4, $5, now(), now())")
+            .bind(done)
+            .bind(serde_json::json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "o/test-insights", "pull_number": 7}))
+            .bind(&result)
+            .bind(&usage)
+            .bind(serde_json::json!({"dir": "", "found": false, "fingerprint": "fp-test", "from_folder": [], "built_in": [], "problems": []}))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO reviews (id, status, request, error, finished_at) VALUES ($1, 'failed', $2, 'x', now())")
+            .bind(failed)
+            .bind(serde_json::json!({"repo": "shop", "base": "main", "head": null, "diff_file": null, "guidelines": null, "checks": true}))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events = events::Events::new();
+        let mut heard = events.subscribe();
+        let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())));
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), web_dir: None, modules_dir: std::env::temp_dir() });
+        let call = |method: &'static str, path: String, body: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut req = axum::http::Request::builder().method(method).uri(path);
+                if body.is_some() {
+                    req = req.header("content-type", "application/json");
+                }
+                let res = app.oneshot(req.body(axum::body::Body::from(body.unwrap_or(""))).unwrap()).await.unwrap();
+                let status = res.status().as_u16();
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
+                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null))
+            }
+        };
+        let (status, r) = call("GET", format!("/api/insights/reviews/{done}"), None).await;
+        assert_eq!(status, 200, "{r}");
+        assert_eq!((r["repository"].as_str(), r["outcome"].as_str(), r["instructions"].as_str(), r["cost_usd"].as_f64()), (Some("o/test-insights"), Some("incomplete"), Some("fp-test"), Some(0.5)));
+        assert_eq!((r["requests"]["no_answer"].as_u64(), r["requests"]["retries"].as_u64(), r["not_reviewed"].as_u64()), (Some(1), Some(1), Some(1)));
+        let (_, f) = call("GET", format!("/api/insights/reviews/{failed}"), None).await;
+        assert_eq!((f["status"].as_str(), f["source"].as_str(), f["repository"].as_str()), (Some("failed"), Some("checkout"), Some("shop")));
+        // Marks: a finding that is not there, a bad mark, then useful, wrong, undone.
+        assert_eq!(call("PUT", format!("/api/insights/reviews/{done}/findings/f-9/feedback"), Some(r#"{"mark":"useful"}"#)).await.0, 404);
+        assert_eq!(call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"great"}"#)).await.0, 400);
+        assert_eq!(call("PUT", format!("/api/insights/reviews/{failed}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await.0, 404);
+        let (status, m) = call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await;
+        assert_eq!((status, m["mark"].as_str()), (200, Some("useful")));
+        let events::Received::Event(e) = heard.next().await else { panic!() };
+        assert_eq!((e.kind.as_str(), e.data["finding_id"].as_str(), e.data["mark"].as_str()), ("insights.feedback", Some("f-1"), Some("useful")));
+        call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"wrong"}"#)).await;
+        let (_, d) = call("GET", "/api/insights?days=7".into(), None).await;
+        let repo = d["by"]["repository"].as_array().unwrap().iter().find(|g| g["key"] == "o/test-insights").unwrap().clone();
+        assert_eq!((repo["reviews"].as_u64(), repo["incomplete"].as_u64(), repo["feedback"]["wrong"].as_u64(), repo["feedback"]["marked"].as_u64()), (Some(1), Some(1), Some(1), Some(1)));
+        assert_eq!(call("DELETE", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), None).await.0, 204);
+        let (_, fb) = call("GET", format!("/api/insights/reviews/{done}/feedback"), None).await;
+        assert_eq!(fb["feedback"].as_array().map(Vec::len), Some(0));
+        let (status, m) = call("GET", "/api/metrics".into(), None).await;
+        assert_eq!(status, 200);
+        assert!(m["last_hour"]["done"].as_u64().unwrap() >= 1 && m["last_hour"]["failed"].as_u64().unwrap() >= 1, "{m}");
+        assert!(m["queue"]["limit"].as_i64().is_some(), "{m}");
+        sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(vec![done, failed]).execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn with_no_web_folder_only_the_api_is_served() {
         use tower::ServiceExt;
         let web = std::env::temp_dir().join(format!("reviewer-apionly-{}", std::process::id()));
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("index.html"), "INDEX").unwrap();
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, web_dir: None, modules_dir: web.clone() });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, web_dir: None, modules_dir: web.clone() });
         let status = |path: &'static str| {
             let app = app.clone();
             async move { app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
