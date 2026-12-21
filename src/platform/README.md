@@ -13,4 +13,6 @@ What any AI harness needs, whatever it is for. Nothing here knows about diffs, f
 - Nothing outside `provider.rs` names a provider or a model.
 - Every call is counted, including retries and replies that could not be used.
 - A command-line agent gets the prompt on standard input (never in its arguments, never through a shell), runs in a fresh empty folder with no tools, and is stopped after its timeout. Its program is run through `RunProgram`, so tests never start a real agent.
+- A reasoning model is asked for `low` effort by default (`REVIEWER_REASONING_EFFORT`): its own default spent about eight times the tokens on one measured batch and, on larger ones, every token it had.
+- A reply that used its whole output limit (`REVIEWER_MAX_OUTPUT_TOKENS`, default 32,000) without answering is not asked again: the same request would end the same way and be paid for twice.
 - A run never fails because of an edited instruction file: the built-in text is used for that file and the problem is reported.

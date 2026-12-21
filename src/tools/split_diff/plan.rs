@@ -1,4 +1,4 @@
-use crate::shared::types::{DiffFile, FileStatus, Skipped};
+use crate::shared::types::{DiffFile, DiffLine, FileStatus, Hunk, Skipped};
 
 /// The default size of one batch, in characters of rendered diff (about
 /// 6,000 tokens): small enough that a model reads every line with care.
@@ -38,9 +38,42 @@ fn skip_reason(path: &str) -> Option<&'static str> {
     None
 }
 
+/// Cuts a hunk into pieces of at most `budget` characters, by lines. Each
+/// piece keeps the hunk's header (marked as a part) and starts at its own
+/// first line; a single line over the budget ends up alone in a piece.
+fn cut(hunk: Hunk, budget: usize) -> Vec<Hunk> {
+    let header = hunk.header.clone();
+    let room = budget.saturating_sub(header.len() + 32);
+    let (mut old_at, mut new_at) = (hunk.old_start, hunk.new_start);
+    let mut groups: Vec<(u32, u32, Vec<DiffLine>)> = Vec::new();
+    let mut size = 0;
+    for line in hunk.lines {
+        let chars = line.text.len() + 12;
+        if groups.is_empty() || size + chars > room {
+            groups.push((old_at, new_at, Vec::new()));
+            size = 0;
+        }
+        size += chars;
+        if line.old.is_some() {
+            old_at += 1;
+        }
+        if line.new.is_some() {
+            new_at += 1;
+        }
+        groups.last_mut().expect("a group was just pushed").2.push(line);
+    }
+    let total = groups.len();
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(n, (old_start, new_start, lines))| Hunk { old_start, new_start, header: format!("{header} (part {} of {total})", n + 1).trim().to_string(), lines })
+        .collect()
+}
+
 /// Groups the files into batches of at most `budget` characters. A file
-/// over the budget is split by hunk into parts; a single hunk over it is
-/// skipped, with the reason. Order is kept.
+/// over the budget is split by hunk into parts, and a hunk over it by
+/// lines; only a single line over it is skipped, with the reason. Order is
+/// kept.
 pub fn plan(files: Vec<DiffFile>, budget: usize) -> Plan {
     let budget = budget.max(2_000);
     let mut out = Plan::default();
@@ -70,21 +103,26 @@ pub fn plan(files: Vec<DiffFile>, budget: usize) -> Plan {
         } else {
             let mut part = DiffFile { hunks: Vec::new(), ..file.clone() };
             for hunk in file.hunks {
-                if hunk.chars() > budget {
-                    out.skipped.push(Skipped {
-                        file: file.path.clone(),
-                        reason: format!("the change at line {} is too large to review in one request ({} lines)", hunk.new_start, hunk.lines.len()),
-                        by_design: false,
-                    });
-                    continue;
+                // A change larger than one request (a long new file is one
+                // hunk) is cut into pieces by lines, each reviewed on its own.
+                let pieces = if hunk.chars() > budget { cut(hunk, budget) } else { vec![hunk] };
+                for hunk in pieces {
+                    if hunk.chars() > budget {
+                        out.skipped.push(Skipped {
+                            file: file.path.clone(),
+                            reason: format!("line {} is too long to review in one request", hunk.new_start),
+                            by_design: false,
+                        });
+                        continue;
+                    }
+                    if !part.hunks.is_empty() && part.chars() + hunk.chars() > budget {
+                        let mut next = part.clone();
+                        next.hunks.clear();
+                        let done = std::mem::replace(&mut part, next);
+                        push(done, &mut out, &mut current, &mut size);
+                    }
+                    part.hunks.push(hunk);
                 }
-                if !part.hunks.is_empty() && part.chars() + hunk.chars() > budget {
-                    let mut next = part.clone();
-                    next.hunks.clear();
-                    let done = std::mem::replace(&mut part, next);
-                    push(done, &mut out, &mut current, &mut size);
-                }
-                part.hunks.push(hunk);
             }
             if !part.hunks.is_empty() {
                 push(part, &mut out, &mut current, &mut size);
@@ -100,7 +138,7 @@ pub fn plan(files: Vec<DiffFile>, budget: usize) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{DiffLine, Hunk, LineKind};
+    use crate::shared::types::LineKind;
 
     fn file(path: &str, hunks: usize, lines: usize) -> DiffFile {
         let hunk = |n: usize| Hunk {
@@ -139,7 +177,27 @@ mod tests {
         let big_hunks: usize = plan.batches.iter().flatten().filter(|f| f.path == "big.rs").map(|f| f.hunks.len()).sum();
         assert_eq!(big_hunks, 5);
         assert!(plan.batches.len() >= 3);
+        // The 40-line change is cut by lines: nothing is skipped, every line
+        // is still there, in order, each piece numbered from its own line.
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        let huge: Vec<&Hunk> = plan.batches.iter().flatten().filter(|f| f.path == "huge.rs").flat_map(|f| &f.hunks).collect();
+        assert!(huge.len() >= 2);
+        let lines: Vec<u32> = huge.iter().flat_map(|h| h.lines.iter().filter_map(|l| l.new)).collect();
+        assert_eq!(lines, (1..=40).collect::<Vec<u32>>());
+        for h in &huge {
+            assert_eq!(Some(h.new_start), h.lines[0].new);
+            assert!(h.header.contains("part "), "{}", h.header);
+        }
+    }
+
+    #[test]
+    fn only_a_single_line_too_long_for_a_request_is_skipped() {
+        let mut f = file("min.rs", 1, 3);
+        f.hunks[0].lines[1].text = "x".repeat(5_000);
+        let plan = plan(vec![f], 2_500);
         assert_eq!(plan.skipped.len(), 1);
-        assert!(plan.skipped[0].reason.contains("too large") && !plan.skipped[0].by_design);
+        assert!(plan.skipped[0].reason.contains("line 2 is too long") && !plan.skipped[0].by_design, "{:?}", plan.skipped);
+        let kept: Vec<u32> = plan.batches.iter().flatten().flat_map(|f| &f.hunks).flat_map(|h| h.lines.iter().filter_map(|l| l.new)).collect();
+        assert_eq!(kept, [1, 3]);
     }
 }

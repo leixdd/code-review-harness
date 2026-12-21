@@ -14,7 +14,7 @@
 
 - `parse` reads git's unified diff. Inside a hunk the header's line counts decide what is content, so a removed line starting with `-- ` is never taken for a file header.
 - Left out on purpose: binary files, deleted files, lock files, minified and generated files, vendored and build folders, and files that usually hold secrets (`.env`, `*.pem`, `id_rsa`).
-- A file over the budget is split by hunk into parts. A single hunk over the budget is skipped and marked `by_design: false`, which makes the review incomplete.
+- A file over the budget is split by hunk into parts, and a hunk over the budget (a long new file is one hunk) is cut by lines into numbered parts. Only a single line over the budget is skipped and marked `by_design: false`, which makes the review incomplete.
 
 ## Files
 

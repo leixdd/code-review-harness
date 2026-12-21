@@ -394,7 +394,7 @@ fn stages(
                 Err(e) => {
                     eprintln!("  a batch could not be reviewed: {e:#}");
                     let cause: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(160).collect();
-                    let reason = format!("the review request got no usable answer after {} attempts ({cause})", crate::platform::provider::ATTEMPTS);
+                    let reason = format!("the review request got no usable answer ({cause})");
                     skipped.extend(batch.iter().map(|f| Skipped { file: f.path.clone(), reason: reason.clone(), by_design: false }));
                 }
             }
