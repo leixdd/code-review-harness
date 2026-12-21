@@ -67,8 +67,19 @@ fn effort_from(setting: Option<&str>) -> Option<String> {
     match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("default") | Some("none") => None,
         Some(v @ ("minimal" | "low" | "medium" | "high")) => Some(v.to_string()),
-        _ => Some(DEFAULT_REASONING_EFFORT.to_string()),
+        other => {
+            if let Some(unknown) = other {
+                eprintln!("REVIEWER_REASONING_EFFORT=\"{unknown}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}.");
+            }
+            Some(DEFAULT_REASONING_EFFORT.to_string())
+        }
     }
+}
+
+/// Whether a server's answer says it refused the request because of the
+/// reasoning effort: a 400 or 422 whose error names that parameter.
+fn refuses_effort(status: u16, body: &str) -> bool {
+    (status == 400 || status == 422) && body.contains("reasoning_effort")
 }
 
 /// Whether a reply with no text ran out of output tokens: it used at least
@@ -154,17 +165,26 @@ impl ChatModel for OpenAiCompatChat {
             "temperature": 0.2,
             "max_tokens": max_output_tokens(),
         });
-        if let Some(effort) = reasoning_effort() {
+        let effort = reasoning_effort();
+        if let Some(effort) = &effort {
             body["reasoning_effort"] = json!(effort);
         }
-        let resp = http()?.post(&url).bearer_auth(&self.api_key).json(&body).send().with_context(|| format!("calling {url}"))?;
-        let status = resp.status();
-        let text = resp.text()?;
+        let send = |body: &serde_json::Value| -> Result<(reqwest::StatusCode, String)> {
+            let resp = http()?.post(&url).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
+            Ok((resp.status(), resp.text()?))
+        };
+        let (mut status, mut text) = send(&body)?;
+        // A model or server that does not take a reasoning effort refuses
+        // the request outright (nothing ran, nothing was billed): it is
+        // sent once more without the setting, so such a model works with
+        // no configuration.
+        if effort.is_some() && refuses_effort(status.as_u16(), &text) {
+            eprintln!("  the model does not take a reasoning effort: asking without it (set REVIEWER_REASONING_EFFORT=default to skip this)");
+            body.as_object_mut().expect("the body is an object").remove("reasoning_effort");
+            (status, text) = send(&body)?;
+        }
         if !status.is_success() {
             // Some models allow fewer output tokens than the limit asked for.
-            if status.as_u16() == 400 && text.contains("reasoning_effort") {
-                bail!("chat request failed ({status}): this model does not take a reasoning effort; set REVIEWER_REASONING_EFFORT=default. It said: {text}");
-            }
             if status.as_u16() == 400 && text.contains("max_tokens") {
                 bail!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens());
             }
@@ -280,6 +300,12 @@ mod tests {
         assert_eq!(effort_from(Some("none")), None);
         // Anything else is not passed on to the provider.
         assert_eq!(effort_from(Some("extreme")).as_deref(), Some("low"));
+        // Only a refusal that names the setting is retried without it.
+        assert!(refuses_effort(400, r#"{"error": "unknown parameter: reasoning_effort"}"#));
+        assert!(refuses_effort(422, "reasoning_effort is not supported"));
+        assert!(!refuses_effort(400, "max_tokens is too large"));
+        assert!(!refuses_effort(500, "reasoning_effort"));
+        assert!(!refuses_effort(200, "reasoning_effort"));
     }
 
     #[test]
