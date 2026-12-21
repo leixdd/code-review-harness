@@ -81,7 +81,7 @@ impl Prices {
 
 /// What a run used: the chat calls per tool (by the tool's folder name),
 /// the wall-clock seconds per stage, and the cost at the prices applied.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub version: u32,
     /// Where the calls went: `api`, `claude-cli` or `opencode-cli`. Stored
@@ -108,9 +108,27 @@ fn api() -> String {
     "api".to_string()
 }
 
+/// Empty, on the API: the provider is `api`, as serde reads usage stored
+/// without one.
+impl Default for Usage {
+    fn default() -> Usage {
+        Usage {
+            version: 0,
+            provider: api(),
+            chat_model: String::new(),
+            by_tool: BTreeMap::new(),
+            stages: BTreeMap::new(),
+            run_secs: 0.0,
+            prices: None,
+            cost_usd: None,
+            reported_cost_usd: None,
+        }
+    }
+}
+
 impl Usage {
     pub fn new(chat_model: &str) -> Usage {
-        Usage { version: 1, provider: api(), chat_model: chat_model.to_string(), ..Usage::default() }
+        Usage { version: 1, chat_model: chat_model.to_string(), ..Usage::default() }
     }
 
     pub fn tool(&mut self, tool: &str) -> &mut ChatUsage {
@@ -183,8 +201,15 @@ mod tests {
         let u: Usage = serde_json::from_str(old).unwrap();
         assert_eq!((u.provider.as_str(), u.reported_cost_usd, u.cost_usd), ("api", None, Some(0.001)));
         assert_eq!(u.by_tool["review-changes"].reported_cost_usd, None);
-        // And the API's usage is written as before: no new keys.
-        let api = serde_json::to_value(Usage::new("m")).unwrap();
+        // The default agrees with what serde reads for a missing provider.
+        assert_eq!(Usage::default().provider, "api");
+        // The API's usage now always carries `provider`; the login-only
+        // key `reported_cost_usd` is left out of it, here and per tool.
+        let mut api = Usage::new("m");
+        api.tool("review-changes").add_reply(None);
+        let api = serde_json::to_value(api).unwrap();
+        assert_eq!(api["provider"], "api");
         assert!(api.get("reported_cost_usd").is_none());
+        assert!(api["by_tool"]["review-changes"].get("reported_cost_usd").is_none());
     }
 }

@@ -256,10 +256,25 @@ impl Provider {
         }
     }
 
-    /// The provider a stored name stands for; anything unknown is the API,
-    /// as stored usage from before there was a choice is.
-    pub fn from_name(name: &str) -> Provider {
-        name.parse().unwrap_or_default()
+    /// What a stored provider name stands for. Stored usage from before
+    /// there was a choice has no name at all, and is read as `api` when it
+    /// is loaded; a name this build does not know, an empty one included,
+    /// is `Unknown`, never the API.
+    pub fn from_stored(name: &str) -> StoredProvider {
+        match name.parse() {
+            Ok(p) => StoredProvider::Known(p),
+            Err(_) => StoredProvider::Unknown(name.to_string()),
+        }
+    }
+
+    /// How this provider's calls go, and so how they are counted: the one
+    /// decision both the transport and the cost accounting follow.
+    pub fn route(self) -> Route {
+        match self {
+            Provider::Api => Route::Api,
+            Provider::ClaudeCli => Route::Login(CliFlavour::ClaudeCode),
+            Provider::OpenCodeCli => Route::Login(CliFlavour::OpenCode),
+        }
     }
 
     /// The command-line agent's name, for a provider that is one.
@@ -296,6 +311,29 @@ impl Provider {
     }
 }
 
+/// How a provider's calls go and are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The OpenAI-compatible API: priced per call.
+    Api,
+    /// A command-line agent on the machine's login: tokens counted, no
+    /// per-call price.
+    Login(CliFlavour),
+}
+
+/// What a provider name stored with a review's usage stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredProvider {
+    Known(Provider),
+    /// A name this build does not know (or an empty one): what the calls
+    /// cost is not known, so no cost is shown for them.
+    Unknown(String),
+}
+
+/// What is shown in place of a cost for a stored provider name this build
+/// does not know.
+pub const UNKNOWN_PROVIDER: &str = "provider not recognised: cost not shown";
+
 impl std::str::FromStr for Provider {
     type Err = String;
     fn from_str(s: &str) -> Result<Provider, String> {
@@ -331,6 +369,15 @@ pub struct CliSettings {
 /// Seconds one command-line call may take by default.
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 600;
 
+impl CliSettings {
+    /// The settings from the flags or the environment, as both programs
+    /// read them. A timeout of 0 would stop every call at once, so it is
+    /// at least one second.
+    pub fn new(claude_bin: String, opencode_bin: String, opencode_agent: Option<String>, timeout_secs: u64) -> CliSettings {
+        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)) }
+    }
+}
+
 impl Default for CliSettings {
     fn default() -> CliSettings {
         CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS) }
@@ -363,6 +410,10 @@ pub struct ProgramOutput {
 pub enum ProgramFailure {
     NotFound,
     TimedOut,
+    /// It ended, but what it wrote could not be read completely: a stream
+    /// was still open after the grace period (something it started holds
+    /// it), or reading it failed. The sentence says which.
+    OutputIncomplete(String),
     Other(String),
 }
 
@@ -373,7 +424,21 @@ pub trait RunProgram: Send + Sync {
 
 /// Runs programs on this machine. The child is put in its own process
 /// group, so a timeout stops whatever it started as well.
-pub struct SystemPrograms;
+pub struct SystemPrograms {
+    /// How long, once the program has ended, its output streams may take
+    /// to close. A stream still open after it (a process the program
+    /// started keeps it) makes the run an `OutputIncomplete` failure.
+    pub grace: Duration,
+}
+
+/// The default grace for a program's output streams after it ends.
+pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+impl Default for SystemPrograms {
+    fn default() -> SystemPrograms {
+        SystemPrograms { grace: OUTPUT_GRACE }
+    }
+}
 
 impl RunProgram for SystemPrograms {
     fn run(&self, run: &ProgramRun) -> Result<ProgramOutput, ProgramFailure> {
@@ -402,29 +467,32 @@ impl RunProgram for SystemPrograms {
         }
         // Each stream is read into a buffer; a grandchild that keeps a pipe
         // open must not hold the call, so the readers are waited for only
-        // briefly once the program has ended.
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let read_into = |stream: Option<Box<dyn Read + Send>>| {
+        // for the grace once the program has ended. Each reader says how
+        // it finished: the stream closed, or reading it failed.
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+        let read_into = |name: &'static str, stream: Option<Box<dyn Read + Send>>| {
             let buffer = Arc::new(Mutex::new(Vec::new()));
             if let Some(mut stream) = stream {
                 let (buffer, done) = (buffer.clone(), done_tx.clone());
                 std::thread::spawn(move || {
                     let mut chunk = [0u8; 8192];
-                    while let Ok(n) = stream.read(&mut chunk) {
-                        if n == 0 {
-                            break;
+                    let end = loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break Ok(()),
+                            Ok(n) => buffer.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(e) => break Err(format!("reading its {name} failed: {e}")),
                         }
-                        buffer.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
-                    }
-                    let _ = done.send(());
+                    };
+                    let _ = done.send(end);
                 });
             } else {
-                let _ = done_tx.send(());
+                let _ = done_tx.send(Ok(()));
             }
             buffer
         };
-        let stdout = read_into(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-        let stderr = read_into(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+        let stdout = read_into("standard output", child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+        let stderr = read_into("error output", child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
         let deadline = Instant::now() + run.timeout;
         let status = loop {
             match child.try_wait() {
@@ -440,10 +508,20 @@ impl RunProgram for SystemPrograms {
                 }
             }
         };
-        let grace = Instant::now() + Duration::from_secs(2);
+        let grace = Instant::now() + self.grace;
         for _ in 0..2 {
-            if done_rx.recv_timeout(grace.saturating_duration_since(Instant::now())).is_err() {
-                break;
+            match done_rx.recv_timeout(grace.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(ProgramFailure::OutputIncomplete(e)),
+                Err(_) => {
+                    // Whatever it left running still holds a stream: stop
+                    // it rather than leave it behind, and say so.
+                    stop_group(&mut child);
+                    return Err(ProgramFailure::OutputIncomplete(format!(
+                        "its output was still open {} ms after it ended (a process it started may hold it)",
+                        self.grace.as_millis()
+                    )));
+                }
             }
         }
         let text = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(|p| p.into_inner())).into_owned();
@@ -478,13 +556,26 @@ impl EmptyDir {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let name = format!("reviewer-cli-{}-{}-{nanos}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let path = std::env::temp_dir().join(name);
-        std::fs::create_dir(&path).with_context(|| format!("creating the empty working folder {}", path.display()))?;
+        let mut builder = std::fs::DirBuilder::new();
+        // Only its owner may open it, from the moment it exists.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).with_context(|| format!("could not create the agent's empty working folder {} with only its owner allowed in", path.display()))?;
+        let dir = EmptyDir(path);
         #[cfg(unix)]
         {
+            // The umask may have taken bits away (never added any): put
+            // them back, or give up.
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+            if mode(&dir.0).ok() != Some(0o700) {
+                let _ = std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700));
+                if mode(&dir.0).ok() != Some(0o700) {
+                    bail!("could not make the agent's working folder {} open to its owner only (mode 0700)", dir.0.display());
+                }
+            }
         }
-        Ok(EmptyDir(path))
+        Ok(dir)
     }
 
     pub fn path(&self) -> &Path {
@@ -527,21 +618,21 @@ pub struct CliChat {
 const STDERR_KEPT: usize = 300;
 
 impl CliChat {
-    /// The agent for `provider`, run on this machine; `None` for the API.
-    pub fn for_provider(provider: Provider, settings: &CliSettings, model: &str) -> Option<CliChat> {
-        let (flavour, program) = match provider {
-            Provider::Api => return None,
-            Provider::ClaudeCli => (CliFlavour::ClaudeCode, settings.claude_bin.clone()),
-            Provider::OpenCodeCli => (CliFlavour::OpenCode, settings.opencode_bin.clone()),
+    /// The agent of this flavour, run on this machine (the flavour comes
+    /// from `Provider::route`).
+    pub fn new(flavour: CliFlavour, settings: &CliSettings, model: &str) -> CliChat {
+        let program = match flavour {
+            CliFlavour::ClaudeCode => settings.claude_bin.clone(),
+            CliFlavour::OpenCode => settings.opencode_bin.clone(),
         };
-        Some(CliChat {
+        CliChat {
             flavour,
             program,
             model: Some(model.trim()).filter(|m| !m.is_empty()).map(str::to_owned),
             agent: settings.opencode_agent.clone().filter(|a| !a.trim().is_empty()),
             timeout: settings.timeout,
-            runner: Box::new(SystemPrograms),
-        })
+            runner: Box::new(SystemPrograms::default()),
+        }
     }
 
     /// The arguments and the standard input for one call.
@@ -687,6 +778,7 @@ impl ChatModel for CliChat {
             Ok(out) => out,
             Err(ProgramFailure::NotFound) => bail!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program),
             Err(ProgramFailure::TimedOut) => bail!("`{}` gave no answer within {} s and was stopped", self.program, self.timeout.as_secs()),
+            Err(ProgramFailure::OutputIncomplete(e)) => bail!("`{}` ended, but its output could not be read completely, so its reply is not used: {e}", self.program),
             Err(ProgramFailure::Other(e)) => bail!("`{}` could not be run: {e}", self.program),
         };
         drop(dir);
@@ -943,6 +1035,10 @@ mod tests {
         assert_eq!(e, "`opencode` was not found on the PATH of the server's machine: install it and log in there");
         let e = agent(CliFlavour::ClaudeCode, None, Err(ProgramFailure::TimedOut)).complete_json("s", "u").unwrap_err().to_string();
         assert_eq!(e, "`claude` gave no answer within 600 s and was stopped");
+        // Output that could not be read completely is a failure, never a
+        // reply cut short.
+        let e = agent(CliFlavour::OpenCode, None, Err(ProgramFailure::OutputIncomplete("reading its standard output failed: broken".into()))).complete_json("s", "u").unwrap_err().to_string();
+        assert_eq!(e, "`opencode` ended, but its output could not be read completely, so its reply is not used: reading its standard output failed: broken");
         // An empty reply is a reply with no text, which complete_parsed asks again.
         let chat = agent(CliFlavour::OpenCode, None, ok(""));
         let mut usage = ChatUsage::default();
@@ -955,24 +1051,57 @@ mod tests {
         assert_eq!("claude-cli".parse::<Provider>(), Ok(Provider::ClaudeCli));
         assert_eq!("opencode-cli".parse::<Provider>(), Ok(Provider::OpenCodeCli));
         assert!("claude".parse::<Provider>().unwrap_err().contains("api, claude-cli, opencode-cli"));
-        assert_eq!(Provider::from_name("something old"), Provider::Api);
+        assert_eq!(Provider::from_stored("api"), StoredProvider::Known(Provider::Api));
+        assert_eq!(Provider::from_stored("opencode-cli"), StoredProvider::Known(Provider::OpenCodeCli));
+        // An unknown or empty stored name is never read as the paid API.
+        assert_eq!(Provider::from_stored("something new"), StoredProvider::Unknown("something new".into()));
+        assert_eq!(Provider::from_stored(""), StoredProvider::Unknown(String::new()));
+        // A flag or the environment still refuses an unknown name.
+        assert!("".parse::<Provider>().unwrap_err().contains("api, claude-cli, opencode-cli"));
         assert_eq!(Provider::Api.model(None), DEFAULT_API_MODEL);
         assert_eq!(Provider::ClaudeCli.model(None), "");
         assert_eq!(Provider::ClaudeCli.model(Some(" opus ")), "opus");
-        assert!(CliChat::for_provider(Provider::Api, &CliSettings::default(), "m").is_none());
-        let chat = CliChat::for_provider(Provider::OpenCodeCli, &CliSettings { opencode_agent: Some("review".into()), ..CliSettings::default() }, "").unwrap();
+        assert_eq!(Provider::Api.route(), Route::Api);
+        assert_eq!(Provider::ClaudeCli.route(), Route::Login(CliFlavour::ClaudeCode));
+        assert_eq!(Provider::OpenCodeCli.route(), Route::Login(CliFlavour::OpenCode));
+        let chat = CliChat::new(CliFlavour::OpenCode, &CliSettings { opencode_agent: Some("review".into()), ..CliSettings::default() }, "");
         assert_eq!((chat.program.as_str(), chat.model.as_deref(), chat.agent.as_deref()), ("opencode", None, Some("review")));
+        let chat = CliChat::new(CliFlavour::ClaudeCode, &CliSettings::new("/opt/claude".into(), "oc".into(), Some(" ".into()), 30), " opus ");
+        assert_eq!((chat.program.as_str(), chat.model.as_deref(), chat.agent, chat.timeout), ("/opt/claude", Some("opus"), None, Duration::from_secs(30)));
         assert!(Provider::ClaudeCli.describe("").contains("Claude Code login") && Provider::Api.describe("m").contains("paid per call"));
     }
 
-    // The runner itself, with harmless programs (never a model).
+    #[test]
+    fn the_cli_settings_are_built_in_one_place_and_the_timeout_is_at_least_a_second() {
+        let s = CliSettings::new("c".into(), "o".into(), Some("review".into()), 0);
+        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1) });
+        assert_eq!(CliSettings::new("claude".into(), "opencode".into(), None, DEFAULT_CLI_TIMEOUT_SECS), CliSettings::default());
+    }
 
+    // The runner itself, with harmless programs (never a model). They need
+    // a Unix machine with these programs; without one they are skipped.
+
+    /// Whether `program` is on the PATH; says so when it is not.
+    #[cfg(unix)]
+    fn have(programs: &[&str]) -> bool {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let missing: Vec<&str> = programs.iter().copied().filter(|p| !std::env::split_paths(&path).any(|d| d.join(p).is_file())).collect();
+        if !missing.is_empty() {
+            eprintln!("skipped: {} not found on the PATH", missing.join(", "));
+        }
+        missing.is_empty()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_runner_pipes_stdin_and_runs_in_the_folder_given() {
+        if !have(&["cat", "pwd", "ls"]) {
+            return;
+        }
         let dir = EmptyDir::new().unwrap();
         let path = dir.path().to_path_buf();
         assert!(path.is_dir() && std::fs::read_dir(&path).unwrap().next().is_none());
-        let run = |program: &str, args: &[String], stdin: &str| SystemPrograms.run(&ProgramRun { program, args, stdin, dir: &path, env: &[], timeout: Duration::from_secs(20) });
+        let run = |program: &str, args: &[String], stdin: &str| SystemPrograms::default().run(&ProgramRun { program, args, stdin, dir: &path, env: &[], timeout: Duration::from_secs(20) });
         let text = "a prompt\nof two lines, \"quoted\" and $(not run)\n".repeat(5000);
         let out = run("cat", &[], &text).unwrap();
         assert_eq!((out.stdout.as_str(), out.code), (text.as_str(), Some(0)));
@@ -985,12 +1114,47 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_agents_folder_is_open_to_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = EmptyDir::new().unwrap();
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn the_runner_stops_a_program_that_runs_too_long() {
+        if !have(&["sleep"]) {
+            return;
+        }
         let dir = EmptyDir::new().unwrap();
         let started = Instant::now();
-        let got = SystemPrograms.run(&ProgramRun { program: "sleep", args: &["30".to_string()], stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_millis(300) });
+        let got = SystemPrograms::default().run(&ProgramRun { program: "sleep", args: &["30".to_string()], stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_millis(300) });
         assert_eq!(got, Err(ProgramFailure::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_held_open_by_what_the_program_left_running_is_an_error_not_a_short_reply() {
+        if !have(&["sh", "sleep"]) {
+            return;
+        }
+        let dir = EmptyDir::new().unwrap();
+        let started = Instant::now();
+        let runner = SystemPrograms { grace: Duration::from_millis(200) };
+        let args = ["-c".to_string(), "sleep 5 & echo hi".to_string()];
+        let got = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20) });
+        match got {
+            Err(ProgramFailure::OutputIncomplete(e)) => assert!(e.contains("still open 200 ms after it ended"), "{e}"),
+            other => panic!("expected OutputIncomplete, got {other:?}"),
+        }
+        // Not held for the grandchild's five seconds; it is stopped with its group.
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        // A program that leaves nothing behind is read in full.
+        let args = ["-c".to_string(), "echo hi".to_string()];
+        let out = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20) }).unwrap();
+        assert_eq!(out.stdout, "hi\n");
     }
 }

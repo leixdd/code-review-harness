@@ -92,12 +92,7 @@ async fn main() -> Result<()> {
     }
     let config = Config {
         provider: args.provider,
-        cli: CliSettings {
-            claude_bin: args.claude_bin,
-            opencode_bin: args.opencode_bin,
-            opencode_agent: args.opencode_agent,
-            timeout: std::time::Duration::from_secs(args.cli_timeout_secs.max(1)),
-        },
+        cli: CliSettings::new(args.claude_bin, args.opencode_bin, args.opencode_agent, args.cli_timeout_secs),
         llm_url: args.llm_url,
         api_key: api_key.unwrap_or_default(),
         model,

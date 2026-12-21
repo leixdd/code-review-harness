@@ -12,7 +12,7 @@
 
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{Prompts, PromptsUsed};
-use crate::platform::provider::{ChatModel, CliChat, CliSettings, OpenAiCompatChat, Provider};
+use crate::platform::provider::{ChatModel, CliChat, CliSettings, OpenAiCompatChat, Provider, Route};
 use crate::platform::usage::{ChatUsage, Prices, Usage};
 use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
@@ -231,21 +231,31 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     Ok(Prepared { scope, plan, secrets, guidelines, guidelines_used, pull })
 }
 
-/// The model for these settings: the API, or a command-line agent.
+/// The model for these settings: the API, or a command-line agent. It
+/// follows `config.provider.route()`, as the cost accounting (`settle`)
+/// and the estimate do, so the transport and the accounting cannot
+/// disagree.
 pub fn model(config: &Config) -> Box<dyn ChatModel> {
-    match CliChat::for_provider(config.provider, &config.cli, &config.model) {
-        Some(agent) => Box::new(agent),
-        None => Box::new(OpenAiCompatChat { base_url: config.llm_url.clone(), api_key: config.api_key.clone(), model: config.model.clone() }),
+    match config.provider.route() {
+        Route::Api => Box::new(OpenAiCompatChat { base_url: config.llm_url.clone(), api_key: config.api_key.clone(), model: config.model.clone() }),
+        Route::Login(flavour) => Box::new(CliChat::new(flavour, &config.cli, &config.model)),
     }
 }
 
-/// The prices applied. A command-line agent runs on a login with no
-/// per-call price, so neither the provider's nor the configured prices
-/// apply to it.
-fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
-    if config.provider != Provider::Api {
-        return Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() };
+/// Labels the run's usage with its provider and works out its cost, both
+/// from the same route the model was chosen by: priced per call on the
+/// API, no cost on a login.
+fn settle(usage: &mut Usage, llm: &dyn ChatModel, config: &Config) {
+    usage.provider = config.provider.name().to_string();
+    match config.provider.route() {
+        Route::Api => usage.price(prices(llm, config)),
+        Route::Login(_) => usage.on_login(),
     }
+}
+
+/// The API's prices: its model list's, else the configured ones. Only the
+/// API is priced; a login is settled without prices.
+fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
     match llm.token_prices() {
         Some((i, o)) => Prices { input_per_m: i, output_per_m: o, from: "provider".into() },
         None => Prices { input_per_m: config.input_price, output_per_m: config.output_price, from: "settings".into() },
@@ -266,14 +276,15 @@ pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesU
             system.len() + user.len()
         })
         .collect();
-    let e = match config.provider {
-        Provider::Api => {
+    let e = match config.provider.route() {
+        Route::Api => {
             let price = prices(model(config).as_ref(), config);
             estimate::estimate(&chars, req.checks, (price.input_per_m, price.output_per_m))
         }
-        cli => {
+        Route::Login(_) => {
             let mut e = estimate::estimate(&chars, req.checks, (0.0, 0.0));
-            e.no_price = cli.tool().map(|t| format!("Runs on the {t} login: no per-call price."));
+            e.priced = false;
+            e.no_price = Some(format!("Runs on the {} login: no per-call price.", config.provider.tool().unwrap_or("command-line agent's")));
             e
         }
     };
@@ -327,13 +338,9 @@ pub fn run_with_host(
         eprintln!("Instructions: {problem}");
     }
     let mut usage = Usage::new(&config.model);
-    usage.provider = config.provider.name().to_string();
     let result = stages(req, config, llm, host, &prompts, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
-    match config.provider {
-        Provider::Api => usage.price(prices(llm, config)),
-        _ => usage.on_login(),
-    }
+    settle(&mut usage, llm, config);
     match result {
         Ok((review, pull)) => Ok(RunResult { review, usage, prompts: prompts.used, pull }),
         Err(e) => Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(prompts.used) }),
@@ -680,7 +687,17 @@ diff --git a/package-lock.json b/package-lock.json
         // The estimate gives tokens and says the dollars do not apply.
         let (e, _) = estimate(&request(DIFF), &login).unwrap();
         assert_eq!(e.no_price.as_deref(), Some("Runs on the Claude Code login: no per-call price."));
-        assert!(e.review_input_tokens > 0 && e.total_usd == 0.0 && e.up_to_usd == 0.0);
-        assert_eq!(estimate(&request(DIFF), &config()).unwrap().0.no_price, None);
+        assert!(e.review_input_tokens > 0 && e.total_usd == 0.0 && e.up_to_usd == 0.0 && !e.priced);
+        let (api, _) = estimate(&request(DIFF), &config()).unwrap();
+        assert_eq!((api.no_price, api.priced), (None, true));
+        // The transport and the accounting follow the same route.
+        for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
+            let c = Config { provider, ..config() };
+            let mut usage = Usage::new("");
+            settle(&mut usage, &llm, &c);
+            assert_eq!(usage.provider, provider.name());
+            assert_eq!(usage.cost_usd.is_some(), provider.route() == Route::Api, "{provider}");
+            assert_eq!(serde_json::to_value(estimate(&request(DIFF), &c).unwrap().0).unwrap()["priced"], serde_json::json!(provider.route() == Route::Api));
+        }
     }
 }

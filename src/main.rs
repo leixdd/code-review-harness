@@ -7,7 +7,7 @@ use clap::Parser;
 use reviewer::pipeline::{self, Config, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
-use reviewer::platform::provider::{CliSettings, Provider, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::platform::provider::{CliSettings, Provider, StoredProvider, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::report;
@@ -112,12 +112,7 @@ impl ModelArgs {
         }
         Ok(Config {
             provider: self.provider,
-            cli: CliSettings {
-                claude_bin: self.claude_bin,
-                opencode_bin: self.opencode_bin,
-                opencode_agent: self.opencode_agent,
-                timeout: std::time::Duration::from_secs(self.cli_timeout_secs.max(1)),
-            },
+            cli: CliSettings::new(self.claude_bin, self.opencode_bin, self.opencode_agent, self.cli_timeout_secs),
             llm_url: self.llm_url,
             api_key: api_key.unwrap_or_default(),
             model: self.provider.model(self.model.as_deref()),
@@ -143,16 +138,20 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
 }
 
 /// What a run used, in one line: the cost on the API; on a login, the
-/// tokens and the tool's own figure, which is not a charge.
+/// tokens and the tool's own figure, which is not a charge; for a provider
+/// name this build does not know, no cost at all.
 fn spent(usage: &Usage) -> String {
     let u = usage.total();
     let tokens = format!("{} call(s), {} input and {} output tokens", u.calls, u.prompt_tokens, u.completion_tokens);
-    match Provider::from_name(&usage.provider).tool() {
-        Some(tool) => {
-            let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
-            format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).")
-        }
-        None => format!("Actual cost: ${:.4} ({tokens}).", usage.cost_usd.unwrap_or(0.0)),
+    match Provider::from_stored(&usage.provider) {
+        StoredProvider::Known(p) => match p.tool() {
+            Some(tool) => {
+                let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
+                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).")
+            }
+            None => format!("Actual cost: ${:.4} ({tokens}).", usage.cost_usd.unwrap_or(0.0)),
+        },
+        StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens})."),
     }
 }
 
@@ -276,5 +275,14 @@ mod tests {
         let usage = Usage { provider: "claude-cli".into(), reported_cost_usd: Some(0.5), ..Usage::new("") };
         assert!(spent(&usage).starts_with("Ran on the Claude Code login: no per-call price") && spent(&usage).contains("reported by the tool, not a charge"));
         assert!(spent(&Usage::new("m")).starts_with("Actual cost: $0.0000"));
+        // An unknown or empty stored name is never shown as an API charge.
+        for name in ["", "gemini-cli"] {
+            let usage = Usage { provider: name.into(), cost_usd: Some(0.25), ..Usage::new("m") };
+            let line = spent(&usage);
+            assert!(line.starts_with("Provider not recognised") && line.contains("cost not shown") && !line.contains('$'), "{line}");
+        }
+        // Usage stored before providers (no name) is still the API.
+        let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
+        assert_eq!(spent(&old), "Actual cost: $0.2500 (0 call(s), 0 input and 0 output tokens).");
     }
 }

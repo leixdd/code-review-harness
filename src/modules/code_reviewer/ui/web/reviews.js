@@ -50,8 +50,8 @@ export function drawList(main, go) {
       else note.append(h("p", {}, g.source === "repository" ? "The repository's own guidelines will be used." : "Your guidelines will be used."));
       note.append(h("p", {}, e.batches === 0
         ? "Nothing in this change would be sent for review."
-        : e.no_price
-          ? `${e.no_price} ${e.batches} request${e.batches === 1 ? "" : "s"}, about ${e.review_input_tokens} input tokens.`
+        : e.priced === false
+          ? `${e.no_price || "No per-call price."} ${e.batches} request${e.batches === 1 ? "" : "s"}, about ${e.review_input_tokens} input tokens.`
           : `About ${money(e.total_usd)} for ${e.batches} request${e.batches === 1 ? "" : "s"}; up to ${money(e.up_to_usd)} if every request has to be asked again.`));
     } catch (err) {
       clear(note).append(h("p", { class: "error" }, err.message));
