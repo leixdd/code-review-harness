@@ -16,7 +16,7 @@ src/
     types.rs          Material, Severity, Stack, the parsed diff, Finding, Check, Review (and its headline),
                       a git host's RepoInfo, PullRequest, ReviewPost
     git.rs            git as a program: checked revisions, no shell
-    github.rs         the GitHost trait and GitHub's REST API (a tree of files at a commit too); the token (environment, else `gh auth token`)
+    github.rs         the GitHost trait and GitHub's REST API (a tree of files at a commit, a pull request's state, a review's comments with reaction counts too); the token (environment, else `gh auth token`)
     sources.rs        a repository's files: the SourceFiles trait, a checkout, a git host's tree, a folder; the skip rule
     symbols.rs        a repository's names and definitions: Symbol, Index, the SymbolCache trait (by content id)
     vulns.rs          known vulnerabilities: the VulnSource trait, OSV.dev and CISA KEV (HTTPS, no model)
@@ -33,14 +33,14 @@ src/
   pipeline.rs      3  a review: the tools in order, usage, the result; drafting and posting it to its pull request
   pipeline/evaluate.rs 3  the evaluation set (devtools/eval) run through the review, scored by score_review
   pipeline/follow_up.rs 3 a follow-up review of a pull request: its findings matched against the earlier ones (match_findings)
-  pipeline/record.rs 3    one review's record (counts, times, labels; no model text), for adding reviews up
+  pipeline/record.rs 3    one review's record (counts, times, labels, a follow-up's ids; no model text), for adding reviews up
   pipeline/jobs.rs 3      a model choice per job (provider, model, effort, base URL) in layers; keys by where they are sent
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
     code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
-    insights/         mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, /api/metrics)
+    insights/         mod.rs api.rs model.rs outcomes.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)
   server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs,

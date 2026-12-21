@@ -79,6 +79,72 @@ pub struct ReviewRecord {
     /// Findings per severity (every severity present, 0 included).
     pub severities: BTreeMap<String, u32>,
     pub findings: Vec<FindingRecord>,
+    /// The head commit the review covered (a pull request's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// For a follow-up: the earlier review it follows and how its findings
+    /// relate to the earlier ones, by ids only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<FollowUpRecord>,
+    /// When it was posted to its pull request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posted_at: Option<DateTime<Utc>>,
+    /// Where its line comments are on the git host, to read their
+    /// reactions; not answered (it holds paths from the repository).
+    #[serde(skip)]
+    pub posted: Option<PostedComments>,
+}
+
+/// A finding of an earlier review, by ids: the review that first reported
+/// it and its id there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct EarlierRef {
+    pub review_id: String,
+    pub finding_id: String,
+}
+
+/// A finding of this review that an earlier one reported first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SameAsRecord {
+    /// This review's finding.
+    pub finding_id: String,
+    /// The finding as first reported.
+    pub first: EarlierRef,
+}
+
+/// What a follow-up said about the earlier findings (`review.follow_up`),
+/// by ids only (decision 0029).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FollowUpRecord {
+    /// The earlier review it follows.
+    pub follows: Option<Uuid>,
+    /// The whole pull request was reviewed instead of the new commits
+    /// (a rewritten history, a failed comparison, the base merged in):
+    /// earlier lines could not be followed.
+    pub whole: bool,
+    pub already_reported: Vec<SameAsRecord>,
+    /// Earlier findings whose lines the new commits changed or removed and
+    /// that were not found again.
+    pub lines_changed: Vec<EarlierRef>,
+    /// Earlier findings not found again whose lines were left as they were.
+    pub carried: Vec<EarlierRef>,
+}
+
+/// A posted review's line comments as drafted: which finding each is on,
+/// and where.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostedComments {
+    /// The host's id of the posted review (from its address), when known.
+    pub host_review_id: Option<u64>,
+    /// (finding id, path, line) of each line comment the draft has.
+    pub comments: Vec<(String, String, u32)>,
+}
+
+/// The host's id of a posted review from its address
+/// (`...#pullrequestreview-123`).
+pub fn host_review_id(url: &str) -> Option<u64> {
+    let (_, id) = url.rsplit_once("#pullrequestreview-")?;
+    id.parse().ok().filter(|n| *n > 0)
 }
 
 /// What a review was billed, split into the chat model and the decision
@@ -206,6 +272,11 @@ pub struct Row {
     pub pull_number: Option<u64>,
     pub trigger: String,
     pub cost_usd: Option<f64>,
+    /// The earlier review a follow-up follows.
+    pub follows: Option<Uuid>,
+    pub head_sha: Option<String>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub posted_url: Option<String>,
 }
 
 fn secs(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Option<f64> {
@@ -279,6 +350,25 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         }
         .to_string()
     });
+    let follow_up = review.and_then(|r| r.follow_up.as_ref()).map(|u| {
+        let earlier = |review_id: &str, finding_id: &str| EarlierRef { review_id: review_id.to_string(), finding_id: finding_id.to_string() };
+        FollowUpRecord {
+            follows: row.follows,
+            whole: u.whole.is_some(),
+            already_reported: u.already_reported.iter().map(|s| SameAsRecord { finding_id: s.finding_id.clone(), first: earlier(&s.review_id, &s.earlier_id) }).collect(),
+            lines_changed: u.lines_changed.iter().map(|c| earlier(&c.review_id, &c.finding.id)).collect(),
+            carried: u.carried.iter().map(|c| earlier(&c.review_id, &c.finding.id)).collect(),
+        }
+    });
+    // The line comments a posted review has: its draft's (an edited post
+    // may have left some out; those are simply not found on the host).
+    let posted = match (row.posted_at, review) {
+        (Some(_), Some(r)) if row.source == "pull" => Some(PostedComments {
+            host_review_id: row.posted_url.as_deref().and_then(host_review_id),
+            comments: super::draft(r).comments.into_iter().map(|c| (c.finding_id, c.path, c.line)).collect(),
+        }),
+        _ => None,
+    };
     let duration = usage.map(|u| u.run_secs).filter(|s| *s > 0.0).or_else(|| secs(row.started_at, row.finished_at));
     ReviewRecord {
         id: row.id,
@@ -310,6 +400,10 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         second_look: look,
         severities,
         findings,
+        head_sha: row.head_sha,
+        follow_up,
+        posted_at: row.posted_at,
+        posted,
     }
 }
 
@@ -332,6 +426,10 @@ mod tests {
             pull_number: Some(3),
             trigger: "auto".into(),
             cost_usd: Some(0.01),
+            follows: None,
+            head_sha: None,
+            posted_at: None,
+            posted_url: None,
         }
     }
 
@@ -383,6 +481,32 @@ mod tests {
         assert_eq!((r.findings[0].verdict.as_deref(), r.findings[0].probability), (Some("confirmed"), Some(0.97)));
         let text = serde_json::to_string(&r).unwrap();
         assert!(!text.contains("SECRET-TITLE"), "no model text in a record: {text}");
+    }
+
+    #[test]
+    fn a_follow_up_and_a_post_are_recorded_by_ids_and_places_never_answered() {
+        let mut r = review();
+        r.follow_up = Some(serde_json::from_value(json!({
+            "since": "a", "head": "b", "earlier": 3,
+            "already_reported": [{"finding_id": "f-1", "review_id": "r0", "earlier_id": "f-7"}],
+            "lines_changed": [{"review_id": "r0", "finding": {"id": "f-8", "file": "x.rs", "line": 4, "severity": "minor", "title": "SECRET-TITLE", "comment": "c", "suggestion": null, "source": "review-changes"}}],
+            "carried": []
+        })).unwrap());
+        let mut rw = row("done");
+        rw.follows = Some(Uuid::from_u128(5));
+        rw.posted_at = Some(rw.created_at);
+        rw.posted_url = Some("https://github.com/o/n/pull/3#pullrequestreview-77".into());
+        let rec = record(rw, Some(&r), None, None);
+        let u = rec.follow_up.clone().unwrap();
+        assert_eq!((u.follows, u.whole), (Some(Uuid::from_u128(5)), false));
+        assert_eq!(u.already_reported[0].first, EarlierRef { review_id: "r0".into(), finding_id: "f-7".into() });
+        assert_eq!(u.lines_changed, [EarlierRef { review_id: "r0".into(), finding_id: "f-8".into() }]);
+        // f-1 was reported before and f-2 rejected: the draft puts only f-3 on a line.
+        let p = rec.posted.clone().unwrap();
+        assert_eq!((p.host_review_id, p.comments), (Some(77), vec![("f-3".to_string(), "a.rs".to_string(), 3)]));
+        let text = serde_json::to_string(&rec).unwrap();
+        assert!(!text.contains("SECRET-TITLE") && !text.contains("a.rs") && !text.contains("x.rs"), "{text}");
+        assert_eq!((host_review_id("https://x/pull/1#pullrequestreview-0"), host_review_id("https://x/pull/1"), host_review_id("u#pullrequestreview-x")), (None, None, None));
     }
 
     #[test]

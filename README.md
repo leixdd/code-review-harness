@@ -233,6 +233,9 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
+| `REVIEWER_REACTIONS_MINS` | 60 (0: never) | How often the insights module reads the +1/-1 reactions on posted review comments (one list per posted review) (server). |
+| `REVIEWER_REACTIONS_DAYS` | 14 (1 to 90) | Reviews posted in the last this many days have their reactions read (server). |
+| `REVIEWER_PULL_STATES_MINS` | 60 (0: never) | How often the insights module reads whether reviewed pull requests are open, merged or closed, for what happened to their findings (server). |
 | `REVIEWER_VULN_SOURCES` | `osv,kev` | Where the packages a change adds are looked up for known vulnerabilities (CLI): `osv`, `kev`, or `none`. On the server, the Settings page. |
 | `REVIEWER_OSV_URL` | `https://api.osv.dev` | OSV.dev's API (a mirror, or a stand-in for tests). |
 | `REVIEWER_KEV_URL` | CISA's `known_exploited_vulnerabilities.json` | CISA's catalogue of known exploited vulnerabilities (a mirror, or a stand-in). |

@@ -645,6 +645,31 @@ pub struct Comparison {
     pub diff: String,
 }
 
+/// Where a pull request stands now (`GitHost::pull_state`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullState {
+    /// `open`, `closed` (closed without merging) or `merged`.
+    pub state: String,
+    /// The commit at its head (at closing, for a closed one).
+    pub head_sha: String,
+    /// When it was closed or merged; `None` while open.
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+/// One line comment of a posted review, with the counts of the reactions
+/// on it (`GitHost::review_comments`). Only counts: no author, no text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommentReactions {
+    pub path: String,
+    /// The line it was posted on (GitHub's `original_line`, which stays
+    /// when later commits make the comment outdated).
+    pub line: Option<u32>,
+    /// `+1` reactions.
+    pub up: u32,
+    /// `-1` reactions.
+    pub down: u32,
+}
+
 /// What the context beyond the diff was built from and what it gave.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextUsed {

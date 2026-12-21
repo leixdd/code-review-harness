@@ -106,6 +106,12 @@ pub struct Settings {
     /// Seconds between the code reviewer's looks at repositories with
     /// automatic review on.
     pub poll_secs: u64,
+    /// Minutes between the insights module's reads of reactions on posted
+    /// comments (0: never), and the days of posted reviews read.
+    pub reactions_mins: u64,
+    pub reactions_days: i64,
+    /// Minutes between its reads of reviewed pull requests' states (0: never).
+    pub pull_states_mins: u64,
     /// Where the GitHub token in `Config` came from (never the token).
     pub github_source: Option<crate::shared::github::TokenSource>,
     pub modules: Enabled,
@@ -180,6 +186,9 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
         guidelines::start(pool.clone(), events.clone(), config.clone(), connected)
     });
     let reviews_on = enabled.has(code_reviewer::MODULE.id);
+    // The insights module reads reactions and pull request states from the
+    // same GitHub, with the same token, as the code reviewer.
+    let reads = insights::GitHubReads { host: Arc::new(config.github()), reactions_mins: settings.reactions_mins, reactions_days: settings.reactions_days, states_mins: settings.pull_states_mins };
     let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone()))));
     let code_reviewer = if reviews_on {
         let gate = costs.clone().map(auto_gate);
@@ -188,7 +197,7 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     } else {
         None
     };
-    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone()))));
+    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone())), Some(reads)));
     let listener = tokio::net::TcpListener::bind(&settings.bind).await.with_context(|| format!("binding {}", settings.bind))?;
     eprintln!("reviewer-server listening on http://{}, checkouts in {}", listener.local_addr()?, settings.repos_dir.display());
     if settings.web_dir.is_none() {
@@ -242,12 +251,16 @@ fn connected_for_guidelines(pool: sqlx::PgPool) -> guidelines::Connected {
 /// The code reviewer's records and queue, as the insights module asks for
 /// them (handed over only while the code reviewer is on).
 fn reviews_for_insights(pool: sqlx::PgPool) -> insights::Reviews {
-    let (b, c) = (pool.clone(), pool.clone());
+    let (b, c, d) = (pool.clone(), pool.clone(), pool.clone());
     insights::Reviews {
         finished_since: finished_since(pool),
         finished_one: Arc::new(move |id| {
             let pool = b.clone();
             Box::pin(async move { Ok(code_reviewer::finished_one(&pool, id).await?) })
+        }),
+        of_pull: Arc::new(move |repo, number| {
+            let pool = d.clone();
+            Box::pin(async move { Ok(code_reviewer::finished_of_pull(&pool, &repo, number).await?) })
         }),
         queue_now: Arc::new(move || {
             let pool = c.clone();
@@ -307,7 +320,7 @@ mod tests {
         use tower::ServiceExt;
         // No query runs without the code reviewer: the pool is never connected.
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
-        let state = insights::start(pool, events::Events::new(), None);
+        let state = insights::start(pool, events::Events::new(), None, None);
         let dir = std::env::temp_dir().join(format!("reviewer-insights-{}", std::process::id()));
         let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), costs: None, guidelines: None, web_dir: None, modules_dir: dir });
         let get = |path: &'static str| {
@@ -376,7 +389,7 @@ mod tests {
                 .unwrap();
             let events = events::Events::new();
             let mut heard = events.subscribe();
-            let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())));
+            let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())), None);
             let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), costs: None, guidelines: None, web_dir: None, modules_dir: std::env::temp_dir() });
             let call = |method: &'static str, path: String, body: Option<&'static str>| {
                 let app = app.clone();

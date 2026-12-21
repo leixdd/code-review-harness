@@ -537,7 +537,7 @@ mod tests {
     }
 
     fn rec(n: u128, at: &str, repo: Option<&str>, charges: Charges) -> ReviewRecord {
-        let row = Row { id: Uuid::from_u128(n), status: "done".into(), created_at: t(at), started_at: Some(t(at)), finished_at: Some(t(at)), source: "pull".into(), repository: repo.map(str::to_owned), pull_number: Some(1), trigger: "auto".into(), cost_usd: None };
+        let row = Row { id: Uuid::from_u128(n), status: "done".into(), created_at: t(at), started_at: Some(t(at)), finished_at: Some(t(at)), source: "pull".into(), repository: repo.map(str::to_owned), pull_number: Some(1), trigger: "auto".into(), cost_usd: None, follows: None, head_sha: None, posted_at: None, posted_url: None };
         let mut r = record(row, None, None, None);
         r.charges = charges;
         r

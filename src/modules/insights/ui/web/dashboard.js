@@ -3,8 +3,13 @@
 // small bar charts (inline SVG, each with a table view), and the same figures
 // per repository, stack, severity, tool, model and instructions. Every rate
 // is shown with its two counts ("50% (1 of 2)"), so a small sample is plain.
-// It refetches on "review.finished", "review.failed", "insights.feedback" and
-// "live.resync", and when the live connection comes back. Names from GitHub
+// What happened to findings afterwards (addressed: their lines changed;
+// still there; left as is; unknown) is shown with its counts, in total, per
+// second-look verdict and in every breakdown; reactions read from GitHub are
+// shown apart from the page's marks.
+// It refetches on "review.finished", "review.failed", "insights.feedback",
+// "insights.reactions", "insights.outcomes" and "live.resync", and when the
+// live connection comes back. Names from GitHub
 // or a checkout are set as text only.
 
 import { get } from "../../shell/api.js";
@@ -77,6 +82,10 @@ function tiles(t) {
     tile("Second look", `${v.confirmed} confirmed`, `${v.unsure} unsure, ${v.rejected} rejected, ${v.not_checked} not checked, ${v.unchecked} not sent, of ${t.findings}`),
     tile("Cost", money(t.cost_usd), `of ${t.cost_known} of ${t.reviews} reviews with a known cost`),
     tile("Cost per useful finding", money(t.cost_per_useful_usd), `over ${plural(t.feedback.useful, "finding", "findings")} marked useful`),
+    tile("Acted on", rateValue(t.outcomes.addressed, t.outcomes.known), `lines changed afterwards, of the findings with a known outcome; ${t.outcomes.unknown} of ${t.outcomes.known + t.outcomes.unknown} unknown`),
+    tile("Cost per addressed finding", money(t.cost_per_addressed_usd), `over ${plural(t.outcomes.addressed, "finding", "findings")} whose lines were changed afterwards`),
+    tile("+1 on GitHub", rateValue(t.reactions.useful, t.reactions.useful + t.reactions.wrong + t.reactions.even),
+      `of the posted comments with a +1 or −1 (more +1 than −1); ${t.reactions.up} +1 and ${t.reactions.down} −1 on ${plural(t.reactions.read, "comment", "comments")} read. Apart from the marks given here`),
     tile("Median time", duration(t.median_secs), `of ${t.timed} done reviews`),
     tile("Requests with no answer", rateValue(t.no_answer, asked), `${t.out_of_tokens} out of tokens, ${t.unusable} unusable, ${t.retries} asked again`));
 }
@@ -132,6 +141,46 @@ function charts(d) {
     h("details", {}, h("summary", {}, "As a table"), table));
 }
 
+const OUTCOMES = [
+  ["addressed", "Addressed", "a later follow-up found its lines changed and did not find it again (whether the problem is gone was not checked)"],
+  ["still_there", "Still there", "later follow-ups found it again or its lines unchanged, and the pull request was open when last read"],
+  ["left_as_is", "Left as is", "the pull request was merged or closed at a head the last review covered, with the finding still there"],
+  ["unknown", "Unknown", "no later review, its lines could not be followed, or the pull request's state was not read"],
+];
+const VERDICTS = [["confirmed", "Confirmed"], ["unsure", "Unsure"], ["rejected", "Rejected"]];
+
+function shares(o) {
+  return OUTCOMES.slice(0, 3).map(([k]) => rate(o[k], o.known));
+}
+
+function readsNote(r) {
+  if (!r) return null;
+  const states = r.pull_states_mins ? `pull request states every ${r.pull_states_mins} min` : "pull request states not read (switched off)";
+  const reacts = r.reactions_mins ? `reactions every ${r.reactions_mins} min, for reviews posted in the last ${r.reactions_days} days` : "reactions not read (switched off)";
+  return h("p", { class: "muted small" }, `Read from GitHub: ${states}; ${reacts}.`);
+}
+
+// What happened to the findings afterwards: in total and per second-look
+// verdict, so the decision model's labels can be judged by what people did.
+function afterwards(d) {
+  const t = d.totals;
+  const name = (k, n) => (k === "addressed" ? "Addressed (acted on)" : n);
+  const head = ["", "Findings", ...OUTCOMES.map(([k, n]) => name(k, n))];
+  const row = (label, o) => h("tr", {},
+    h("th", { scope: "row" }, label),
+    h("td", { "data-label": "Findings" }, String(o.known + o.unknown)),
+    ...OUTCOMES.map(([k, n]) => h("td", { "data-label": name(k, n) }, k === "unknown" ? String(o[k]) : rate(o[k], o.known))));
+  return h("section", {},
+    h("h2", {}, "What happened afterwards"),
+    h("p", { class: "muted small" }, "Findings of pull request reviews, each counted once as first reported. Shares are of the findings with a known outcome; acted on is addressed of those. Nothing here is a model's guess."),
+    h("ul", { class: "muted small oc-legend" }, OUTCOMES.map(([, n, what]) => h("li", {}, h("strong", {}, n), `: ${what}.`))),
+    readsNote(d.github_reads),
+    h("div", { class: "ins-table-box", role: "region", tabindex: "0", "aria-label": "Outcomes by the second look's verdict, scrolls sideways on a narrow screen" }, h("table", { class: "ins-table oc-table" },
+      h("caption", { class: "sr-only" }, "Outcomes in total and by the second look's verdict"),
+      h("thead", {}, h("tr", {}, head.map((x) => h("th", { scope: "col" }, x)))),
+      h("tbody", {}, row("All", t.outcomes), VERDICTS.map(([k, n]) => row(`Second look: ${n.toLowerCase()}`, t.outcomes_by_verdict[k]))))));
+}
+
 function breakdown(d, dim, choose) {
   const [key, name, none] = DIMENSIONS.find(([k]) => k === dim);
   const groups = d.by[key] || [];
@@ -141,7 +190,8 @@ function breakdown(d, dim, choose) {
   const note = findingLevel
     ? "Counted per finding: a review shows under each of its findings' kinds. Cost and time belong to a whole review, so they are not split here."
     : key === "stack" ? "A review of two stacks counts under each." : null;
-  const head = ["Name", "Reviews", "Incomplete", "Findings", "Marked useful", "Marked wrong", "Second look: confirmed / unsure / rejected", "Cost", "Per useful finding", "Median time"];
+  const head = ["Name", "Reviews", "Incomplete", "Findings", "Marked useful", "Marked wrong", "+1 / −1 on GitHub", "Second look: confirmed / unsure / rejected",
+    "Acted on", "Still there / left as is", "Acted on: confirmed / unsure / rejected", "Cost", "Per useful finding", "Per addressed finding", "Median time"];
   const rows = groups.map((g) => {
     const v = g.verdicts;
     const cells = [
@@ -151,9 +201,14 @@ function breakdown(d, dim, choose) {
       String(g.findings),
       rate(g.feedback.useful, g.feedback.marked),
       rate(g.feedback.wrong, g.feedback.marked),
+      `${g.reactions.up} / ${g.reactions.down} (${g.reactions.read} read)`,
       `${v.confirmed} / ${v.unsure} / ${v.rejected}`,
+      rate(g.outcomes.addressed, g.outcomes.known),
+      shares(g.outcomes).slice(1).join(" / "),
+      VERDICTS.map(([k]) => `${g.outcomes_by_verdict[k].addressed} of ${g.outcomes_by_verdict[k].known}`).join(" / "),
       findingLevel ? "—" : g.cost_known ? `${money(g.cost_usd)} (${g.cost_known} of ${g.reviews})` : "—",
       findingLevel ? "—" : money(g.cost_per_useful_usd),
+      findingLevel ? "—" : money(g.cost_per_addressed_usd),
       findingLevel ? "—" : g.timed ? `${duration(g.median_secs)} (${g.timed})` : "—",
     ];
     return h("tr", {}, cells.map((c, i) => (i === 0 ? c : h("td", { "data-label": head[i] }, c))));
@@ -179,7 +234,7 @@ export function drawDashboard(main) {
   const periods = h("div", { class: "tabs", role: "group", "aria-label": "Period" });
   const body = h("div", { class: "ins-body", "aria-live": "polite" });
   main.append(h("h1", {}, "Insights"),
-    h("p", { class: "muted" }, "How the reviewer is doing on real reviews: what they cost, how long they took, what the second look said and what people marked useful or wrong. Mark a finding on its review's page."),
+    h("p", { class: "muted" }, "How the reviewer is doing on real reviews: what they cost, how long they took, what the second look said, what people marked useful or wrong, and what happened to the findings afterwards. Mark a finding on its review's page."),
     periods, body);
 
   function drawPeriods() {
@@ -208,7 +263,7 @@ export function drawDashboard(main) {
       return;
     }
     if (d.truncated) body.append(h("p", { class: "notice" }, "More reviews finished in this period than are read at once: only the newest are counted."));
-    body.append(tiles(t), charts(d), breakdown(d, dim, (k) => {
+    body.append(tiles(t), afterwards(d), charts(d), breakdown(d, dim, (k) => {
       dim = k;
       draw();
       const pressed = body.querySelector(".ins-dims .current");
@@ -235,7 +290,7 @@ export function drawDashboard(main) {
     t = setTimeout(load, 400);
   };
   const state = ({ connected: up }) => up && soon();
-  const kinds = ["review.finished", "review.failed", "insights.feedback", "live.resync"];
+  const kinds = ["review.finished", "review.failed", "insights.feedback", "insights.reactions", "insights.outcomes", "live.resync"];
   kinds.forEach((k) => on(k, soon));
   on("live.state", state);
   // While the live connection is down, ask every 30 s.

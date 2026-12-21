@@ -6,25 +6,43 @@
 //! a person's mark on a finding (useful or wrong); and answers the
 //! server's health.
 //!
+//! It also says what happened to each finding of a pull request review
+//! afterwards (addressed, still there, left as is, unknown; `outcomes.rs`,
+//! worked out on demand from the records, decision 0033), and reads the
+//! `+1`/`-1` reactions on the posted line comments as marks of their own
+//! (source `github`, apart from the page's), with the pull requests'
+//! states, in bounded jobs (`jobs.rs`).
+//!
 //! Routes (under `/api`): `GET /insights?days=` (the dashboard),
 //! `GET /insights/reviews?days=` and `GET /insights/reviews/{id}` (the
-//! records, with their marks), `GET /insights/reviews/{id}/feedback`,
+//! records, with their marks, reactions and outcomes),
+//! `GET /insights/reviews/{id}/feedback`, `GET /insights/reviews/{id}/outcomes`,
 //! `PUT|DELETE /insights/reviews/{id}/findings/{finding}/feedback`,
-//! `GET /metrics`. The whole API is in docs/api.md. Table:
-//! `finding_feedback` (migrations 2000-2999). Page: `/insights`; it also
-//! offers the code reviewer's finding cards their mark buttons, through the
-//! page's registry (`insights.feedback`).
+//! `GET /insights/findings?days=` (each finding's chance, verdict, mark,
+//! reactions and outcome), `GET /metrics`. The whole API is in
+//! docs/api.md. Tables: `finding_feedback`, `pull_states`,
+//! `finding_reactions`, `github_reads` (migrations 2000-2999). Page:
+//! `/insights`; it also offers the code reviewer's finding cards their mark
+//! buttons and outcome badges, through the page's registry
+//! (`insights.feedback`).
 //!
 //! It imports no other module. The reviews are the code reviewer's: the
 //! shell hands over the plain functions declared here (`Reviews`), built
-//! on the code reviewer's `finished_since`, `finished_one` and `queue_now`,
-//! when both are on. With the code reviewer off it still answers, with no
-//! reviews (`reviews_available: false`). A mark is published to the event
-//! bus as `insights.feedback` (ids and the mark only).
+//! on the code reviewer's `finished_since`, `finished_one`,
+//! `finished_of_pull` and `queue_now`, when both are on, and the git host
+//! to read (`GitHubReads`). With the code reviewer off it still answers,
+//! with no reviews (`reviews_available: false`). A mark is published to
+//! the event bus as `insights.feedback`, changed reactions as
+//! `insights.reactions` and a pull request's changed state as
+//! `insights.outcomes` (ids, counts and the state only).
 
 mod api;
 mod db;
+pub mod jobs;
 pub mod model;
+pub mod outcomes;
+
+pub use jobs::GitHubReads;
 
 use crate::pipeline::record::ReviewRecord;
 use crate::server::events::Events;
@@ -81,6 +99,9 @@ pub struct Reviews {
     pub finished_since: FinishedSince,
     /// One finished review's record.
     pub finished_one: Arc<dyn Fn(Uuid) -> Answer<Option<ReviewRecord>> + Send + Sync>,
+    /// The finished reviews of one pull request (`owner/name`, number),
+    /// oldest first.
+    pub of_pull: Arc<dyn Fn(String, u64) -> Answer<Vec<ReviewRecord>> + Send + Sync>,
     pub queue_now: Arc<dyn Fn() -> Answer<QueueNow> + Send + Sync>,
 }
 
@@ -90,10 +111,16 @@ pub struct InsightsState {
     pub events: Events,
     /// `None` when no module that runs reviews is on.
     pub reviews: Option<Reviews>,
+    /// What to read from the git host, and how often; `None`: nothing.
+    pub reads: Option<GitHubReads>,
 }
 
-pub fn start(pool: PgPool, events: Events, reviews: Option<Reviews>) -> Arc<InsightsState> {
-    Arc::new(InsightsState { pool, events, reviews })
+/// The module's state; starts the reading jobs when there are reviews and
+/// a git host (call it inside the runtime).
+pub fn start(pool: PgPool, events: Events, reviews: Option<Reviews>, reads: Option<GitHubReads>) -> Arc<InsightsState> {
+    let state = Arc::new(InsightsState { pool, events, reviews, reads });
+    jobs::spawn(state.clone());
+    state
 }
 
 pub fn router(state: Arc<InsightsState>) -> Router {
@@ -102,6 +129,8 @@ pub fn router(state: Arc<InsightsState>) -> Router {
         .route("/insights/reviews", get(api::records))
         .route("/insights/reviews/{id}", get(api::record))
         .route("/insights/reviews/{id}/feedback", get(api::feedback))
+        .route("/insights/reviews/{id}/outcomes", get(api::review_outcomes))
+        .route("/insights/findings", get(api::findings))
         .route("/insights/reviews/{id}/findings/{finding}/feedback", put(api::mark).delete(api::unmark))
         .route("/metrics", get(api::metrics))
         .with_state(state)

@@ -365,6 +365,19 @@ Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "do
 
 The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
+**What happened afterwards** (decision 0033). Each finding of a pull request review has an outcome, worked out on demand (no model, nothing stored) from the later reviews of its pull request and the pull request's state as last read from GitHub:
+
+| `outcome` | When |
+|---|---|
+| `addressed` | A later follow-up listed it among the earlier findings whose lines the new commits changed, and did not find it again. Its lines were changed afterwards; whether the problem is gone was not checked. |
+| `still_there` | Later follow-ups found it again or left its lines as they were, and the pull request was open when last read. |
+| `left_as_is` | The pull request was merged or closed at the head the last review covered, with the finding still there (found again, its lines left as they were, or reported by that review). |
+| `unknown` | No later review yet; a whole review after a force-push (or a merge of the base branch) did not find it again; a fresh whole review came after it; the second look rejected it and a later review did not follow it; the pull request was closed after commits no review covered; or its state was not read. Never a guess. |
+
+Each comes with `why`, a sentence of ours saying how it is known (the badge's tooltip), `told_by` (the later review that last said something about it) and, for a finding a follow-up found again, `first` (`{review_id, finding_id}` of the finding as first reported, whose outcome it is). Counts count each finding once, as first reported. A follow-up changing outcomes is announced by its own `review.finished`; a pull request's state changing by `insights.outcomes`.
+
+**Reactions** on the posted line comments are a second source of marks (`source: "github"`), kept apart from the marks given in the page (`source: "page"`): both are answered and counted, neither overwrites the other. Only the `+1` and `-1` counts are kept (no author, no text). The server reads them every `REVIEWER_REACTIONS_MINS` (default 60; 0: never) for the reviews posted in the last `REVIEWER_REACTIONS_DAYS` (default 14), one list of a posted review's comments each, and the reviewed pull requests' states every `REVIEWER_PULL_STATES_MINS` (default 60; 0: never): one list of open pull requests per repository with a pull request reviewed in the last 90 days, and one read of a pull request that left the list. A run stops while GitHub's rate limit, as last seen, is under 500 before its reset. Migration 2002 adds `pull_states`, `finding_reactions` and `github_reads`.
+
 ### `GET /api/insights?days=30`
 
 The dashboard over the reviews that **finished** (done or failed) in the last `days` calendar days in UTC, today included (`since` is midnight of the first day). `days` is a whole number from 1 to 365, default 30 (the page offers 7, 30 and 90); anything else is a 400.
@@ -375,10 +388,19 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "feedback": {"useful": 2, "wrong": 1, "marked": 3},
             "verdicts": {"confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
             "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
-            "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3},
+            "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3,
+            "reactions": {"read": 2, "useful": 1, "wrong": 0, "even": 0, "none": 1, "up": 2, "down": 1},
+            "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "unknown": 1, "known": 2},
+            "outcomes_by_verdict": {"confirmed": {"addressed": 1, "still_there": 0, "left_as_is": 0, "unknown": 1, "known": 1}, "unsure": {...}, "rejected": {...}},
+            "cost_per_addressed_usd": 0.03},
  "by": {"repository": [{"key": "o/a", ...}, {"key": null, ...}], "stack": [...], "severity": [...], "tool": [...], "model": [...], "instructions": [...]},
- "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": null, "cost_known": 0}, {"day": "2026-12-16", "reviews": 2, "cost_usd": 0.01, "cost_known": 2}, ...]}
+ "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": null, "cost_known": 0}, {"day": "2026-12-16", "reviews": 2, "cost_usd": 0.01, "cost_known": 2}, ...],
+ "github_reads": {"reactions_mins": 60, "reactions_days": 14, "pull_states_mins": 60}}
 ```
+
+- `outcomes`: the findings of the group's pull request reviews, each once as first reported (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is`; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
+- `reactions` (source `github`, apart from `feedback`, source `page`): of the `read` findings whose posted comment's reactions were read, `useful` with more `+1` than `-1`, `wrong` with more `-1`, `even` with as many (at least one), `none` with neither; `up` and `down` the reactions themselves.
+- `github_reads`: how often GitHub is read for them (0: never; all 0 with the code reviewer off).
 
 - A group has the shape of `totals`, with `key` its name: `by.repository` the pull request's `owner/name` or the checkout's folder (`null`: a pasted diff), `by.stack` each stack detected (a review of two counts under each; `null`: none), `by.severity` and `by.tool` (`review-changes`, `scan-secrets`, `scan-dependencies`) per finding, `by.model` `"<provider> · <chat model>"` with `" · decision: <model>"` when the decision model checked (`null`: no model used), `by.instructions` the instructions' fingerprint. Groups come most reviews first; severities most serious first.
 - `finding_level` is true for severity and tool: `reviews` counts the reviews with such a finding, and the review-level figures (`cost_*`, `median_secs`, `timed`, the request counts, `dropped`) are `null` or 0, as cost and time are not shared out between findings.
@@ -404,18 +426,50 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
  "second_look": {"by": "decision", "lines": {"confirm_at": 0.95, "reject_at": 0.3, "source": "profile"}, "confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
  "severities": {"critical": 1, "major": 1, "minor": 1, "trivial": 0, "info": 0},
  "findings": [{"id": "f-1", "severity": "major", "tool": "review-changes", "verdict": "confirmed", "probability": 0.97, "confidence": null, "owasp": "A05:2025"}],
- "feedback": [{"finding_id": "f-1", "mark": "useful", "marked_at": "..."}]}
+ "head_sha": "c1aa...", "posted_at": "...",
+ "follow_up": {"follows": "5b2e...", "whole": false, "already_reported": [{"finding_id": "f-1", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}],
+               "lines_changed": [{"review_id": "5b2e...", "finding_id": "f-2"}], "carried": []},
+ "feedback": [{"finding_id": "f-1", "mark": "useful", "marked_at": "...", "source": "page"}],
+ "reactions": [{"finding_id": "f-1", "up": 2, "down": 1, "read_at": "...", "source": "github"}],
+ "outcomes": [{"finding_id": "f-1", "outcome": "still_there", "why": "The follow-up of ... found it again, and the pull request was open when last read (...).", "told_by": "9d0a...", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}]}
 ```
+
+`head_sha`, `posted_at` and `follow_up` are left out when there is none. `follow_up` is a follow-up's relation to the earlier findings by ids only (`review.follow_up` without words). In this list, `outcomes` are worked out from the reviews finished in the period (later reviews included, as they finished later).
 
 `second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `models` is the models of each job in one line (null for a review stored before; the `model` breakdown groups by it, so two combinations never read as one); `lines` is set when the decision model checked.
 
 ### `GET /api/insights/reviews/{id}`
 
-One finished review's record with its marks. 404 `"finished review not found"` when it is not there, not finished, or the code reviewer is off.
+One finished review's record with its marks, reactions and outcomes (worked out from every finished review of its pull request). 404 `"finished review not found"` when it is not there, not finished, or the code reviewer is off.
 
 ### `GET /api/insights/reviews/{id}/feedback`
 
-`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "..."}]}`: the marks on a review's findings (one per finding).
+`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "..."}], "reactions": [{"finding_id", "up", "down", "read_at", "source": "github"}]}`: the marks given in the page on a review's findings (one per finding), and apart, the reactions read on its posted comments.
+
+### `GET /api/insights/reviews/{id}/outcomes`
+
+What happened to a finished review's findings afterwards, for the review page's badges:
+
+```json
+{"review_id": "...", "pull": {"repository": "ann/shop", "number": 7, "state": {"repository": "ann/shop", "number": 7, "state": "open", "head_sha": "f23a...", "closed_at": null, "checked_at": "..."}},
+ "outcomes": [{"finding_id": "f-2", "outcome": "addressed", "why": "A later follow-up found that the new commits changed its lines, and did not find it again. Whether the problem is gone was not checked.", "told_by": "0a09..."}],
+ "reactions": [{"finding_id": "f-2", "up": 0, "down": 1, "read_at": "...", "source": "github"}],
+ "github_reads": {"reactions_mins": 60, "reactions_days": 14, "pull_states_mins": 60}}
+```
+
+`pull` is `null` and `outcomes` empty for a review that is not of a pull request; `pull.state` is `null` until the state was read. 404 as for the record.
+
+### `GET /api/insights/findings?days=30`
+
+Each finding of the reviews finished in the period, newest review first, by ids only (no model text), with what a later change needs to calibrate the decision model on real pull requests:
+
+```json
+{"days": 30, "reviews_available": true, "truncated": false,
+ "findings": [{"review_id": "...", "finding_id": "f-1", "finished_at": "...", "repository": "ann/shop", "pull_number": 7, "severity": "major", "tool": "review-changes",
+               "verdict": "confirmed", "chance": 0.97, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
+```
+
+`chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
 
 ### `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
 
@@ -587,6 +641,8 @@ Every frame from the server is one JSON text message:
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
+| `insights.reactions` | `{review_id, findings}` | The reactions read on a posted review's comments changed (`findings`: how many findings' counts changed, or were read the first time). |
+| `insights.outcomes` | `{repository, pull_number, state: "open" \| "closed" \| "merged"}` | A reviewed pull request's state, as read from GitHub, changed (outcomes worked out from it change). |
 | `costs.budget` | `{month, state: "warning" \| "over", percent_used, warn_at_percent, auto_paused}` | This month crossed the warning threshold or the budget, upward; once per crossing (kept across restarts). A fall (the budget raised) publishes nothing, so a later crossing is published again. Checked after each review finishes or fails, when the budget is saved, at start and every 5 minutes. |
 | `costs.changed` | `{month}` | The budget's settings were saved (`PUT /costs/budget`). |
 | `guidelines.changed` | `{scope: "default" \| "repository", name, overridden}` | A default file's override was saved or removed (`name`: `react`), or a repository's guidelines were stored or removed (`name`: `owner/name`); `overridden` says whether a stored text is now in force. Never the text. |

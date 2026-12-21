@@ -186,6 +186,14 @@ table.cal-table { border-collapse: collapse; margin: 8px 0; width: 100%; max-wid
 .fb-useful[aria-pressed=true] { background: var(--ok); border-color: var(--ok); color: var(--card); font-weight: 600; }
 .fb-wrong[aria-pressed=true] { background: var(--critical); border-color: var(--critical); color: var(--card); font-weight: 600; }
 .feedback[aria-busy=true] .fb-button { opacity: 0.6; }
+.fb-after { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.fb-after:empty { display: none; }
+.feedback { position: relative; }
+.oc-badge { cursor: help; }
+/* The outcome's "how it is known", under the mark buttons, never wider than the card. */
+.oc-badge:hover::after, .oc-badge:focus::after { content: attr(data-tip); position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 5; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 400; white-space: normal; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
+.oc-addressed { color: var(--ok); } .oc-still_there { color: var(--major); } .oc-left_as_is { color: var(--critical); } .oc-unknown { color: var(--muted); }
+.fb-github { overflow-wrap: anywhere; }
 .fb-note { flex-basis: 100%; }
 .fb-note:empty { display: none; }
 .ins-body { margin-top: 4px; }
@@ -212,7 +220,10 @@ table.cal-table { border-collapse: collapse; margin: 8px 0; width: 100%; max-wid
    (a collapsed table ignores border-radius). */
 .ins-table-box { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
 table.ins-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.ins-breakdown table.ins-table { min-width: 760px; }
+.ins-breakdown table.ins-table { min-width: 1240px; }
+table.oc-table { min-width: 560px; }
+.oc-table th[scope=row] { text-align: left; font-weight: 600; white-space: nowrap; }
+.oc-legend { margin: 4px 0 8px; padding-left: 18px; }
 .ins-table th, .ins-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; font-variant-numeric: tabular-nums; }
 .ins-table th { color: var(--muted); font-weight: 600; }
 .ins-table tr:last-child td { border-bottom: 0; }

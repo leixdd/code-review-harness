@@ -1,15 +1,21 @@
-// Records the Insights page on a real server: the totals for 30 days, the
-// period switched to 90 and 7 days, a bar of each per-day chart hovered, the
-// breakdown by repository, stack, severity and provider and model; then a
-// review's page, where one finding is marked useful, changed to wrong and the
-// mark taken back, and the dashboard again; last, GET /api/metrics. Same
-// style as rec-calibration.js (visible cursor, paced clicks).
+// Records the Insights page on a real server: the totals for 30 days (the
+// acted-on rate, cost per addressed finding and +1 on GitHub among them),
+// what happened to the findings afterwards in total and per second-look
+// verdict, the period switched to 90 and 7 days, a bar of each per-day chart
+// hovered, the breakdown by repository, stack, severity and provider and
+// model scrolled to its outcome columns; then a review's page, where each
+// finding's outcome badge is hovered (its tooltip says how it is known)
+// beside the reactions read from GitHub, one finding is marked useful,
+// changed to wrong and the mark taken back, and the dashboard again; last,
+// GET /api/metrics. Same style as rec-calibration.js (visible cursor, paced
+// clicks).
 //
 //   node rec-insights.js <base> <outdir> [review id]
 //
 // No model is called. The server needs some finished reviews (the newest
-// done review with a finding nobody has marked is used when no id is
-// given). Only a finding with no mark is marked, and its mark is taken back
+// done review of a pull request with outcomes and a finding nobody has
+// marked is used when no id is given, else the newest with an unmarked
+// finding). Only a finding with no mark is marked, and its mark is taken back
 // at the end, also when the recording fails part-way, so the server's data
 // is as it was.
 const { chromium } = require("playwright");
@@ -62,12 +68,18 @@ const CURSOR = () => {
   let review = null;
   let finding = null;
   const list = given ? [{ id: given }] : (await (await p.request.get(base + "/api/reviews")).json()).reviews.filter((x) => x.status === "done");
-  for (const r of list) {
-    finding = await unmarked(r.id);
-    if (finding) {
-      review = r.id;
-      break;
+  // A review whose findings have outcomes first (a pull request's), then any.
+  const outcomesOf = async (id) => (await (await p.request.get(`${base}/api/insights/reviews/${id}/outcomes`)).json()).outcomes || [];
+  for (const wanted of [true, false]) {
+    for (const r of list) {
+      if (wanted && !(await outcomesOf(r.id)).some((o) => o.outcome !== "unknown")) continue;
+      finding = await unmarked(r.id);
+      if (finding) {
+        review = r.id;
+        break;
+      }
     }
+    if (review) break;
   }
   if (!review) throw new Error(given ? `review ${given} is not done or has no finding without a mark` : "no done review with a finding without a mark on this server: run a review first");
   const takeBack = () => p.request.delete(`${base}/api/insights/reviews/${review}/findings/${finding}/feedback`);
@@ -79,10 +91,17 @@ const CURSOR = () => {
     if (await p.locator(".ins-empty").count()) throw new Error("the Insights page shows no review in the last 30 days: run some reviews first");
     mark("the totals for 30 days");
     await pause(3500);
-    for (const tile of ["Incomplete", "Marked useful", "Cost per useful finding", "Requests with no answer"]) {
+    for (const tile of ["Incomplete", "Marked useful", "Cost per useful finding", "Acted on", "Cost per addressed finding", "+1 on GitHub", "Requests with no answer"]) {
       await hover(p.locator(".ins-tile", { hasText: tile }).first());
       await pause(900);
     }
+    await scrollTo(p.locator("h2", { hasText: "What happened afterwards" }), 1500);
+    await pause(2500);
+    for (const row of ["All", "Second look: confirmed", "Second look: rejected"]) {
+      await hover(p.locator(".oc-table th[scope=row]", { hasText: row }).first());
+      await pause(1200);
+    }
+    mark("what happened afterwards, per verdict");
 
     await click(p.getByRole("button", { name: "90 days" }));
     await pause(2500);
@@ -106,6 +125,10 @@ const CURSOR = () => {
       await click(p.getByRole("button", { name: dim, exact: true }));
       await pause(2500);
     }
+    // The outcome and reaction columns, at the right of the table.
+    await p.locator(".ins-breakdown").evaluate((el) => el.scrollTo({ left: el.scrollWidth, behavior: "smooth" }));
+    await pause(3000);
+    await p.locator(".ins-breakdown").evaluate((el) => el.scrollTo({ left: 0, behavior: "smooth" }));
     mark("broken down");
     await p.evaluate(() => window.scrollTo({ top: 0, behavior: "smooth" }));
     await click(p.getByRole("button", { name: "7 days" }));
@@ -114,6 +137,16 @@ const CURSOR = () => {
     // A finding with no mark, marked on its review's page.
     await p.goto(`${base}/reviews/${review}`);
     await p.waitForSelector(".feedback");
+    // Each finding's outcome: the badge's tooltip says how it is known.
+    await p.waitForTimeout(800);
+    const badges = p.locator(".oc-badge");
+    for (let i = 0; i < Math.min(3, await badges.count()); i++) {
+      await scrollTo(badges.nth(i).locator("xpath=ancestor::*[contains(@class,'finding')][1]"), 900);
+      await hover(badges.nth(i));
+      await pause(2800);
+    }
+    if (await badges.count()) mark("the outcome badges and the reactions on GitHub");
+    await p.mouse.move(10, 10, { steps: 8 });
     const card = p.locator(".finding", { has: p.locator(`[aria-label="Your mark on finding ${finding}"]`) });
     await scrollTo(card, 1500);
     await click(card.getByRole("button", { name: "Useful" }));

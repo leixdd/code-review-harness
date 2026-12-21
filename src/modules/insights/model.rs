@@ -6,6 +6,7 @@
 //! Every rate is sent as its two counts, never as a fraction alone, so a
 //! front end always shows the denominator.
 
+use super::outcomes::{OutcomeCounts, Outcomes};
 use crate::pipeline::record::ReviewRecord;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,47 @@ pub fn period_start(now: DateTime<Utc>, days: i64) -> DateTime<Utc> {
     first.and_hms_opt(0, 0, 0).map(|t| t.and_utc()).unwrap_or(now)
 }
 
+/// The reactions on a finding's posted line comment, as last read from the
+/// git host: counts only (`+1` up, `-1` down), never who reacted. Kept
+/// apart from the marks given in the page, and never merged into them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Reaction {
+    pub review_id: Uuid,
+    pub finding_id: String,
+    pub up: u32,
+    pub down: u32,
+    pub read_at: DateTime<Utc>,
+}
+
+/// Counts of reactions read from the git host, per finding: of `read` (the
+/// findings whose posted comment's reactions were read), `useful` with
+/// more `+1` than `-1`, `wrong` with more `-1`, `even` with as many of
+/// each (at least one), `none` with neither; and the reactions themselves.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ReactionCounts {
+    pub read: u32,
+    pub useful: u32,
+    pub wrong: u32,
+    pub even: u32,
+    pub none: u32,
+    pub up: u32,
+    pub down: u32,
+}
+
+/// Reactions by (review, finding): (up, down).
+pub type Reactions = HashMap<(Uuid, String), (u32, u32)>;
+
+pub fn reactions(list: &[Reaction]) -> Reactions {
+    list.iter().map(|r| ((r.review_id, r.finding_id.clone()), (r.up, r.down))).collect()
+}
+
+/// What the groups are counted from besides the records.
+pub struct Known<'a> {
+    pub marks: &'a Marks,
+    pub reactions: &'a Reactions,
+    pub outcomes: &'a Outcomes,
+}
+
 /// Marks by (review, finding).
 pub type Marks = HashMap<(Uuid, String), Mark>;
 
@@ -120,7 +162,16 @@ pub struct Group {
     /// Done reviews that were incomplete (a rate of `done`).
     pub incomplete: u32,
     pub findings: u32,
+    /// Marks given in the page (source `page`).
     pub feedback: MarkCounts,
+    /// Reactions on the posted comments (source `github`), apart.
+    pub reactions: ReactionCounts,
+    /// What happened to the findings of pull request reviews afterwards,
+    /// counted once per finding as first reported (a finding a follow-up
+    /// found again is not counted twice).
+    pub outcomes: OutcomeCounts,
+    /// The same, per second-look verdict (`confirmed`, `unsure`, `rejected`).
+    pub outcomes_by_verdict: BTreeMap<&'static str, OutcomeCounts>,
     pub verdicts: Verdicts,
     /// What the reviews were billed, summed over the `cost_known` reviews
     /// whose cost is known.
@@ -128,6 +179,9 @@ pub struct Group {
     pub cost_known: u32,
     /// `cost_usd` over the findings marked useful; `null` with none.
     pub cost_per_useful_usd: Option<f64>,
+    /// `cost_usd` over the findings addressed (their lines changed
+    /// afterwards); `null` with none.
+    pub cost_per_addressed_usd: Option<f64>,
     /// The median run time of the `timed` reviews with one.
     pub median_secs: Option<f64>,
     pub timed: u32,
@@ -196,8 +250,11 @@ pub fn model_key(r: &ReviewRecord) -> Option<String> {
 }
 
 /// One group: the reviews in it and, of them, the findings in it.
-fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, findings: &[(usize, usize)], records: &[ReviewRecord], marks: &Marks) -> Group {
+fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, findings: &[(usize, usize)], records: &[ReviewRecord], known: &Known) -> Group {
     let mut g = Group { key, finding_level, ..Group::default() };
+    for v in VERDICTS {
+        g.outcomes_by_verdict.insert(v, OutcomeCounts::default());
+    }
     let mut times = Vec::new();
     let mut cost = 0.0;
     for &i in reviews {
@@ -243,7 +300,28 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
             Some(_) => g.verdicts.not_checked += 1,
             None => g.verdicts.unchecked += 1,
         }
-        if let Some(m) = marks.get(&(r.id, f.id.clone())) {
+        let key = (r.id, f.id.clone());
+        if let Some(&(up, down)) = known.reactions.get(&key) {
+            let c = &mut g.reactions;
+            c.read += 1;
+            c.up += up;
+            c.down += down;
+            match up.cmp(&down) {
+                std::cmp::Ordering::Greater => c.useful += 1,
+                std::cmp::Ordering::Less => c.wrong += 1,
+                std::cmp::Ordering::Equal if up > 0 => c.even += 1,
+                std::cmp::Ordering::Equal => c.none += 1,
+            }
+        }
+        // Once per finding as first reported: one found again by a
+        // follow-up is the earlier finding, counted there.
+        if let Some(o) = known.outcomes.get(&key).filter(|o| o.first.is_none()) {
+            g.outcomes.add(o.outcome);
+            if let Some(c) = f.verdict.as_deref().and_then(|v| VERDICTS.iter().find(|x| **x == v)).and_then(|v| g.outcomes_by_verdict.get_mut(v)) {
+                c.add(o.outcome);
+            }
+        }
+        if let Some(m) = known.marks.get(&key) {
             g.feedback.marked += 1;
             match m {
                 Mark::Useful => g.feedback.useful += 1,
@@ -256,13 +334,17 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
         g.median_secs = median(times);
         g.cost_usd = (g.cost_known > 0).then_some(cost);
         g.cost_per_useful_usd = g.cost_usd.filter(|_| g.feedback.useful > 0).map(|c| c / g.feedback.useful as f64);
+        g.cost_per_addressed_usd = g.cost_usd.filter(|_| g.outcomes.addressed > 0).map(|c| c / g.outcomes.addressed as f64);
     }
     g
 }
 
+/// The verdicts outcomes are split by.
+pub const VERDICTS: [&str; 3] = ["confirmed", "unsure", "rejected"];
+
 /// Groups records by a review-level key (a review may have several keys,
 /// as a review of two stacks; none: the `null` group).
-fn by_review(records: &[ReviewRecord], marks: &Marks, keys: impl Fn(&ReviewRecord) -> Vec<Option<String>>) -> Vec<Group> {
+fn by_review(records: &[ReviewRecord], known: &Known, keys: impl Fn(&ReviewRecord) -> Vec<Option<String>>) -> Vec<Group> {
     let mut sets: BTreeMap<Option<String>, BTreeSet<usize>> = BTreeMap::new();
     for (i, r) in records.iter().enumerate() {
         for k in keys(r) {
@@ -273,7 +355,7 @@ fn by_review(records: &[ReviewRecord], marks: &Marks, keys: impl Fn(&ReviewRecor
         .into_iter()
         .map(|(k, set)| {
             let findings: Vec<(usize, usize)> = set.iter().flat_map(|&i| (0..records[i].findings.len()).map(move |n| (i, n))).collect();
-            group(k, false, &set, &findings, records, marks)
+            group(k, false, &set, &findings, records, known)
         })
         .collect();
     sort(&mut out);
@@ -281,7 +363,7 @@ fn by_review(records: &[ReviewRecord], marks: &Marks, keys: impl Fn(&ReviewRecor
 }
 
 /// Groups findings by a finding-level key (severity, tool).
-fn by_finding(records: &[ReviewRecord], marks: &Marks, key: impl Fn(&crate::pipeline::record::FindingRecord) -> String) -> Vec<Group> {
+fn by_finding(records: &[ReviewRecord], known: &Known, key: impl Fn(&crate::pipeline::record::FindingRecord) -> String) -> Vec<Group> {
     // Per key: the reviews with such a finding, and the findings (review, finding).
     type Found = (BTreeSet<usize>, Vec<(usize, usize)>);
     let mut found: BTreeMap<String, Found> = BTreeMap::new();
@@ -292,7 +374,7 @@ fn by_finding(records: &[ReviewRecord], marks: &Marks, key: impl Fn(&crate::pipe
             e.1.push((i, n));
         }
     }
-    let mut out: Vec<Group> = found.into_iter().map(|(k, (set, findings))| group(Some(k), true, &set, &findings, records, marks)).collect();
+    let mut out: Vec<Group> = found.into_iter().map(|(k, (set, findings))| group(Some(k), true, &set, &findings, records, known)).collect();
     sort(&mut out);
     out
 }
@@ -302,23 +384,34 @@ fn sort(groups: &mut [Group]) {
 }
 
 /// The dashboard over the records that finished in the period.
-pub fn dashboard(records: &[ReviewRecord], feedback: &[Feedback], days: i64, now: DateTime<Utc>, available: bool, truncated: bool) -> Dashboard {
+/// What is known about the findings besides the records: the page's
+/// marks, the reactions read, and the outcomes (which may come from more
+/// records than the period's: they are looked up by review and finding).
+pub struct Facts<'a> {
+    pub feedback: &'a [Feedback],
+    pub reactions: &'a [Reaction],
+    pub outcomes: &'a Outcomes,
+}
+
+pub fn dashboard(records: &[ReviewRecord], facts: Facts, days: i64, now: DateTime<Utc>, available: bool, truncated: bool) -> Dashboard {
     let since = period_start(now, days);
     let records: Vec<ReviewRecord> = records.iter().filter(|r| r.finished_at.is_some_and(|t| t >= since && t <= now)).cloned().collect();
-    let marks = marks(feedback);
+    let marks = marks(facts.feedback);
+    let reactions = reactions(facts.reactions);
+    let known = Known { marks: &marks, reactions: &reactions, outcomes: facts.outcomes };
     let all: BTreeSet<usize> = (0..records.len()).collect();
     let all_findings: Vec<(usize, usize)> = records.iter().enumerate().flat_map(|(i, r)| (0..r.findings.len()).map(move |n| (i, n))).collect();
-    let totals = group(None, false, &all, &all_findings, &records, &marks);
+    let totals = group(None, false, &all, &all_findings, &records, &known);
     let severity_order = |g: &Group| crate::shared::types::Severity::ALL.iter().position(|s| Some(s.name()) == g.key.as_deref()).unwrap_or(99);
-    let mut severity = by_finding(&records, &marks, |f| f.severity.clone());
+    let mut severity = by_finding(&records, &known, |f| f.severity.clone());
     severity.sort_by_key(severity_order);
     let mut by = BTreeMap::new();
-    by.insert("repository", by_review(&records, &marks, |r| vec![r.repository.clone()]));
-    by.insert("stack", by_review(&records, &marks, |r| if r.stacks.is_empty() { vec![None] } else { r.stacks.iter().cloned().map(Some).collect() }));
+    by.insert("repository", by_review(&records, &known, |r| vec![r.repository.clone()]));
+    by.insert("stack", by_review(&records, &known, |r| if r.stacks.is_empty() { vec![None] } else { r.stacks.iter().cloned().map(Some).collect() }));
     by.insert("severity", severity);
-    by.insert("tool", by_finding(&records, &marks, |f| f.tool.clone()));
-    by.insert("model", by_review(&records, &marks, |r| vec![model_key(r)]));
-    by.insert("instructions", by_review(&records, &marks, |r| vec![r.instructions.clone()]));
+    by.insert("tool", by_finding(&records, &known, |f| f.tool.clone()));
+    by.insert("model", by_review(&records, &known, |r| vec![model_key(r)]));
+    by.insert("instructions", by_review(&records, &known, |r| vec![r.instructions.clone()]));
     let mut daily: Vec<Day> = (0..days).map(|n| Day { day: since.date_naive() + Duration::days(n), reviews: 0, cost_usd: None, cost_known: 0 }).collect();
     for r in &records {
         let Some(t) = r.finished_at else { continue };
@@ -430,6 +523,10 @@ mod tests {
             second_look: SecondLook::default(),
             severities: BTreeMap::new(),
             findings,
+            head_sha: None,
+            follow_up: None,
+            posted_at: None,
+            posted: None,
         }
     }
 
@@ -464,7 +561,7 @@ mod tests {
             rec(4, "2026-12-01T10:00:00Z", "done", Some("complete"), Some("o/a"), Some(9.0), Some(5.0), vec![finding("f-1", "major", "review-changes", None)]),
         ];
         let feedback = vec![marked(1, "f-1", Mark::Useful), marked(1, "f-2", Mark::Wrong), marked(2, "f-1", Mark::Useful), marked(4, "f-1", Mark::Wrong)];
-        let d = dashboard(&records, &feedback, 7, now, true, false);
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &[], outcomes: &Outcomes::new() }, 7, now, true, false);
         let g = &d.totals;
         assert_eq!((g.reviews, g.done, g.failed, g.incomplete, g.findings), (3, 2, 1, 1, 3));
         assert_eq!(g.feedback, MarkCounts { useful: 2, wrong: 1, marked: 3 });
@@ -492,9 +589,48 @@ mod tests {
         assert_eq!((d.daily[0].cost_usd, d.daily[0].cost_known), (None, 0));
         assert_eq!(d.daily[5].cost_usd, Some(0.01));
         // An empty period.
-        let empty = dashboard(&[], &[], 30, now, false, false);
+        let empty = dashboard(&[], Facts { feedback: &[], reactions: &[], outcomes: &Outcomes::new() }, 30, now, false, false);
         assert_eq!((empty.totals.reviews, empty.totals.cost_usd, empty.totals.median_secs, empty.reviews_available), (0, None, None, false));
         assert!(empty.by["repository"].is_empty() && empty.daily.len() == 30);
+    }
+
+    #[test]
+    fn outcomes_and_reactions_are_counted_apart_from_marks_and_once_per_finding() {
+        use super::super::outcomes::{FindingOutcome, Outcome};
+        use crate::pipeline::record::EarlierRef;
+        let now = t("2026-12-21T12:00:00Z");
+        let records = vec![
+            rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.04), Some(30.0), vec![finding("f-1", "major", "review-changes", Some("confirmed")), finding("f-2", "minor", "review-changes", Some("rejected"))]),
+            rec(2, "2026-12-21T11:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.02), Some(30.0), vec![finding("f-1", "major", "review-changes", Some("confirmed"))]),
+        ];
+        let o = |n: u128, id: &str, outcome: Outcome, first: Option<EarlierRef>| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, first });
+        let outcomes: Outcomes = [
+            o(1, "f-1", Outcome::Addressed, None),
+            o(1, "f-2", Outcome::LeftAsIs, None),
+            // Found again by review 2: the first one's, not counted twice.
+            o(2, "f-1", Outcome::Addressed, Some(EarlierRef { review_id: Uuid::from_u128(1).to_string(), finding_id: "f-1".into() })),
+        ]
+        .into_iter()
+        .collect();
+        let at = t("2026-12-21T11:30:00Z");
+        let reacted = vec![
+            Reaction { review_id: Uuid::from_u128(1), finding_id: "f-1".into(), up: 2, down: 1, read_at: at },
+            Reaction { review_id: Uuid::from_u128(1), finding_id: "f-2".into(), up: 0, down: 0, read_at: at },
+        ];
+        // A page mark that disagrees with the reactions: both kept, apart.
+        let feedback = vec![marked(1, "f-1", Mark::Wrong)];
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &reacted, outcomes: &outcomes }, 7, now, true, false);
+        let g = &d.totals;
+        assert_eq!(g.outcomes, OutcomeCounts { addressed: 1, still_there: 0, left_as_is: 1, unknown: 0, known: 2 });
+        assert_eq!((g.outcomes_by_verdict["confirmed"].addressed, g.outcomes_by_verdict["rejected"].left_as_is, g.outcomes_by_verdict["unsure"].known), (1, 1, 0));
+        assert_eq!(g.reactions, ReactionCounts { read: 2, useful: 1, wrong: 0, even: 0, none: 1, up: 2, down: 1 });
+        assert_eq!(g.feedback, MarkCounts { useful: 0, wrong: 1, marked: 1 });
+        assert!((g.cost_per_addressed_usd.unwrap() - 0.06).abs() < 1e-12);
+        // Every breakdown carries them; per severity, cost is not shared out.
+        let sev = &d.by["severity"];
+        assert_eq!(sev.iter().map(|g| (g.key.clone().unwrap(), g.outcomes.known)).collect::<Vec<_>>(), [("major".to_string(), 1), ("minor".to_string(), 1)]);
+        assert!(sev.iter().all(|g| g.cost_per_addressed_usd.is_none()));
+        assert_eq!(d.by["repository"][0].outcomes.addressed, 1);
     }
 
     #[test]

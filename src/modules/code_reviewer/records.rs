@@ -27,11 +27,15 @@ struct RecordRow {
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
     trigger: String,
+    follows: Option<Uuid>,
+    head_sha: Option<String>,
+    posted_at: Option<DateTime<Utc>>,
+    posted_url: Option<String>,
 }
 
 macro_rules! record_columns {
     () => {
-        "id, status, request, result, usage, prompts, created_at, started_at, finished_at, trigger"
+        "id, status, request, result, usage, prompts, created_at, started_at, finished_at, trigger, follows, head_sha, posted_at, posted_url"
     };
 }
 
@@ -54,6 +58,10 @@ fn to_record(r: RecordRow) -> ReviewRecord {
         pull_number,
         trigger: r.trigger,
         cost_usd: usage.as_ref().and_then(actual_usd),
+        follows: r.follows,
+        head_sha: r.head_sha,
+        posted_at: r.posted_at,
+        posted_url: r.posted_url,
     };
     record::record(row, r.result.as_ref().map(|j| &j.0), usage.as_ref(), r.prompts.as_ref().map(|j| &j.0))
 }
@@ -96,6 +104,21 @@ pub async fn finished_one(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Review
     Ok(sqlx::query_as::<_, RecordRow>(sql).bind(id).fetch_optional(pool).await?.map(to_record))
 }
 
+/// The finished reviews (done or failed) of one pull request, oldest
+/// first: what a later review said about an earlier one's findings. At
+/// most `MAX_RECORDS` (the newest).
+pub async fn finished_of_pull(pool: &PgPool, repo: &str, number: u64) -> sqlx::Result<Vec<ReviewRecord>> {
+    let sql = concat!(
+        "SELECT ",
+        record_columns!(),
+        " FROM reviews WHERE status IN ('done', 'failed') AND lower(request->>'pull_repo') = lower($1) AND request->>'pull_number' = $2",
+        " ORDER BY finished_at DESC, id LIMIT $3"
+    );
+    let mut rows: Vec<RecordRow> = sqlx::query_as(sql).bind(repo).bind(number.to_string()).bind(MAX_RECORDS).fetch_all(pool).await?;
+    rows.reverse();
+    Ok(rows.into_iter().map(to_record).collect())
+}
+
 /// The queue now: (queued, running, the limit on reviews running at once,
 /// seconds the oldest queued review has waited).
 pub async fn queue_now(pool: &PgPool) -> sqlx::Result<(i64, i64, i32, Option<f64>)> {
@@ -115,7 +138,7 @@ mod tests {
     use super::*;
 
     fn row(request: StoredRequest) -> RecordRow {
-        RecordRow { id: Uuid::nil(), status: "failed".into(), request: Json(request), result: None, usage: None, prompts: None, created_at: Utc::now(), started_at: None, finished_at: Some(Utc::now()), trigger: "manual".into() }
+        RecordRow { id: Uuid::nil(), status: "failed".into(), request: Json(request), result: None, usage: None, prompts: None, created_at: Utc::now(), started_at: None, finished_at: Some(Utc::now()), trigger: "manual".into(), follows: None, head_sha: None, posted_at: None, posted_url: None }
     }
 
     #[test]
@@ -169,6 +192,15 @@ mod tests {
             let (early, more) = finished_between_at_most(&pool, base, Some(base + chrono::Duration::minutes(1)), 3).await.unwrap();
             assert_eq!((early.iter().map(|r| r.id).collect::<Vec<_>>(), more), (vec![ids[0], ids[1]], false));
             assert_eq!(finished_one(&pool, ids[0]).await.unwrap().map(|r| r.source), Some("checkout".to_string()));
+            // One pull request's reviews, oldest first; another's left out.
+            let pull = |n: u64| serde_json::json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "O/Records-Test", "pull_number": n});
+            let (p1, p2, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            for (id, n, m) in [(p1, 4, 10), (p2, 4, 11), (other, 41, 12)] {
+                sqlx::query("INSERT INTO reviews (id, status, request, error, finished_at) VALUES ($1, 'failed', $2, 'x', $3)").bind(id).bind(pull(n)).bind(base + chrono::Duration::minutes(m)).execute(&pool).await.unwrap();
+                ids.push(id);
+            }
+            let of = finished_of_pull(&pool, "o/records-test", 4).await.unwrap();
+            assert_eq!(of.iter().map(|r| r.id).collect::<Vec<_>>(), [p1, p2]);
             let (queued, running, limit, _) = queue_now(&pool).await.unwrap();
             assert!(queued >= 0 && running >= 0 && (1..=16).contains(&limit));
             sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(&ids).execute(&pool).await.unwrap();

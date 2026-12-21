@@ -283,7 +283,7 @@ mod tests {
     use crate::pipeline::record::{record, Row};
 
     fn rec(n: u128, at: DateTime<Utc>) -> ReviewRecord {
-        record(Row { id: uuid::Uuid::from_u128(n), status: "failed".into(), created_at: at, started_at: None, finished_at: Some(at), source: "pasted".into(), repository: None, pull_number: None, trigger: "auto".into(), cost_usd: None }, None, None, None)
+        record(Row { id: uuid::Uuid::from_u128(n), status: "failed".into(), created_at: at, started_at: None, finished_at: Some(at), source: "pasted".into(), repository: None, pull_number: None, trigger: "auto".into(), cost_usd: None, follows: None, head_sha: None, posted_at: None, posted_url: None }, None, None, None)
     }
 
     /// A stand-in for the code reviewer's `finished_between` that answers

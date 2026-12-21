@@ -42,7 +42,7 @@ Errors are `{"error": "sentence"}` with a 4xx or 5xx status.
 
 ## Offered to other modules
 
-Through the shell only (decision 0028): `finished_since(pool, since)` and `finished_one(pool, id)` read finished reviews as `pipeline::record::ReviewRecord` (no model text; at most 10,000 at once), and `queue_now(pool)` the queue (queued, running, the limit, the oldest wait). `records.rs`; read only. On the review page, each finding of a done review shows the insights module's mark buttons when `hook("insights.feedback")` is there.
+Through the shell only (decision 0028): `finished_since(pool, since)`, `finished_one(pool, id)` and `finished_of_pull(pool, repo, number)` (every finished review of one pull request, for what happened to its findings afterwards, decision 0033) read finished reviews as `pipeline::record::ReviewRecord` (no model text; at most 10,000 at once), and `queue_now(pool)` the queue (queued, running, the limit, the oldest wait). `records.rs`; read only. On the review page, each finding of a done review shows the insights module's mark buttons when `hook("insights.feedback")` is there.
 
 ## Tables (migrations 1000-1999)
 

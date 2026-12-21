@@ -38,6 +38,15 @@ struct Args {
     /// Seconds between looks at the repositories with automatic review on (at least 15).
     #[arg(long, env = "REVIEWER_POLL_SECS", default_value_t = 60)]
     poll_secs: u64,
+    /// Minutes between reads of the +1/-1 reactions on posted review comments (the insights module); 0: never.
+    #[arg(long, env = "REVIEWER_REACTIONS_MINS", default_value_t = 60)]
+    reactions_mins: u64,
+    /// Reviews posted in the last this many days have their reactions read (1 to 90).
+    #[arg(long, env = "REVIEWER_REACTIONS_DAYS", default_value_t = 14)]
+    reactions_days: i64,
+    /// Minutes between reads of whether reviewed pull requests are open, merged or closed (the insights module); 0: never.
+    #[arg(long, env = "REVIEWER_PULL_STATES_MINS", default_value_t = 60)]
+    pull_states_mins: u64,
     /// GitHub's API (GitHub Enterprise's, or a stand-in).
     #[arg(long, env = "REVIEWER_GITHUB_API_URL", default_value = DEFAULT_API_URL)]
     github_api_url: String,
@@ -222,6 +231,9 @@ async fn main() -> Result<()> {
         bind: args.bind,
         web_dir: (args.web_dir.as_os_str() != "none").then_some(args.web_dir),
         poll_secs: args.poll_secs.max(15),
+        reactions_mins: args.reactions_mins,
+        reactions_days: args.reactions_days.clamp(1, 90),
+        pull_states_mins: args.pull_states_mins,
         github_source: github.map(|(_, s)| s),
         modules: Enabled::parse(&args.modules)?,
         modules_dir: args.modules_dir,

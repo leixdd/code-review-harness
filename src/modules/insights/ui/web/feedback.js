@@ -3,6 +3,12 @@
 // registry as "insights.feedback"). Pressing the pressed one again takes the
 // mark back. One request loads a review's marks; marks given on another page
 // arrive as "insights.feedback" events and update the buttons in place.
+// Beside them, apart: what happened to the finding afterwards (a badge whose
+// tooltip says how it is known) and the +1/-1 reactions read from its posted
+// comment on GitHub. Neither ever changes the page mark. They are loaded
+// from GET /insights/reviews/{id}/outcomes and loaded again on
+// "insights.outcomes", "insights.reactions" and a follow-up's
+// "review.finished".
 //
 //   const fb = feedbackFor(reviewId);   // on opening the review
 //   card.append(fb.node(findingId));    // for each finding, on each redraw
@@ -11,6 +17,20 @@
 import { get, put, del } from "../../shell/api.js";
 import { h } from "../../shell/dom.js";
 import { on, off } from "../../shell/registry.js";
+
+const OUTCOME = {
+  addressed: "Lines changed afterwards",
+  still_there: "Still there",
+  left_as_is: "Left as is",
+  unknown: "Outcome unknown",
+};
+
+// "How it is known", for the badge's tooltip.
+function outcomeText(o) {
+  let text = o.why;
+  if (o.first) text += ` This review found again ${o.first.finding_id} of an earlier review; this is that finding's outcome.`;
+  return text;
+}
 
 const SAID = {
   useful: "Marked useful. Press it again to take the mark back.",
@@ -22,6 +42,12 @@ export function feedbackFor(reviewId) {
   // Each finding's drawn buttons: [{box, update}], pruned once off the page.
   const views = new Map();
   let failed = null;
+  // What happened afterwards and the reactions read, by finding; the pull
+  // request ({repository, number}) for matching "insights.outcomes".
+  const outcomes = new Map();
+  const reactions = new Map();
+  let pull = null;
+  let found = false;
 
   // `fresh`: a newer mark arrived, so an earlier error under it no longer holds.
   function paint(findingId, fresh = false) {
@@ -45,6 +71,33 @@ export function feedbackFor(reviewId) {
     paintAll();
   }
 
+  async function loadOutcomes() {
+    try {
+      const r = await get(`/insights/reviews/${encodeURIComponent(reviewId)}/outcomes`);
+      outcomes.clear();
+      reactions.clear();
+      for (const o of r.outcomes) outcomes.set(o.finding_id, o);
+      for (const x of r.reactions) reactions.set(x.finding_id, x);
+      pull = r.pull;
+      found = true;
+    } catch {
+      // Not finished, or not there: no badge (the marks say their own errors).
+      found = false;
+    }
+    paintAll();
+  }
+
+  function heardReactions(d) {
+    if (d && d.review_id === reviewId) loadOutcomes();
+  }
+  function heardOutcomes(d) {
+    if (d && pull && String(d.repository).toLowerCase() === String(pull.repository).toLowerCase() && d.pull_number === pull.number) loadOutcomes();
+  }
+  // A follow-up finishing may change what is known of earlier findings.
+  function heardFinished(d) {
+    if (d && d.follow_up_counts && pull) loadOutcomes();
+  }
+
   function heard(d) {
     if (!d || d.review_id !== reviewId) return;
     if (d.mark) marks.set(d.finding_id, d.mark);
@@ -52,16 +105,27 @@ export function feedbackFor(reviewId) {
     paint(d.finding_id, true);
   }
 
+  function resync() {
+    load();
+    loadOutcomes();
+  }
+
   on("insights.feedback", heard);
-  on("live.resync", load);
+  on("insights.reactions", heardReactions);
+  on("insights.outcomes", heardOutcomes);
+  on("review.finished", heardFinished);
+  on("live.resync", resync);
   load();
+  loadOutcomes();
 
   function node(findingId) {
     const useful = h("button", { type: "button", class: "fb-button fb-useful", "aria-pressed": "false" }, "Useful");
     const wrong = h("button", { type: "button", class: "fb-button fb-wrong", "aria-pressed": "false" }, "Wrong");
     const note = h("span", { class: "muted small fb-note", role: "status" });
+    // Apart from the mark: the outcome badge and the reactions on GitHub.
+    const after = h("span", { class: "fb-after" });
     const box = h("div", { class: "feedback", role: "group", "aria-label": `Your mark on finding ${findingId}` },
-      h("span", { class: "muted small" }, "Was this finding right?"), useful, wrong, note);
+      h("span", { class: "muted small" }, "Was this finding right?"), useful, wrong, after, note);
     let busy = false;
     let error = "";
 
@@ -72,6 +136,19 @@ export function feedbackFor(reviewId) {
       wrong.setAttribute("aria-pressed", String(m === "wrong"));
       note.className = error || failed ? "error small fb-note" : "muted small fb-note";
       note.textContent = error || failed || (m ? SAID[m] : "");
+      after.replaceChildren();
+      const o = found ? outcomes.get(findingId) : null;
+      if (o) {
+        const text = outcomeText(o);
+        // The tooltip (on hover, and on focus for the keyboard and touch) is drawn from data-tip.
+        after.append(h("span", { class: `badge oc-badge oc-${o.outcome}`, tabindex: "0", "data-tip": text, "aria-label": `${OUTCOME[o.outcome] || o.outcome}: ${text}` }, OUTCOME[o.outcome] || o.outcome));
+      }
+      const x = found ? reactions.get(findingId) : null;
+      if (x) {
+        const read = new Date(x.read_at);
+        after.append(h("span", { class: "muted small fb-github", title: `Reactions on its comment on GitHub, read ${read.toLocaleString()}. Kept apart from the mark given here.` },
+          `On GitHub: ${x.up} × +1, ${x.down} × −1`));
+      }
     }
 
     async function press(mark) {
@@ -111,7 +188,10 @@ export function feedbackFor(reviewId) {
     node,
     stop() {
       off("insights.feedback", heard);
-      off("live.resync", load);
+      off("insights.reactions", heardReactions);
+      off("insights.outcomes", heardOutcomes);
+      off("review.finished", heardFinished);
+      off("live.resync", resync);
       views.clear();
     },
   };

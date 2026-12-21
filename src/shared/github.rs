@@ -7,7 +7,7 @@
 //! The token is sent only in the `Authorization` header and never appears
 //! in an error or a log line.
 
-use super::types::{short_sha, Comparison, FileEntry, PostedReview, PullRequest, RepoInfo, ReviewPost, Tree};
+use super::types::{short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
@@ -54,6 +54,20 @@ pub trait GitHost: Sync {
     fn merge_base(&self, full_name: &str, base: &str, head: &str) -> Result<String> {
         let _ = (full_name, base, head);
         bail!("this git host cannot find a merge base")
+    }
+    /// Whether a pull request is open, closed or merged, and its head. A
+    /// host that cannot say answers an error.
+    fn pull_state(&self, full_name: &str, number: u64) -> Result<PullState> {
+        let _ = (full_name, number);
+        bail!("this git host cannot say whether a pull request is open")
+    }
+    /// The line comments of one posted review (`review_id`: the host's id
+    /// of the review), each with its reaction counts. One request for up
+    /// to 100 comments (a review posts at most 30). A host that cannot list
+    /// them answers an error.
+    fn review_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<CommentReactions>> {
+        let _ = (full_name, number, review_id);
+        bail!("this git host cannot list a review's comments")
     }
 }
 
@@ -252,6 +266,42 @@ fn merge_base_of(v: &Value) -> Result<String> {
     }
 }
 
+/// A pull request's state from GitHub's JSON: `merged` when `merged_at`
+/// is set, else its `state` (`open` or `closed`).
+fn pull_state_of(v: &Value) -> Result<PullState> {
+    let state = match (v["state"].as_str(), v["merged_at"].as_str()) {
+        (Some("closed"), Some(_)) => "merged",
+        (Some("closed"), None) => "closed",
+        (Some("open"), _) => "open",
+        _ => bail!("GitHub's answer did not say whether the pull request is open"),
+    };
+    let head_sha = str_of(&v["head"], "sha");
+    if head_sha.is_empty() {
+        bail!("GitHub's answer did not say the pull request's head");
+    }
+    let closed_at = match state {
+        "open" => None,
+        _ => v["merged_at"].as_str().or(v["closed_at"].as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&chrono::Utc)),
+    };
+    Ok(PullState { state: state.to_string(), head_sha, closed_at })
+}
+
+/// A review's line comments from GitHub's JSON, with their `+1` and `-1`
+/// counts; nothing else of them is kept (no author, no text). A comment
+/// without a `reactions` summary is an error: no counts is not zero.
+fn review_comments_of(v: &Value) -> Result<Vec<CommentReactions>> {
+    let items = v.as_array().ok_or_else(|| anyhow!("GitHub's list of review comments could not be read"))?;
+    items
+        .iter()
+        .map(|c| {
+            let r = c["reactions"].as_object().ok_or_else(|| anyhow!("GitHub's review comments carried no reaction counts"))?;
+            let count = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
+            let line = c["original_line"].as_u64().or(c["line"].as_u64()).and_then(|n| u32::try_from(n).ok());
+            Ok(CommentReactions { path: str_of(c, "path"), line, up: count("+1"), down: count("-1") })
+        })
+        .collect()
+}
+
 /// Each `/`-separated part of a path, percent-encoded where needed.
 fn encode_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
@@ -437,6 +487,15 @@ impl GitHost for GitHubApi {
         merge_base_of(&v)
     }
 
+    fn pull_state(&self, full_name: &str, number: u64) -> Result<PullState> {
+        pull_state_of(&self.json(&format!("/repos/{full_name}/pulls/{number}"), &format!("pull request #{number} of {full_name}"))?)
+    }
+
+    fn review_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<CommentReactions>> {
+        let what = format!("the comments of review {review_id} on pull request #{number} of {full_name}");
+        review_comments_of(&self.json(&format!("/repos/{full_name}/pulls/{number}/reviews/{review_id}/comments?per_page=100"), &what)?)
+    }
+
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
         if self.token.is_none() {
             bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
@@ -584,6 +643,27 @@ mod tests {
         assert_eq!(tree.files, [FileEntry { path: "src/a.rs".into(), blob: Some("b1".into()), size: 120 }]);
         assert!(tree.truncated && tree_of(&serde_json::json!({"message": "x"})).is_err());
         assert!(!format!("{api:?}").contains("ghp_secret"));
+    }
+
+    #[test]
+    fn a_pull_requests_state_and_a_reviews_reactions_are_read_as_counts_only() {
+        let open = serde_json::json!({"state": "open", "merged_at": null, "head": {"sha": "abc"}});
+        assert_eq!(pull_state_of(&open).unwrap(), PullState { state: "open".into(), head_sha: "abc".into(), closed_at: None });
+        let merged = serde_json::json!({"state": "closed", "merged_at": "2026-12-21T10:00:00Z", "closed_at": "2026-12-21T10:00:00Z", "head": {"sha": "def"}});
+        let m = pull_state_of(&merged).unwrap();
+        assert_eq!((m.state.as_str(), m.closed_at.map(|t| t.to_rfc3339())), ("merged", Some("2026-12-21T10:00:00+00:00".to_string())));
+        let closed = serde_json::json!({"state": "closed", "merged_at": null, "closed_at": "2026-12-21T11:00:00Z", "head": {"sha": "def"}});
+        assert_eq!(pull_state_of(&closed).unwrap().state, "closed");
+        assert!(pull_state_of(&serde_json::json!({"message": "Not Found"})).is_err());
+        assert!(pull_state_of(&serde_json::json!({"state": "open"})).is_err());
+        let comments = serde_json::json!([
+            {"path": "a.ts", "line": null, "original_line": 3, "body": "IGNORED", "user": {"login": "ann"}, "reactions": {"+1": 2, "-1": 1, "heart": 5, "total_count": 8}},
+            {"path": "b.ts", "line": 7, "reactions": {"+1": 0, "-1": 0}}]);
+        let got = review_comments_of(&comments).unwrap();
+        assert_eq!(got, [CommentReactions { path: "a.ts".into(), line: Some(3), up: 2, down: 1 }, CommentReactions { path: "b.ts".into(), line: Some(7), up: 0, down: 0 }]);
+        assert!(!format!("{got:?}").contains("ann") && !format!("{got:?}").contains("IGNORED"));
+        // No reaction summary: not read as zero.
+        assert!(review_comments_of(&serde_json::json!([{"path": "a.ts", "line": 1}])).is_err());
     }
 
     #[test]
