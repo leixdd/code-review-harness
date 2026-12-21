@@ -125,6 +125,8 @@ Every setting is a flag and an environment variable. How many reviews run at the
 | `REVIEWER_LLM_INPUT_PRICE`, `REVIEWER_LLM_OUTPUT_PRICE` | 0.30, 1.20 | Dollars per million tokens, when the provider lists no price. |
 | `REVIEWER_PROMPTS_DIR` | `prompts` | A copy of the instructions to use instead of the committed ones. |
 | `REVIEWER_BATCH_CHARS` | 24000 | The size of one review request's diff. |
+| `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |
+| `REVIEWER_REASONING_EFFORT` | low | How hard a reasoning model thinks before answering: `minimal`, `low`, `medium`, `high`, or `default` to send no setting (environment only). Higher costs much more and takes much longer; left to the model's own default, large batches never got an answer. |
 | `DATABASE_URL` | none (server) | Postgres. |
 | `REVIEWER_MODULES` | `code_reviewer` | The modules switched on. |
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
