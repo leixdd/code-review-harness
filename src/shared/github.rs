@@ -252,6 +252,22 @@ pub fn last_rate_limit() -> Option<RateLimit> {
     LAST_RATE_LIMIT.lock().map(|g| g.clone()).unwrap_or(None)
 }
 
+/// Whether an answer's rate limit should replace the one kept: answers to
+/// requests made at about the same time may arrive in either order, so
+/// within one window (the same reset) the lower `remaining` is the newer;
+/// a later window replaces an earlier one, never the other way round.
+/// Without a reset time, the one seen later wins. (One server talks to one
+/// GitHub with one token, so one value is kept per process.)
+fn replaces(kept: Option<&RateLimit>, seen: &RateLimit) -> bool {
+    let Some(kept) = kept else { return true };
+    match (kept.resets_at, seen.resets_at) {
+        (Some(a), Some(b)) if b > a => true,
+        (Some(a), Some(b)) if b < a => false,
+        (Some(_), Some(_)) => seen.remaining <= kept.remaining,
+        _ => seen.seen_at >= kept.seen_at,
+    }
+}
+
 /// Reads the rate limit from an answer's headers; `None` without them.
 fn rate_limit_of(headers: &reqwest::header::HeaderMap) -> Option<RateLimit> {
     let number = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
@@ -285,7 +301,9 @@ impl GitHubApi {
     fn send(&self, builder: RequestBuilder, accept: &str, what: &str) -> Result<Response> {
         let resp = self.request(builder, accept).send().map_err(|e| anyhow!("GitHub could not be reached ({}): {}", self.api_url, e.without_url()))?;
         if let (Some(seen), Ok(mut last)) = (rate_limit_of(resp.headers()), LAST_RATE_LIMIT.lock()) {
-            *last = Some(seen);
+            if replaces(last.as_ref(), &seen) {
+                *last = Some(seen);
+            }
         }
         if resp.status().is_success() {
             return Ok(resp);
@@ -395,6 +413,21 @@ mod tests {
         assert_eq!((r.remaining, r.limit, r.resets_at.map(|t| t.timestamp())), (4987, Some(5000), Some(1_798_000_000)));
         h.insert("x-ratelimit-remaining", HeaderValue::from_static("many"));
         assert_eq!(rate_limit_of(&h), None);
+    }
+
+    #[test]
+    fn an_older_answer_never_overwrites_a_newer_rate_limit() {
+        let at = |remaining: u64, reset: Option<i64>| RateLimit { remaining, limit: Some(5000), resets_at: reset.and_then(|r| chrono::DateTime::from_timestamp(r, 0)), seen_at: chrono::Utc::now() };
+        assert!(replaces(None, &at(10, Some(100))));
+        // The same window: only a lower remaining is newer.
+        assert!(replaces(Some(&at(10, Some(100))), &at(9, Some(100))));
+        assert!(!replaces(Some(&at(9, Some(100))), &at(10, Some(100))));
+        // A new window replaces; an answer from the window before does not.
+        assert!(replaces(Some(&at(1, Some(100))), &at(4999, Some(200))));
+        assert!(!replaces(Some(&at(4999, Some(200))), &at(1, Some(100))));
+        // No reset time: the one seen later.
+        let old = at(5, None);
+        assert!(replaces(Some(&old), &at(6, None)));
     }
 
     #[test]

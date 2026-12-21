@@ -283,73 +283,96 @@ mod tests {
         let pool = PgPoolOptions::new().connect(&url).await.unwrap();
         migrate::run(&pool, &[&code_reviewer::MODULE, &insights::MODULE]).await.unwrap();
         let (done, failed) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let result = serde_json::json!({
-            "status": "incomplete", "scope": "x", "files_reviewed": ["a.rs"], "dropped": 1, "checked": true,
-            "skipped": [{"file": "b.rs", "reason": "r", "by_design": false}],
-            "guidelines": {"source": "default", "stacks": ["Rust"], "defaults": ["general"], "notice": null},
-            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes",
-                          "check": {"verdict": "confirmed", "confidence": null, "reason": "R", "probability": 0.9, "by": "decision"}}]
-        });
-        let usage = serde_json::json!({"version": 1, "provider": "api", "chat_model": "m", "by_tool": {"review-changes": {"calls": 3, "failed_calls": 1, "calls_without_usage": 0, "prompt_tokens": 1, "completion_tokens": 1, "retries": 1}},
-                                       "stages": {"reviewing": 2.0}, "run_secs": 4.0, "prices": null, "cost_usd": 0.5});
-        sqlx::query("INSERT INTO reviews (id, status, request, result, usage, prompts, started_at, finished_at) VALUES ($1, 'done', $2, $3, $4, $5, now(), now())")
-            .bind(done)
-            .bind(serde_json::json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "o/test-insights", "pull_number": 7}))
-            .bind(&result)
-            .bind(&usage)
-            .bind(serde_json::json!({"dir": "", "found": false, "fingerprint": "fp-test", "from_folder": [], "built_in": [], "problems": []}))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO reviews (id, status, request, error, finished_at) VALUES ($1, 'failed', $2, 'x', now())")
-            .bind(failed)
-            .bind(serde_json::json!({"repo": "shop", "base": "main", "head": null, "diff_file": null, "guidelines": null, "checks": true}))
-            .execute(&pool)
-            .await
-            .unwrap();
-        let events = events::Events::new();
-        let mut heard = events.subscribe();
-        let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())));
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), web_dir: None, modules_dir: std::env::temp_dir() });
-        let call = |method: &'static str, path: String, body: Option<&'static str>| {
-            let app = app.clone();
+        // The body runs as its own task, so the rows are removed even when
+        // an assertion in it fails; the failure is raised after.
+        let body = tokio::spawn({
+            let pool = pool.clone();
             async move {
-                let mut req = axum::http::Request::builder().method(method).uri(path);
-                if body.is_some() {
-                    req = req.header("content-type", "application/json");
+            let result = serde_json::json!({
+                "status": "incomplete", "scope": "x", "files_reviewed": ["a.rs"], "dropped": 1, "checked": true,
+                "skipped": [{"file": "b.rs", "reason": "r", "by_design": false}],
+                "guidelines": {"source": "default", "stacks": ["Rust"], "defaults": ["general"], "notice": null},
+                "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes",
+                              "check": {"verdict": "confirmed", "confidence": null, "reason": "R", "probability": 0.9, "by": "decision"}}]
+            });
+            let usage = serde_json::json!({"version": 1, "provider": "api", "chat_model": "m", "by_tool": {"review-changes": {"calls": 3, "failed_calls": 1, "calls_without_usage": 0, "prompt_tokens": 1, "completion_tokens": 1, "retries": 1}},
+                                           "stages": {"reviewing": 2.0}, "run_secs": 4.0, "prices": null, "cost_usd": 0.5});
+            sqlx::query("INSERT INTO reviews (id, status, request, result, usage, prompts, started_at, finished_at) VALUES ($1, 'done', $2, $3, $4, $5, now(), now())")
+                .bind(done)
+                .bind(serde_json::json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "o/test-insights", "pull_number": 7}))
+                .bind(&result)
+                .bind(&usage)
+                .bind(serde_json::json!({"dir": "", "found": false, "fingerprint": "fp-test", "from_folder": [], "built_in": [], "problems": []}))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO reviews (id, status, request, error, finished_at) VALUES ($1, 'failed', $2, 'x', now())")
+                .bind(failed)
+                .bind(serde_json::json!({"repo": "shop", "base": "main", "head": null, "diff_file": null, "guidelines": null, "checks": true}))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let events = events::Events::new();
+            let mut heard = events.subscribe();
+            let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())));
+            let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), web_dir: None, modules_dir: std::env::temp_dir() });
+            let call = |method: &'static str, path: String, body: Option<&'static str>| {
+                let app = app.clone();
+                async move {
+                    let mut req = axum::http::Request::builder().method(method).uri(path);
+                    if body.is_some() {
+                        req = req.header("content-type", "application/json");
+                    }
+                    let res = app.oneshot(req.body(axum::body::Body::from(body.unwrap_or(""))).unwrap()).await.unwrap();
+                    let status = res.status().as_u16();
+                    let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
+                    (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null))
                 }
-                let res = app.oneshot(req.body(axum::body::Body::from(body.unwrap_or(""))).unwrap()).await.unwrap();
-                let status = res.status().as_u16();
-                let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
-                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null))
+            };
+            let (status, r) = call("GET", format!("/api/insights/reviews/{done}"), None).await;
+            assert_eq!(status, 200, "{r}");
+            assert_eq!((r["repository"].as_str(), r["outcome"].as_str(), r["instructions"].as_str(), r["cost_usd"].as_f64()), (Some("o/test-insights"), Some("incomplete"), Some("fp-test"), Some(0.5)));
+            assert_eq!((r["requests"]["no_answer"].as_u64(), r["requests"]["retries"].as_u64(), r["not_reviewed"].as_u64()), (Some(1), Some(1), Some(1)));
+            let (_, f) = call("GET", format!("/api/insights/reviews/{failed}"), None).await;
+            assert_eq!((f["status"].as_str(), f["source"].as_str(), f["repository"].as_str()), (Some("failed"), Some("checkout"), Some("shop")));
+            // Marks: a finding that is not there, a bad mark, then useful, wrong, undone.
+            assert_eq!(call("PUT", format!("/api/insights/reviews/{done}/findings/f-9/feedback"), Some(r#"{"mark":"useful"}"#)).await.0, 404);
+            assert_eq!(call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"great"}"#)).await.0, 400);
+            assert_eq!(call("PUT", format!("/api/insights/reviews/{failed}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await.0, 404);
+            let (status, m) = call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await;
+            assert_eq!((status, m["mark"].as_str()), (200, Some("useful")));
+            let events::Received::Event(e) = heard.next().await else { panic!() };
+            assert_eq!((e.kind.as_str(), e.data["finding_id"].as_str(), e.data["mark"].as_str()), ("insights.feedback", Some("f-1"), Some("useful")));
+            call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"wrong"}"#)).await;
+            let (_, d) = call("GET", "/api/insights?days=7".into(), None).await;
+            let repo = d["by"]["repository"].as_array().unwrap().iter().find(|g| g["key"] == "o/test-insights").unwrap().clone();
+            assert_eq!((repo["reviews"].as_u64(), repo["incomplete"].as_u64(), repo["feedback"]["wrong"].as_u64(), repo["feedback"]["marked"].as_u64()), (Some(1), Some(1), Some(1), Some(1)));
+            assert_eq!(call("DELETE", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), None).await.0, 204);
+            let (_, fb) = call("GET", format!("/api/insights/reviews/{done}/feedback"), None).await;
+            assert_eq!(fb["feedback"].as_array().map(Vec::len), Some(0));
+            let (status, m) = call("GET", "/api/metrics".into(), None).await;
+            assert_eq!(status, 200);
+            assert!(m["last_hour"]["done"].as_u64().unwrap() >= 1 && m["last_hour"]["failed"].as_u64().unwrap() >= 1, "{m}");
+            assert!(m["queue"]["limit"].as_i64().is_some(), "{m}");
+            // Taking back a mark that is not there answers 204 and publishes nothing;
+            // a review that is not there is a 404.
+            assert_eq!(call("DELETE", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), None).await.0, 204);
+            assert_eq!(call("PUT", format!("/api/insights/reviews/{}/findings/f-1/feedback", uuid::Uuid::new_v4()), Some(r#"{"mark":"useful"}"#)).await.0, 404);
+            call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await;
+            let mut marks = Vec::new();
+            for _ in 0..3 {
+                let events::Received::Event(e) = heard.next().await else { panic!() };
+                marks.push(e.data["mark"].clone());
             }
-        };
-        let (status, r) = call("GET", format!("/api/insights/reviews/{done}"), None).await;
-        assert_eq!(status, 200, "{r}");
-        assert_eq!((r["repository"].as_str(), r["outcome"].as_str(), r["instructions"].as_str(), r["cost_usd"].as_f64()), (Some("o/test-insights"), Some("incomplete"), Some("fp-test"), Some(0.5)));
-        assert_eq!((r["requests"]["no_answer"].as_u64(), r["requests"]["retries"].as_u64(), r["not_reviewed"].as_u64()), (Some(1), Some(1), Some(1)));
-        let (_, f) = call("GET", format!("/api/insights/reviews/{failed}"), None).await;
-        assert_eq!((f["status"].as_str(), f["source"].as_str(), f["repository"].as_str()), (Some("failed"), Some("checkout"), Some("shop")));
-        // Marks: a finding that is not there, a bad mark, then useful, wrong, undone.
-        assert_eq!(call("PUT", format!("/api/insights/reviews/{done}/findings/f-9/feedback"), Some(r#"{"mark":"useful"}"#)).await.0, 404);
-        assert_eq!(call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"great"}"#)).await.0, 400);
-        assert_eq!(call("PUT", format!("/api/insights/reviews/{failed}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await.0, 404);
-        let (status, m) = call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"useful"}"#)).await;
-        assert_eq!((status, m["mark"].as_str()), (200, Some("useful")));
-        let events::Received::Event(e) = heard.next().await else { panic!() };
-        assert_eq!((e.kind.as_str(), e.data["finding_id"].as_str(), e.data["mark"].as_str()), ("insights.feedback", Some("f-1"), Some("useful")));
-        call("PUT", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), Some(r#"{"mark":"wrong"}"#)).await;
-        let (_, d) = call("GET", "/api/insights?days=7".into(), None).await;
-        let repo = d["by"]["repository"].as_array().unwrap().iter().find(|g| g["key"] == "o/test-insights").unwrap().clone();
-        assert_eq!((repo["reviews"].as_u64(), repo["incomplete"].as_u64(), repo["feedback"]["wrong"].as_u64(), repo["feedback"]["marked"].as_u64()), (Some(1), Some(1), Some(1), Some(1)));
-        assert_eq!(call("DELETE", format!("/api/insights/reviews/{done}/findings/f-1/feedback"), None).await.0, 204);
-        let (_, fb) = call("GET", format!("/api/insights/reviews/{done}/feedback"), None).await;
-        assert_eq!(fb["feedback"].as_array().map(Vec::len), Some(0));
-        let (status, m) = call("GET", "/api/metrics".into(), None).await;
-        assert_eq!(status, 200);
-        assert!(m["last_hour"]["done"].as_u64().unwrap() >= 1 && m["last_hour"]["failed"].as_u64().unwrap() >= 1, "{m}");
-        assert!(m["queue"]["limit"].as_i64().is_some(), "{m}");
+            assert_eq!(marks, [serde_json::json!("wrong"), serde_json::Value::Null, serde_json::json!("useful")]);
+            }
+        });
+        let outcome = body.await;
+        sqlx::query("DELETE FROM finding_feedback WHERE review_id = ANY($1)").bind(vec![done, failed]).execute(&pool).await.unwrap();
         sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(vec![done, failed]).execute(&pool).await.unwrap();
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e.into_panic());
+        }
     }
 
     #[tokio::test]

@@ -46,14 +46,24 @@ pub async fn dashboard(State(state): AppState, Query(q): Params) -> Result<Json<
     Ok(Json(model::dashboard(&records, &feedback, days, Utc::now(), state.reviews.is_some(), more)))
 }
 
-/// A record as answered: the record with its marks.
-fn with_marks(r: &ReviewRecord, feedback: &[Feedback]) -> Value {
-    let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
-    let marks: Vec<Value> = feedback.iter().filter(|f| f.review_id == r.id).map(|f| json!({"finding_id": f.finding_id, "mark": f.mark, "marked_at": f.marked_at})).collect();
+/// The marks grouped by review, once.
+fn by_review(feedback: &[Feedback]) -> HashMap<Uuid, Vec<&Feedback>> {
+    let mut by: HashMap<Uuid, Vec<&Feedback>> = HashMap::new();
+    for f in feedback {
+        by.entry(f.review_id).or_default().push(f);
+    }
+    by
+}
+
+/// A record as answered: the record with its marks. A record that cannot
+/// be written as JSON is an error, never a silent `null`.
+fn with_marks(r: &ReviewRecord, marks: &[&Feedback]) -> Result<Value, ApiError> {
+    let mut v = serde_json::to_value(r).map_err(|e| ApiError::internal("writing a review's record", e))?;
+    let marks: Vec<Value> = marks.iter().map(|f| json!({"finding_id": f.finding_id, "mark": f.mark, "marked_at": f.marked_at})).collect();
     if let Value::Object(o) = &mut v {
         o.insert("feedback".into(), Value::Array(marks));
     }
-    v
+    Ok(v)
 }
 
 /// `GET /api/insights/reviews?days=30`: each review finished in the
@@ -61,7 +71,8 @@ fn with_marks(r: &ReviewRecord, feedback: &[Feedback]) -> Value {
 pub async fn records(State(state): AppState, Query(q): Params) -> Result<Json<Value>, ApiError> {
     let days = model::days(q.get("days").map(String::as_str)).map_err(ApiError::bad_request)?;
     let (records, more, feedback) = period(&state, days).await?;
-    let list: Vec<Value> = records.iter().rev().map(|r| with_marks(r, &feedback)).collect();
+    let by = by_review(&feedback);
+    let list = records.iter().rev().map(|r| with_marks(r, by.get(&r.id).map(Vec::as_slice).unwrap_or_default())).collect::<Result<Vec<Value>, ApiError>>()?;
     Ok(Json(json!({"days": days, "reviews_available": state.reviews.is_some(), "truncated": more, "reviews": list})))
 }
 
@@ -75,7 +86,8 @@ pub async fn record(State(state): AppState, Path(id): Path<String>) -> Result<Js
     let id = review_id(&id)?;
     let r = one(&state, id).await?.ok_or_else(|| ApiError::not_found("finished review"))?;
     let feedback = db::for_reviews(&state.pool, &[id]).await?;
-    Ok(Json(with_marks(&r, &feedback)))
+    let marks: Vec<&Feedback> = feedback.iter().collect();
+    Ok(Json(with_marks(&r, &marks)?))
 }
 
 /// `GET /api/insights/reviews/{id}/feedback`: the marks on a review's findings.
@@ -139,4 +151,20 @@ pub async fn metrics(State(state): AppState) -> Result<Json<Value>, ApiError> {
         "truncated": truncated,
         "github": {"rate_limit": crate::shared::github::last_rate_limit()},
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_are_grouped_once_per_review() {
+        let at = Utc::now();
+        let f = |n: u128, id: &str| Feedback { review_id: Uuid::from_u128(n), finding_id: id.into(), mark: Mark::Useful, marked_at: at };
+        let all = vec![f(1, "f-1"), f(2, "f-1"), f(1, "f-2")];
+        let by = by_review(&all);
+        assert_eq!(by[&Uuid::from_u128(1)].iter().map(|m| m.finding_id.as_str()).collect::<Vec<_>>(), ["f-1", "f-2"]);
+        assert_eq!(by[&Uuid::from_u128(2)].len(), 1);
+        assert!(!by.contains_key(&Uuid::from_u128(3)));
+    }
 }

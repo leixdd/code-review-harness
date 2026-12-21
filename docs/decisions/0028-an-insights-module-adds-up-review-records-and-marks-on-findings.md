@@ -29,6 +29,8 @@ For a mark on a finding: per person with history, or one mark per finding, the l
 - **The record is a plain type in the pipeline layer** (`pipeline::record::ReviewRecord`, decided by the implementer): it is derived from what a run stores, both modules may use it, and it carries no model text (no title, comment or reason), only ids, labels, counts and times.
 - **What was not counted is now counted, additively** (implementer): `ChatUsage` gains `retries`, `out_of_tokens` and `unusable_replies`, `ClassifierUsage` gains `retries`, serde-defaulted and left out at 0, so stored usage loads and reads 0. Time per stage was already in `usage.stages`.
 - **One mark per finding, the last one given; undo deletes it** (implementer). There is no sign-in, so there is no "who"; a table keyed by review id and finding id, with no foreign key to the other module's table (a mark whose review is gone is never counted). A mark is published as `insights.feedback` (ids and the mark).
+- **Marks are anonymous until sign-in exists** (B-11, parked by the owner): the whole API has no sign-in, so anyone who can reach it can set, change or take back any mark, and no author is kept. Recording who marked waits for B-11.
+- **On by default** (implementer): `REVIEWER_MODULES` now defaults to `code_reviewer,insights`, so an upgraded server runs migration 2001 and serves the new routes, the marking ones included, without a configuration change; `REVIEWER_MODULES=code_reviewer` keeps it off.
 - **The mark buttons are the insights module's**, offered to the code reviewer's finding cards through the page registry's `provide`/`hook` (implementer); with the module off the review page has none.
 - **Every rate is two counts in the API**, never a fraction alone, so a front end always shows its denominator (the owner's rule for the page, applied to the API by the implementer).
 - **Groups** (implementer): a review of two stacks counts under each; severity and tool are per finding, so the review-level figures (cost, time, requests) are not shared out and are `null` there; the model group is provider, chat model and, when it checked, the decision model; periods are calendar days in UTC by the day a review finished.
@@ -39,7 +41,7 @@ For a mark on a finding: per person with history, or one mark per finding, the l
 - Good: a prompt, model or provider change can be judged on real reviews, per instructions fingerprint and per model; requests with no answer are visible at a glance instead of by reading one review by hand.
 - Good: the code reviewer's worker, poller, model and queries are unchanged; its new file only reads.
 - Bad: the dashboard reads and parses each review's JSON on every request; past tens of thousands of reviews in a period it would need a stored record or SQL aggregation.
-- Bad: one mark per finding with no "who": two people disagreeing overwrite each other.
+- Bad: one mark per finding with no "who": two people disagreeing overwrite each other, and anyone who can reach the API can change the marks (no sign-in until B-11).
 - Bad: marks are the only measure of accuracy until acting on a finding (a later commit) and reactions on the posted comment are read.
 
 ## More Information

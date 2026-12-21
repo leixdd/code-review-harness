@@ -23,10 +23,11 @@ export function feedbackFor(reviewId) {
   const views = new Map();
   let failed = null;
 
-  function paint(findingId) {
+  // `fresh`: a newer mark arrived, so an earlier error under it no longer holds.
+  function paint(findingId, fresh = false) {
     const live = (views.get(findingId) || []).filter((v) => v.box.isConnected);
     views.set(findingId, live);
-    live.forEach((v) => v.update());
+    live.forEach((v) => v.update(fresh));
   }
   function paintAll() {
     for (const id of views.keys()) paint(id);
@@ -48,7 +49,7 @@ export function feedbackFor(reviewId) {
     if (!d || d.review_id !== reviewId) return;
     if (d.mark) marks.set(d.finding_id, d.mark);
     else marks.delete(d.finding_id);
-    paint(d.finding_id);
+    paint(d.finding_id, true);
   }
 
   on("insights.feedback", heard);
@@ -64,7 +65,8 @@ export function feedbackFor(reviewId) {
     let busy = false;
     let error = "";
 
-    function update() {
+    function update(fresh = false) {
+      if (fresh) error = "";
       const m = marks.get(findingId);
       useful.setAttribute("aria-pressed", String(m === "useful"));
       wrong.setAttribute("aria-pressed", String(m === "wrong"));
@@ -86,12 +88,14 @@ export function feedbackFor(reviewId) {
           const r = await put(path, { mark });
           marks.set(findingId, r.mark);
         }
+        // The server answered: an earlier failure to load no longer holds.
+        failed = null;
       } catch (e) {
         error = e.message;
       }
       busy = false;
       box.removeAttribute("aria-busy");
-      paint(findingId);
+      paint(findingId, !error);
       update();
     }
 

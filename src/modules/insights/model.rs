@@ -149,8 +149,8 @@ pub struct Group {
 pub struct Day {
     pub day: NaiveDate,
     pub reviews: u32,
-    /// Summed over `cost_known` reviews.
-    pub cost_usd: f64,
+    /// Summed over `cost_known` reviews; `null` with none known.
+    pub cost_usd: Option<f64>,
     pub cost_known: u32,
 }
 
@@ -314,14 +314,14 @@ pub fn dashboard(records: &[ReviewRecord], feedback: &[Feedback], days: i64, now
     by.insert("tool", by_finding(&records, &marks, |f| f.tool.clone()));
     by.insert("model", by_review(&records, &marks, |r| vec![model_key(r)]));
     by.insert("instructions", by_review(&records, &marks, |r| vec![r.instructions.clone()]));
-    let mut daily: Vec<Day> = (0..days).map(|n| Day { day: since.date_naive() + Duration::days(n), reviews: 0, cost_usd: 0.0, cost_known: 0 }).collect();
+    let mut daily: Vec<Day> = (0..days).map(|n| Day { day: since.date_naive() + Duration::days(n), reviews: 0, cost_usd: None, cost_known: 0 }).collect();
     for r in &records {
         let Some(t) = r.finished_at else { continue };
         let n = (t.date_naive() - since.date_naive()).num_days();
         if let Some(d) = usize::try_from(n).ok().and_then(|n| daily.get_mut(n)) {
             d.reviews += 1;
             if let Some(c) = r.cost_usd {
-                d.cost_usd += c;
+                d.cost_usd = Some(d.cost_usd.unwrap_or(0.0) + c);
                 d.cost_known += 1;
             }
         }
@@ -471,6 +471,9 @@ mod tests {
         assert_eq!(d.daily.len(), 7);
         assert_eq!(d.daily[6].day.to_string(), "2026-12-21");
         assert_eq!((d.daily[5].reviews, d.daily[5].cost_known, d.daily[6].reviews), (2, 1, 1));
+        // A day with no known cost says null, not 0.
+        assert_eq!((d.daily[0].cost_usd, d.daily[0].cost_known), (None, 0));
+        assert_eq!(d.daily[5].cost_usd, Some(0.01));
         // An empty period.
         let empty = dashboard(&[], &[], 30, now, false, false);
         assert_eq!((empty.totals.reviews, empty.totals.cost_usd, empty.totals.median_secs, empty.reviews_available), (0, None, None, false));

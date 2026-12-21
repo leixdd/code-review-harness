@@ -293,7 +293,7 @@ Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "do
 
 ## Insights
 
-The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to `code_reviewer,insights`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
 ### `GET /api/insights?days=30`
 
@@ -307,7 +307,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
             "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3},
  "by": {"repository": [{"key": "o/a", ...}, {"key": null, ...}], "stack": [...], "severity": [...], "tool": [...], "model": [...], "instructions": [...]},
- "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": 0.0, "cost_known": 0}, ...]}
+ "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": null, "cost_known": 0}, {"day": "2026-12-16", "reviews": 2, "cost_usd": 0.01, "cost_known": 2}, ...]}
 ```
 
 - A group has the shape of `totals`, with `key` its name: `by.repository` the pull request's `owner/name` or the checkout's folder (`null`: a pasted diff), `by.stack` each stack detected (a review of two counts under each; `null`: none), `by.severity` and `by.tool` (`review-changes`, `scan-secrets`, `scan-dependencies`) per finding, `by.model` `"<provider> · <chat model>"` with `" · decision: <model>"` when the decision model checked (`null`: no model used), `by.instructions` the instructions' fingerprint. Groups come most reviews first; severities most serious first.
@@ -316,7 +316,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
 - `cost_usd`: what the reviews were billed, summed over the `cost_known` reviews whose cost is known (on a command-line agent's login only the decision model's calls are billed; with none, the cost is unknown); `null` with none known. `cost_per_useful_usd`: `cost_usd` over `feedback.useful`, `null` with none.
 - `median_secs`: the median run time of the `timed` done reviews.
 - `requests`: chat requests that got a reply; `no_answer`: those that got none (provider errors); `out_of_tokens`, `unusable` (a reply that could not be used) and `retries` (asked again) were counted from this change on: reviews stored before read 0. `dropped`: proposals pointing at no line of the diff.
-- `daily`: one entry per day of the period, oldest first, by the day a review finished.
+- `daily`: one entry per day of the period, oldest first, by the day a review finished; `cost_usd` as in a group: summed over the day's `cost_known` reviews, `null` when none is known.
 - `truncated`: more than 10,000 reviews finished in the period; only the newest 10,000 are counted.
 
 ### `GET /api/insights/reviews?days=30`
@@ -337,7 +337,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
  "feedback": [{"finding_id": "f-1", "mark": "useful", "marked_at": "..."}]}
 ```
 
-`source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `lines` is set when the decision model checked.
+`second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `lines` is set when the decision model checked.
 
 ### `GET /api/insights/reviews/{id}`
 

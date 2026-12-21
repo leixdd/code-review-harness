@@ -21,6 +21,10 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 
 **Events.** A mark set or taken back is published as `insights.feedback` `{review_id, finding_id, mark}` (`mark` null when taken back), right after it is written.
 
+**Who marks.** Nobody is signed in: the server has no sign-in (backlog B-11, parked), so a mark is anonymous. Anyone who can reach the API can set, change or take back any mark, and no author or history is kept, only the last mark per finding. Until B-11, the marks are as trustworthy as the network the server is on.
+
+**On by default.** `REVIEWER_MODULES` defaults to `code_reviewer,insights`, so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off: `REVIEWER_MODULES=code_reviewer` (or `--modules code_reviewer`); its table, if made, is kept.
+
 ## Tables (migrations 2000-2999)
 
 - `finding_feedback` (2001): one mark per finding of a review, keyed by the review's id and the finding's id (`f-1`), with when it was given. No foreign key to the code reviewer's `reviews` (another module's table); a mark whose review is gone is never counted.

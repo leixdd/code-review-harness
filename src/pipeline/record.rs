@@ -96,7 +96,8 @@ pub struct Requests {
 /// What the second look said, over the review's findings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SecondLook {
-    /// `decision` or `chat`; `None` when no finding was checked.
+    /// `decision` or `chat`; `mixed` when some findings were checked by
+    /// each; `None` when no finding was checked.
     pub by: Option<String>,
     /// The decision model's lines, when it checked.
     pub lines: Option<LinesUsed>,
@@ -181,13 +182,16 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
                     Verdict::Rejected => look.rejected += 1,
                     Verdict::NotChecked => look.not_checked += 1,
                 }
-                if look.by.is_none() {
-                    look.by = Some(match c.by {
-                        CheckedBy::Decision => "decision",
-                        CheckedBy::Chat => "chat",
-                    }
-                    .to_string());
-                }
+                let by = match c.by {
+                    CheckedBy::Decision => "decision",
+                    CheckedBy::Chat => "chat",
+                };
+                // Checked partly by each model: said, not hidden behind the first.
+                look.by = match look.by.as_deref() {
+                    None => Some(by.to_string()),
+                    Some(seen) if seen == by => look.by,
+                    Some(_) => Some("mixed".to_string()),
+                };
             }
         }
         findings.push(FindingRecord {
@@ -311,6 +315,14 @@ mod tests {
         assert_eq!((r.findings[0].verdict.as_deref(), r.findings[0].probability), (Some("confirmed"), Some(0.97)));
         let text = serde_json::to_string(&r).unwrap();
         assert!(!text.contains("SECRET-TITLE"), "no model text in a record: {text}");
+    }
+
+    #[test]
+    fn a_review_checked_partly_by_each_model_says_mixed() {
+        let mut r = review();
+        r.findings[1].check.as_mut().unwrap().by = CheckedBy::Chat;
+        assert_eq!(record(row("done"), Some(&r), None, None).second_look.by.as_deref(), Some("mixed"));
+        assert_eq!(record(row("done"), Some(&review()), None, None).second_look.by.as_deref(), Some("decision"));
     }
 
     #[test]

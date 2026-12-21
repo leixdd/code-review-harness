@@ -61,15 +61,23 @@ fn to_record(r: RecordRow) -> ReviewRecord {
 /// The reviews that finished (done or failed) at or after `since`, oldest
 /// first; at most `MAX_RECORDS` (the newest), and whether more were left out.
 pub async fn finished_since(pool: &PgPool, since: DateTime<Utc>) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
+    finished_since_at_most(pool, since, MAX_RECORDS).await
+}
+
+/// `finished_since` with its limit given (tests use a small one).
+async fn finished_since_at_most(pool: &PgPool, since: DateTime<Utc>, limit: i64) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
+    // The newest `limit + 1`, newest first: one more than kept says whether
+    // some were left out; the extra one is the oldest of them.
     let sql = concat!(
-        "SELECT * FROM (SELECT ",
+        "SELECT ",
         record_columns!(),
-        " FROM reviews WHERE status IN ('done', 'failed') AND finished_at >= $1 ORDER BY finished_at DESC LIMIT $2) r ORDER BY finished_at"
+        " FROM reviews WHERE status IN ('done', 'failed') AND finished_at >= $1 ORDER BY finished_at DESC, id LIMIT $2"
     );
-    let rows: Vec<RecordRow> = sqlx::query_as(sql).bind(since).bind(MAX_RECORDS + 1).fetch_all(pool).await?;
-    let more = rows.len() as i64 > MAX_RECORDS;
-    let skip = if more { 1 } else { 0 };
-    Ok((rows.into_iter().skip(skip).map(to_record).collect(), more))
+    let mut rows: Vec<RecordRow> = sqlx::query_as(sql).bind(since).bind(limit + 1).fetch_all(pool).await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit.max(0) as usize);
+    rows.reverse();
+    Ok((rows.into_iter().map(to_record).collect(), more))
 }
 
 /// One review's record, when it has finished.
@@ -90,4 +98,67 @@ pub async fn queue_now(pool: &PgPool) -> sqlx::Result<(i64, i64, i32, Option<f64
     )
     .fetch_one(pool)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(request: StoredRequest) -> RecordRow {
+        RecordRow { id: Uuid::nil(), status: "failed".into(), request: Json(request), result: None, usage: None, prompts: None, created_at: Utc::now(), started_at: None, finished_at: Some(Utc::now()), trigger: "manual".into() }
+    }
+
+    #[test]
+    fn the_source_is_read_from_the_stored_request() {
+        let pull = StoredRequest { pull_repo: Some("o/n".into()), pull_number: Some(4), ..StoredRequest::default() };
+        let r = to_record(row(pull));
+        assert_eq!((r.source.as_str(), r.repository.as_deref(), r.pull_number), ("pull", Some("o/n"), Some(4)));
+        let checkout = StoredRequest { repo: Some("shop".into()), base: Some("main".into()), ..StoredRequest::default() };
+        let r = to_record(row(checkout));
+        assert_eq!((r.source.as_str(), r.repository.as_deref(), r.pull_number), ("checkout", Some("shop"), None));
+        let pasted = StoredRequest { diff_file: Some("x.diff".into()), ..StoredRequest::default() };
+        let r = to_record(row(pasted));
+        assert_eq!((r.source.as_str(), r.repository), ("pasted", None));
+        // A failed review with nothing stored: no cost, no outcome.
+        assert_eq!((r.cost_usd, r.outcome), (None, None));
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one (a scratch database: the module's migrations are run on it).
+    #[test]
+    fn the_newest_are_kept_and_more_is_said_and_the_queue_is_counted() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            // Far in the future, so no other row is in the window.
+            let base = DateTime::parse_from_rfc3339("2999-01-01T00:00:00Z").unwrap().with_timezone(&Utc);
+            sqlx::query("DELETE FROM reviews WHERE finished_at >= $1").bind(base).execute(&pool).await.unwrap();
+            let request = serde_json::json!({"repo": "records-test", "base": "main", "head": null, "diff_file": null, "guidelines": null, "checks": true});
+            let mut ids = Vec::new();
+            for n in 0..3 {
+                let id = Uuid::new_v4();
+                sqlx::query("INSERT INTO reviews (id, status, request, error, finished_at) VALUES ($1, 'failed', $2, 'x', $3)")
+                    .bind(id)
+                    .bind(&request)
+                    .bind(base + chrono::Duration::minutes(n))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+            let (two, more) = finished_since_at_most(&pool, base, 2).await.unwrap();
+            // The newest two, oldest first; the oldest left out and said.
+            assert_eq!((two.iter().map(|r| r.id).collect::<Vec<_>>(), more), (vec![ids[1], ids[2]], true));
+            let (all, more) = finished_since_at_most(&pool, base, 3).await.unwrap();
+            assert_eq!((all.len(), more, all[0].id), (3, false, ids[0]));
+            assert_eq!(finished_one(&pool, ids[0]).await.unwrap().map(|r| r.source), Some("checkout".to_string()));
+            let (queued, running, limit, _) = queue_now(&pool).await.unwrap();
+            assert!(queued >= 0 && running >= 0 && (1..=16).contains(&limit));
+            sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(&ids).execute(&pool).await.unwrap();
+        });
+    }
 }

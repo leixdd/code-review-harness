@@ -11,7 +11,7 @@ A module is a feature the team uses. Its behaviour is all behind its API (`/api/
 
 ## Switching modules on and off
 
-`REVIEWER_MODULES` / `--modules`: a comma list of ids (default: all). An unknown id or an empty list stops the server with a message naming the modules. A module that is off has no routes (its paths answer 404 like unknown ones), no migrations run, no page. Switching it off never drops its tables. `GET /api/modules` → `{modules: [{id, enabled, category, order, name}]}` is how any front end learns what is on.
+`REVIEWER_MODULES` / `--modules`: a comma list of ids (default: all). An unknown id or an empty list stops the server with a message naming the modules. A module that is off has no routes (its paths answer 404 like unknown ones), no migrations run, no page. Switching it off never drops its tables. The default is every module (`code_reviewer,insights`): a server upgraded without `REVIEWER_MODULES` switches on a module added since; set the list to keep one off. `GET /api/modules` → `{modules: [{id, enabled, category, order, name}]}` is how any front end learns what is on.
 
 ## Module to module
 

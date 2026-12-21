@@ -34,12 +34,15 @@ export function rate(n, of) {
   return `${Math.round((100 * n) / of)}% (${n} of ${of})`;
 }
 
-function duration(secs) {
+// Rounded once, so a value just under a boundary never reads "60 s".
+export function duration(secs) {
   if (secs === null || secs === undefined) return "—";
   if (secs < 1) return `${Math.round(secs * 1000)} ms`;
-  if (secs < 60) return `${secs.toFixed(secs < 10 ? 1 : 0)} s`;
-  const m = Math.floor(secs / 60);
-  return `${m} min ${Math.round(secs - m * 60)} s`;
+  if (secs < 10) return `${secs.toFixed(1)} s`;
+  const r = Math.round(secs);
+  if (r < 60) return `${r} s`;
+  const m = Math.floor(r / 60);
+  return `${m} min ${r - m * 60} s`;
 }
 
 function plural(n, one, many) {
@@ -113,19 +116,19 @@ function barChart(id, title, days, value, text, label) {
 
 function charts(d) {
   const costText = (day) => (day.cost_known ? `${money(day.cost_usd)} over ${plural(day.cost_known, "review", "reviews")} with a known cost` : "no known cost");
-  const table = h("table", { class: "ins-table ins-days" },
+  const table = h("div", { class: "ins-table-box ins-days" }, h("table", { class: "ins-table" },
     h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Day"), h("th", { scope: "col" }, "Reviews"), h("th", { scope: "col" }, "Cost"))),
     h("tbody", {}, d.daily.slice().reverse().map((day) => h("tr", {},
       h("td", { "data-label": "Day" }, day.day),
       h("td", { "data-label": "Reviews" }, String(day.reviews)),
-      h("td", { "data-label": "Cost" }, day.cost_known ? `${money(day.cost_usd)} (${day.cost_known} of ${day.reviews} known)` : "—")))));
+      h("td", { "data-label": "Cost" }, day.cost_known ? `${money(day.cost_usd)} (${day.cost_known} of ${day.reviews} known)` : "—"))))));
   return h("section", { class: "card ins-charts" },
     h("h2", {}, "Per day"),
     h("div", { class: "ins-chart-grid" },
       h("figure", { class: "ins-figure" }, h("figcaption", {}, "Reviews finished"),
         barChart("ins-reviews", "Reviews finished per day", d.daily, (x) => x.reviews, (x) => plural(x.reviews, "review", "reviews"), (v) => String(v))),
       h("figure", { class: "ins-figure" }, h("figcaption", {}, "Cost"),
-        barChart("ins-cost", "Cost per day, of the reviews with a known cost", d.daily, (x) => x.cost_usd, costText, (v) => (v ? money(v) : "$0")))),
+        barChart("ins-cost", "Cost per day, of the reviews with a known cost", d.daily, (x) => x.cost_usd || 0, costText, (v) => (v ? money(v) : "$0")))),
     h("details", {}, h("summary", {}, "As a table"), table));
 }
 
@@ -160,7 +163,7 @@ function breakdown(d, dim, choose) {
     tabs,
     note ? h("p", { class: "muted small" }, note) : null,
     groups.length
-      ? h("div", { class: "ins-table-box" }, h("table", { class: "ins-table" },
+      ? h("div", { class: "ins-table-box ins-breakdown", role: "region", tabindex: "0", "aria-label": `By ${name.toLowerCase()}, scrolls sideways on a narrow screen` }, h("table", { class: "ins-table" },
           h("caption", { class: "sr-only" }, `By ${name.toLowerCase()}`),
           h("thead", {}, h("tr", {}, head.map((t) => h("th", { scope: "col" }, t)))),
           h("tbody", {}, rows)))
