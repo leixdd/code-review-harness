@@ -904,7 +904,7 @@ pub fn report_markdown(review: &Review, usage: Option<&Usage>) -> String {
     let Some(line) = usage.and_then(second_look) else { return md };
     // After the guidelines' line (the first blank line after it).
     let at = md.find("\nGuidelines: ").and_then(|g| md[g + 1..].find('\n').map(|n| g + 1 + n + 1)).unwrap_or(md.len());
-    format!("{}{line}.\n{}", &md[..at], &md[at..])
+    format!("{}\n{line}.\n{}", &md[..at], &md[at..])
 }
 
 /// The words a finished review would be posted to its pull request with
@@ -1544,7 +1544,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let (_, usage) = run(None);
         let md = report_markdown(&r.review, Some(&usage));
         let g = md.find("Guidelines: ").unwrap();
-        assert!(md[g..].contains(".\nSecond look: decision model autotrust/jev-27b-vl, confirmed at 70%, rejected at 30% (file).\n"), "{md}");
+        assert!(md[g..].contains(".\n\nSecond look: decision model autotrust/jev-27b-vl, confirmed at 70%, rejected at 30% (file).\n"), "{md}");
         assert_eq!(report_markdown(&r.review, None), crate::tools::report::markdown(&r.review));
         let old: Usage = serde_json::from_str(r#"{"version":1,"chat_model":"m","by_tool":{},"stages":{},"run_secs":1.0,"prices":null,"cost_usd":0.25}"#).unwrap();
         assert_eq!(old.decision_lines, None);

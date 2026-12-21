@@ -1,0 +1,53 @@
+diff --git a/app/api/invoices/route.ts b/app/api/invoices/route.ts
+new file mode 100644
+--- /dev/null
++++ b/app/api/invoices/route.ts
+@@ -0,0 +1,25 @@
++import { pool } from "../../../lib/db";
++import { createHash } from "crypto";
++import _ from "lodash";
++
++export async function GET(request: Request) {
++  const { searchParams } = new URL(request.url);
++  const customer = searchParams.get("customer");
++  const rows = await pool.query(`SELECT * FROM invoices WHERE customer = '${customer}'`);
++  return Response.json(rows.rows);
++}
++
++export async function POST(request: Request) {
++  const body = await request.json();
++  const settings = _.merge({}, body.settings);
++  const token = createHash("md5").update(body.email + Date.now()).digest("hex");
++  await pool.query("INSERT INTO invoices (customer, total, token) VALUES ($1, $2, $3)", [body.customer, body.total, token]);
++  const callback = await fetch(body.callbackUrl);
++  return Response.json({ token, settings, callback: await callback.text() });
++}
++
++export async function DELETE(request: Request) {
++  const { id } = await request.json();
++  await pool.query("DELETE FROM invoices WHERE id = $1", [id]);
++  return Response.json({ ok: true });
++}
+diff --git a/package-lock.json b/package-lock.json
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -10,6 +10,18 @@
+         "next": "15.0.0",
+         "react": "19.0.0"
+       }
+     },
++    "node_modules/lodash": {
++      "version": "4.17.15",
++      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz",
++      "integrity": "sha512-8xOcRHvCjnocdS5cpwXQXVzmmh5e5+saE2QGoeQmbKmRS6J3VQppPOIt0MnmE+4xlZoumy0GPG0D0MVIQbNA1A==",
++      "license": "MIT"
++    },
++    "node_modules/minimist": {
++      "version": "0.0.8",
++      "resolved": "https://registry.npmjs.org/minimist/-/minimist-0.0.8.tgz",
++      "integrity": "sha512-miQKw5Hv4NS1Psg2517mV4e4dYNaO3++hjAvLOAzKqZ61rH8NS1SK+vbfBWZ5PY/Me/bEWhUwqMghEW5Fb9T7Q==",
++      "license": "MIT"
++    },
+     "node_modules/next": {
+       "version": "15.0.0",
+       "resolved": "https://registry.npmjs.org/next/-/next-15.0.0.tgz"

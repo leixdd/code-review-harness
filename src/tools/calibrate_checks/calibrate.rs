@@ -165,13 +165,8 @@ fn recommend(counts: &Counts, curve: &[Step]) -> Recommendation {
         let clean = curve.iter().find(|s| s.confirmed.false_alarms == 0);
         match clean {
             Some(s) if 2 * s.confirmed.real >= real => {
-                why.push(format!(
-                    "{}% is the lowest confirm line that confirms no false alarm ({} among the points); it keeps {} of {} confirmed.",
-                    s.at,
-                    counts.false_alarms,
-                    s.confirmed.real,
-                    plural(real, "real finding", "real findings")
-                ));
+                let kept = if real == 0 { String::new() } else { format!("; it keeps {} of {} confirmed", s.confirmed.real, plural(real, "real finding", "real findings")) };
+                why.push(format!("{}% is the lowest confirm line that confirms no false alarm ({} among the points){kept}.", s.at, counts.false_alarms));
                 s.at
             }
             _ => {
@@ -261,6 +256,7 @@ fn join(parts: &[String]) -> String {
     match parts {
         [] => String::new(),
         [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
         [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
     }
 }
@@ -363,7 +359,7 @@ mod tests {
         assert!(r.why.contains("73% is the highest reject line that rejects none of the real findings."), "{}", r.why);
         assert!(r.why.contains("The evidence is thin: only 1 false alarm is among the points."), "{}", r.why);
         let o = outcome(&points(&spec), r.confirm_at, r.reject_at);
-        assert_eq!(sentence(&o), "20 of 21 real findings stay confirmed, and 1 becomes unsure; the 1 false alarm becomes unsure. Of the 2 not labelled, 0 confirmed, 2 unsure and 0 rejected.");
+        assert_eq!(sentence(&o), "20 of 21 real findings stay confirmed and 1 becomes unsure; the 1 false alarm becomes unsure. Of the 2 not labelled, 0 confirmed, 2 unsure and 0 rejected.");
     }
 
     #[test]
