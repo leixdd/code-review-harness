@@ -29,7 +29,7 @@
 //! It imports no other module. The reviews are the code reviewer's: the
 //! shell hands over the plain functions declared here (`Reviews`), built
 //! on the code reviewer's `finished_since`, `finished_one`,
-//! `finished_of_pull` and `queue_now`, when both are on, and the git host
+//! `finished_of_pulls` and `queue_now`, when both are on, and the git host
 //! to read (`GitHubReads`). With the code reviewer off it still answers,
 //! with no reviews (`reviews_available: false`). A mark is published to
 //! the event bus as `insights.feedback`, changed reactions as
@@ -90,6 +90,10 @@ pub struct QueueNow {
 /// some were left out.
 pub type FinishedSince = Arc<dyn Fn(DateTime<Utc>) -> Answer<(Vec<ReviewRecord>, bool)> + Send + Sync>;
 
+/// The finished reviews of these pull requests (`owner/name`, number),
+/// oldest first, and whether some were left out.
+pub type OfPulls = Arc<dyn Fn(Vec<(String, u64)>) -> Answer<(Vec<ReviewRecord>, bool)> + Send + Sync>;
+
 /// What the module wants from the module that runs reviews, handed over
 /// by the shell when that module is on.
 #[derive(Clone)]
@@ -99,9 +103,9 @@ pub struct Reviews {
     pub finished_since: FinishedSince,
     /// One finished review's record.
     pub finished_one: Arc<dyn Fn(Uuid) -> Answer<Option<ReviewRecord>> + Send + Sync>,
-    /// The finished reviews of one pull request (`owner/name`, number),
-    /// oldest first.
-    pub of_pull: Arc<dyn Fn(String, u64) -> Answer<Vec<ReviewRecord>> + Send + Sync>,
+    /// The finished reviews of these pull requests (`owner/name`, number),
+    /// oldest first, in one read, and whether some were left out.
+    pub of_pulls: OfPulls,
     pub queue_now: Arc<dyn Fn() -> Answer<QueueNow> + Send + Sync>,
 }
 

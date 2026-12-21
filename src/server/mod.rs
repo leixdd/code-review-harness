@@ -187,8 +187,14 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     });
     let reviews_on = enabled.has(code_reviewer::MODULE.id);
     // The insights module reads reactions and pull request states from the
-    // same GitHub, with the same token, as the code reviewer.
-    let reads = insights::GitHubReads { host: Arc::new(config.github()), reactions_mins: settings.reactions_mins, reactions_days: settings.reactions_days, states_mins: settings.pull_states_mins };
+    // same GitHub, with the same token, as the code reviewer (made only
+    // when the insights module is on).
+    let reads = enabled.has(insights::MODULE.id).then(|| insights::GitHubReads {
+        host: Arc::new(config.github()),
+        reactions_mins: settings.reactions_mins,
+        reactions_days: settings.reactions_days,
+        states_mins: settings.pull_states_mins,
+    });
     let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone()))));
     let code_reviewer = if reviews_on {
         let gate = costs.clone().map(auto_gate);
@@ -197,7 +203,7 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     } else {
         None
     };
-    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone())), Some(reads)));
+    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone())), reads));
     let listener = tokio::net::TcpListener::bind(&settings.bind).await.with_context(|| format!("binding {}", settings.bind))?;
     eprintln!("reviewer-server listening on http://{}, checkouts in {}", listener.local_addr()?, settings.repos_dir.display());
     if settings.web_dir.is_none() {
@@ -258,9 +264,9 @@ fn reviews_for_insights(pool: sqlx::PgPool) -> insights::Reviews {
             let pool = b.clone();
             Box::pin(async move { Ok(code_reviewer::finished_one(&pool, id).await?) })
         }),
-        of_pull: Arc::new(move |repo, number| {
+        of_pulls: Arc::new(move |pulls| {
             let pool = d.clone();
-            Box::pin(async move { Ok(code_reviewer::finished_of_pull(&pool, &repo, number).await?) })
+            Box::pin(async move { Ok(code_reviewer::finished_of_pulls(&pool, &pulls).await?) })
         }),
         queue_now: Arc::new(move || {
             let pool = c.clone();

@@ -17,6 +17,7 @@
 //! - `unknown`: anything else. Never a guess.
 
 use crate::pipeline::record::{EarlierRef, ReviewRecord};
+use crate::shared::types::PullStatus;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -47,8 +48,8 @@ impl Outcome {
 pub struct PullState {
     pub repository: String,
     pub number: u64,
-    /// `open`, `closed` or `merged`.
-    pub state: String,
+    /// `open`, `closed` or `merged` (`unknown`: a value this build does not know).
+    pub state: PullStatus,
     /// Its head when read (for a closed one: the head it was closed at).
     pub head_sha: Option<String>,
     pub closed_at: Option<DateTime<Utc>>,
@@ -123,11 +124,12 @@ fn follow(list: &[&ReviewRecord], start: usize, first: &EarlierRef, tracked: boo
         let Some(u) = &r.follow_up else {
             return unknown("A later review covered the whole pull request afresh (not as a follow-up), so its lines were not followed after that.", Some(r.id));
         };
-        if u.lines_changed.contains(first) {
-            return (Outcome::Addressed, "A later follow-up found that the new commits changed its lines, and did not find it again. Whether the problem is gone was not checked.".into(), Some(r.id));
-        }
+        // Found again first: a follow-up that both changed its lines and
+        // found it again has not seen it addressed.
         if u.already_reported.iter().any(|s| &s.first == first) {
             seen = Seen::FoundAgain(j);
+        } else if u.lines_changed.contains(first) {
+            return (Outcome::Addressed, "A later follow-up found that the new commits changed its lines, and did not find it again. Whether the problem is gone was not checked.".into(), Some(r.id));
         } else if u.carried.contains(first) {
             seen = Seen::Untouched(j);
         } else if !tracked {
@@ -138,7 +140,6 @@ fn follow(list: &[&ReviewRecord], start: usize, first: &EarlierRef, tracked: boo
             return unknown("A later review did not say what became of it.", Some(r.id));
         }
     }
-    let last = list.last().map(|r| r.id);
     let told_by = match seen {
         Seen::Reported => None,
         Seen::FoundAgain(j) | Seen::Untouched(j) => Some(list[j].id),
@@ -151,15 +152,17 @@ fn follow(list: &[&ReviewRecord], start: usize, first: &EarlierRef, tracked: boo
     let Some(state) = state else {
         return unknown("Whether the pull request is still open has not been read from GitHub (not yet, or it could not be).", told_by);
     };
-    match state.state.as_str() {
-        "open" => match seen {
+    match state.state {
+        PullStatus::Open => match seen {
             Seen::Reported => unknown("No later review of this pull request yet.", None),
             _ => (Outcome::StillThere, format!("{how}, and the pull request was open when last read ({}).", day(Some(state.checked_at))), told_by),
         },
-        verb @ ("merged" | "closed") => {
+        s @ (PullStatus::Merged | PullStatus::Closed) => {
+            let verb = s.name();
             let covered = state.head_sha.is_some() && state.head_sha == list.last().and_then(|r| r.head_sha.clone());
             if !covered {
-                return unknown(&format!("The pull request was {verb} after commits no review here covered, so whether its lines changed is not known."), told_by.or(last));
+                // `told_by` stays a later review only: never the finding's own.
+                return unknown(&format!("The pull request was {verb} after commits no review here covered, so whether its lines changed is not known."), told_by);
             }
             let what = match seen {
                 Seen::Reported => format!("The pull request was {verb} at the head this review covered, so no later commit changed its lines."),
@@ -167,7 +170,7 @@ fn follow(list: &[&ReviewRecord], start: usize, first: &EarlierRef, tracked: boo
             };
             (Outcome::LeftAsIs, what, told_by)
         }
-        _ => unknown("The pull request's state could not be read.", told_by),
+        PullStatus::Unknown => unknown("The pull request's state could not be read.", told_by),
     }
 }
 
@@ -272,7 +275,7 @@ mod tests {
     }
 
     fn state(s: &str, head: &str) -> HashMap<PullKey, PullState> {
-        HashMap::from([(pull_key("ann/shop", 12), PullState { repository: "ann/shop".into(), number: 12, state: s.into(), head_sha: Some(head.into()), closed_at: None, checked_at: t(100) })])
+        HashMap::from([(pull_key("ann/shop", 12), PullState { repository: "ann/shop".into(), number: 12, state: PullStatus::parse(s), head_sha: Some(head.into()), closed_at: None, checked_at: t(100) })])
     }
 
     fn of(o: &Outcomes, n: u128, id: &str) -> Outcome {
@@ -340,6 +343,27 @@ mod tests {
         let mut pasted = r(5, 0, "h", vec![f("f-1", None)], None);
         pasted.source = "pasted".into();
         assert!(outcomes(&[pasted], &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_finding_found_again_is_never_addressed_and_told_by_is_never_its_own_review() {
+        // A follow-up that lists it both as found again and as lines changed
+        // (the record does not rule it out): found again, not addressed.
+        let first = r(1, 0, "h1", vec![f("f-1", Some("confirmed"))], None);
+        let both = r(2, 10, "h2", vec![f("f-1", Some("confirmed"))], up(1, false, vec![("f-1", e(1, "f-1"))], vec![e(1, "f-1")], vec![]));
+        let o = outcomes(&[first.clone(), both], &state("open", "h2"));
+        assert_eq!(of(&o, 1, "f-1"), Outcome::StillThere);
+        // Closed after commits no review covered, with no later review: the
+        // later review that told is none, not the finding's own.
+        let o = outcomes(std::slice::from_ref(&first), &state("closed", "h9"));
+        let x = &o[&(Uuid::from_u128(1), "f-1".to_string())];
+        assert_eq!((x.outcome, x.told_by), (Outcome::Unknown, None));
+        // Every answer's told_by is a later review, never the reporting one.
+        for s in [state("open", "h1"), state("merged", "h1"), state("closed", "h9"), HashMap::new()] {
+            assert!(outcomes(std::slice::from_ref(&first), &s).values().all(|x| x.told_by != Some(Uuid::from_u128(1))));
+        }
+        // A state this build does not know: unknown.
+        assert_eq!(of(&outcomes(std::slice::from_ref(&first), &state("draft", "h1")), 1, "f-1"), Outcome::Unknown);
     }
 
     #[test]

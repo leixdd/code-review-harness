@@ -69,7 +69,11 @@ const CURSOR = () => {
   let finding = null;
   const list = given ? [{ id: given }] : (await (await p.request.get(base + "/api/reviews")).json()).reviews.filter((x) => x.status === "done");
   // A review whose findings have outcomes first (a pull request's), then any.
-  const outcomesOf = async (id) => (await (await p.request.get(`${base}/api/insights/reviews/${id}/outcomes`)).json()).outcomes || [];
+  // A review that cannot answer (not finished, not there) is passed over.
+  const outcomesOf = async (id) => {
+    const r = await p.request.get(`${base}/api/insights/reviews/${id}/outcomes`);
+    return r.ok() ? (await r.json()).outcomes || [] : [];
+  };
   for (const wanted of [true, false]) {
     for (const r of list) {
       if (wanted && !(await outcomesOf(r.id)).some((o) => o.outcome !== "unknown")) continue;

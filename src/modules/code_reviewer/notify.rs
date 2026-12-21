@@ -16,12 +16,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// `follows`: the earlier review a follow-up follows (null for a first review).
-pub fn queued(id: Uuid, stored: &StoredRequest, trigger: &str, queued_ahead: i64, follows: Option<Uuid>) -> Value {
-    let pull = match (&stored.pull_repo, stored.pull_number) {
+fn pull_of(stored: &StoredRequest) -> Value {
+    match (&stored.pull_repo, stored.pull_number) {
         (Some(repo), Some(number)) => json!({ "repo": repo, "number": number }),
         _ => Value::Null,
-    };
-    json!({ "id": id, "pull": pull, "trigger": trigger, "queued_ahead": queued_ahead, "follows": follows })
+    }
+}
+
+pub fn queued(id: Uuid, stored: &StoredRequest, trigger: &str, queued_ahead: i64, follows: Option<Uuid>) -> Value {
+    json!({ "id": id, "pull": pull_of(stored), "trigger": trigger, "queued_ahead": queued_ahead, "follows": follows })
 }
 
 pub fn id(id: Uuid) -> Value {
@@ -36,10 +39,12 @@ pub fn progress(id: Uuid, p: &Progress) -> Value {
     json!({ "id": id, "batches_done": p.batches_done, "batches_total": p.batches_total, "checks_done": p.checks_done, "checks_total": p.checks_total })
 }
 
-pub fn finished(id: Uuid, review: &Review, posted_url: Option<&str>) -> Value {
+/// `pull`: the pull request reviewed (`{repo, number}`), else null, so a
+/// listener can tell whether a follow-up concerns what it shows.
+pub fn finished(id: Uuid, stored: &StoredRequest, review: &Review, posted_url: Option<&str>) -> Value {
     // A follow-up's counts: new, already reported, earlier lines changed.
     let counts = review.follow_up.as_ref().map(|u| super::model::follow_up_counts(u, &review.findings));
-    json!({ "id": id, "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url, "follow_up_counts": counts })
+    json!({ "id": id, "pull": pull_of(stored), "status": "done", "headline": review.headline(), "findings": review.findings.len(), "posted_url": posted_url, "follow_up_counts": counts })
 }
 
 pub fn failed(id: Uuid) -> Value {
@@ -138,8 +143,11 @@ mod tests {
                           "suggestion": null, "source": "review-changes", "check": null}],
         }))
         .unwrap();
-        let v = finished(Uuid::nil(), &review, None);
-        assert_eq!(keys(&v), ["findings", "follow_up_counts", "headline", "id", "posted_url", "status"]);
+        let v = finished(Uuid::nil(), &StoredRequest::default(), &review, None);
+        assert_eq!(keys(&v), ["findings", "follow_up_counts", "headline", "id", "posted_url", "pull", "status"]);
+        assert_eq!(v["pull"], Value::Null);
+        let pull = StoredRequest { pull_repo: Some("o/n".into()), pull_number: Some(4), ..StoredRequest::default() };
+        assert_eq!(finished(Uuid::nil(), &pull, &review, None)["pull"], json!({"repo": "o/n", "number": 4}));
         assert_eq!((v["findings"].as_u64(), &v["follow_up_counts"]), (Some(1), &Value::Null));
         assert!(!v.to_string().contains("COMMENT-TEXT") && !v.to_string().contains("TITLE-TEXT"), "{v}");
     }

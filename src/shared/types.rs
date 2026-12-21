@@ -645,11 +645,44 @@ pub struct Comparison {
     pub diff: String,
 }
 
+/// Whether a pull request is open, closed without merging, or merged.
+/// Anything else read back (a value stored by a later version) is
+/// `Unknown`, never mistaken for one of the three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullStatus {
+    Open,
+    Closed,
+    Merged,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PullStatus {
+    pub fn name(self) -> &'static str {
+        match self {
+            PullStatus::Open => "open",
+            PullStatus::Closed => "closed",
+            PullStatus::Merged => "merged",
+            PullStatus::Unknown => "unknown",
+        }
+    }
+
+    /// The status a word names; `Unknown` for any other.
+    pub fn parse(s: &str) -> PullStatus {
+        match s {
+            "open" => PullStatus::Open,
+            "closed" => PullStatus::Closed,
+            "merged" => PullStatus::Merged,
+            _ => PullStatus::Unknown,
+        }
+    }
+}
+
 /// Where a pull request stands now (`GitHost::pull_state`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PullState {
-    /// `open`, `closed` (closed without merging) or `merged`.
-    pub state: String,
+    pub state: PullStatus,
     /// The commit at its head (at closing, for a closed one).
     pub head_sha: String,
     /// When it was closed or merged; `None` while open.
@@ -660,9 +693,13 @@ pub struct PullState {
 /// on it (`GitHost::review_comments`). Only counts: no author, no text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommentReactions {
+    /// The host's id of the review the comment belongs to
+    /// (`pull_request_review_id`), when the answer gives it.
+    pub review_id: Option<u64>,
     pub path: String,
-    /// The line it was posted on (GitHub's `original_line`, which stays
-    /// when later commits make the comment outdated).
+    /// The line it was posted on: GitHub's `original_line`, which stays
+    /// when later commits make the comment outdated (its `line` is then
+    /// null); `line` only when `original_line` is missing.
     pub line: Option<u32>,
     /// `+1` reactions.
     pub up: u32,

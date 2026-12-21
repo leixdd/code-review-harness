@@ -32,13 +32,15 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 - `left_as_is`: merged or closed at the head the last review covered, the finding still there.
 - `unknown`: no later review, a whole review after a force-push that did not find it, a fresh whole review after it, a rejected finding a later follow-up did not follow, closed after commits no review covered, or the state not read.
 
-Worked out each time it is asked (decided by the implementer): a later follow-up changes an earlier answer with nothing stored to correct. A finding a follow-up found again has the first one's outcome (`first`) and is counted once.
+Worked out each time it is asked (decided by the implementer): a later follow-up changes an earlier answer with nothing stored to correct. Every endpoint works it out from the pull request's whole history (one read for all the pull requests in view), so a finding reads the same in a list as on its own. A finding a follow-up found again has the first one's outcome (`first`) and is counted once.
 
 **Reading GitHub** (`jobs.rs`), with the shell's git host (the code reviewer's GitHub and token), at most once a minute checking whether each job is due (its last run is in `github_reads`):
 
 - pull request states every `REVIEWER_PULL_STATES_MINS` (60; 0 off): one list of open pull requests per repository with one reviewed in the last 90 days; one read of a pull request that left it (then not again while closed);
 - reactions every `REVIEWER_REACTIONS_MINS` (60; 0 off), for reviews posted in the last `REVIEWER_REACTIONS_DAYS` (14): one list of each posted review's comments; `+1` and `-1` counts only, matched to findings by the draft's path and line (two on one line are not guessed);
-- a run stops while GitHub's rate limit as last seen is under 500 before its reset.
+- a comment is matched by the review it belongs to, its path and the line it was posted on (`original_line`: GitHub sets `line` to null once new commits make it outdated);
+- a run stops while GitHub's rate limit as last seen is under 500 before its reset (with no reset time, for an hour after it was seen); one failed read or write is logged and the rest are still read;
+- whether a state or a count changed is decided by one conditional upsert, so two runs at once never both publish it.
 
 Reactions are marks of their own (source `github`), never merged into the page's marks (source `page`): both are answered and shown.
 
@@ -57,7 +59,7 @@ Outcomes are not stored. Nothing about a review is copied here: the records are 
 
 ## With other modules
 
-It imports none. It declares in `mod.rs` the plain functions it wants (`Reviews`: the reviews finished since a time, one finished review, the finished reviews of one pull request, the queue now); the shell builds them on the code reviewer's `finished_since`, `finished_one`, `finished_of_pull` and `queue_now` when both are on, and hands it the git host to read (`GitHubReads`). With the code reviewer off it still answers, with no reviews (`reviews_available: false`, `queue: null`).
+It imports none. It declares in `mod.rs` the plain functions it wants (`Reviews`: the reviews finished since a time, one finished review, the finished reviews of given pull requests, the queue now); the shell builds them on the code reviewer's `finished_since`, `finished_one`, `finished_of_pulls` and `queue_now` when both are on, and hands it the git host to read (`GitHubReads`). With the code reviewer off it still answers, with no reviews (`reviews_available: false`, `queue: null`).
 
 In the page it offers the code reviewer's finding cards their mark buttons, outcome badges and reactions through the registry (`provide("insights.feedback", feedbackFor)`); the review page shows them only when the hook is there.
 

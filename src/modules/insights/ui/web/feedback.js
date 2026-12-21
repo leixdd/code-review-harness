@@ -71,31 +71,44 @@ export function feedbackFor(reviewId) {
     paintAll();
   }
 
+  // Answers can arrive out of order: only the newest request's is used.
+  let asked = 0;
   async function loadOutcomes() {
+    const mine = ++asked;
+    let r = null;
     try {
-      const r = await get(`/insights/reviews/${encodeURIComponent(reviewId)}/outcomes`);
-      outcomes.clear();
-      reactions.clear();
+      r = await get(`/insights/reviews/${encodeURIComponent(reviewId)}/outcomes`);
+    } catch {
+      // Not finished yet, or not there: no badge (the marks say their own errors).
+    }
+    if (mine !== asked) return;
+    outcomes.clear();
+    reactions.clear();
+    found = r !== null;
+    if (r) {
       for (const o of r.outcomes) outcomes.set(o.finding_id, o);
       for (const x of r.reactions) reactions.set(x.finding_id, x);
       pull = r.pull;
-      found = true;
-    } catch {
-      // Not finished, or not there: no badge (the marks say their own errors).
-      found = false;
     }
     paintAll();
   }
+
+  const samePull = (repo, number) => pull && String(repo).toLowerCase() === String(pull.repository).toLowerCase() && number === pull.number;
 
   function heardReactions(d) {
     if (d && d.review_id === reviewId) loadOutcomes();
   }
   function heardOutcomes(d) {
-    if (d && pull && String(d.repository).toLowerCase() === String(pull.repository).toLowerCase() && d.pull_number === pull.number) loadOutcomes();
+    if (d && samePull(d.repository, d.pull_number)) loadOutcomes();
   }
-  // A follow-up finishing may change what is known of earlier findings.
+  // This review finishing (it was opened while it ran), or a follow-up of
+  // its pull request finishing, which may change what is known of its findings.
   function heardFinished(d) {
-    if (d && d.follow_up_counts && pull) loadOutcomes();
+    if (!d) return;
+    if (d.id === reviewId) {
+      if (drawn) loadOutcomes();
+    }
+    else if (d.follow_up_counts && d.pull && samePull(d.pull.repo, d.pull.number)) loadOutcomes();
   }
 
   function heard(d) {
@@ -107,7 +120,7 @@ export function feedbackFor(reviewId) {
 
   function resync() {
     load();
-    loadOutcomes();
+    if (drawn) loadOutcomes();
   }
 
   on("insights.feedback", heard);
@@ -116,9 +129,16 @@ export function feedbackFor(reviewId) {
   on("review.finished", heardFinished);
   on("live.resync", resync);
   load();
-  loadOutcomes();
+  // Outcomes are asked for once a finding is drawn (a review's findings are
+  // drawn when it is done), so a running review's page asks nothing it
+  // cannot answer.
+  let drawn = false;
 
   function node(findingId) {
+    if (!drawn) {
+      drawn = true;
+      loadOutcomes();
+    }
     const useful = h("button", { type: "button", class: "fb-button fb-useful", "aria-pressed": "false" }, "Useful");
     const wrong = h("button", { type: "button", class: "fb-button fb-wrong", "aria-pressed": "false" }, "Wrong");
     const note = h("span", { class: "muted small fb-note", role: "status" });

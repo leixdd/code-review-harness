@@ -20,7 +20,7 @@ use super::outcomes::{pull_key, PullKey};
 use super::{db, InsightsState};
 use crate::pipeline::record::ReviewRecord;
 use crate::shared::github::{last_rate_limit, GitHost, RateLimit};
-use crate::shared::types::CommentReactions;
+use crate::shared::types::{CommentReactions, PullStatus};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -51,9 +51,21 @@ impl GitHubReads {
     }
 }
 
-/// Whether the rate limit last seen leaves too little to read now.
+/// How long a low rate limit with no reset time is believed: after that
+/// the jobs read again (and see a fresh one), so they never wait forever.
+pub const NO_RESET_HOLD_MINS: i64 = 60;
+
+/// Whether the rate limit last seen leaves too little to read now: under
+/// `RESERVE` before its reset, or, with no reset time, for an hour after
+/// it was seen.
 pub fn rate_low(seen: Option<&RateLimit>, now: DateTime<Utc>) -> bool {
-    seen.is_some_and(|r| r.remaining < RESERVE && r.resets_at.is_none_or(|t| t > now))
+    seen.is_some_and(|r| {
+        r.remaining < RESERVE
+            && match r.resets_at {
+                Some(t) => t > now,
+                None => now - r.seen_at < Duration::minutes(NO_RESET_HOLD_MINS),
+            }
+    })
 }
 
 /// Whether a job that last ran at `last` is due again.
@@ -62,11 +74,17 @@ pub fn due(last: Option<DateTime<Utc>>, mins: u64, now: DateTime<Utc>) -> bool {
 }
 
 /// The findings the listed comments are on, with their counts: a comment
-/// is matched to the draft's comment at the same path and line, and only
-/// when exactly one is there (two findings on one line are not guessed).
-pub fn match_comments(drafted: &[(String, String, u32)], listed: &[CommentReactions]) -> Vec<(String, u32, u32)> {
+/// of this posted review (`host_review_id`; one of another review is left
+/// out) is matched to the draft's comment at the same path and the line it
+/// was posted on (GitHub's `original_line`: its current `line` moves or
+/// goes null after new commits), and only when exactly one is there (two
+/// findings on one line are not guessed).
+pub fn match_comments(drafted: &[(String, String, u32)], host_review_id: u64, listed: &[CommentReactions]) -> Vec<(String, u32, u32)> {
     let mut out: Vec<(String, u32, u32)> = Vec::new();
     for c in listed {
+        if c.review_id.is_some_and(|id| id != host_review_id) {
+            continue;
+        }
         let Some(line) = c.line else { continue };
         let mut at = drafted.iter().filter(|(_, path, l)| *path == c.path && *l == line);
         if let (Some((id, _, _)), None) = (at.next(), at.next()) {
@@ -132,15 +150,38 @@ fn reviewed_pulls(records: &[ReviewRecord]) -> BTreeMap<String, (String, Vec<u64
     by
 }
 
+/// What to do about one reviewed pull request: store it open with the
+/// head the open list gave; skip it (closed or merged before, and still
+/// not open: final, not read again); or read it once to know whether it
+/// was merged or closed.
+#[derive(Debug, PartialEq)]
+pub enum StateStep {
+    Open(String),
+    Skip,
+    Read,
+}
+
+pub fn state_step(open_head: Option<&String>, stored: Option<PullStatus>) -> StateStep {
+    match (open_head, stored) {
+        (Some(head), _) => StateStep::Open(head.clone()),
+        (None, Some(PullStatus::Closed | PullStatus::Merged)) => StateStep::Skip,
+        (None, _) => StateStep::Read,
+    }
+}
+
 /// Reads the states of the pull requests reviewed in the last 90 days;
-/// publishes `insights.outcomes` for each whose state changed.
+/// publishes `insights.outcomes` for each whose state changed. A host error
+/// or a failed write for one is logged and the others are still read.
 pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> anyhow::Result<()> {
     let Some(reviews) = &state.reviews else { return Ok(()) };
-    let (records, _) = (reviews.finished_since)(Utc::now() - Duration::days(STATE_DAYS)).await?;
+    let (records, more) = (reviews.finished_since)(Utc::now() - Duration::days(STATE_DAYS)).await?;
+    if more {
+        eprintln!("insights: more reviews finished in the last {STATE_DAYS} days than are read at once; the pull requests of the oldest are not read now");
+    }
     let pulls = reviewed_pulls(&records);
     let keys: Vec<PullKey> = pulls.values().flat_map(|(repo, ns)| ns.iter().map(|n| pull_key(repo, *n))).collect();
-    let stored: HashMap<PullKey, String> = db::pull_states(&state.pool, &keys).await?.into_iter().map(|s| (pull_key(&s.repository, s.number), s.state)).collect();
-    for (repo, numbers) in pulls.into_values() {
+    let stored: HashMap<PullKey, PullStatus> = db::pull_states(&state.pool, &keys).await?.into_iter().map(|s| (pull_key(&s.repository, s.number), s.state)).collect();
+    'repos: for (repo, numbers) in pulls.into_values() {
         if rate_low(last_rate_limit().as_ref(), Utc::now()) {
             eprintln!("insights: stopped reading pull request states: GitHub's rate limit is low");
             break;
@@ -155,14 +196,13 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
             }
         };
         for n in numbers {
-            let before = stored.get(&pull_key(&repo, n));
-            let (now_state, head, closed_at) = match open.get(&n) {
-                Some(head) => ("open".to_string(), Some(head.clone()), None),
-                // Closed or merged before: final unless it is open again.
-                None if before.is_some_and(|s| s != "open") => continue,
-                None => {
+            let (now_state, head, closed_at) = match state_step(open.get(&n), stored.get(&pull_key(&repo, n)).copied()) {
+                StateStep::Open(head) => (PullStatus::Open, Some(head), None),
+                StateStep::Skip => continue,
+                StateStep::Read => {
                     if rate_low(last_rate_limit().as_ref(), Utc::now()) {
-                        break;
+                        eprintln!("insights: stopped reading pull request states: GitHub's rate limit is low");
+                        break 'repos;
                     }
                     let host = reads.host.clone();
                     let name = repo.clone();
@@ -175,9 +215,13 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
                     }
                 }
             };
-            let was = db::set_pull_state(&state.pool, &repo, n, &now_state, head.as_deref(), closed_at).await?;
-            if was.as_deref() != Some(now_state.as_str()) {
-                state.events.publish("insights.outcomes", json!({"repository": repo, "pull_number": n, "state": now_state}));
+            if now_state == PullStatus::Unknown {
+                continue;
+            }
+            match db::set_pull_state(&state.pool, &repo, n, now_state, head.as_deref(), closed_at).await {
+                Ok(true) => state.events.publish("insights.outcomes", json!({"repository": repo, "pull_number": n, "state": now_state})),
+                Ok(false) => {}
+                Err(e) => eprintln!("insights: the state of pull request #{n} of {repo} could not be stored: {e}"),
             }
         }
     }
@@ -186,11 +230,15 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
 
 /// Reads the reactions on the line comments of the reviews posted in the
 /// last `reactions_days`; publishes `insights.reactions` for each review
-/// whose counts changed.
+/// whose counts changed. A host error or a failed write is logged and the
+/// rest still read.
 pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyhow::Result<()> {
     let Some(reviews) = &state.reviews else { return Ok(()) };
     let since = Utc::now() - Duration::days(reads.reactions_days);
-    let (records, _) = (reviews.finished_since)(since).await?;
+    let (records, more) = (reviews.finished_since)(since).await?;
+    if more {
+        eprintln!("insights: more reviews finished in the last {} days than are read at once; the reactions on the oldest are not read now", reads.reactions_days);
+    }
     for r in records.iter().filter(|r| r.status == "done" && r.posted_at.is_some_and(|t| t >= since)) {
         let (Some(posted), Some(repo), Some(number)) = (&r.posted, &r.repository, r.pull_number) else { continue };
         let Some(host_id) = posted.host_review_id else { continue };
@@ -210,10 +258,16 @@ pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyho
                 continue;
             }
         };
-        let matched = match_comments(&posted.comments, &listed);
-        let changed = db::set_reactions(&state.pool, r.id, &matched).await?;
-        if !changed.is_empty() {
-            state.events.publish("insights.reactions", json!({"review_id": r.id, "findings": changed.len()}));
+        let mut changed = 0;
+        for (finding, up, down) in match_comments(&posted.comments, host_id, &listed) {
+            match db::set_reaction(&state.pool, r.id, &finding, up, down).await {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(e) => eprintln!("insights: the reactions on {finding} of review {} could not be stored: {e}", r.id),
+            }
+        }
+        if changed > 0 {
+            state.events.publish("insights.reactions", json!({"review_id": r.id, "findings": changed}));
         }
     }
     Ok(())
@@ -245,16 +299,156 @@ mod tests {
         assert!(rate_low(Some(&seen(100, Some("2026-12-21T12:30:00Z"))), now));
         // Reset since: the window is new.
         assert!(!rate_low(Some(&seen(100, Some("2026-12-21T11:59:00Z"))), now));
+        // No reset time: believed for an hour after it was seen, not forever.
         assert!(rate_low(Some(&seen(100, None)), now));
+        let old = RateLimit { seen_at: t("2026-12-21T10:30:00Z"), ..seen(100, None) };
+        assert!(!rate_low(Some(&old), now));
     }
 
     #[test]
     fn comments_are_matched_by_place_and_two_on_one_line_are_not_guessed() {
         let drafted = vec![("f-1".to_string(), "a.ts".to_string(), 3), ("f-2".to_string(), "b.ts".to_string(), 7), ("f-3".to_string(), "b.ts".to_string(), 7), ("f-4".to_string(), "c.ts".to_string(), 1)];
-        let c = |path: &str, line: Option<u32>, up, down| CommentReactions { path: path.into(), line, up, down };
-        let listed = vec![c("a.ts", Some(3), 2, 1), c("b.ts", Some(7), 5, 0), c("b.ts", Some(7), 0, 5), c("z.ts", Some(1), 1, 0), c("c.ts", None, 1, 0)];
-        assert_eq!(match_comments(&drafted, &listed), [("f-1".to_string(), 2, 1)]);
+        let c = |review: Option<u64>, path: &str, line: Option<u32>, up, down| CommentReactions { review_id: review, path: path.into(), line, up, down };
+        let listed = vec![c(Some(9), "a.ts", Some(3), 2, 1), c(Some(9), "b.ts", Some(7), 5, 0), c(Some(9), "b.ts", Some(7), 0, 5), c(Some(9), "z.ts", Some(1), 1, 0), c(Some(9), "c.ts", None, 1, 0)];
+        assert_eq!(match_comments(&drafted, 9, &listed), [("f-1".to_string(), 2, 1)]);
+        // A comment of another review at the same place is not this one's.
+        assert!(match_comments(&drafted, 9, &[c(Some(8), "a.ts", Some(3), 4, 0)]).is_empty());
         // A comment left out of an edited post is simply not listed.
-        assert!(match_comments(&drafted, &[]).is_empty());
+        assert!(match_comments(&drafted, 9, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_outdated_comment_is_matched_by_the_line_it_was_posted_on() {
+        // GitHub's shape after new commits: `line` null, `original_line` kept.
+        let v = serde_json::json!([{"pull_request_review_id": 9, "path": "a.ts", "line": null, "original_line": 3, "original_commit_id": "c1", "commit_id": "c2", "reactions": {"+1": 1, "-1": 2, "total_count": 3}},
+                                   {"pull_request_review_id": 9, "path": "a.ts", "line": 3, "original_line": 9, "reactions": {"+1": 7, "-1": 0, "total_count": 7}}]);
+        let listed: Vec<CommentReactions> = serde_json::from_value::<Vec<serde_json::Value>>(v)
+            .unwrap()
+            .iter()
+            .map(|c| CommentReactions {
+                review_id: c["pull_request_review_id"].as_u64(),
+                path: c["path"].as_str().unwrap().into(),
+                line: c["original_line"].as_u64().or(c["line"].as_u64()).map(|n| n as u32),
+                up: c["reactions"]["+1"].as_u64().unwrap() as u32,
+                down: c["reactions"]["-1"].as_u64().unwrap() as u32,
+            })
+            .collect();
+        let drafted = vec![("f-1".to_string(), "a.ts".to_string(), 3), ("f-2".to_string(), "a.ts".to_string(), 9)];
+        // The comment now shown on line 3 was posted on line 9: it is f-2's.
+        assert_eq!(match_comments(&drafted, 9, &listed), [("f-1".to_string(), 1, 2), ("f-2".to_string(), 7, 0)]);
+    }
+
+    #[test]
+    fn a_pull_request_is_read_once_when_it_leaves_the_open_list_and_not_again_while_closed() {
+        let head = "h".to_string();
+        assert_eq!(state_step(Some(&head), None), StateStep::Open("h".into()));
+        // Closed before and open again (reopened): open.
+        assert_eq!(state_step(Some(&head), Some(PullStatus::Merged)), StateStep::Open("h".into()));
+        assert_eq!(state_step(None, Some(PullStatus::Open)), StateStep::Read);
+        assert_eq!(state_step(None, None), StateStep::Read);
+        assert_eq!(state_step(None, Some(PullStatus::Closed)), StateStep::Skip);
+        assert_eq!(state_step(None, Some(PullStatus::Merged)), StateStep::Skip);
+        assert_eq!(state_step(None, Some(PullStatus::Unknown)), StateStep::Read);
+    }
+
+    /// The `insights.outcomes` events published so far, as (number, state).
+    async fn drain(heard: &mut crate::server::events::Subscription) -> Vec<(u64, String)> {
+        let mut got = Vec::new();
+        while let Ok(crate::server::events::Received::Event(e)) = tokio::time::timeout(std::time::Duration::from_millis(50), heard.next()).await {
+            got.push((e.data["pull_number"].as_u64().unwrap(), e.data["state"].as_str().unwrap().to_string()));
+        }
+        got.sort();
+        got
+    }
+
+    /// A git host whose open pull requests and states the test sets, and
+    /// that counts the reads of one pull request's state.
+    struct Host {
+        open: std::sync::Mutex<Vec<(u64, &'static str)>>,
+        states: std::sync::Mutex<HashMap<u64, PullStatus>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+    impl GitHost for Host {
+        fn repository(&self, _: &str) -> anyhow::Result<crate::shared::types::RepoInfo> {
+            unreachable!()
+        }
+        fn open_pulls(&self, _: &str) -> anyhow::Result<Vec<crate::shared::types::PullRequest>> {
+            let now = Utc::now();
+            Ok(self.open.lock().unwrap().iter().map(|(n, h)| crate::shared::types::PullRequest { number: *n, title: "t".into(), author: "a".into(), draft: false, head_sha: h.to_string(), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now }).collect())
+        }
+        fn pull(&self, _: &str, _: u64) -> anyhow::Result<crate::shared::types::PullRequest> {
+            unreachable!()
+        }
+        fn pull_diff(&self, _: &str, _: u64) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        fn file_at(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+            unreachable!()
+        }
+        fn post_review(&self, _: &str, _: u64, _: &crate::shared::types::ReviewPost) -> anyhow::Result<crate::shared::types::PostedReview> {
+            unreachable!()
+        }
+        fn pull_state(&self, _: &str, n: u64) -> anyhow::Result<crate::shared::types::PullState> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let state = *self.states.lock().unwrap().get(&n).ok_or_else(|| anyhow::anyhow!("no such pull request"))?;
+            Ok(crate::shared::types::PullState { state, head_sha: "hz".into(), closed_at: Some(Utc::now()) })
+        }
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` is set.
+    #[test]
+    fn states_are_read_open_to_closed_not_again_while_closed_and_reopened_with_one_event_per_change() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            let repo = format!("test/jobs-{}", uuid::Uuid::new_v4().simple());
+            let records: Vec<ReviewRecord> = [7u64, 8]
+                .iter()
+                .map(|n| {
+                    let row = crate::pipeline::record::Row { id: uuid::Uuid::new_v4(), status: "done".into(), created_at: Utc::now(), started_at: None, finished_at: Some(Utc::now()), source: "pull".into(), repository: Some(repo.clone()), pull_number: Some(*n), trigger: "auto".into(), cost_usd: None, follows: None, head_sha: None, posted_at: None, posted_url: None };
+                    crate::pipeline::record::record(row, None, None, None)
+                })
+                .collect();
+            let records = Arc::new(records);
+            let finished: super::super::FinishedSince = Arc::new(move |_| {
+                let r = records.clone();
+                Box::pin(async move { Ok(((*r).clone(), false)) })
+            });
+            let none_one: Arc<dyn Fn(uuid::Uuid) -> super::super::Answer<Option<ReviewRecord>> + Send + Sync> = Arc::new(|_| Box::pin(async { Ok(None) }));
+            let none_pull: super::super::OfPulls = Arc::new(|_| Box::pin(async { Ok((Vec::new(), false)) }));
+            let queue: Arc<dyn Fn() -> super::super::Answer<super::super::QueueNow> + Send + Sync> = Arc::new(|| Box::pin(async { anyhow::bail!("not here") }));
+            let reviews = super::super::Reviews { finished_since: finished, finished_one: none_one, of_pulls: none_pull, queue_now: queue };
+            let host = Arc::new(Host { open: std::sync::Mutex::new(vec![(7, "h7"), (8, "h8")]), states: std::sync::Mutex::new(HashMap::new()), reads: Default::default() });
+            let reads = GitHubReads { host: host.clone(), reactions_mins: 0, reactions_days: 14, states_mins: 1 };
+            let events = crate::server::events::Events::new();
+            let mut heard = events.subscribe();
+            let state = InsightsState { pool: pool.clone(), events, reviews: Some(reviews), reads: Some(reads.clone()) };
+            // Both open: stored, one event each; no single read.
+            read_pull_states(&state, &reads).await.unwrap();
+            assert_eq!(drain(&mut heard).await, [(7, "open".to_string()), (8, "open".to_string())]);
+            // Unchanged: no event.
+            read_pull_states(&state, &reads).await.unwrap();
+            assert!(drain(&mut heard).await.is_empty());
+            assert_eq!(host.reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+            // #8 merged: read once, one event; then not read again while closed.
+            *host.open.lock().unwrap() = vec![(7, "h7")];
+            host.states.lock().unwrap().insert(8, PullStatus::Merged);
+            read_pull_states(&state, &reads).await.unwrap();
+            assert_eq!(drain(&mut heard).await, [(8, "merged".to_string())]);
+            read_pull_states(&state, &reads).await.unwrap();
+            assert!(drain(&mut heard).await.is_empty());
+            assert_eq!(host.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let stored = db::pull_states(&pool, &[pull_key(&repo, 8)]).await.unwrap();
+            assert_eq!((stored[0].state, stored[0].head_sha.as_deref()), (PullStatus::Merged, Some("hz")));
+            // Reopened: open again, one event.
+            *host.open.lock().unwrap() = vec![(7, "h7"), (8, "h8b")];
+            read_pull_states(&state, &reads).await.unwrap();
+            assert_eq!(drain(&mut heard).await, [(8, "open".to_string())]);
+            sqlx::query("DELETE FROM pull_states WHERE repository = $1").bind(&repo).execute(&pool).await.unwrap();
+        });
     }
 }

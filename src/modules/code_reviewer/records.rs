@@ -104,19 +104,28 @@ pub async fn finished_one(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Review
     Ok(sqlx::query_as::<_, RecordRow>(sql).bind(id).fetch_optional(pool).await?.map(to_record))
 }
 
-/// The finished reviews (done or failed) of one pull request, oldest
-/// first: what a later review said about an earlier one's findings. At
-/// most `MAX_RECORDS` (the newest).
-pub async fn finished_of_pull(pool: &PgPool, repo: &str, number: u64) -> sqlx::Result<Vec<ReviewRecord>> {
+/// The finished reviews (done or failed) of these pull requests
+/// (`owner/name` in any case, number), oldest first (ties by id); at most
+/// `MAX_RECORDS` (the newest), and whether more were left out. One query
+/// for all of them, on the index of migration 1008.
+pub async fn finished_of_pulls(pool: &PgPool, pulls: &[(String, u64)]) -> sqlx::Result<(Vec<ReviewRecord>, bool)> {
+    if pulls.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let repos: Vec<String> = pulls.iter().map(|(r, _)| r.to_lowercase()).collect();
+    let numbers: Vec<String> = pulls.iter().map(|(_, n)| n.to_string()).collect();
+    // The expressions are the index's, so it is used.
     let sql = concat!(
         "SELECT ",
         record_columns!(),
-        " FROM reviews WHERE status IN ('done', 'failed') AND lower(request->>'pull_repo') = lower($1) AND request->>'pull_number' = $2",
-        " ORDER BY finished_at DESC, id LIMIT $3"
+        " FROM reviews WHERE status IN ('done', 'failed') AND (lower(request->>'pull_repo'), request->>'pull_number') IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+        " ORDER BY finished_at DESC NULLS LAST, id DESC LIMIT $3"
     );
-    let mut rows: Vec<RecordRow> = sqlx::query_as(sql).bind(repo).bind(number.to_string()).bind(MAX_RECORDS).fetch_all(pool).await?;
+    let mut rows: Vec<RecordRow> = sqlx::query_as(sql).bind(repos).bind(numbers).bind(MAX_RECORDS + 1).fetch_all(pool).await?;
+    let more = rows.len() as i64 > MAX_RECORDS;
+    rows.truncate(MAX_RECORDS as usize);
     rows.reverse();
-    Ok(rows.into_iter().map(to_record).collect())
+    Ok((rows.into_iter().map(to_record).collect(), more))
 }
 
 /// The queue now: (queued, running, the limit on reviews running at once,
@@ -199,8 +208,20 @@ mod tests {
                 sqlx::query("INSERT INTO reviews (id, status, request, error, finished_at) VALUES ($1, 'failed', $2, 'x', $3)").bind(id).bind(pull(n)).bind(base + chrono::Duration::minutes(m)).execute(&pool).await.unwrap();
                 ids.push(id);
             }
-            let of = finished_of_pull(&pool, "o/records-test", 4).await.unwrap();
-            assert_eq!(of.iter().map(|r| r.id).collect::<Vec<_>>(), [p1, p2]);
+            let (of, more) = finished_of_pulls(&pool, &[("o/records-test".to_string(), 4)]).await.unwrap();
+            assert_eq!((of.iter().map(|r| r.id).collect::<Vec<_>>(), more), (vec![p1, p2], false));
+            let (both, _) = finished_of_pulls(&pool, &[("o/records-test".to_string(), 4), ("O/RECORDS-TEST".to_string(), 41)]).await.unwrap();
+            assert_eq!(both.iter().map(|r| r.id).collect::<Vec<_>>(), [p1, p2, other]);
+            assert!(finished_of_pulls(&pool, &[]).await.unwrap().0.is_empty());
+            // The same moment: oldest first means ties by id, ascending.
+            sqlx::query("UPDATE reviews SET finished_at = $2 WHERE id = ANY($1)").bind(vec![p1, p2]).bind(base + chrono::Duration::minutes(10)).execute(&pool).await.unwrap();
+            let (tied, _) = finished_of_pulls(&pool, &[("o/records-test".to_string(), 4)]).await.unwrap();
+            let mut want = vec![p1, p2];
+            want.sort();
+            assert_eq!(tied.iter().map(|r| r.id).collect::<Vec<_>>(), want);
+            // The index is there for the query.
+            let plan: Vec<String> = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = 'reviews_finished_pull'").fetch_all(&pool).await.unwrap();
+            assert_eq!(plan.len(), 1);
             let (queued, running, limit, _) = queue_now(&pool).await.unwrap();
             assert!(queued >= 0 && running >= 0 && (1..=16).contains(&limit));
             sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(&ids).execute(&pool).await.unwrap();

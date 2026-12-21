@@ -3,6 +3,7 @@
 
 use super::model::{Feedback, Mark, Reaction};
 use super::outcomes::{pull_key, PullKey, PullState};
+use crate::shared::types::PullStatus;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -56,7 +57,7 @@ struct StateRow {
 }
 
 fn to_state(r: StateRow) -> PullState {
-    PullState { repository: r.repository, number: r.number.max(0) as u64, state: r.state, head_sha: r.head_sha, closed_at: r.closed_at, checked_at: r.checked_at }
+    PullState { repository: r.repository, number: r.number.max(0) as u64, state: PullStatus::parse(&r.state), head_sha: r.head_sha, closed_at: r.closed_at, checked_at: r.checked_at }
 }
 
 /// The stored states of these pull requests (those read so far).
@@ -74,23 +75,36 @@ pub async fn pull_states(pool: &PgPool, keys: &[PullKey]) -> sqlx::Result<Vec<Pu
     Ok(rows.into_iter().map(to_state).collect())
 }
 
-/// Stores a pull request's state as read now; the state it had before,
-/// if it had one.
-pub async fn set_pull_state(pool: &PgPool, repository: &str, number: u64, state: &str, head_sha: Option<&str>, closed_at: Option<DateTime<Utc>>) -> sqlx::Result<Option<String>> {
+/// Stores a pull request's state as read now; whether its state changed
+/// (or it was stored the first time). Decided by one statement, so two
+/// writers at once never both say it changed: the upsert writes only when
+/// the state differs, and returns a row only then; the head and the time
+/// read are brought up to date otherwise.
+pub async fn set_pull_state(pool: &PgPool, repository: &str, number: u64, state: PullStatus, head_sha: Option<&str>, closed_at: Option<DateTime<Utc>>) -> sqlx::Result<bool> {
     let (repository, number) = pull_key(repository, number);
-    sqlx::query_scalar(
-        "WITH old AS (SELECT state FROM pull_states WHERE repository = $1 AND number = $2)
-         INSERT INTO pull_states (repository, number, state, head_sha, closed_at, checked_at) VALUES ($1, $2, $3, $4, $5, now())
+    let changed: Option<i32> = sqlx::query_scalar(
+        "INSERT INTO pull_states (repository, number, state, head_sha, closed_at, checked_at) VALUES ($1, $2, $3, $4, $5, now())
          ON CONFLICT (repository, number) DO UPDATE SET state = EXCLUDED.state, head_sha = EXCLUDED.head_sha, closed_at = EXCLUDED.closed_at, checked_at = now()
-         RETURNING (SELECT state FROM old)",
+         WHERE pull_states.state IS DISTINCT FROM EXCLUDED.state
+         RETURNING 1",
     )
-    .bind(repository)
+    .bind(&repository)
     .bind(number as i64)
-    .bind(state)
+    .bind(state.name())
     .bind(head_sha)
     .bind(closed_at)
-    .fetch_one(pool)
-    .await
+    .fetch_optional(pool)
+    .await?;
+    if changed.is_none() {
+        sqlx::query("UPDATE pull_states SET head_sha = $3, closed_at = $4, checked_at = now() WHERE repository = $1 AND number = $2")
+            .bind(&repository)
+            .bind(number as i64)
+            .bind(head_sha)
+            .bind(closed_at)
+            .execute(pool)
+            .await?;
+    }
+    Ok(changed.is_some())
 }
 
 #[derive(sqlx::FromRow)]
@@ -108,33 +122,26 @@ pub async fn reactions_for(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Reac
     Ok(rows.into_iter().map(|r| Reaction { review_id: r.review_id, finding_id: r.finding_id, up: r.up.max(0) as u32, down: r.down.max(0) as u32, read_at: r.read_at }).collect())
 }
 
-/// Stores the reactions just read on a review's findings (`(finding, up,
-/// down)`); the findings whose counts changed (or were read the first time).
-pub async fn set_reactions(pool: &PgPool, review_id: Uuid, read: &[(String, u32, u32)]) -> sqlx::Result<Vec<String>> {
-    let mut tx = pool.begin().await?;
-    let mut changed = Vec::new();
-    for (finding, up, down) in read {
-        let before: Option<(i32, i32)> = sqlx::query_as("SELECT up, down FROM finding_reactions WHERE review_id = $1 AND finding_id = $2 FOR UPDATE")
-            .bind(review_id)
-            .bind(finding)
-            .fetch_optional(&mut *tx)
-            .await?;
-        sqlx::query(
-            "INSERT INTO finding_reactions (review_id, finding_id, up, down, read_at) VALUES ($1, $2, $3, $4, now())
-             ON CONFLICT (review_id, finding_id) DO UPDATE SET up = EXCLUDED.up, down = EXCLUDED.down, read_at = now()",
-        )
-        .bind(review_id)
-        .bind(finding)
-        .bind(*up as i32)
-        .bind(*down as i32)
-        .execute(&mut *tx)
-        .await?;
-        if before != Some((*up as i32, *down as i32)) {
-            changed.push(finding.clone());
-        }
+/// Stores the reactions just read on one finding; whether its counts
+/// changed (or were read the first time). Decided by one statement, as for
+/// a pull request's state: two writers at once never both say so.
+pub async fn set_reaction(pool: &PgPool, review_id: Uuid, finding_id: &str, up: u32, down: u32) -> sqlx::Result<bool> {
+    let changed: Option<i32> = sqlx::query_scalar(
+        "INSERT INTO finding_reactions (review_id, finding_id, up, down, read_at) VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (review_id, finding_id) DO UPDATE SET up = EXCLUDED.up, down = EXCLUDED.down, read_at = now()
+         WHERE (finding_reactions.up, finding_reactions.down) IS DISTINCT FROM (EXCLUDED.up, EXCLUDED.down)
+         RETURNING 1",
+    )
+    .bind(review_id)
+    .bind(finding_id)
+    .bind(up as i32)
+    .bind(down as i32)
+    .fetch_optional(pool)
+    .await?;
+    if changed.is_none() {
+        sqlx::query("UPDATE finding_reactions SET read_at = now() WHERE review_id = $1 AND finding_id = $2").bind(review_id).bind(finding_id).execute(pool).await?;
     }
-    tx.commit().await?;
-    Ok(changed)
+    Ok(changed.is_some())
 }
 
 /// When a reading job last ran.
@@ -193,20 +200,30 @@ mod tests {
             migrator.set_ignore_missing(true);
             migrator.run(&pool).await.unwrap();
             let repo = format!("Test/States-{}", Uuid::new_v4().simple());
-            assert_eq!(set_pull_state(&pool, &repo, 3, "open", Some("h1"), None).await.unwrap(), None);
-            assert_eq!(set_pull_state(&pool, &repo, 3, "merged", Some("h2"), Some(Utc::now())).await.unwrap().as_deref(), Some("open"));
+            assert!(set_pull_state(&pool, &repo, 3, PullStatus::Open, Some("h1"), None).await.unwrap());
+            // The same state again: not a change, but the head and time are kept up to date.
+            assert!(!set_pull_state(&pool, &repo, 3, PullStatus::Open, Some("h1b"), None).await.unwrap());
+            assert_eq!(pull_states(&pool, &[pull_key(&repo, 3)]).await.unwrap()[0].head_sha.as_deref(), Some("h1b"));
+            assert!(set_pull_state(&pool, &repo, 3, PullStatus::Merged, Some("h2"), Some(Utc::now())).await.unwrap());
             let got = pull_states(&pool, &[pull_key(&repo, 3), pull_key(&repo, 4)]).await.unwrap();
-            assert_eq!((got.len(), got[0].state.as_str(), got[0].head_sha.as_deref(), got[0].repository == repo.to_lowercase()), (1, "merged", Some("h2"), true));
-            assert!(set_pull_state(&pool, &repo, 3, "weird", None, None).await.is_err());
+            assert_eq!((got.len(), got[0].state, got[0].head_sha.as_deref(), got[0].repository == repo.to_lowercase()), (1, PullStatus::Merged, Some("h2"), true));
+            assert!(set_pull_state(&pool, &repo, 3, PullStatus::Unknown, None, None).await.is_err());
+            // Two writers at once with the same new state: exactly one says it changed.
+            let (a, b) = tokio::join!(set_pull_state(&pool, &repo, 5, PullStatus::Closed, Some("h"), None), set_pull_state(&pool, &repo, 5, PullStatus::Closed, Some("h"), None));
+            assert_eq!([a.unwrap(), b.unwrap()].iter().filter(|c| **c).count(), 1);
             let id = Uuid::new_v4();
-            let read = vec![("f-1".to_string(), 2, 0), ("f-2".to_string(), 0, 1)];
-            assert_eq!(set_reactions(&pool, id, &read).await.unwrap(), ["f-1", "f-2"]);
+            assert!(set_reaction(&pool, id, "f-1", 2, 0).await.unwrap());
+            assert!(set_reaction(&pool, id, "f-2", 0, 1).await.unwrap());
             // Read again unchanged: nothing said; one count moved: that one.
-            assert!(set_reactions(&pool, id, &read).await.unwrap().is_empty());
-            assert_eq!(set_reactions(&pool, id, &[("f-1".to_string(), 3, 0)]).await.unwrap(), ["f-1"]);
+            assert!(!set_reaction(&pool, id, "f-1", 2, 0).await.unwrap());
+            assert!(set_reaction(&pool, id, "f-1", 3, 0).await.unwrap());
+            // Two first reads at once: one change, not two.
+            let (a, b) = tokio::join!(set_reaction(&pool, id, "f-3", 1, 1), set_reaction(&pool, id, "f-3", 1, 1));
+            assert_eq!([a.unwrap(), b.unwrap()].iter().filter(|c| **c).count(), 1);
+            assert!(set_reaction(&pool, id, "x-1", 1, 0).await.is_err());
             let mut r = reactions_for(&pool, &[id]).await.unwrap();
             r.sort_by(|a, b| a.finding_id.cmp(&b.finding_id));
-            assert_eq!(r.iter().map(|x| (x.finding_id.as_str(), x.up, x.down)).collect::<Vec<_>>(), [("f-1", 3, 0), ("f-2", 0, 1)]);
+            assert_eq!(r.iter().map(|x| (x.finding_id.as_str(), x.up, x.down)).collect::<Vec<_>>(), [("f-1", 3, 0), ("f-2", 0, 1), ("f-3", 1, 1)]);
             let at = Utc::now();
             set_ran(&pool, "reactions", at).await.unwrap();
             assert!(last_ran(&pool, "reactions").await.unwrap().is_some_and(|t| (t - at).num_milliseconds().abs() < 5));

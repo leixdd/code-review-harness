@@ -7,7 +7,7 @@
 //! The token is sent only in the `Authorization` header and never appears
 //! in an error or a log line.
 
-use super::types::{short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, RepoInfo, ReviewPost, Tree};
+use super::types::{short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
@@ -269,10 +269,11 @@ fn merge_base_of(v: &Value) -> Result<String> {
 /// A pull request's state from GitHub's JSON: `merged` when `merged_at`
 /// is set, else its `state` (`open` or `closed`).
 fn pull_state_of(v: &Value) -> Result<PullState> {
-    let state = match (v["state"].as_str(), v["merged_at"].as_str()) {
-        (Some("closed"), Some(_)) => "merged",
-        (Some("closed"), None) => "closed",
-        (Some("open"), _) => "open",
+    let merged = v["merged"].as_bool() == Some(true) || v["merged_at"].as_str().is_some();
+    let state = match v["state"].as_str() {
+        Some("closed") if merged => PullStatus::Merged,
+        Some("closed") => PullStatus::Closed,
+        Some("open") => PullStatus::Open,
         _ => bail!("GitHub's answer did not say whether the pull request is open"),
     };
     let head_sha = str_of(&v["head"], "sha");
@@ -280,10 +281,10 @@ fn pull_state_of(v: &Value) -> Result<PullState> {
         bail!("GitHub's answer did not say the pull request's head");
     }
     let closed_at = match state {
-        "open" => None,
+        PullStatus::Open => None,
         _ => v["merged_at"].as_str().or(v["closed_at"].as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&chrono::Utc)),
     };
-    Ok(PullState { state: state.to_string(), head_sha, closed_at })
+    Ok(PullState { state, head_sha, closed_at })
 }
 
 /// A review's line comments from GitHub's JSON, with their `+1` and `-1`
@@ -297,7 +298,7 @@ fn review_comments_of(v: &Value) -> Result<Vec<CommentReactions>> {
             let r = c["reactions"].as_object().ok_or_else(|| anyhow!("GitHub's review comments carried no reaction counts"))?;
             let count = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let line = c["original_line"].as_u64().or(c["line"].as_u64()).and_then(|n| u32::try_from(n).ok());
-            Ok(CommentReactions { path: str_of(c, "path"), line, up: count("+1"), down: count("-1") })
+            Ok(CommentReactions { review_id: c["pull_request_review_id"].as_u64(), path: str_of(c, "path"), line, up: count("+1"), down: count("-1") })
         })
         .collect()
 }
@@ -647,20 +648,32 @@ mod tests {
 
     #[test]
     fn a_pull_requests_state_and_a_reviews_reactions_are_read_as_counts_only() {
-        let open = serde_json::json!({"state": "open", "merged_at": null, "head": {"sha": "abc"}});
-        assert_eq!(pull_state_of(&open).unwrap(), PullState { state: "open".into(), head_sha: "abc".into(), closed_at: None });
-        let merged = serde_json::json!({"state": "closed", "merged_at": "2026-12-21T10:00:00Z", "closed_at": "2026-12-21T10:00:00Z", "head": {"sha": "def"}});
+        let open = serde_json::json!({"state": "open", "merged": false, "merged_at": null, "head": {"sha": "abc"}});
+        assert_eq!(pull_state_of(&open).unwrap(), PullState { state: PullStatus::Open, head_sha: "abc".into(), closed_at: None });
+        let merged = serde_json::json!({"state": "closed", "merged": true, "merged_at": "2026-12-21T10:00:00Z", "closed_at": "2026-12-21T10:00:00Z", "head": {"sha": "def"}});
         let m = pull_state_of(&merged).unwrap();
-        assert_eq!((m.state.as_str(), m.closed_at.map(|t| t.to_rfc3339())), ("merged", Some("2026-12-21T10:00:00+00:00".to_string())));
-        let closed = serde_json::json!({"state": "closed", "merged_at": null, "closed_at": "2026-12-21T11:00:00Z", "head": {"sha": "def"}});
-        assert_eq!(pull_state_of(&closed).unwrap().state, "closed");
+        assert_eq!((m.state, m.closed_at.map(|t| t.to_rfc3339())), (PullStatus::Merged, Some("2026-12-21T10:00:00+00:00".to_string())));
+        // Closed without merging, as GitHub answers it: merged false, merged_at null.
+        let closed = serde_json::json!({"state": "closed", "merged": false, "merged_at": null, "closed_at": "2026-12-21T11:00:00Z", "head": {"sha": "def"}});
+        assert_eq!(pull_state_of(&closed).unwrap().state, PullStatus::Closed);
         assert!(pull_state_of(&serde_json::json!({"message": "Not Found"})).is_err());
         assert!(pull_state_of(&serde_json::json!({"state": "open"})).is_err());
+        // An unknown word read back is Unknown, never one of the three.
+        assert_eq!(serde_json::from_value::<PullStatus>(serde_json::json!("draft")).unwrap(), PullStatus::Unknown);
+        assert_eq!((PullStatus::parse("merged"), PullStatus::parse("merge")), (PullStatus::Merged, PullStatus::Unknown));
+        // GitHub's shape: after new commits a comment's `line` is null and
+        // its place is kept only in `original_line`.
         let comments = serde_json::json!([
-            {"path": "a.ts", "line": null, "original_line": 3, "body": "IGNORED", "user": {"login": "ann"}, "reactions": {"+1": 2, "-1": 1, "heart": 5, "total_count": 8}},
-            {"path": "b.ts", "line": 7, "reactions": {"+1": 0, "-1": 0}}]);
+            {"pull_request_review_id": 6443614137u64, "id": 5003910267u64, "path": "a.ts", "commit_id": "c2", "original_commit_id": "c1", "line": null, "original_line": 3, "position": 1, "original_position": 5,
+             "body": "IGNORED", "user": {"login": "ann"}, "reactions": {"url": "u", "total_count": 8, "+1": 2, "-1": 1, "laugh": 0, "heart": 5, "hooray": 0, "confused": 0, "rocket": 0, "eyes": 0}},
+            {"pull_request_review_id": 6443614137u64, "path": "b.ts", "line": 7, "reactions": {"+1": 0, "-1": 0}},
+            {"path": "c.ts", "line": 9, "original_line": null, "reactions": {"+1": 1, "-1": 0}}]);
         let got = review_comments_of(&comments).unwrap();
-        assert_eq!(got, [CommentReactions { path: "a.ts".into(), line: Some(3), up: 2, down: 1 }, CommentReactions { path: "b.ts".into(), line: Some(7), up: 0, down: 0 }]);
+        assert_eq!(got, [
+            CommentReactions { review_id: Some(6443614137), path: "a.ts".into(), line: Some(3), up: 2, down: 1 },
+            CommentReactions { review_id: Some(6443614137), path: "b.ts".into(), line: Some(7), up: 0, down: 0 },
+            CommentReactions { review_id: None, path: "c.ts".into(), line: Some(9), up: 1, down: 0 },
+        ]);
         assert!(!format!("{got:?}").contains("ann") && !format!("{got:?}").contains("IGNORED"));
         // No reaction summary: not read as zero.
         assert!(review_comments_of(&serde_json::json!([{"path": "a.ts", "line": 1}])).is_err());

@@ -193,7 +193,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 Some(Err(e)) => db::Posting { url: None, error: Some(e) },
                 None => db::Posting::default(),
             };
-            ended.push(("review.finished", notify::finished(id, &done.review, posting.url)));
+            ended.push(("review.finished", notify::finished(id, &stored, &done.review, posting.url)));
             if let Some(url) = posting.url {
                 ended.push(("review.posted", notify::posted(id, url)));
             }

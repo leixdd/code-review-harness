@@ -109,8 +109,17 @@ pub struct ReactionCounts {
 /// Reactions by (review, finding): (up, down).
 pub type Reactions = HashMap<(Uuid, String), (u32, u32)>;
 
+/// One entry per finding: when a list holds two reads of one finding, the
+/// newest (`read_at`) wins, whatever their order.
 pub fn reactions(list: &[Reaction]) -> Reactions {
-    list.iter().map(|r| ((r.review_id, r.finding_id.clone()), (r.up, r.down))).collect()
+    let mut newest: HashMap<(Uuid, String), &Reaction> = HashMap::new();
+    for r in list {
+        let e = newest.entry((r.review_id, r.finding_id.clone())).or_insert(r);
+        if r.read_at > e.read_at {
+            *e = r;
+        }
+    }
+    newest.into_iter().map(|(k, r)| (k, (r.up, r.down))).collect()
 }
 
 /// What the groups are counted from besides the records.
@@ -383,7 +392,6 @@ fn sort(groups: &mut [Group]) {
     groups.sort_by(|a, b| b.reviews.cmp(&a.reviews).then(b.findings.cmp(&a.findings)).then(a.key.cmp(&b.key)));
 }
 
-/// The dashboard over the records that finished in the period.
 /// What is known about the findings besides the records: the page's
 /// marks, the reactions read, and the outcomes (which may come from more
 /// records than the period's: they are looked up by review and finding).
@@ -393,6 +401,7 @@ pub struct Facts<'a> {
     pub outcomes: &'a Outcomes,
 }
 
+/// The dashboard over the records that finished in the period.
 pub fn dashboard(records: &[ReviewRecord], facts: Facts, days: i64, now: DateTime<Utc>, available: bool, truncated: bool) -> Dashboard {
     let since = period_start(now, days);
     let records: Vec<ReviewRecord> = records.iter().filter(|r| r.finished_at.is_some_and(|t| t >= since && t <= now)).cloned().collect();
@@ -617,6 +626,11 @@ mod tests {
             Reaction { review_id: Uuid::from_u128(1), finding_id: "f-1".into(), up: 2, down: 1, read_at: at },
             Reaction { review_id: Uuid::from_u128(1), finding_id: "f-2".into(), up: 0, down: 0, read_at: at },
         ];
+        // Two reads of one finding: the newest wins, whatever the order.
+        let older = Reaction { review_id: Uuid::from_u128(1), finding_id: "f-1".into(), up: 9, down: 9, read_at: t("2026-12-21T09:00:00Z") };
+        let newer = Reaction { up: 2, down: 1, read_at: at, ..older.clone() };
+        assert_eq!(reactions(&[newer.clone(), older.clone()])[&(Uuid::from_u128(1), "f-1".to_string())], (2, 1));
+        assert_eq!(reactions(&[older, newer])[&(Uuid::from_u128(1), "f-1".to_string())], (2, 1));
         // A page mark that disagrees with the reactions: both kept, apart.
         let feedback = vec![marked(1, "f-1", Mark::Wrong)];
         let d = dashboard(&records, Facts { feedback: &feedback, reactions: &reacted, outcomes: &outcomes }, 7, now, true, false);
