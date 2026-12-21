@@ -271,8 +271,10 @@ pub struct Finding {
     /// The second look, when one was made. It only labels: a finding is
     /// never removed because of it.
     pub check: Option<Check>,
-    /// The OWASP Top 10 (2021) category of a security finding: `A01` to
-    /// `A10`, validated (`owasp_id`); none for any other finding.
+    /// The OWASP Top 10 category of a security finding, with its edition:
+    /// `A05:2025` (`owasp_id`); none for any other finding. The edition is
+    /// part of the id because a category's number means something else in
+    /// another edition.
     #[serde(default)]
     pub owasp: Option<String>,
     /// The weakness's CWE number, `CWE-89`, validated (`cwe_id`).
@@ -280,46 +282,84 @@ pub struct Finding {
     pub cwe: Option<String>,
 }
 
-/// The OWASP Top 10 (2021): each category's id and its name. The ids are
-/// what a finding carries; the names are ours, never a model's.
+/// The edition of the OWASP Top 10 the reviewer is asked about and the
+/// tags are in (`owasp.org/Top10`, read on 2026-12-21). A new edition is
+/// this, `OWASP_TOP_10` and `src/config/guidelines/owasp.md`.
+pub const OWASP_EDITION: &str = "2025";
+
+/// The OWASP Top 10 of `OWASP_EDITION`: each category's number and its
+/// name. The names are ours, never a model's.
 pub const OWASP_TOP_10: [(&str, &str); 10] = [
     ("A01", "Broken Access Control"),
-    ("A02", "Cryptographic Failures"),
-    ("A03", "Injection"),
-    ("A04", "Insecure Design"),
-    ("A05", "Security Misconfiguration"),
-    ("A06", "Vulnerable and Outdated Components"),
-    ("A07", "Identification and Authentication Failures"),
-    ("A08", "Software and Data Integrity Failures"),
-    ("A09", "Security Logging and Monitoring Failures"),
-    ("A10", "Server-Side Request Forgery"),
+    ("A02", "Security Misconfiguration"),
+    ("A03", "Software Supply Chain Failures"),
+    ("A04", "Cryptographic Failures"),
+    ("A05", "Injection"),
+    ("A06", "Insecure Design"),
+    ("A07", "Authentication Failures"),
+    ("A08", "Software or Data Integrity Failures"),
+    ("A09", "Security Logging and Alerting Failures"),
+    ("A10", "Mishandling of Exceptional Conditions"),
 ];
 
-/// An OWASP Top 10 category id as written anywhere (`A03`, `a03`, `A3`,
-/// `A03:2021`, `A03 Injection`) in its one spelling, `A03`; `None` for
-/// anything that is not one of the ten.
+/// A category of the current edition by its number (1 to 10), as stored:
+/// `A05:2025`.
+pub fn owasp_full_id(n: usize) -> String {
+    format!("A{n:02}:{OWASP_EDITION}")
+}
+
+/// An OWASP Top 10 category as a model writes it, in its stored spelling
+/// with the current edition: `A05`, `a5`, `A05:2025`, `A05 Injection` and
+/// `A05:2025-Injection` are all `A05:2025`. `None` for anything that is not
+/// one of the ten, and for an id of another edition (`A03:2021`), whose
+/// number means another category.
 pub fn owasp_id(text: &str) -> Option<String> {
     let t = text.trim();
-    let t = t.split([':', ' ', '-', '_']).next().unwrap_or("");
-    let digits = t.strip_prefix(['A', 'a'])?;
-    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let rest = t.strip_prefix(['A', 'a'])?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
+    }
+    let mut after = &rest[digits.len()..];
+    if let Some(year_part) = after.strip_prefix(':') {
+        let year: String = year_part.chars().take_while(char::is_ascii_digit).collect();
+        if year != OWASP_EDITION {
+            return None;
+        }
+        after = &year_part[year.len()..];
+    }
+    // Only a separator, then words, may follow (`A05 Injection`).
+    if !(after.is_empty() || after.starts_with([' ', '-', '\u{2013}', '\u{2014}'])) {
         return None;
     }
     let n: usize = digits.parse().ok()?;
-    (1..=10).contains(&n).then(|| format!("A{n:02}"))
+    (1..=10).contains(&n).then(|| owasp_full_id(n))
 }
 
-/// The name of an OWASP Top 10 category id (`A03` → `Injection`).
+/// A stored tag, checked strictly: exactly `Axx:<edition>` of the current
+/// edition; anything else (a bare `A05`, another edition, text) is `None`.
+/// What a report or a post prints goes through this, so a stored review
+/// from anywhere cannot put its own text there.
+pub fn owasp_stored(text: &str) -> Option<String> {
+    let id = owasp_id(text)?;
+    (id == text).then_some(id)
+}
+
+/// The name of a stored category id (`A05:2025` → `Injection`).
 pub fn owasp_name(id: &str) -> Option<&'static str> {
-    OWASP_TOP_10.iter().find(|(i, _)| *i == id).map(|(_, n)| *n)
+    let id = owasp_stored(id)?;
+    OWASP_TOP_10.iter().find(|(n, _)| id.starts_with(n)).map(|(_, name)| *name)
 }
 
-/// A CWE id in its one spelling, `CWE-89`: `CWE-` (any case, a space or
-/// none for the dash) and 1 to 5 digits; `None` for anything else.
+/// A CWE id in its one spelling, `CWE-89`. Accepted: `CWE`, in any case,
+/// then a `-`, a space or nothing, then 1 to 5 digits (`CWE-89`, `cwe 89`,
+/// `CWE89`). Anything else (`CWE_89`, `CWE--89`, text after the digits, a
+/// bare number) is `None`; a reply's bare number is turned into `CWE-<n>`
+/// by its parser, not here.
 pub fn cwe_id(text: &str) -> Option<String> {
     let t = text.trim();
     let rest = t.get(..3).filter(|p| p.eq_ignore_ascii_case("cwe")).map(|_| &t[3..])?;
-    let digits = rest.strip_prefix(['-', ' ', '_']).unwrap_or(rest);
+    let digits = rest.strip_prefix(['-', ' ']).unwrap_or(rest);
     if digits.is_empty() || digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -327,23 +367,36 @@ pub fn cwe_id(text: &str) -> Option<String> {
     (n > 0).then(|| format!("CWE-{n}"))
 }
 
-/// A finding's tag in words: `OWASP A03 Injection · CWE-89`; `None` when
-/// it has neither.
+/// A finding's tag in words: `OWASP A05:2025 Injection · CWE-89`; `None`
+/// when it has neither. Both stored values are checked again here (an
+/// invalid one prints nothing), so only our own words and checked ids are
+/// ever printed.
 pub fn security_tag(f: &Finding) -> Option<String> {
-    let owasp = f.owasp.as_deref().and_then(|id| owasp_name(id).map(|n| format!("OWASP {id} {n}")));
-    match (owasp, f.cwe.as_deref()) {
+    let owasp = f.owasp.as_deref().and_then(owasp_stored).and_then(|id| owasp_name(&id).map(|n| format!("OWASP {id} {n}")));
+    let cwe = f.cwe.as_deref().and_then(|c| cwe_id(c).filter(|id| id == c));
+    match (owasp, cwe) {
         (Some(o), Some(c)) => Some(format!("{o} · {c}")),
         (Some(o), None) => Some(o),
-        (None, Some(c)) => Some(c.to_string()),
+        (None, Some(c)) => Some(c),
         (None, None) => None,
     }
 }
 
-/// The findings tagged with an OWASP category, counted per category in the
-/// Top 10's order: `(id, name, count)`, only categories with a finding.
-pub fn by_owasp<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Vec<(&'static str, &'static str, usize)> {
-    let tags: Vec<&str> = findings.into_iter().filter_map(|f| f.owasp.as_deref()).collect();
-    OWASP_TOP_10.iter().map(|(id, name)| (*id, *name, tags.iter().filter(|t| *t == id).count())).filter(|(_, _, n)| *n > 0).collect()
+/// The findings tagged with a category of the current edition, counted per
+/// category in the Top 10's order: `(id, name, count)`, only categories
+/// with a finding. Invalid stored tags are not counted.
+pub fn by_owasp<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Vec<(String, &'static str, usize)> {
+    let tags: Vec<String> = findings.into_iter().filter_map(|f| f.owasp.as_deref().and_then(owasp_stored)).collect();
+    OWASP_TOP_10
+        .iter()
+        .enumerate()
+        .map(|(i, (_, name))| {
+            let id = owasp_full_id(i + 1);
+            let n = tags.iter().filter(|t| **t == id).count();
+            (id, *name, n)
+        })
+        .filter(|(_, _, n)| *n > 0)
+        .collect()
 }
 
 impl Finding {
@@ -497,21 +550,29 @@ mod tests {
     }
 
     #[test]
-    fn owasp_ids_and_cwe_ids_are_read_in_one_spelling_or_refused() {
-        for (given, want) in [("A03", "A03"), ("a03", "A03"), ("A3", "A03"), ("A03:2021", "A03"), (" A10 ", "A10"), ("A01 Broken Access Control", "A01"), ("a7", "A07")] {
+    fn owasp_ids_are_read_into_the_current_editions_stored_id_or_refused() {
+        assert_eq!(OWASP_EDITION, "2025");
+        for (given, want) in [("A05", "A05:2025"), ("a05", "A05:2025"), ("A5", "A05:2025"), ("A05:2025", "A05:2025"), (" A10 ", "A10:2025"), ("A01 Broken Access Control", "A01:2025"), ("a7", "A07:2025"), ("A05:2025-Injection", "A05:2025"), ("A3-Supply chain", "A03:2025")] {
             assert_eq!(owasp_id(given).as_deref(), Some(want), "{given}");
         }
-        for bad in ["", "A00", "A11", "A100", "B03", "A", "03", "A0x", "Injection", "null", "A-3"] {
+        // Another edition's id means another category: dropped.
+        for bad in ["", "A00", "A11", "A100", "B03", "A", "03", "A0x", "Injection", "null", "A03:2021", "A03:2017", "A03:", "A05:20255", "A05x", "A05:2025x"] {
             assert_eq!(owasp_id(bad), None, "{bad}");
         }
+        assert_eq!(OWASP_TOP_10.len(), 10);
+        assert_eq!(owasp_name("A03:2025"), Some("Software Supply Chain Failures"));
+        assert_eq!((owasp_name("A03"), owasp_name("A03:2021")), (None, None));
+        assert_eq!((owasp_stored("A05:2025").as_deref(), owasp_stored("A05"), owasp_stored("a05:2025")), (Some("A05:2025"), None, None));
+    }
+
+    #[test]
+    fn cwe_ids_are_read_as_documented() {
         for (given, want) in [("CWE-89", "CWE-89"), ("cwe-79", "CWE-79"), ("CWE 798", "CWE-798"), ("CWE1395", "CWE-1395"), ("CWE-00089", "CWE-89")] {
             assert_eq!(cwe_id(given).as_deref(), Some(want), "{given}");
         }
-        for bad in ["", "CWE-", "CWE-123456", "CWE-0", "89", "CVE-2021-1234", "CWE-8a", "CWE--89", "cwe-89; drop"] {
+        for bad in ["", "CWE-", "CWE-123456", "CWE-0", "89", "CVE-2021-1234", "CWE-8a", "CWE--89", "cwe-89; drop", "CWE_89"] {
             assert_eq!(cwe_id(bad), None, "{bad}");
         }
-        assert_eq!(OWASP_TOP_10.len(), 10);
-        assert_eq!(owasp_name("A06"), Some("Vulnerable and Outdated Components"));
     }
 
     #[test]
@@ -519,13 +580,26 @@ mod tests {
         let old = r#"{"id":"f-1","file":"a.rs","line":1,"severity":"minor","title":"t","comment":"c","suggestion":null,"source":"review-changes","check":null}"#;
         let mut f: Finding = serde_json::from_str(old).unwrap();
         assert_eq!((f.owasp.as_deref(), f.cwe.as_deref(), security_tag(&f)), (None, None, None));
-        f.owasp = Some("A03".into());
+        f.owasp = Some("A05:2025".into());
         f.cwe = Some("CWE-89".into());
-        assert_eq!(security_tag(&f).as_deref(), Some("OWASP A03 Injection · CWE-89"));
+        assert_eq!(security_tag(&f).as_deref(), Some("OWASP A05:2025 Injection · CWE-89"));
         let mut g = f.clone();
         g.cwe = None;
         let mut h = f.clone();
-        h.owasp = Some("A01".into());
-        assert_eq!(by_owasp([&f, &g, &h]), [("A01", "Broken Access Control", 1), ("A03", "Injection", 2)]);
+        h.owasp = Some("A01:2025".into());
+        assert_eq!(by_owasp([&f, &g, &h]), [("A01:2025".to_string(), "Broken Access Control", 1), ("A05:2025".to_string(), "Injection", 2)]);
+    }
+
+    #[test]
+    fn a_stored_tag_is_checked_again_before_it_is_printed() {
+        let mut f: Finding = serde_json::from_str(r#"{"id":"f-1","file":"a.rs","line":1,"severity":"minor","title":"t","comment":"c","suggestion":null,"source":"x","check":null}"#).unwrap();
+        for (owasp, cwe) in [("A05:2025 <script>", "CWE-89\n**Approved**"), ("A03:2021", "cwe-89"), ("A05", "89"), ("[x](http://e)", "CWE-89 [x](y)")] {
+            f.owasp = Some(owasp.into());
+            f.cwe = Some(cwe.into());
+            assert_eq!(security_tag(&f), None, "{owasp} {cwe}");
+            assert!(by_owasp([&f]).is_empty());
+        }
+        f.cwe = Some("CWE-79".into());
+        assert_eq!(security_tag(&f).as_deref(), Some("CWE-79"));
     }
 }

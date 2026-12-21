@@ -151,6 +151,7 @@ impl ModelArgs {
             vuln_sources: vulns::parse_sources(&self.vuln_sources).map_err(|e| anyhow::anyhow!("--vuln-sources: {e}"))?,
             osv_url: self.osv_url,
             kev_url: self.kev_url,
+            vuln_sources_unreadable: None,
         })
     }
 }
@@ -272,7 +273,7 @@ fn main() -> Result<()> {
         &request,
         &config,
         &mut |stage| {
-            if matches!(stage, Stage::Reviewing | Stage::Checking) {
+            if matches!(stage, Stage::Dependencies | Stage::Reviewing | Stage::Checking) {
                 eprintln!("{}...", stage.name());
             }
         },

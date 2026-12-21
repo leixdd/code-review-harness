@@ -1,4 +1,4 @@
-use crate::shared::types::{DiffFile, Finding, LineKind, Severity};
+use crate::shared::types::{owasp_full_id, DiffFile, Finding, LineKind, Severity};
 
 /// The `source` of this tool's findings.
 pub const SOURCE: &str = "scan-secrets";
@@ -102,8 +102,8 @@ pub fn scan_and_redact(files: &mut [DiffFile], first_id: usize) -> Vec<Finding> 
                     suggestion: None,
                     source: SOURCE.to_string(),
                     check: None,
-                    // Hard-coded credentials: OWASP's home for them.
-                    owasp: Some("A07".to_string()),
+                    // Hard-coded credentials: CWE-798 is in A07:2025, Authentication Failures.
+                    owasp: Some(owasp_full_id(7)),
                     cwe: Some("CWE-798".to_string()),
                 });
             }
@@ -140,6 +140,8 @@ mod tests {
             assert!(found.iter().all(|f| !f.comment.contains(secret) && !f.title.contains(secret)));
         }
         assert_eq!(text.matches(REDACTED).count(), 5);
+        // Hard-coded credentials: A07:2025 (Authentication Failures), CWE-798.
+        assert!(found.iter().all(|f| f.owasp.as_deref() == Some("A07:2025") && f.cwe.as_deref() == Some("CWE-798")));
     }
 
     #[test]

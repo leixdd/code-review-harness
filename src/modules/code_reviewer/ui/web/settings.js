@@ -48,6 +48,9 @@ export function drawSettings(main) {
   const sourcesSaved = h("span", { class: "muted", role: "status" });
   const sourcesUnsaved = h("span", { class: "help", role: "status" });
   const boxes = new Map();
+  // Disabled until the server's list has been drawn: a list that was never
+  // loaded is never sent (an empty one would switch the check off).
+  const sourcesSave = h("button", { type: "submit", class: "primary", disabled: true }, "Save");
   let sourcesEdited = false;
   let sourcesServer = null; // the ids on, as the server last said
   function sourcesFromServer(known, on) {
@@ -68,12 +71,14 @@ export function drawSettings(main) {
           h("p", { id: id + "-about", class: "help" }, src.about)));
       }
     }
+    if (boxes.size && sourcesServer) sourcesSave.disabled = false;
     if (!sourcesEdited && sourcesServer) for (const [id, box] of boxes) box.checked = sourcesServer.includes(id);
   }
   async function saveSources(event) {
     event.preventDefault();
     clear(sourcesError);
     clear(sourcesSaved);
+    if (!boxes.size || !sourcesServer) return;
     const on = [...boxes].filter(([, box]) => box.checked).map(([id]) => id);
     try {
       const s = await put("/settings", { vulnerability_sources: on });
@@ -152,7 +157,7 @@ export function drawSettings(main) {
       h("fieldset", { class: "plain" }, h("legend", { class: "sr-only" }, "Sources of known vulnerabilities"), sourcesBox),
       sourcesUnsaved,
       sourcesError,
-      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), sourcesSaved)),
+      h("div", { class: "actions" }, sourcesSave, sourcesSaved)),
     h("section", { class: "card" },
       h("h2", {}, "Model"),
       model,

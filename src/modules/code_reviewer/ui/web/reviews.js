@@ -110,7 +110,7 @@ export function drawList(main, go) {
           statusBadge(r.status),
           h("span", { class: "grow" }, h("strong", {}, what), r.trigger === "auto" ? [" ", h("span", { class: "badge" }, "auto")] : null,
             r.posted_url ? [" ", h("span", { class: "badge status-done" }, "posted")] : null,
-            h("span", { class: "muted block" }, r.headline || r.error || (r.stage ? r.stage + "…" : ""))),
+            h("span", { class: "muted block" }, r.headline || r.error || (r.stage === "dependencies" ? "checking dependencies…" : r.stage ? r.stage + "…" : ""))),
           h("span", { class: "muted" }, r.ran_on ? r.ran_on : r.actual_usd === null ? "" : money(r.actual_usd)),
           h("span", { class: "muted" }, when(r.created_at))));
       }

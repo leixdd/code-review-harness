@@ -36,6 +36,7 @@ export function nowWidget() {
     const p = one.progress || {};
     if (one.stage === "checking" && p.checks_total) return `checking ${p.checks_done} of ${p.checks_total}`;
     if (one.stage === "reviewing" && p.batches_total) return `part ${p.batches_done} of ${p.batches_total}`;
+    if (one.stage === "dependencies") return "checking dependencies for known vulnerabilities";
     return one.stage || "starting";
   }
 

@@ -1,6 +1,17 @@
 use crate::shared::types::{DiffFile, LineKind};
 use crate::shared::vulns::{Package, CRATES_IO, NPM, PYPI};
 
+/// What a diff's dependency files give: the packages to look up, and per
+/// file how many packages it added but could not tell the origin of.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Extracted {
+    pub found: Vec<Found>,
+    /// `(file, count)`: `Cargo.lock` packages added or bumped whose
+    /// `source` line the diff does not show, so it cannot tell whether they
+    /// come from crates.io (or are the workspace's own); not looked up.
+    pub unclear: Vec<(String, usize)>,
+}
+
 /// A package a change adds or moves to a new version, and the added line
 /// of the dependency file that carries its version.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,10 +60,13 @@ fn name_ok(n: &str) -> bool {
 }
 
 /// Cargo.lock: a `[[package]]` block's `name` and `version`, emitted when
-/// either line is added; a block with no `source` line (a workspace
-/// member) or a non-registry source (git, a path) is not a crates.io
-/// package and is left out.
-fn cargo_lock(file: &DiffFile, out: &mut Vec<Found>) {
+/// either line is added and only when its `source = "registry+…"` (or
+/// `sparse+…`) line is shown in the same block. A block that ends with no
+/// `source` line is a workspace member, and a git or path source is not
+/// crates.io: both are left out. A block whose hunk ends before any
+/// `source` line is shown cannot be told apart: it is counted in
+/// `unclear`, not looked up.
+fn cargo_lock(file: &DiffFile, out: &mut Vec<Found>, unclear: &mut usize) {
     struct Block {
         name: Option<(String, bool)>,
         version: Option<(String, bool, u32)>,
@@ -60,15 +74,20 @@ fn cargo_lock(file: &DiffFile, out: &mut Vec<Found>) {
         closed: bool,
     }
     let empty = || Block { name: None, version: None, source: None, closed: false };
-    let emit = |b: &Block, out: &mut Vec<Found>| {
+    let emit = |b: &Block, out: &mut Vec<Found>, unclear: &mut usize| {
         let (Some((name, name_added)), Some((version, version_added, line))) = (&b.name, &b.version) else { return };
         if !(*name_added || *version_added) {
             return;
         }
-        // A finished block with no source is a workspace member.
         let registry = match &b.source {
             Some(s) => s.starts_with("registry+") || s.starts_with("sparse+"),
-            None => !b.closed,
+            // Finished with no source: a workspace member.
+            None if b.closed => false,
+            // The hunk ended before its source was shown.
+            None => {
+                *unclear += 1;
+                false
+            }
         };
         if registry && name_ok(name) && plain(version) {
             out.push(Found { file: file.path.clone(), line: *line, package: Package { ecosystem: CRATES_IO.into(), name: name.clone(), version: version.clone() } });
@@ -81,7 +100,7 @@ fn cargo_lock(file: &DiffFile, out: &mut Vec<Found>) {
             let t = l.text.trim();
             if t == "[[package]]" || t.starts_with("[metadata") || t.starts_with("[[patch") {
                 b.closed = true;
-                emit(&b, out);
+                emit(&b, out, unclear);
                 b = empty();
             } else if let Some(n) = toml_value(t, "name") {
                 b.name = Some((n.to_string(), added));
@@ -91,7 +110,7 @@ fn cargo_lock(file: &DiffFile, out: &mut Vec<Found>) {
                 b.source = Some(s.to_string());
             }
         }
-        emit(&b, out);
+        emit(&b, out, unclear);
     }
 }
 
@@ -166,11 +185,18 @@ fn requirements(file: &DiffFile, out: &mut Vec<Found>) {
 /// The packages the change adds or moves to a new version, read from the
 /// added lines of the dependency files this tool knows, each once.
 /// Removed lines and packages shown only as context are left out.
-pub fn extract(files: &[DiffFile]) -> Vec<Found> {
+pub fn extract(files: &[DiffFile]) -> Extracted {
     let mut out = Vec::new();
+    let mut unclear = Vec::new();
     for f in files.iter().filter(|f| !f.binary) {
         match kind(&f.path) {
-            Some(Kind::CargoLock) => cargo_lock(f, &mut out),
+            Some(Kind::CargoLock) => {
+                let mut n = 0;
+                cargo_lock(f, &mut out, &mut n);
+                if n > 0 {
+                    unclear.push((f.path.clone(), n));
+                }
+            }
             Some(Kind::PackageLock) => package_lock(f, &mut out),
             Some(Kind::Requirements) => requirements(f, &mut out),
             None => {}
@@ -178,7 +204,7 @@ pub fn extract(files: &[DiffFile]) -> Vec<Found> {
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|f| f.line > 0 && seen.insert(f.package.clone()));
-    out
+    Extracted { found: out, unclear }
 }
 
 #[cfg(test)]
@@ -222,7 +248,7 @@ mod tests {
     }
 
     fn packages(diff: &str) -> Vec<(String, String, String, u32)> {
-        extract(&parse(diff)).into_iter().map(|f| (f.package.ecosystem, f.package.name, f.package.version, f.line)).collect()
+        extract(&parse(diff)).found.into_iter().map(|f| (f.package.ecosystem, f.package.name, f.package.version, f.line)).collect()
     }
 
     const CARGO: &str = r#"diff --git a/Cargo.lock b/Cargo.lock
@@ -253,6 +279,26 @@ mod tests {
  name = "gone"
 -version = "1.0.0"
 "#;
+
+    #[test]
+    fn a_cargo_lock_bump_whose_source_is_not_shown_is_counted_not_looked_up() {
+        // A workspace member's bump at the end of the file: no source line.
+        let diff = "diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -40,3 +40,3 @@
+ [[package]]
+ name = \"my-app\"
+-version = \"0.1.0\"
++version = \"0.2.0\"
+";
+        let e = extract(&parse(diff));
+        assert!(e.found.is_empty());
+        assert_eq!(e.unclear, [("Cargo.lock".to_string(), 1)]);
+        // Shown with its registry source: looked up; with none before the next block: a member, not counted.
+        let e = extract(&parse(CARGO));
+        assert_eq!((e.found.len(), e.unclear.clone()), (2, vec![]));
+    }
 
     #[test]
     fn cargo_lock_gives_added_and_bumped_crates_not_context_removed_or_local_ones() {

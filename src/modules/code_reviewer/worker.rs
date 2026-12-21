@@ -95,11 +95,17 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         }
     });
 
-    // The vulnerability sources as the Settings page has them now.
+    // The vulnerability sources as the Settings page has them now. If they
+    // cannot be read the check does not run and the review says so; the
+    // server's defaults could switch on a check someone switched off.
     let mut config = state.config.clone();
     match db::vulnerability_sources(&state.pool).await {
         Ok(sources) => config.vuln_sources = sources,
-        Err(e) => eprintln!("review {id}: reading the vulnerability sources failed, so the server's defaults are used: {e}"),
+        Err(e) => {
+            eprintln!("review {id}: reading the vulnerability sources failed, so known vulnerabilities are not checked: {e}");
+            config.vuln_sources = Vec::new();
+            config.vuln_sources_unreadable = Some("the settings could not be read".into());
+        }
     }
     let result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();

@@ -113,6 +113,7 @@ async fn main() -> Result<()> {
         vuln_sources: vulns::default_sources(),
         osv_url: args.osv_url,
         kev_url: args.kev_url,
+        vuln_sources_unreadable: None,
     };
     let settings = Settings {
         database_url: args.database_url,

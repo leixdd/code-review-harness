@@ -19,13 +19,14 @@ The default guidelines mentioned security in general terms only (`general.md`: i
 
 ## Decision Outcome
 
-Chosen option (the owner, 2026-12-21): `src/config/guidelines/owasp.md`, the ten categories of the OWASP Top 10 (2021), each with what to look for in a code change; every review that uses the defaults gets it after `general` and before the stacks. A repository's own guidelines, or a request's, still replace the defaults entirely, as decision 0006 says. Each security finding carries its OWASP category and its CWE; the report and the posted review show the tag on the finding ("OWASP A03 Injection · CWE-89") and a count per category, and so does the page.
+Chosen option (the owner, 2026-12-21): `src/config/guidelines/owasp.md`, the ten categories of the current OWASP Top 10, each with what to look for in a code change; every review that uses the defaults gets it after `general` and before the stacks. A repository's own guidelines, or a request's, still replace the defaults entirely, as decision 0006 says. Each security finding carries its OWASP category and its CWE; the report and the posted review show the tag on the finding ("OWASP A05:2025 Injection · CWE-89") and a count per category, and so does the page.
 
 The implementer's choices, not yet reviewed by the owner:
 
 - **Tagged by the reviewer itself, for now**, not by the decision model the backlog named: the reply format gains two optional fields per finding, `owasp` and `cwe`, which costs no extra call. A separate classifier (B-28's decision model) can replace it later without changing the stored shape.
-- **Checked, never trusted.** `owasp` must be one of the ten ids (`A03:2021`, `a03` and `A3` are read as `A03`); `cwe` must be `CWE-` and 1 to 5 digits. Anything else becomes null and the finding is kept. The categories' names are ours (`OWASP_TOP_10` in `src/shared/types.rs`), never the model's text.
-- `scan_secrets` findings are tagged `A07` (Identification and Authentication Failures, OWASP's home for hard-coded credentials) and `CWE-798`; known vulnerabilities in dependencies (decision 0025) `A06` and `CWE-1395`.
+- **The current edition, 2025, and the edition in every stored tag** (changed after the harness's own review of this change, which said a newer edition had replaced 2021). Checked on the source on 2026-12-21: `https://owasp.org/Top10/` redirects to `top10.owasp.org`, "OWASP Top 10:2025", whose list is A01 Broken Access Control, A02 Security Misconfiguration, A03 Software Supply Chain Failures, A04 Cryptographic Failures, A05 Injection, A06 Insecure Design, A07 Authentication Failures, A08 Software or Data Integrity Failures, A09 Security Logging and Alerting Failures, A10 Mishandling of Exceptional Conditions (SSRF, A10 in 2021, is now under A01, which maps CWE-918). A number means another category in another edition (A03 was Injection in 2021), so a tag is stored as `A05:2025`. The edition is one constant (`OWASP_EDITION`), with `OWASP_TOP_10` beside it and `owasp.md`: a new edition is those three.
+- **Checked, never trusted.** The reviewer's `owasp` is read into the stored id: `A05`, `a5`, `A05:2025`, `A05 Injection` become `A05:2025`; an id of another edition (`A03:2021`) or anything else becomes null and the finding is kept. `cwe` must be `CWE`, then `-`, a space or nothing, then 1 to 5 digits (a bare number in the reply is read as one). A stored tag is checked again, strictly, wherever it is printed (report, post, page), so a stored review from anywhere cannot put its own text there. The categories' names are ours (`OWASP_TOP_10` in `src/shared/types.rs`), never the model's text.
+- **The two fixed tags, by the 2025 edition's own mapping:** `scan_secrets` findings are `A07:2025` (Authentication Failures, whose mapped CWEs include CWE-798 Use of Hard-coded Credentials) and `CWE-798`; known vulnerabilities in dependencies (decision 0025) are `A03:2025` (Software Supply Chain Failures, which maps CWE-1395 Dependency on Vulnerable Third-Party Component) and `CWE-1395`.
 - `Finding` gains `owasp` and `cwe`, both serde-defaulted, so stored reviews load unchanged.
 
 ### Consequences
@@ -35,4 +36,4 @@ The implementer's choices, not yet reviewed by the owner:
 
 ## More Information
 
-OWASP Top 10 (2021): https://owasp.org/Top10/. Revisit when the decision model (B-28) can classify findings, or when the evaluation set shows the tags are unreliable.
+OWASP Top 10:2025: https://owasp.org/Top10/ (→ https://top10.owasp.org/2025/), read on 2026-12-21. Revisit when a new edition is published, when the decision model (B-28) can classify findings, or when the evaluation set shows the tags are unreliable.

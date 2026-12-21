@@ -140,12 +140,19 @@ pub async fn vulnerability_sources(pool: &PgPool) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar("SELECT vulnerability_sources FROM settings WHERE id").fetch_one(pool).await
 }
 
-pub async fn set_vulnerability_sources(pool: &PgPool, sources: &[String]) -> sqlx::Result<()> {
-    sqlx::query("UPDATE settings SET vulnerability_sources = $1, updated_at = now() WHERE id").bind(sources).execute(pool).await.map(|_| ())
-}
-
-pub async fn set_max_concurrent(pool: &PgPool, limit: i32) -> sqlx::Result<()> {
-    sqlx::query("UPDATE settings SET max_concurrent_reviews = $1, updated_at = now() WHERE id").bind(limit).execute(pool).await.map(|_| ())
+/// Changes the settings given (`None` keeps a value) in one statement, and
+/// answers the values now: (limit, vulnerability sources).
+pub async fn change_settings(pool: &PgPool, limit: Option<i32>, sources: Option<&[String]>) -> sqlx::Result<(i32, Vec<String>)> {
+    sqlx::query_as(
+        "UPDATE settings SET max_concurrent_reviews = COALESCE($1, max_concurrent_reviews),
+                             vulnerability_sources = COALESCE($2, vulnerability_sources),
+                             updated_at = now()
+         WHERE id RETURNING max_concurrent_reviews, vulnerability_sources",
+    )
+    .bind(limit)
+    .bind(sources)
+    .fetch_one(pool)
+    .await
 }
 
 /// How many queued reviews were queued before this one.

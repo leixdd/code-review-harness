@@ -145,16 +145,13 @@ pub async fn settings(State(state): AppState) -> Result<Json<serde_json::Value>,
 /// stopped); the sources to the next review that starts.
 pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model::NewSettings>) -> Result<Json<serde_json::Value>, ApiError> {
     let change = model::check_settings_change(&new).map_err(ApiError::bad_request)?;
-    if let Some(sources) = &change.vulnerability_sources {
-        db::set_vulnerability_sources(&state.pool, sources).await?;
-    }
-    if let Some(limit) = change.max_concurrent_reviews {
-        db::set_max_concurrent(&state.pool, limit).await?;
+    // One statement: the change is applied whole or not at all, and the
+    // values published are the ones it wrote.
+    let (limit, sources) = db::change_settings(&state.pool, change.max_concurrent_reviews, change.vulnerability_sources.as_deref()).await?;
+    if change.max_concurrent_reviews.is_some() {
         // Idle workers look again now, in case the limit went up.
         state.queued.notify_waiters();
     }
-    let (limit, _, _) = db::settings(&state.pool).await?;
-    let sources = db::vulnerability_sources(&state.pool).await?;
     state.events.publish("settings.changed", notify::settings(limit, &sources));
     notify::queue_changed(&state.pool, &state.events).await;
     settings_json(&state).await

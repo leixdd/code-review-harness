@@ -71,16 +71,29 @@ impl Vulnerability {
     }
 }
 
+/// A source's answer for the packages it was asked about. Packages are
+/// named by their index in the request, so a source that spells a name its
+/// own way (case, `_` for `-`) cannot lose its answer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Answer {
+    /// Each package (by index) it knows vulnerabilities for, with them.
+    pub found: Vec<(usize, Vec<Vulnerability>)>,
+    /// Packages (by index) it could not check in full, and why, as a
+    /// phrase: `2 of its advisories could not be read (no connection)`.
+    /// What it did find for them is in `found`.
+    pub unchecked: Vec<(usize, String)>,
+}
+
 /// A source of known vulnerabilities.
 pub trait VulnSource: Sync {
     /// Its id in the settings: `osv`, `kev`.
     fn id(&self) -> &'static str;
     /// Its name in a sentence: `OSV.dev`.
     fn name(&self) -> &'static str;
-    /// The vulnerabilities known for each package, for the packages it has
-    /// any for. A source that does not find vulnerabilities by package
-    /// (KEV) answers none.
-    fn lookup(&self, packages: &[Package]) -> Result<Vec<(Package, Vec<Vulnerability>)>>;
+    /// The vulnerabilities known for the packages, by their index. An error
+    /// means the source could not be used at all. A source that does not
+    /// find vulnerabilities by package (KEV) answers none.
+    fn lookup(&self, packages: &[Package]) -> Result<Answer>;
     /// Marks what other sources found (KEV: `known_exploited`). Most
     /// sources change nothing.
     fn mark(&self, _found: &mut [Vulnerability]) -> Result<()> {
@@ -258,37 +271,132 @@ fn json_of(resp: reqwest::Result<reqwest::blocking::Response>, what: &str) -> Re
 
 /// Queries in one `querybatch` request (OSV takes at most 1,000).
 const OSV_BATCH: usize = 1_000;
+/// Rounds of `next_page_token` followed at most; a package with still more
+/// pages is reported as not checked in full.
+const OSV_MAX_PAGES: usize = 10;
 /// Advisories read in full at most per run; past this, an advisory is
 /// reported by its id alone.
 const OSV_MAX_DETAILS: usize = 300;
+/// Advisories read at once.
+const OSV_AT_ONCE: usize = 8;
 
-/// OSV.dev (`POST /v1/querybatch`, then `GET /v1/vulns/{id}` for each id
-/// found, each read once per run).
-pub struct Osv {
+/// OSV.dev's two calls, behind a trait so the tests answer for it.
+pub trait OsvApi: Sync {
+    /// `POST /v1/querybatch` with `{"queries": [...]}`.
+    fn querybatch(&self, body: &Value) -> Result<Value>;
+    /// `GET /v1/vulns/{id}`.
+    fn vuln(&self, id: &str) -> Result<Value>;
+}
+
+/// OSV.dev over HTTPS.
+pub struct OsvHttp {
     pub base_url: String,
-    cache: Mutex<HashMap<String, Value>>,
+    client: Client,
+}
+
+impl OsvApi for OsvHttp {
+    fn querybatch(&self, body: &Value) -> Result<Value> {
+        json_of(self.client.post(format!("{}/v1/querybatch", self.base_url)).json(body).send(), "OSV.dev")
+    }
+    fn vuln(&self, id: &str) -> Result<Value> {
+        json_of(self.client.get(format!("{}/v1/vulns/{id}", self.base_url)).send(), "OSV.dev")
+    }
+}
+
+struct OsvState {
+    cache: HashMap<String, Value>,
+    /// Advisories read or being read: checked and taken in one step.
+    reserved: usize,
+}
+
+/// OSV.dev (`POST /v1/querybatch`, following `next_page_token`, then
+/// `GET /v1/vulns/{id}` for each id found, each read once per run).
+pub struct Osv {
+    api: Box<dyn OsvApi>,
+    state: Mutex<OsvState>,
 }
 
 impl Osv {
-    pub fn new(base_url: &str) -> Osv {
-        Osv { base_url: base_url.trim_end_matches('/').to_string(), cache: Mutex::new(HashMap::new()) }
+    pub fn new(base_url: &str) -> Result<Osv> {
+        Ok(Osv::with_api(Box::new(OsvHttp { base_url: base_url.trim_end_matches('/').to_string(), client: client()? })))
     }
 
-    fn details(&self, client: &Client, id: &str) -> Result<Option<Value>> {
-        if let Some(v) = self.cache.lock().expect("the cache lock").get(id) {
-            return Ok(Some(v.clone()));
-        }
-        if self.cache.lock().expect("the cache lock").len() >= OSV_MAX_DETAILS {
-            return Ok(None);
-        }
+    /// OSV with its calls answered by `api` (the tests' seam).
+    pub fn with_api(api: Box<dyn OsvApi>) -> Osv {
+        Osv { api, state: Mutex::new(OsvState { cache: HashMap::new(), reserved: 0 }) }
+    }
+
+    /// One advisory: from the cache, or read now; `None` past the cap or
+    /// for an id that is not one.
+    fn details(&self, id: &str) -> Result<Option<Value>> {
         // An id is letters, digits, `-`, `_`, `.` and `:`; anything else is
         // not asked for.
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)) {
+        if id.is_empty() || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)) {
             return Ok(None);
         }
-        let v = json_of(client.get(format!("{}/v1/vulns/{id}", self.base_url)).send(), "OSV.dev")?;
-        self.cache.lock().expect("the cache lock").insert(id.to_string(), v.clone());
-        Ok(Some(v))
+        {
+            let mut st = self.state.lock().expect("the OSV lock");
+            if let Some(v) = st.cache.get(id) {
+                return Ok(Some(v.clone()));
+            }
+            if st.reserved >= OSV_MAX_DETAILS {
+                return Ok(None);
+            }
+            st.reserved += 1;
+        }
+        match self.api.vuln(id) {
+            Ok(v) => {
+                self.state.lock().expect("the OSV lock").cache.insert(id.to_string(), v.clone());
+                Ok(Some(v))
+            }
+            Err(e) => {
+                self.state.lock().expect("the OSV lock").reserved -= 1;
+                Err(e)
+            }
+        }
+    }
+
+    /// The advisory ids for each package (by index), following pages; and
+    /// the packages that still had pages left at the cap.
+    fn ids(&self, packages: &[Package]) -> Result<(Vec<Vec<String>>, Vec<usize>)> {
+        let mut ids: Vec<Vec<String>> = vec![Vec::new(); packages.len()];
+        let mut pending: Vec<(usize, Option<String>)> = (0..packages.len()).map(|i| (i, None)).collect();
+        for _ in 0..OSV_MAX_PAGES {
+            if pending.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for chunk in pending.chunks(OSV_BATCH) {
+                let queries: Vec<Value> = chunk
+                    .iter()
+                    .map(|(i, token)| {
+                        let p = &packages[*i];
+                        let mut q = json!({"package": {"ecosystem": p.ecosystem, "name": p.name}, "version": p.version});
+                        if let Some(t) = token {
+                            q["page_token"] = json!(t);
+                        }
+                        q
+                    })
+                    .collect();
+                let answer = self.api.querybatch(&json!({ "queries": queries }))?;
+                let results = answer["results"].as_array().context("OSV.dev: its answer has no results")?;
+                if results.len() != chunk.len() {
+                    bail!("OSV.dev: it answered {} results for {} packages", results.len(), chunk.len());
+                }
+                for ((i, _), result) in chunk.iter().zip(results) {
+                    for id in result["vulns"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str()) {
+                        if !ids[*i].iter().any(|x| x == id) {
+                            ids[*i].push(id.to_string());
+                        }
+                    }
+                    if let Some(token) = result["next_page_token"].as_str().filter(|t| !t.is_empty()) {
+                        next.push((*i, Some(token.to_string())));
+                    }
+                }
+            }
+            pending = next;
+        }
+        Ok((ids, pending.into_iter().map(|(i, _)| i).collect()))
     }
 }
 
@@ -339,9 +447,6 @@ pub fn from_osv(record: &Value, package: &Package) -> Vulnerability {
     Vulnerability { id: s(&record["id"]), aliases, summary, severity, rating, fixed_in, known_exploited: false, source: "osv".into() }
 }
 
-/// Advisories read at once.
-const OSV_AT_ONCE: usize = 8;
-
 impl VulnSource for Osv {
     fn id(&self) -> &'static str {
         "osv"
@@ -349,60 +454,59 @@ impl VulnSource for Osv {
     fn name(&self) -> &'static str {
         "OSV.dev"
     }
-    fn lookup(&self, packages: &[Package]) -> Result<Vec<(Package, Vec<Vulnerability>)>> {
-        let client = client()?;
-        // Which advisory ids each package has.
-        let mut hits: Vec<(Package, Vec<String>)> = Vec::new();
-        for chunk in packages.chunks(OSV_BATCH) {
-            let queries: Vec<Value> = chunk.iter().map(|p| json!({"package": {"ecosystem": p.ecosystem, "name": p.name}, "version": p.version})).collect();
-            let answer = json_of(client.post(format!("{}/v1/querybatch", self.base_url)).json(&json!({ "queries": queries })).send(), "OSV.dev")?;
-            let results = answer["results"].as_array().context("OSV.dev: its answer has no results")?;
-            for (package, result) in chunk.iter().zip(results) {
-                let ids: Vec<String> = result["vulns"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str()).map(str::to_string).collect();
-                if !ids.is_empty() {
-                    hits.push((package.clone(), ids));
-                }
-            }
+    fn lookup(&self, packages: &[Package]) -> Result<Answer> {
+        let (ids, paged_out) = self.ids(packages)?;
+        let mut answer = Answer::default();
+        for i in paged_out {
+            answer.unchecked.push((i, format!("it lists more advisories than this check reads ({OSV_MAX_PAGES} pages)")));
         }
-        // Each advisory read once, a few at a time.
+        // Each advisory read once, a few at a time; one that fails is
+        // counted against its packages, and the rest are kept.
         let mut wanted: Vec<&str> = Vec::new();
-        for id in hits.iter().flat_map(|(_, ids)| ids) {
+        for id in ids.iter().flatten() {
             if !wanted.contains(&id.as_str()) {
                 wanted.push(id);
             }
         }
+        let mut read: HashMap<&str, Result<Option<Value>, String>> = HashMap::new();
         for group in wanted.chunks(OSV_AT_ONCE) {
             let results: Vec<Result<Option<Value>>> = std::thread::scope(|s| {
-                let handles: Vec<_> = group.iter().map(|id| s.spawn(|| self.details(&client, id))).collect();
+                let handles: Vec<_> = group.iter().map(|id| s.spawn(|| self.details(id))).collect();
                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("OSV.dev: reading an advisory failed")))).collect()
             });
-            for r in results {
-                r?;
+            for (id, r) in group.iter().zip(results) {
+                read.insert(id, r.map_err(|e| format!("{e:#}").trim_start_matches("OSV.dev: ").to_string()));
             }
         }
-        let cached = self.cache.lock().expect("the cache lock");
-        Ok(hits
-            .into_iter()
-            .map(|(package, ids)| {
-                let vulns = ids
-                    .iter()
-                    .map(|id| match cached.get(id) {
-                        Some(record) => from_osv(record, &package),
-                        None => Vulnerability {
-                            id: id.clone(),
-                            aliases: vec![],
-                            summary: String::new(),
-                            severity: None,
-                            rating: None,
-                            fixed_in: vec![],
-                            known_exploited: false,
-                            source: "osv".into(),
-                        },
-                    })
-                    .collect();
-                (package, vulns)
-            })
-            .collect())
+        for (i, package_ids) in ids.iter().enumerate() {
+            let mut vulns = Vec::new();
+            let mut failed: Vec<&str> = Vec::new();
+            for id in package_ids {
+                match read.get(id.as_str()) {
+                    Some(Ok(Some(record))) => vulns.push(from_osv(record, &packages[i])),
+                    Some(Err(why)) => failed.push(why),
+                    // Past the cap: known by its id only.
+                    _ => vulns.push(Vulnerability {
+                        id: id.clone(),
+                        aliases: vec![],
+                        summary: String::new(),
+                        severity: None,
+                        rating: None,
+                        fixed_in: vec![],
+                        known_exploited: false,
+                        source: "osv".into(),
+                    }),
+                }
+            }
+            if !failed.is_empty() {
+                let n = failed.len();
+                answer.unchecked.push((i, format!("{n} of its advisories could not be read ({})", failed[0])));
+            }
+            if !vulns.is_empty() {
+                answer.found.push((i, vulns));
+            }
+        }
+        Ok(answer)
     }
 }
 
@@ -453,8 +557,8 @@ impl VulnSource for Kev {
     fn name(&self) -> &'static str {
         "CISA KEV"
     }
-    fn lookup(&self, _: &[Package]) -> Result<Vec<(Package, Vec<Vulnerability>)>> {
-        Ok(Vec::new())
+    fn lookup(&self, _: &[Package]) -> Result<Answer> {
+        Ok(Answer::default())
     }
     fn mark(&self, found: &mut [Vulnerability]) -> Result<()> {
         if found.iter().all(|v| v.cves().is_empty()) {
@@ -472,7 +576,7 @@ pub fn build_sources(ids: &[String], osv_url: &str, kev_url: &str) -> Result<Vec
         .iter()
         .map(|id| -> Result<Box<dyn VulnSource>> {
             match id.as_str() {
-                "osv" => Ok(Box::new(Osv::new(osv_url))),
+                "osv" => Ok(Box::new(Osv::new(osv_url)?)),
                 "kev" => Ok(Box::new(Kev::new(kev_url))),
                 other => bail!("\"{other}\" is not a known vulnerability source"),
             }
@@ -550,9 +654,102 @@ mod tests {
 
     #[test]
     fn an_unreachable_source_fails_with_a_sentence() {
-        let osv = Osv::new("http://127.0.0.1:9/");
+        let osv = Osv::new("http://127.0.0.1:9/").unwrap();
         let e = osv.lookup(&[Package { ecosystem: NPM.into(), name: "x".into(), version: "1.0.0".into() }]).unwrap_err().to_string();
         // No connection, or (behind a proxy) the proxy's refusal.
         assert!(e == "OSV.dev: no connection" || e.starts_with("OSV.dev: it answered HTTP "), "{e}");
+    }
+
+    /// OSV answered from tables: per package name, pages of ids; per id, a
+    /// record (or a failure). Records every query body.
+    struct FakeOsv {
+        pages: HashMap<String, Vec<Vec<&'static str>>>,
+        failing: Vec<&'static str>,
+        short: bool,
+        asked: Mutex<Vec<Value>>,
+        reads: Mutex<usize>,
+    }
+    impl FakeOsv {
+        fn new(pages: &[(&str, Vec<Vec<&'static str>>)]) -> FakeOsv {
+            FakeOsv { pages: pages.iter().map(|(n, p)| (n.to_string(), p.clone())).collect(), failing: vec![], short: false, asked: Mutex::new(vec![]), reads: Mutex::new(0) }
+        }
+    }
+    impl OsvApi for FakeOsv {
+        fn querybatch(&self, body: &Value) -> Result<Value> {
+            self.asked.lock().unwrap().push(body.clone());
+            let mut results: Vec<Value> = body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| {
+                    let pages = self.pages.get(q["package"]["name"].as_str().unwrap()).cloned().unwrap_or_default();
+                    let page: usize = q["page_token"].as_str().map(|t| t.parse().unwrap()).unwrap_or(0);
+                    let ids = pages.get(page).cloned().unwrap_or_default();
+                    let mut r = json!({"vulns": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()});
+                    if page + 1 < pages.len() {
+                        r["next_page_token"] = json!((page + 1).to_string());
+                    }
+                    r
+                })
+                .collect();
+            if self.short {
+                results.pop();
+            }
+            Ok(json!({ "results": results }))
+        }
+        fn vuln(&self, id: &str) -> Result<Value> {
+            *self.reads.lock().unwrap() += 1;
+            if self.failing.contains(&id) {
+                bail!("OSV.dev: it answered HTTP 503");
+            }
+            Ok(json!({"id": id, "summary": format!("about {id}"), "aliases": [], "affected": []}))
+        }
+    }
+
+    fn npm(name: &str) -> Package {
+        Package { ecosystem: NPM.into(), name: name.into(), version: "1.0.0".into() }
+    }
+
+    #[test]
+    fn osv_answers_by_index_and_follows_pages_to_the_cap() {
+        let mut many: Vec<Vec<&'static str>> = (0..12).map(|_| vec![]).collect();
+        many[0] = vec!["GHSA-first"];
+        let fake = FakeOsv::new(&[("Left_Pad", vec![vec!["GHSA-a"], vec!["GHSA-b"]]), ("endless", many), ("clean", vec![])]);
+        let osv = Osv::with_api(Box::new(fake));
+        let a = osv.lookup(&[npm("clean"), npm("Left_Pad"), npm("endless")]).unwrap();
+        let found: Vec<(usize, Vec<&str>)> = a.found.iter().map(|(i, v)| (*i, v.iter().map(|v| v.id.as_str()).collect())).collect();
+        assert_eq!(found, [(1, vec!["GHSA-a", "GHSA-b"]), (2, vec!["GHSA-first"])]);
+        assert_eq!(a.unchecked, [(2, "it lists more advisories than this check reads (10 pages)".to_string())]);
+    }
+
+    #[test]
+    fn osv_with_too_few_results_is_an_error_not_a_silent_skip() {
+        let mut fake = FakeOsv::new(&[("a", vec![vec!["GHSA-a"]])]);
+        fake.short = true;
+        let e = Osv::with_api(Box::new(fake)).lookup(&[npm("a"), npm("b")]).unwrap_err().to_string();
+        assert_eq!(e, "OSV.dev: it answered 1 results for 2 packages");
+    }
+
+    #[test]
+    fn an_advisory_that_cannot_be_read_is_counted_and_the_rest_are_kept() {
+        let mut fake = FakeOsv::new(&[("a", vec![vec!["GHSA-ok", "GHSA-down", "GHSA-down2"]]), ("b", vec![vec!["GHSA-ok"]])]);
+        fake.failing = vec!["GHSA-down", "GHSA-down2"];
+        let a = Osv::with_api(Box::new(fake)).lookup(&[npm("a"), npm("b")]).unwrap();
+        assert_eq!(a.found.iter().map(|(i, v)| (*i, v.len())).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+        assert_eq!(a.found[0].1[0].summary, "about GHSA-ok");
+        assert_eq!(a.unchecked, [(0, "2 of its advisories could not be read (it answered HTTP 503)".to_string())]);
+    }
+
+    #[test]
+    fn past_the_cap_an_advisory_is_known_by_its_id_and_each_is_read_once() {
+        let ids: Vec<&'static str> = (0..OSV_MAX_DETAILS + 5).map(|n| &*Box::leak(format!("GHSA-{n}").into_boxed_str())).collect();
+        let fake = FakeOsv::new(&[("a", vec![ids.clone()]), ("b", vec![ids[..3].to_vec()])]);
+        let osv = Osv::with_api(Box::new(fake));
+        let a = osv.lookup(&[npm("a"), npm("b")]).unwrap();
+        let vulns = &a.found[0].1;
+        assert_eq!(vulns.len(), OSV_MAX_DETAILS + 5);
+        assert_eq!(vulns.iter().filter(|v| v.summary.is_empty()).count(), 5);
+        let st = osv.state.lock().unwrap();
+        assert_eq!((st.reserved, st.cache.len()), (OSV_MAX_DETAILS, OSV_MAX_DETAILS));
     }
 }

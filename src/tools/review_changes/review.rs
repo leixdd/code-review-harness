@@ -2,7 +2,7 @@ use super::instructions::{DECLARATION, SYSTEM, TASK};
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed, json_object, ChatModel};
 use crate::platform::usage::ChatUsage;
-use crate::shared::types::{cwe_id, owasp_id, DiffFile, Finding, Severity};
+use crate::shared::types::{cwe_id, owasp_id, DiffFile, Finding, Severity, OWASP_EDITION};
 use anyhow::{bail, Result};
 
 /// The `source` of this tool's findings.
@@ -18,7 +18,7 @@ const SNAP: u32 = 3;
 /// The reply format: in code because the parser below depends on it.
 const REPLY_FORMAT: &str = r#"Reply with one JSON object and nothing else, in this shape:
 {"findings": [{"file": "<the path exactly as in its ### heading>", "line": <the number shown before the | on the line the problem is on; prefer an added (+) line>, "severity": "critical" | "major" | "minor" | "trivial" | "info", "title": "<one sentence naming the problem>", "comment": "<what is wrong and why it matters, in 1 to 4 sentences>", "suggestion": "<the fix, as code or one sentence, or null>", "owasp": "A01" | "A02" | "A03" | "A04" | "A05" | "A06" | "A07" | "A08" | "A09" | "A10" | null, "cwe": "CWE-<number>" | null}]}
-Give "owasp" (the OWASP Top 10 2021 category) and "cwe" only for a security problem; null for any other finding.
+Give "owasp" (the category of the OWASP Top 10, {edition} edition, as numbered in the guidelines) and "cwe" only for a security problem; null for any other finding.
 If you find no problems, reply {"findings": []}."#;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -33,7 +33,7 @@ pub struct Reviewed {
 pub fn request(prompts: &Prompts, batch: &[DiffFile], guidelines: &str) -> (String, String) {
     let diff = batch.iter().map(DiffFile::render).collect::<Vec<_>>().join("\n");
     let task = fill(prompts.text(&DECLARATION, &TASK), &[("guidelines", guidelines.trim()), ("diff", diff.trim_end())]);
-    (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{REPLY_FORMAT}"))
+    (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{}", REPLY_FORMAT.replace("{edition}", OWASP_EDITION)))
 }
 
 /// What ends a text that was cut, so a reader knows it was.
@@ -87,8 +87,11 @@ fn parse(reply: &str, batch: &[DiffFile], first_id: usize) -> Result<Reviewed> {
             continue;
         }
         let suggestion = Some(text(&item["suggestion"], 4_000)).filter(|s| !s.is_empty() && s != "null");
-        // The tags are kept only in their one spelling; anything else is
-        // dropped to none and the finding is kept.
+        // The tags are read through their normalisers (`A5`, `a05`,
+        // `A05:2025` become `A05:2025`; `cwe-89`, `CWE 89` and a bare 89
+        // become `CWE-89`) and stored in that one spelling; anything else,
+        // an OWASP id of another edition included, becomes none and the
+        // finding is kept.
         let owasp = item["owasp"].as_str().and_then(owasp_id);
         let cwe = item["cwe"].as_str().and_then(cwe_id).or_else(|| item["cwe"].as_u64().and_then(|n| cwe_id(&format!("CWE-{n}"))));
         out.findings.push(Finding {
@@ -135,7 +138,7 @@ mod tests {
         // Code that itself holds a placeholder is sent as written.
         assert!(user.contains("+    12 | line 12 {{diff}}"));
         assert!(user.ends_with("reply {\"findings\": []}."));
-        assert!(user.contains("\"owasp\": \"A01\"") && user.contains("\"cwe\": \"CWE-<number>\" | null"));
+        assert!(user.contains("\"owasp\": \"A01\"") && user.contains("\"cwe\": \"CWE-<number>\" | null") && user.contains("OWASP Top 10, 2025 edition"));
         assert!(!user.contains("<!--"));
     }
 
@@ -180,7 +183,8 @@ mod tests {
     #[test]
     fn the_owasp_and_cwe_tags_are_read_when_valid_and_dropped_when_not() {
         let reply = r#"{"findings": [
-            {"file": "src/a.ts", "line": 12, "severity": "critical", "title": "SQL injection", "comment": "c", "owasp": "A03:2021", "cwe": "cwe-89"},
+            {"file": "src/a.ts", "line": 12, "severity": "critical", "title": "SQL injection", "comment": "c", "owasp": "A05:2025", "cwe": "cwe-89"},
+            {"file": "src/a.ts", "line": 12, "severity": "critical", "title": "Old edition", "comment": "c", "owasp": "A03:2021", "cwe": "CWE_89"},
             {"file": "src/a.ts", "line": 12, "severity": "major", "title": "No owner check", "comment": "c", "owasp": "a1", "cwe": 639},
             {"file": "src/a.ts", "line": 12, "severity": "minor", "title": "Made up", "comment": "c", "owasp": "A11", "cwe": "CVE-2021-44228"},
             {"file": "src/a.ts", "line": 12, "severity": "minor", "title": "Not security", "comment": "c", "owasp": null, "cwe": null},
@@ -189,6 +193,6 @@ mod tests {
         let r = parse(reply, &batch(), 1).unwrap();
         assert_eq!(r.dropped, 0);
         let tags: Vec<(Option<&str>, Option<&str>)> = r.findings.iter().map(|f| (f.owasp.as_deref(), f.cwe.as_deref())).collect();
-        assert_eq!(tags, [(Some("A03"), Some("CWE-89")), (Some("A01"), Some("CWE-639")), (None, None), (None, None), (None, None)]);
+        assert_eq!(tags, [(Some("A05:2025"), Some("CWE-89")), (None, None), (Some("A01:2025"), Some("CWE-639")), (None, None), (None, None), (None, None)]);
     }
 }

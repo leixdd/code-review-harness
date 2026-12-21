@@ -4,7 +4,7 @@
 //! the run says so, and how to override them.
 
 use crate::platform::prompts::{Declaration, InstructionFile, Prompts};
-use crate::shared::types::{GuidelinesSource, GuidelinesUsed, Stack};
+use crate::shared::types::{GuidelinesSource, GuidelinesUsed, Stack, OWASP_EDITION};
 
 /// Where a repository keeps its own guidelines. It is read from the base
 /// revision, so a change under review cannot rewrite the rules it is
@@ -72,7 +72,7 @@ pub fn resolve(prompts: &Prompts, from_request: Option<&str>, from_repo: Option<
     if let Some(text) = given(from_repo) {
         return (text, GuidelinesUsed { source: GuidelinesSource::Repository, stacks: labels, defaults: vec![], notice: None });
     }
-    let mut text = format!("General:\n{}\n\nSecurity (OWASP Top 10, 2021):\n{}", prompts.text(&GUIDELINES, &GENERAL), prompts.text(&GUIDELINES, &OWASP));
+    let mut text = format!("General:\n{}\n\nSecurity (OWASP Top 10, {OWASP_EDITION} edition):\n{}", prompts.text(&GUIDELINES, &GENERAL), prompts.text(&GUIDELINES, &OWASP));
     let mut defaults = vec!["general".to_string(), "owasp".to_string()];
     for stack in stacks {
         text.push_str(&format!("\n\n{}:\n{}", stack.label(), prompts.text(&GUIDELINES, file_for(*stack))));
@@ -113,7 +113,12 @@ mod tests {
         assert!(text.contains("Server actions and route handlers") && text.contains("Hooks called conditionally") && text.starts_with("General:"));
         // The OWASP Top 10 comes after the general ones, before the stacks.
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} is missing"));
-        assert!(at("General:") < at("A01 Broken Access Control") && at("A10 Server-Side Request Forgery") < at("JavaScript/TypeScript:"));
+        assert!(at("General:") < at("Security (OWASP Top 10, 2025 edition):") && at("A01 Broken Access Control") < at("A10 Mishandling of Exceptional Conditions"));
+        assert!(at("A10 Mishandling of Exceptional Conditions") < at("JavaScript/TypeScript:"));
+        // The file names the ten categories of the edition the tags use, in order.
+        for (n, name) in crate::shared::types::OWASP_TOP_10 {
+            assert!(text.contains(&format!("- {n} {name}:")), "{n} {name}");
+        }
         assert!(!text.contains("<!--"));
         assert_eq!(
             used.notice.unwrap(),
@@ -125,7 +130,7 @@ mod tests {
     fn with_no_stack_and_no_checkout_the_general_defaults_are_used_and_said() {
         let (text, used) = resolve(&run_prompts::built_in(), None, None, &[], false);
         assert_eq!(used.defaults, ["general", "owasp"]);
-        assert!(!text.contains("React") && text.contains("A03 Injection"));
+        assert!(!text.contains("React") && text.contains("A05 Injection"));
         assert!(used.notice.unwrap().starts_with("No review guidelines were given, so the general default guidelines and the OWASP Top 10 were used"));
     }
 }

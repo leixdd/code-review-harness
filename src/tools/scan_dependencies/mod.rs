@@ -11,7 +11,7 @@
 mod extract;
 mod scan;
 
-pub use extract::{extract, is_dependency_file, Found};
+pub use extract::{extract, is_dependency_file, Extracted, Found};
 pub use scan::{scan, severity_for, Scan, MAX_FINDINGS, SOURCE};
 
 use crate::shared::types::Material;

@@ -71,7 +71,7 @@ One review:
   "headline": "Review complete: 1 file reviewed, 2 findings.",
   "review": {"status": "complete", "scope": "pull request #12 of ann/shop: Add search", "files_reviewed": ["app/page.tsx"],
              "findings": [{"id": "f-1", "file": "app/page.tsx", "line": 3, "severity": "critical", "title": "…", "comment": "…", "suggestion": "…" , "source": "review-changes",
-                           "check": {"verdict": "confirmed", "confidence": 0.9, "reason": "…"}, "owasp": "A03", "cwe": "CWE-89"}],
+                           "check": {"verdict": "confirmed", "confidence": 0.9, "reason": "…"}, "owasp": "A05:2025", "cwe": "CWE-89"}],
              "skipped": [{"file": "package-lock.json", "reason": "…", "by_design": true}], "dropped": 0, "checked": true, "guidelines": {…}},
   "usage": {…}, "actual_usd": 0.0008, "provider": "api", "ran_on": null, "usage_note": null, "prompts": {…}, "error": null,
   "created_at": "…", "started_at": "…", "finished_at": "…",
@@ -81,7 +81,7 @@ One review:
 }
 ```
 
-- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `reviewing`, `checking`, `reporting`.
+- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `dependencies` (only while the packages a change adds are looked up for known vulnerabilities), `reviewing`, `checking`, `reporting`.
 - `provider` (also in the list, and as `usage.provider`): where the calls went, `api`, `claude-cli` or `opencode-cli`; null until the review has used something. Stored usage from before there was a choice (no `provider` key) is `api`. Any other stored name, an empty one included, is not recognised: it is shown as it was stored, never read as the API.
 - `actual_usd` is a number only when the provider is `api` (the cost billed per call, `usage.cost_usd`). It is null on a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), and null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
 - On a command-line agent's login: `usage.cost_usd` is null, `usage.prices.from` is `subscription` (both prices 0), and `usage.reported_cost_usd` (and `reported_cost_usd` per tool in `usage.by_tool`) is the dollar figure the tool itself reported, which is the tool's and not a charge. `ran_on` (also in the list) is `"ran on the Claude Code login"` or `"ran on the OpenCode login"`; `usage_note` is a sentence with the tokens used and the tool's figure, e.g. `"It ran on the Claude Code login: 3512 input and 250 output tokens in 2 call(s); $0.0421 reported by the tool, not a charge."`.
@@ -89,8 +89,8 @@ One review:
 - On the API, `ran_on` and `usage_note` are null.
 - `review.status`: `complete`, `incomplete` or `nothing_to_review`. Only `complete` with no findings and none dropped is a clean result; `headline` says so in words. When the reviewer proposed at least one finding and every one of them pointed at no line of the diff and was dropped (not when it proposed none: that is a clean result), it says "Review complete: N files reviewed, no findings on its lines; M findings the reviewer proposed pointed at no line of the diff and were dropped. This is not a clean result." ("1 finding … was dropped" for one).
 - A finding whose `check.verdict` is `rejected` is a likely false positive: it is kept, never removed. Severities are `critical`, `major`, `minor`, `trivial`, `info`.
-- A finding's `source` is the tool that made it: `review-changes` (the model), `scan-secrets` or `scan-dependencies` (a known vulnerability in a package the change adds; never checked a second time). `owasp` is the OWASP Top 10 (2021) category of a security finding, one of `A01` to `A10`, and `cwe` its CWE (`CWE-` and a number); both are null for any other finding and for reviews stored before they existed. The ids are validated; the category's name is the front end's to show (the ten names are in `src/shared/types.rs`, `OWASP_TOP_10`).
-- When a source of known vulnerabilities cannot be reached, the dependency file is in `skipped` with `by_design: false` and a reason starting `known vulnerabilities could not be checked:`, and the review is `incomplete`.
+- A finding's `source` is the tool that made it: `review-changes` (the model), `scan-secrets` or `scan-dependencies` (a known vulnerability in a package the change adds; never checked a second time). `owasp` is the OWASP Top 10 category of a security finding with its edition, `A01:2025` to `A10:2025` (the 2025 edition), and `cwe` its CWE (`CWE-` and a number); both are null for any other finding and for reviews stored before they existed. The ids are validated when stored and again before a report or a post prints them; the category's name is the front end's to show (the ten names are in `src/shared/types.rs`, `OWASP_TOP_10`). A tag of another form or edition is not shown.
+- When a source of known vulnerabilities cannot be reached, answers only in part, or the setting could not be read, the dependency file is in `skipped` with `by_design: false` and a reason starting `known vulnerabilities could not be checked`, and the review is `incomplete`. A `Cargo.lock` package whose source line the diff does not show is listed with `by_design: true` (not looked up).
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
 - `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed.
 
@@ -160,7 +160,7 @@ More than `max_concurrent_reviews` wait in the queue, oldest first, and start as
 
 ### `PUT /api/settings`
 
-Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off); only the keys given change, and all are checked before any is written. Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources to the next review that starts. Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; neither key given).
+Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off); only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources to the next review that starts. Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; neither key given).
 
 ## Code reviewer: GitHub repositories
 
@@ -258,7 +258,7 @@ Every frame from the server is one JSON text message:
 |---|---|---|
 | `review.queued` | `{id, pull: {repo, number} \| null, trigger: "manual" \| "auto", queued_ahead}` | A review was queued (`POST /reviews`, the Review button, automatic review). |
 | `review.started` | `{id}` | A worker claimed it: it is `running`. |
-| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `reviewing`, `checking`, `reporting`. |
+| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `dependencies` (only when packages are looked up for known vulnerabilities), `reviewing`, `checking`, `reporting`. |
 | `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
 | `review.finished` | `{id, status: "done", headline, findings, posted_url \| null}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. |
 | `review.failed` | `{id}` | It is `failed`; the sentence is the review's `error` (`GET /reviews/{id}`). |

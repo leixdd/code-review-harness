@@ -516,15 +516,21 @@ mod tests {
     #[test]
     fn a_security_finding_is_posted_with_its_tag_and_counted_by_category() {
         let mut sql = finding("f-1", Severity::Critical, Some(Verdict::Confirmed));
-        sql.owasp = Some("A03".into());
+        sql.owasp = Some("A05:2025".into());
         sql.cwe = Some("CWE-89".into());
         let mut rejected = finding("f-2", Severity::Major, Some(Verdict::Rejected));
-        rejected.owasp = Some("A01".into());
+        rejected.owasp = Some("A01:2025".into());
         let d = draft(&review(vec![sql, rejected, finding("f-3", Severity::Minor, None)]));
-        assert!(d.comments[0].body.starts_with("**CRITICAL**: title f-1\n\n_OWASP A03 Injection · CWE-89_\n\nwhy"), "{}", d.comments[0].body);
+        assert!(d.comments[0].body.starts_with("**CRITICAL**: title f-1\n\n_OWASP A05:2025 Injection · CWE-89_\n\nwhy"), "{}", d.comments[0].body);
         assert!(!d.comments[1].body.contains("OWASP"));
         // Only the findings not rejected are counted.
-        assert!(d.body.contains("\nSecurity findings by OWASP category:\n\n- A03 Injection: 1\n") && !d.body.contains("A01"), "{}", d.body);
+        assert!(d.body.contains("\nSecurity findings by OWASP category:\n\n- A05:2025 Injection: 1\n") && !d.body.contains("A01"), "{}", d.body);
+        // A stored tag that is not a valid id is not posted.
+        let mut forged = finding("f-4", Severity::Major, None);
+        forged.owasp = Some("A05:2025 @everyone".into());
+        forged.cwe = Some("CWE-1 [x](http://e)".into());
+        let d = draft(&review(vec![forged]));
+        assert!(!d.comments[0].body.contains("everyone") && !d.comments[0].body.contains("CWE") && !d.body.contains("OWASP"), "{}", d.comments[0].body);
         assert!(!draft(&review(vec![finding("f-3", Severity::Minor, None)])).body.contains("OWASP"));
     }
 }

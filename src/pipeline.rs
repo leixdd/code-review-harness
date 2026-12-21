@@ -66,6 +66,11 @@ pub struct Config {
     /// (`REVIEWER_KEV_URL`): theirs, a mirror or a stand-in.
     pub osv_url: String,
     pub kev_url: String,
+    /// Set when the list of sources could not be read (the server's
+    /// settings): the dependency check does not run, and the dependency
+    /// files are listed as not checked with this reason. Never replaced by
+    /// a default list, which could switch on a check someone switched off.
+    pub vuln_sources_unreadable: Option<String>,
 }
 
 impl Config {
@@ -102,6 +107,9 @@ pub struct Request {
 pub enum Stage {
     Fetching,
     Splitting,
+    /// Looking the packages the change adds up for known vulnerabilities;
+    /// reported only when the lookup runs.
+    Dependencies,
     Reviewing,
     Checking,
     Reporting,
@@ -112,6 +120,7 @@ impl Stage {
         match self {
             Stage::Fetching => "fetching",
             Stage::Splitting => "splitting",
+            Stage::Dependencies => "dependencies",
             Stage::Reviewing => "reviewing",
             Stage::Checking => "checking",
             Stage::Reporting => "reporting",
@@ -163,7 +172,7 @@ struct Prepared {
     plan: Plan,
     secrets: Vec<Finding>,
     /// The packages the change adds or moves to a new version.
-    dependencies: Vec<scan_dependencies::Found>,
+    dependencies: scan_dependencies::Extracted,
     guidelines: String,
     guidelines_used: GuidelinesUsed,
     pull: Option<PullInfo>,
@@ -432,21 +441,39 @@ fn stages(
     // Known vulnerabilities in the packages the change adds: no model, and
     // never sent to the second look. A source that cannot be reached makes
     // the review incomplete rather than clean.
-    if !dependencies.is_empty() && !sources.is_empty() {
-        let scanned = scan_dependencies::scan(&dependencies, sources);
-        findings.extend(scanned.findings);
-        let mut files: Vec<&str> = Vec::new();
-        for d in &dependencies {
-            if !files.contains(&d.file.as_str()) {
-                files.push(&d.file);
-            }
+    let scan_dependencies::Extracted { found: dependencies, unclear } = dependencies;
+    let mut files: Vec<&str> = Vec::new();
+    for d in &dependencies {
+        if !files.contains(&d.file.as_str()) {
+            files.push(&d.file);
         }
-        for why in &scanned.unreachable {
-            for file in &files {
-                skipped.push(Skipped { file: file.to_string(), reason: format!("known vulnerabilities could not be checked: {why}"), by_design: false });
-            }
+    }
+    let not_checked = |why: &str, skipped: &mut Vec<Skipped>| {
+        for file in &files {
+            skipped.push(Skipped { file: file.to_string(), reason: format!("known vulnerabilities could not be checked: {why}"), by_design: false });
         }
-        lap(usage, "dependencies");
+    };
+    if let Some(why) = &config.vuln_sources_unreadable {
+        not_checked(why, &mut skipped);
+    } else if !sources.is_empty() {
+        // What the diff cannot tell: said, not a failure.
+        for (file, n) in &unclear {
+            let (them, are) = if *n == 1 { ("1 package", "it comes") } else { (&*format!("{n} packages"), "they come") };
+            let reason = format!("{them} added or updated here could not be looked up for known vulnerabilities: the diff does not show where {are} from (no source line), so it cannot tell whether {} crates.io", if *n == 1 { "it is from" } else { "they are from" });
+            skipped.push(Skipped { file: file.clone(), reason, by_design: true });
+        }
+        if !dependencies.is_empty() {
+            on_stage(Stage::Dependencies);
+            let scanned = scan_dependencies::scan(&dependencies, sources);
+            findings.extend(scanned.findings);
+            for why in &scanned.unreachable {
+                not_checked(why, &mut skipped);
+            }
+            for (file, reason) in scanned.unchecked {
+                skipped.push(Skipped { file, reason, by_design: false });
+            }
+            lap(usage, Stage::Dependencies.name());
+        }
     }
 
     on_stage(Stage::Reviewing);
@@ -564,7 +591,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None }
     }
 
     fn request(text: &str) -> Request {
@@ -815,7 +842,7 @@ diff --git a/package-lock.json b/package-lock.json
         fn name(&self) -> &'static str {
             "OSV.dev"
         }
-        fn lookup(&self, packages: &[vulns::Package]) -> Result<Vec<(vulns::Package, Vec<vulns::Vulnerability>)>> {
+        fn lookup(&self, packages: &[vulns::Package]) -> Result<vulns::Answer> {
             let v = vulns::Vulnerability {
                 id: "GHSA-xvch-5gv4-984h".into(),
                 aliases: vec!["CVE-2021-44906".into()],
@@ -826,7 +853,9 @@ diff --git a/package-lock.json b/package-lock.json
                 known_exploited: false,
                 source: "osv".into(),
             };
-            Ok(packages.iter().filter(|p| p.name == "minimist").map(|p| (p.clone(), vec![v.clone()])).collect())
+            let found = packages.iter().enumerate().filter(|(_, p)| p.name == "minimist").map(|(i, _)| (i, vec![v.clone()])).collect();
+            let unchecked = packages.iter().enumerate().filter(|(_, p)| p.name == "half-read").map(|(i, _)| (i, "1 of its advisories could not be read (no connection)".to_string())).collect();
+            Ok(vulns::Answer { found, unchecked })
         }
     }
 
@@ -839,7 +868,7 @@ diff --git a/package-lock.json b/package-lock.json
         fn name(&self) -> &'static str {
             "OSV.dev"
         }
-        fn lookup(&self, _: &[vulns::Package]) -> Result<Vec<(vulns::Package, Vec<vulns::Vulnerability>)>> {
+        fn lookup(&self, _: &[vulns::Package]) -> Result<vulns::Answer> {
             bail!("OSV.dev: no connection")
         }
     }
@@ -900,5 +929,65 @@ diff --git a/package-lock.json b/package-lock.json
         let both = format!("{DIFF}{LOCK_ONLY}");
         let r = run_with_sources(&request(&both), &config(), &llm, &host(), &[&Unreachable], &mut |_| {}, &|_| {}).unwrap();
         assert_eq!((r.review.status, r.review.files_reviewed.clone()), (Status::Incomplete, vec!["app/page.tsx".to_string()]));
+    }
+
+    #[test]
+    fn the_dependencies_stage_is_reported_only_when_the_lookup_runs() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let stages = Mutex::new(Vec::new());
+        run_with_sources(&request(LOCK_ONLY), &config(), &llm, &host(), &[&Osv], &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+        assert_eq!(*stages.lock().unwrap(), ["fetching", "splitting", "dependencies", "reviewing", "reporting"]);
+        let stages = Mutex::new(Vec::new());
+        run_with_sources(&request(LOCK_ONLY), &config(), &llm, &host(), &[], &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+        assert!(!stages.lock().unwrap().contains(&"dependencies"));
+    }
+
+    #[test]
+    fn unreadable_settings_mean_no_lookup_and_an_incomplete_review_never_the_defaults() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let c = Config { vuln_sources: vec![], vuln_sources_unreadable: Some("the settings could not be read".into()), ..config() };
+        let stages = Mutex::new(Vec::new());
+        let r = run_with_sources(&request(LOCK_ONLY), &c, &llm, &host(), &[&Osv], &mut |s| stages.lock().unwrap().push(s.name()), &|_| {}).unwrap();
+        assert!(r.review.findings.is_empty() && !stages.lock().unwrap().contains(&"dependencies"));
+        assert_eq!(r.review.status, Status::Incomplete);
+        assert!(r.review.skipped.iter().any(|s| !s.by_design && s.file == "package-lock.json" && s.reason == "known vulnerabilities could not be checked: the settings could not be read"));
+        // run_with_host, as the server runs it: the same.
+        let r = run_with_host(&request(LOCK_ONLY), &c, &llm, &host(), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Incomplete);
+    }
+
+    #[test]
+    fn a_partly_answered_package_makes_the_review_incomplete_and_an_unclear_one_is_noted() {
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let diff = format!(
+            "{LOCK_ONLY}diff --git a/web/package-lock.json b/web/package-lock.json
+--- a/web/package-lock.json
++++ b/web/package-lock.json
+@@ -3,3 +3,3 @@
+     \"node_modules/half-read\": {{
+-      \"version\": \"1.0.0\",
++      \"version\": \"1.0.1\",
+       \"dev\": true
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -40,3 +40,3 @@
+ [[package]]
+ name = \"my-app\"
+-version = \"0.1.0\"
++version = \"0.2.0\"
+"
+        );
+        let r = run_with_sources(&request(&diff), &config(), &llm, &host(), &[&Osv], &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.status, Status::Incomplete);
+        assert_eq!(r.review.findings.len(), 1);
+        let reasons: Vec<(&str, &str, bool)> = r.review.skipped.iter().filter(|s| s.reason.contains("known vulnerabilities")).map(|s| (s.file.as_str(), s.reason.as_str(), s.by_design)).collect();
+        assert_eq!(
+            reasons,
+            [
+                ("Cargo.lock", "1 package added or updated here could not be looked up for known vulnerabilities: the diff does not show where it comes from (no source line), so it cannot tell whether it is from crates.io", true),
+                ("web/package-lock.json", "known vulnerabilities could not be checked in full for 1 package (half-read 1.0.1): OSV.dev: 1 of its advisories could not be read (no connection)", false)
+            ]
+        );
     }
 }

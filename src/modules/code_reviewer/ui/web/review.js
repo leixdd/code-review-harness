@@ -12,19 +12,20 @@ import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 
-// The OWASP Top 10 (2021): the ids a finding may carry (checked by the
-// server) and our names for them.
+// The OWASP Top 10, 2025 edition: the stored ids a finding may carry
+// (checked by the server; `OWASP_TOP_10` in src/shared/types.rs) and our
+// names for them. A tag of any other form is not shown.
 const OWASP = {
-  A01: "Broken Access Control",
-  A02: "Cryptographic Failures",
-  A03: "Injection",
-  A04: "Insecure Design",
-  A05: "Security Misconfiguration",
-  A06: "Vulnerable and Outdated Components",
-  A07: "Identification and Authentication Failures",
-  A08: "Software and Data Integrity Failures",
-  A09: "Security Logging and Monitoring Failures",
-  A10: "Server-Side Request Forgery",
+  "A01:2025": "Broken Access Control",
+  "A02:2025": "Security Misconfiguration",
+  "A03:2025": "Software Supply Chain Failures",
+  "A04:2025": "Cryptographic Failures",
+  "A05:2025": "Injection",
+  "A06:2025": "Insecure Design",
+  "A07:2025": "Authentication Failures",
+  "A08:2025": "Software or Data Integrity Failures",
+  "A09:2025": "Security Logging and Alerting Failures",
+  "A10:2025": "Mishandling of Exceptional Conditions",
 };
 
 function owaspOf(f) {
@@ -73,7 +74,8 @@ function running(r) {
   const waiting = r.queued_ahead === undefined || r.queued_ahead === null
     ? "Waiting for a free slot…"
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;
-  const lines = [h("p", {}, r.status === "queued" ? waiting : `Working: ${r.stage || "starting"}…`)];
+  const working = r.stage === "dependencies" ? "Checking dependencies for known vulnerabilities…" : `Working: ${r.stage || "starting"}…`;
+  const lines = [h("p", {}, r.status === "queued" ? waiting : working)];
   if (p.guidelines && p.guidelines.notice) lines.push(h("p", { class: "notice" }, p.guidelines.notice));
   if (p.batches_total) lines.push(h("p", {}, `${p.batches_done} of ${p.batches_total} part${p.batches_total === 1 ? "" : "s"} reviewed.`));
   if (p.checks_total) lines.push(h("p", {}, `${p.checks_done} of ${p.checks_total} finding${p.checks_total === 1 ? "" : "s"} checked.`));

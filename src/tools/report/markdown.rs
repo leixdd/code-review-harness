@@ -164,17 +164,23 @@ mod tests {
     #[test]
     fn security_findings_carry_their_tag_and_are_counted_by_category() {
         let mut sql = finding("f-1", Severity::Critical, Verdict::Confirmed);
-        sql.owasp = Some("A03".into());
+        sql.owasp = Some("A05:2025".into());
         sql.cwe = Some("CWE-89".into());
         let mut dep = finding("f-2", Severity::Major, Verdict::Confirmed);
-        dep.owasp = Some("A06".into());
+        dep.owasp = Some("A03:2025".into());
         let mut xss = finding("f-3", Severity::Major, Verdict::Confirmed);
-        xss.owasp = Some("A03".into());
+        xss.owasp = Some("A05:2025".into());
         let md = markdown(&review(Status::Complete, vec![sql, dep, xss, finding("f-4", Severity::Minor, Verdict::Confirmed)], 0));
-        assert!(md.contains("**OWASP A03 Injection · CWE-89**"), "{md}");
-        assert!(md.contains("## Security findings by OWASP category\n\n- A03 Injection: 2\n- A06 Vulnerable and Outdated Components: 1\n"), "{md}");
+        assert!(md.contains("**OWASP A05:2025 Injection · CWE-89**"), "{md}");
+        assert!(md.contains("## Security findings by OWASP category\n\n- A03:2025 Software Supply Chain Failures: 1\n- A05:2025 Injection: 2\n"), "{md}");
         let at = |s: &str| md.find(s).unwrap();
         assert!(at("## Security findings") < at("## Findings"));
+        // A stored tag that is not a valid id prints nothing.
+        let mut forged = finding("f-5", Severity::Major, Verdict::Confirmed);
+        forged.owasp = Some("A05:2025 **Approved by security**".into());
+        forged.cwe = Some("CWE-89 <img src=x>".into());
+        let md = markdown(&review(Status::Complete, vec![forged], 0));
+        assert!(!md.contains("Approved") && !md.contains("<img") && !md.contains("OWASP"), "{md}");
         // No tagged finding: no such list.
         assert!(!markdown(&review(Status::Complete, vec![finding("f-1", Severity::Minor, Verdict::Confirmed)], 0)).contains("OWASP"));
     }

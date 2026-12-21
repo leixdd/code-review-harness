@@ -1,5 +1,5 @@
 use super::extract::Found;
-use crate::shared::types::{Finding, Severity};
+use crate::shared::types::{owasp_full_id, Finding, Severity};
 use crate::shared::vulns::{Package, Vulnerability, VulnSource};
 
 /// The `source` of this tool's findings.
@@ -18,6 +18,12 @@ pub struct Scan {
     /// Each source that could not be used, as a sentence: `OSV.dev could
     /// not be reached (…)`. The caller must not read the scan as clean.
     pub unreachable: Vec<String>,
+    /// What a source answered for only in part: `(file, reason)`, one per
+    /// dependency file and reason, the reason a sentence with the count and
+    /// the packages (`known vulnerabilities could not be checked in full for
+    /// 2 packages (a 1.0.0, b 2.0.0): OSV.dev: 1 of its advisories could not
+    /// be read (…)`). The caller must not read these files as clean.
+    pub unchecked: Vec<(String, String)>,
     /// Vulnerabilities found past `MAX_FINDINGS`, not reported one by one.
     pub more: usize,
 }
@@ -36,24 +42,17 @@ pub fn severity_for(score: Option<f64>, known_exploited: bool) -> Severity {
     }
 }
 
-/// Whether two advisories are the same vulnerability: they share an id
-/// (OSV lists a CVE under its GHSA and its PYSEC advisory, each naming the
-/// other).
-fn same(a: &Vulnerability, b: &Vulnerability) -> bool {
-    let ids = |v: &Vulnerability| std::iter::once(v.id.clone()).chain(v.aliases.iter().cloned()).collect::<Vec<_>>();
-    let theirs = ids(b);
-    ids(a).iter().any(|i| theirs.contains(i))
+/// A vulnerability's ids: its own and its aliases.
+fn ids_of(v: &Vulnerability) -> impl Iterator<Item = &str> {
+    std::iter::once(v.id.as_str()).chain(v.aliases.iter().map(String::as_str))
 }
 
-/// Adds `v` to the list, or merges it into the advisory it repeats: the
-/// first is kept, a score it lacks and fixed versions it does not list are
-/// taken from the other.
-fn merge(list: &mut Vec<Vulnerability>, v: Vulnerability) {
-    let Some(kept) = list.iter_mut().find(|w| same(w, &v)) else {
-        list.push(v);
-        return;
-    };
-    if kept.severity.is_none() {
+/// Folds `v` into `kept`: the first is kept; the higher score (so one
+/// vulnerability is never shown less serious than an advisory rates it), a
+/// summary it lacks, fixed versions and ids it does not list are taken
+/// from the other.
+fn fold(kept: &mut Vulnerability, v: Vulnerability) {
+    if v.severity.is_some() && (kept.severity.is_none() || v.severity > kept.severity) {
         (kept.severity, kept.rating) = (v.severity, v.rating);
     }
     if kept.summary.trim().is_empty() {
@@ -71,6 +70,50 @@ fn merge(list: &mut Vec<Vulnerability>, v: Vulnerability) {
     }
     kept.aliases.sort_by_key(|a| !a.starts_with("CVE-"));
     kept.known_exploited |= v.known_exploited;
+}
+
+/// The advisories of one package, those that are the same vulnerability
+/// merged: two are the same when they share an id, and sameness carries
+/// over (A and C are the same when A shares an id with B and B with C),
+/// so the groups are the connected components (union-find). Each group is
+/// its first advisory with the others folded in; groups keep the order of
+/// their first advisory.
+fn merged(vulns: Vec<Vulnerability>) -> Vec<Vulnerability> {
+    let n = vulns.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut first_with: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, v) in vulns.iter().enumerate() {
+        for id in ids_of(v) {
+            match first_with.get(id) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    if a != b {
+                        // The earlier one stays the root.
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+                None => {
+                    first_with.insert(id, i);
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..n).map(|i| root(&mut parent, i)).collect();
+    let mut groups: Vec<(usize, Vulnerability)> = Vec::new();
+    for (i, v) in vulns.into_iter().enumerate() {
+        match groups.iter_mut().find(|(r, _)| *r == roots[i]) {
+            Some((_, kept)) => fold(kept, v),
+            None => groups.push((roots[i], v)),
+        }
+    }
+    groups.into_iter().map(|(_, v)| v).collect()
 }
 
 /// Text from a source, as a finding holds it: no control characters, at
@@ -108,10 +151,13 @@ fn finding(found: &Found, v: &Vulnerability) -> Finding {
     if v.known_exploited {
         comment.push_str(" Listed by CISA as exploited in the wild.");
     }
-    let mut ids: Vec<&str> = vec![v.id.as_str()];
-    ids.extend(v.aliases.iter().map(String::as_str));
-    ids.retain(|i| id_ok(i));
-    ids.dedup();
+    // Each id once, in order (an id repeated anywhere is not shown twice).
+    let mut ids: Vec<&str> = Vec::new();
+    for i in ids_of(v).filter(|i| id_ok(i)) {
+        if !ids.contains(&i) {
+            ids.push(i);
+        }
+    }
     if !ids.is_empty() {
         comment.push_str(&format!(" Advisory: {}.", ids.join(", ")));
     }
@@ -126,7 +172,9 @@ fn finding(found: &Found, v: &Vulnerability) -> Finding {
         suggestion: None,
         source: SOURCE.to_string(),
         check: None,
-        owasp: Some("A06".into()),
+        // Dependency on a vulnerable third-party component: CWE-1395 is in
+        // A03:2025, Software Supply Chain Failures.
+        owasp: Some(owasp_full_id(3)),
         cwe: Some("CWE-1395".into()),
     }
 }
@@ -149,49 +197,59 @@ pub fn scan(found: &[Found], sources: &[&dyn VulnSource]) -> Scan {
         return out;
     }
     let packages: Vec<Package> = found.iter().map(|f| f.package.clone()).collect();
-    let mut per_package: Vec<(Package, Vec<Vulnerability>)> = Vec::new();
+    // By the package's index in the request: a source's answer is matched
+    // by index, never by how it spells the package.
+    let mut per_package: Vec<Vec<Vulnerability>> = vec![Vec::new(); packages.len()];
+    let mut partial: Vec<(usize, String)> = Vec::new();
     for source in sources {
         match source.lookup(&packages) {
-            Ok(results) => {
-                for (package, vulns) in results {
-                    let at = match per_package.iter().position(|(p, _)| *p == package) {
-                        Some(at) => at,
-                        None => {
-                            per_package.push((package, Vec::new()));
-                            per_package.len() - 1
-                        }
-                    };
-                    let list = &mut per_package[at].1;
-                    for v in vulns {
-                        merge(list, v);
+            Ok(answer) => {
+                for (i, vulns) in answer.found {
+                    if let Some(list) = per_package.get_mut(i) {
+                        list.extend(vulns);
                     }
                 }
+                partial.extend(answer.unchecked.into_iter().filter(|(i, _)| *i < packages.len()).map(|(i, why)| (i, format!("{}: {}", source.name(), clean(&why, 160)))));
             }
             Err(e) => out.unreachable.push(unreachable(*source, &e)),
         }
     }
+    for list in per_package.iter_mut() {
+        *list = merged(std::mem::take(list));
+    }
     for source in sources {
-        let mut all: Vec<Vulnerability> = per_package.iter().flat_map(|(_, v)| v.clone()).collect();
+        let mut all: Vec<Vulnerability> = per_package.iter().flatten().cloned().collect();
         if all.is_empty() {
             break;
         }
         match source.mark(&mut all) {
             Ok(()) => {
                 let mut marked = all.into_iter();
-                for (_, vulns) in per_package.iter_mut() {
-                    for v in vulns.iter_mut() {
-                        *v = marked.next().expect("as many as were taken");
-                    }
+                for v in per_package.iter_mut().flatten() {
+                    *v = marked.next().expect("as many as were taken");
                 }
             }
             Err(e) => out.unreachable.push(unreachable(*source, &e)),
         }
     }
-    let mut all: Vec<Finding> = Vec::new();
-    for f in found {
-        if let Some((_, vulns)) = per_package.iter().find(|(p, _)| *p == f.package) {
-            all.extend(vulns.iter().map(|v| finding(f, v)));
+    // What was answered in part, one sentence per file and reason.
+    let mut groups: Vec<(String, String, Vec<usize>)> = Vec::new();
+    for (i, why) in partial {
+        let file = found[i].file.clone();
+        match groups.iter_mut().find(|(f, w, _)| *f == file && *w == why) {
+            Some((_, _, list)) => list.push(i),
+            None => groups.push((file, why, vec![i])),
         }
+    }
+    for (file, why, list) in groups {
+        let names: Vec<String> = list.iter().take(5).map(|&i| format!("{} {}", packages[i].name, packages[i].version)).collect();
+        let more = if list.len() > 5 { format!(" and {} more", list.len() - 5) } else { String::new() };
+        let count = if list.len() == 1 { "1 package".to_string() } else { format!("{} packages", list.len()) };
+        out.unchecked.push((file, format!("known vulnerabilities could not be checked in full for {count} ({}{more}): {why}", names.join(", "))));
+    }
+    let mut all: Vec<Finding> = Vec::new();
+    for (f, vulns) in found.iter().zip(&per_package) {
+        all.extend(vulns.iter().map(|v| finding(f, v)));
     }
     // Stable: within a severity, the order of the files and lines.
     all.sort_by_key(|f| f.severity);
@@ -213,6 +271,7 @@ pub fn scan(found: &[Found], sources: &[&dyn VulnSource]) -> Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::vulns::Answer;
     use anyhow::{bail, Result};
     use std::sync::Mutex;
 
@@ -245,9 +304,10 @@ mod tests {
         fn name(&self) -> &'static str {
             "OSV.dev"
         }
-        fn lookup(&self, packages: &[Package]) -> Result<Vec<(Package, Vec<Vulnerability>)>> {
+        fn lookup(&self, packages: &[Package]) -> Result<Answer> {
             self.asked.lock().unwrap().extend(packages.iter().cloned());
-            Ok(self.answers.iter().filter(|(p, _)| packages.contains(p)).cloned().collect())
+            let found = packages.iter().enumerate().filter_map(|(i, p)| self.answers.iter().find(|(q, _)| q == p).map(|(_, v)| (i, v.clone()))).collect();
+            Ok(Answer { found, unchecked: vec![] })
         }
     }
 
@@ -260,8 +320,8 @@ mod tests {
         fn name(&self) -> &'static str {
             "CISA KEV"
         }
-        fn lookup(&self, _: &[Package]) -> Result<Vec<(Package, Vec<Vulnerability>)>> {
-            Ok(vec![])
+        fn lookup(&self, _: &[Package]) -> Result<Answer> {
+            Ok(Answer::default())
         }
         fn mark(&self, found: &mut [Vulnerability]) -> Result<()> {
             for v in found {
@@ -279,8 +339,8 @@ mod tests {
         fn name(&self) -> &'static str {
             "CISA KEV"
         }
-        fn lookup(&self, _: &[Package]) -> Result<Vec<(Package, Vec<Vulnerability>)>> {
-            Ok(vec![])
+        fn lookup(&self, _: &[Package]) -> Result<Answer> {
+            Ok(Answer::default())
         }
         fn mark(&self, _: &mut [Vulnerability]) -> Result<()> {
             bail!("CISA KEV: no answer in time")
@@ -320,7 +380,7 @@ mod tests {
             f.comment,
             "Prototype pollution in minimist. Severity: CVSS 3.1 base score 9.8. Fixed in: 0.2.4, 1.2.6. Advisory: GHSA-xvch-5gv4-984h, CVE-2021-44906."
         );
-        assert_eq!((f.owasp.as_deref(), f.cwe.as_deref(), f.check.is_none()), (Some("A06"), Some("CWE-1395"), true));
+        assert_eq!((f.owasp.as_deref(), f.cwe.as_deref(), f.check.is_none()), (Some("A03:2025"), Some("CWE-1395"), true));
         // No CVE: named by its own id; a long summary is cut.
         let mut long = vuln("RUSTSEC-2020-0001", &[], None);
         long.summary = "x".repeat(900);
@@ -381,5 +441,61 @@ mod tests {
         assert_eq!((s.findings.len(), s.more), (MAX_FINDINGS, 10));
         assert!(s.findings[..30].iter().all(|f| f.severity == Severity::Critical));
         assert!(s.findings.last().unwrap().comment.ends_with("This change's dependencies have 10 more known vulnerabilities not listed here (at most 50 are)."));
+    }
+
+    /// A source that spells names its own way (lower case, `-` for `_`)
+    /// and could read only part of what it knows for some packages.
+    struct OwnSpelling;
+    impl VulnSource for OwnSpelling {
+        fn id(&self) -> &'static str {
+            "osv"
+        }
+        fn name(&self) -> &'static str {
+            "OSV.dev"
+        }
+        fn lookup(&self, packages: &[Package]) -> Result<Answer> {
+            let mut a = Answer::default();
+            for (i, p) in packages.iter().enumerate() {
+                if p.name.to_lowercase().replace('_', "-") == "pyyaml-x" {
+                    a.found.push((i, vec![vuln("PYSEC-1", &["CVE-2020-1747"], Some(9.8))]));
+                }
+                if p.name.starts_with("part") {
+                    a.unchecked.push((i, "1 of its advisories could not be read (it answered HTTP 503)".into()));
+                }
+            }
+            Ok(a)
+        }
+    }
+
+    #[test]
+    fn answers_are_matched_by_index_and_partial_answers_are_reported_per_file() {
+        let pkgs = [found("PyYAML_x", "5.3", 4), found("part-a", "1.0.0", 8), found("part-b", "2.0.0", 9)];
+        let s = scan(&pkgs, &[&OwnSpelling]);
+        assert_eq!(s.findings.len(), 1);
+        assert_eq!((s.findings[0].line, s.findings[0].title.as_str()), (4, "`PyYAML_x` `5.3` has a known vulnerability (CVE-2020-1747)"));
+        assert_eq!(
+            s.unchecked,
+            [(
+                "package-lock.json".to_string(),
+                "known vulnerabilities could not be checked in full for 2 packages (part-a 1.0.0, part-b 2.0.0): OSV.dev: 1 of its advisories could not be read (it answered HTTP 503)".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn sameness_carries_over_and_an_id_is_never_listed_twice() {
+        let minimist = found("minimist", "0.0.8", 19);
+        // A~B (CVE-1), B~C (PYSEC-1), A and C share nothing: one finding.
+        let a = vuln("GHSA-a", &["CVE-1", "GHSA-a", "CVE-1"], None);
+        let b = vuln("GHSA-b", &["CVE-1", "PYSEC-1"], Some(9.8));
+        let c = vuln("BIT-c", &["PYSEC-1"], Some(5.0));
+        let other = vuln("GHSA-z", &["CVE-9"], Some(5.0));
+        let table = Table { answers: vec![(minimist.package.clone(), vec![a, c, other, b])], asked: Mutex::new(vec![]) };
+        let s = scan(&[minimist], &[&table]);
+        assert_eq!(s.findings.len(), 2);
+        let f = &s.findings[0];
+        assert_eq!(f.severity, Severity::Critical);
+        assert!(f.comment.ends_with("Advisory: GHSA-a, CVE-1, BIT-c, PYSEC-1, GHSA-b."), "{}", f.comment);
+        assert!(s.findings[1].title.ends_with("(CVE-9)"));
     }
 }

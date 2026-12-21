@@ -6,7 +6,7 @@
 |---|---|
 | Category | code |
 | In | The parsed files (changed in place). |
-| Out | Findings of severity `critical` that never repeat the value, tagged OWASP `A07` and `CWE-798` (hard-coded credentials); the value in the diff becomes `[REDACTED]`. |
+| Out | Findings of severity `critical` that never repeat the value, tagged OWASP `A07:2025` (Authentication Failures, which maps CWE-798) and `CWE-798` (hard-coded credentials); the value in the diff becomes `[REDACTED]`. |
 | Model | None. Costs nothing. |
 | Used by | `src/pipeline.rs` |
 
