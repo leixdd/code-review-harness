@@ -24,6 +24,23 @@ pub const CHECK_OUTPUT_TOKENS: f64 = 350.0;
 pub const MAX_ATTEMPTS: f64 = 3.0;
 /// A decision check is asked at most this many times.
 pub const MAX_DECISION_ATTEMPTS: f64 = 2.0;
+/// The share of decision checks expected to reason (their answer falls in
+/// the unsure band). PROVISIONAL: from the marketing harness's runs, where
+/// thinking ran on 2-3 of 15-18 checks per run; none of the seven real
+/// decision checks of 2026-12-21 here reasoned. Recalibrate on stored
+/// reviews.
+pub const DECISION_REASONING_SHARE: f64 = 0.15;
+/// How many times its input a decision call that reasons is billed for.
+/// PROVISIONAL: one measured call (2026-12-21), 3,327 input tokens with
+/// thinking against 726 for the same check without; the marketing harness
+/// measured about 4x.
+pub const DECISION_REASONING_INPUT_FACTOR: f64 = 4.6;
+
+/// The input tokens expected for one decision check, reasoning included on
+/// average.
+pub fn decision_check_input_tokens() -> f64 {
+    CHECK_INPUT_TOKENS * (1.0 + DECISION_REASONING_SHARE * (DECISION_REASONING_INPUT_FACTOR - 1.0))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Estimate {
@@ -50,6 +67,11 @@ pub struct Estimate {
     /// are `chat`.
     #[serde(default = "chat")]
     pub checks_by: String,
+    /// When the checks use the decision model: what they are expected to be
+    /// billed, in US dollars. It is billed per call on any route, so it is
+    /// set even when `priced` is false and the other dollar figures are 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_billed_usd: Option<f64>,
 }
 
 fn priced() -> bool {
@@ -77,7 +99,7 @@ pub fn estimate_with(request_chars: &[usize], checks: bool, prices: (f64, f64), 
     let usd = |i: f64, o: f64| (i * prices.0 + o * prices.1) / 1_000_000.0;
     let review_usd = usd(input, output);
     let (checks_usd, check_tokens, check_attempts) = match decision_price {
-        Some(price) => (check_calls * CHECK_INPUT_TOKENS * price / 1_000_000.0, check_calls * CHECK_INPUT_TOKENS, MAX_DECISION_ATTEMPTS),
+        Some(price) => (check_calls * decision_check_input_tokens() * price / 1_000_000.0, check_calls * decision_check_input_tokens(), MAX_DECISION_ATTEMPTS),
         None => (usd(check_calls * CHECK_INPUT_TOKENS, check_calls * CHECK_OUTPUT_TOKENS), check_calls * (CHECK_INPUT_TOKENS + CHECK_OUTPUT_TOKENS), MAX_ATTEMPTS),
     };
     Estimate {
@@ -93,6 +115,7 @@ pub fn estimate_with(request_chars: &[usize], checks: bool, prices: (f64, f64), 
         priced: true,
         no_price: None,
         checks_by: if decision_price.is_some() { "decision" } else { "chat" }.to_string(),
+        checks_billed_usd: decision_price.map(|_| checks_usd),
     }
 }
 
@@ -117,12 +140,16 @@ mod tests {
         let chat = estimate(&[40_000], true, (0.3, 1.2));
         let d = estimate_with(&[40_000], true, (0.3, 1.2), Some(0.03));
         assert_eq!((chat.checks_by.as_str(), d.checks_by.as_str()), ("chat", "decision"));
-        assert_eq!((d.check_calls, d.check_tokens), (4, 2_600));
-        assert!((d.checks_usd - 4.0 * 650.0 * 0.03 / 1e6).abs() < 1e-15);
+        // 650 tokens a check, and 15% of checks reasoning at 4.6 times that.
+        assert!((decision_check_input_tokens() - 650.0 * 1.54).abs() < 1e-9);
+        assert_eq!((d.check_calls, d.check_tokens), (4, 4_004));
+        assert!((d.checks_usd - 4.0 * 1001.0 * 0.03 / 1e6).abs() < 1e-15);
+        assert_eq!(d.checks_billed_usd, Some(d.checks_usd));
+        assert_eq!(chat.checks_billed_usd, None);
         assert_eq!(d.review_usd, chat.review_usd);
         assert!((d.up_to_usd - (3.0 * d.review_usd + 2.0 * d.checks_usd)).abs() < 1e-15);
-        // About thirty times cheaper per check than the chat model at these prices.
-        assert!(chat.checks_usd / d.checks_usd > 25.0, "{} vs {}", chat.checks_usd, d.checks_usd);
+        // About twenty times cheaper per check than the chat model at these prices, reasoning included.
+        assert!(chat.checks_usd / d.checks_usd > 15.0, "{} vs {}", chat.checks_usd, d.checks_usd);
         // An estimate stored before is the chat model's.
         let mut old = serde_json::to_value(&chat).unwrap();
         old.as_object_mut().unwrap().remove("checks_by");

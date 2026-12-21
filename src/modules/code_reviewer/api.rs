@@ -127,6 +127,10 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
         "provider": provider.name(),
         "model": (!model.is_empty()).then_some(model),
         "model_source": provider.describe(model),
+        // The second look: which model, and where the finding and its lines go.
+        "check_with": pipeline::checker(&state.config).name(),
+        "check_sent_to": pipeline::check_sent_to(&state.config),
+        "check_source": pipeline::describe_checks(&state.config),
     })))
 }
 

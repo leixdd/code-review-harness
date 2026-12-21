@@ -260,14 +260,21 @@ pub struct Check {
     /// settings). `None` for the chat model and in checks stored before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probability: Option<f64>,
-    /// Which model checked: `decision` or `chat`. Checks stored before
-    /// there was a choice were the chat model's.
-    #[serde(default = "chat")]
-    pub by: String,
+    /// Which model checked. Checks stored before there was a choice were
+    /// the chat model's.
+    #[serde(default)]
+    pub by: CheckedBy,
 }
 
-fn chat() -> String {
-    "chat".to_string()
+/// Which model took the second look at a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckedBy {
+    /// The decision model: a probability, no prose unless it reasoned.
+    Decision,
+    /// The chat model: a verdict, a confidence and a reason in words.
+    #[default]
+    Chat,
 }
 
 impl Check {
@@ -454,8 +461,10 @@ mod tests {
     #[test]
     fn a_check_stored_before_the_decision_model_loads_as_the_chat_models() {
         let old: Check = serde_json::from_str(r#"{"verdict":"confirmed","confidence":0.9,"reason":"r"}"#).unwrap();
-        assert_eq!((old.by.as_str(), old.probability, old.confidence), ("chat", None, Some(0.9)));
-        let new = Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.5), by: "decision".into() };
+        assert_eq!((old.by, old.probability, old.confidence), (CheckedBy::Chat, None, Some(0.9)));
+        assert_eq!(serde_json::to_value(CheckedBy::Decision).unwrap(), "decision");
+        assert!(serde_json::from_str::<Check>(r#"{"verdict":"unsure","confidence":null,"reason":"r","by":"oracle"}"#).is_err());
+        let new = Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.5), by: CheckedBy::Decision };
         let back: Check = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back, new);
         assert_eq!(Check { probability: Some(0.913), ..new.clone() }.how_sure(), " (91% likely real · decision model)");

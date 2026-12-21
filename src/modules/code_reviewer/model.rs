@@ -765,7 +765,7 @@ mod tests {
             usage
         };
         let mut api = used("api");
-        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into(), classifier_input_per_m: None });
+        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
         assert!((actual_usd(&api).unwrap() - 0.3).abs() < 1e-12);
         assert_eq!((ran_on(&api), usage_note(&api)), (None, None));
         for cli in ["claude-cli", "opencode-cli"] {
@@ -804,7 +804,7 @@ mod tests {
         let decisions = 3_000.0 * 0.03 / 1e6;
         // The API with the decision model: one cost, both parts in it.
         let mut api = used("api", true);
-        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into(), classifier_input_per_m: None });
+        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
         api.price_classifier(0.03);
         assert!((actual_usd(&api).unwrap() - (0.3 + decisions)).abs() < 1e-12);
         assert_eq!(usage_note(&api), None);

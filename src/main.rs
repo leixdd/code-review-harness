@@ -4,10 +4,12 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use reviewer::pipeline::{self, CheckChoice, Checker, ClassifierConfig, Config, Progress, Request, Source, Stage};
+use reviewer::pipeline::{self, CheckChoice, ClassifierConfig, Config, KeySources, Progress, Request, Source, Stage};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::usage::Usage;
-use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::platform::provider::{
+    parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, DEFAULT_CLI_TIMEOUT_SECS,
+};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::types::{Status, Verdict};
 use reviewer::tools::report;
@@ -81,8 +83,8 @@ pub struct ModelArgs {
     /// An OpenAI-compatible API: Novita by default; OpenRouter, Gemini's OpenAI endpoint or a local server work the same way.
     #[arg(long, env = "REVIEWER_LLM_URL", default_value = "https://api.novita.ai/openai/v1")]
     llm_url: String,
-    /// The API key (REVIEWER_API_KEY, else NOVITA_API_KEY). Never put it in a committed file.
-    #[arg(long, env = "REVIEWER_API_KEY", hide_env_values = true)]
+    /// The API key; else REVIEWER_API_KEY, else NOVITA_API_KEY (read through `KeySources`, not by the flag parser). Never put it in a committed file.
+    #[arg(long)]
     api_key: Option<String>,
     /// US dollars per million input tokens, when the provider's model list gives no price.
     #[arg(long, env = "REVIEWER_LLM_INPUT_PRICE", default_value_t = 0.30)]
@@ -108,8 +110,8 @@ pub struct ModelArgs {
     /// The decision endpoint (default Novita's).
     #[arg(long, env = "REVIEWER_CLASSIFIER_URL")]
     classifier_url: Option<String>,
-    /// The decision model's key; else REVIEWER_API_KEY (unless that is another API server's), else NOVITA_API_KEY.
-    #[arg(long, env = "REVIEWER_CLASSIFIER_KEY", hide_env_values = true)]
+    /// The decision model's key; else REVIEWER_CLASSIFIER_KEY; else NOVITA_API_KEY when the decision endpoint is on api.novita.ai; else the API key when the provider is api and the endpoint is on --llm-url's host.
+    #[arg(long)]
     classifier_key: Option<String>,
     /// The decision model.
     #[arg(long, env = "REVIEWER_CLASSIFIER_MODEL", default_value = DEFAULT_CLASSIFIER_MODEL)]
@@ -124,15 +126,21 @@ impl ModelArgs {
     /// `need_github`: whether a GitHub token is looked for (only a pull
     /// request needs one, so `gh` is not asked otherwise).
     fn config(self, need_key: bool, need_github: bool) -> Result<Config> {
-        let novita_key = std::env::var("NOVITA_API_KEY").ok();
-        let classifier_key = pipeline::classifier_key(self.classifier_key.as_deref(), self.api_key.as_deref(), novita_key.as_deref(), self.provider, &self.llm_url);
-        let api_key = self.api_key.or(novita_key).filter(|k| !k.trim().is_empty());
+        self.config_in(need_key, need_github, &|name| std::env::var(name).ok())
+    }
+
+    /// `config`, with the keys' environment read through `env`.
+    fn config_in(self, need_key: bool, need_github: bool, env: &dyn Fn(&str) -> Option<String>) -> Result<Config> {
+        let keys = KeySources::read(self.api_key, self.classifier_key, env);
+        let classifier_url = self.classifier_url.filter(|u| !u.trim().is_empty());
+        let classifier_key = keys.classifier_key(self.provider, &self.llm_url, classifier_url.as_deref().unwrap_or(DEFAULT_CLASSIFIER_URL));
+        let api_key = keys.chat_key();
         if need_key && self.provider == Provider::Api && api_key.is_none() {
             bail!("no API key: set REVIEWER_API_KEY (or NOVITA_API_KEY) in the shell");
         }
         let classifier = ClassifierConfig {
             check_with: self.check_with,
-            url: self.classifier_url.filter(|u| !u.trim().is_empty()),
+            url: classifier_url,
             api_key: classifier_key,
             model: self.classifier_model,
             price: self.classifier_price,
@@ -155,8 +163,8 @@ impl ModelArgs {
             },
             classifier,
         };
-        if need_key && pipeline::checker(&config) == Checker::Decision && config.classifier.api_key.is_none() {
-            bail!("checking with the decision model needs a key for it: set REVIEWER_CLASSIFIER_KEY (or NOVITA_API_KEY), or use --check-with chat");
+        if need_key {
+            pipeline::check_settings(&config)?;
         }
         Ok(config)
     }
@@ -175,26 +183,26 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
 fn spent(usage: &Usage) -> String {
     let u = usage.total();
     let d = usage.classifier_total();
-    let decisions = match (d.calls + d.failed_calls, usage.classifier_cost_usd) {
-        (0, _) => String::new(),
-        (_, cost) => format!(
-            "; decision model {} call(s), {} input tokens{}",
-            d.calls + d.failed_calls,
+    let tokens = format!("{} call(s), {} input and {} output tokens", u.calls, u.prompt_tokens, u.completion_tokens);
+    // The decision model's calls, with their cost: said once, whatever the route.
+    let decisions = match d.calls + d.failed_calls {
+        0 => String::new(),
+        n => format!(
+            "; the second look used the decision model: {n} call(s), {} input tokens{}",
             d.prompt_tokens,
-            cost.map(|c| format!(", ${c:.5}")).unwrap_or_default()
+            usage.classifier_cost_usd.map(|c| format!(", ${c:.5}")).unwrap_or_default()
         ),
     };
-    let tokens = format!("{} call(s), {} input and {} output tokens{decisions}", u.calls, u.prompt_tokens, u.completion_tokens);
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(p) => match p.tool() {
             Some(tool) => {
                 let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
-                let second = usage.classifier_cost_usd.map(|c| format!(" The second look used the decision model: ${c:.4}, billed.")).unwrap_or_default();
-                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}).{second}")
+                let billed = if usage.classifier_cost_usd.is_some() { ", billed" } else { "" };
+                format!("Ran on the {tool} login: no per-call price ({tokens}{reported}){decisions}{billed}.")
             }
-            None => format!("Actual cost: ${:.4} ({tokens}).", usage.cost_usd.unwrap_or(0.0)),
+            None => format!("Actual cost: ${:.4} ({tokens}{decisions}).", usage.cost_usd.unwrap_or(0.0)),
         },
-        StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens})."),
+        StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens}{decisions})."),
     }
 }
 
@@ -217,6 +225,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let config = args.provider.config(!args.estimate, is_pull)?;
+    // Asked for the decision model by name with no key: refused at once,
+    // for an estimate too.
+    pipeline::check_settings(&config)?;
     if args.post && config.github_token.is_none() {
         bail!("--post needs a GitHub token: log in with `gh auth login`, or set REVIEWER_GITHUB_TOKEN");
     }
@@ -224,7 +235,7 @@ fn main() -> Result<()> {
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
     }
-    eprintln!("Checks: {}.", pipeline::describe_checks(&config));
+    eprintln!("{}.", pipeline::describe_checks(&config));
     match config.provider.tool() {
         Some(tool) => eprintln!(
             "Estimate: runs on the {tool} login: no per-call price ({} request(s), about {} input tokens; checks about {} tokens).{}",
@@ -232,7 +243,7 @@ fn main() -> Result<()> {
             estimate.review_input_tokens,
             estimate.check_tokens,
             // The decision model's checks are billed even on a login.
-            estimate.no_price.as_deref().and_then(|n| n.split_once(" The second look")).map(|(_, rest)| format!(" The second look{rest}")).unwrap_or_default()
+            estimate.checks_billed_usd.map(|b| format!(" The second look uses the decision model, billed per call: about ${b:.5}.")).unwrap_or_default()
         ),
         None => eprintln!(
             "Estimate: ${:.4} ({} request(s), about {} input tokens; checks ${:.4}); up to ${:.4} if every request has to be asked again.",
@@ -313,11 +324,11 @@ mod tests {
 
     #[test]
     fn a_command_line_agent_needs_no_key_and_claude_code_defaults_to_opus() {
-        let args = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--estimate"]).unwrap();
-        let config = args.provider.config(true, false).unwrap();
+        let args = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--estimate", "--model", "", "--check-with", "auto"]).unwrap();
+        let config = args.provider.config_in(true, false, &|_| None).unwrap();
         assert_eq!((config.provider, config.model.as_str(), config.cli.claude_bin.as_str()), (Provider::ClaudeCli, "opus", "claude"));
-        let args = Args::try_parse_from(["reviewer", "--provider", "opencode-cli", "--model", "anthropic/claude-x", "--opencode-agent", "review", "--cli-timeout-secs", "30"]).unwrap();
-        let config = args.provider.config(true, false).unwrap();
+        let args = Args::try_parse_from(["reviewer", "--provider", "opencode-cli", "--model", "anthropic/claude-x", "--opencode-agent", "review", "--cli-timeout-secs", "30", "--check-with", "auto"]).unwrap();
+        let config = args.provider.config_in(true, false, &|_| None).unwrap();
         assert_eq!((config.model.as_str(), config.cli.opencode_agent.as_deref(), config.cli.timeout.as_secs()), ("anthropic/claude-x", Some("review"), 30));
         assert!(Args::try_parse_from(["reviewer", "--provider", "gpt-cli"]).is_err());
         let usage = Usage { provider: "claude-cli".into(), reported_cost_usd: Some(0.5), ..Usage::new("") };
@@ -334,44 +345,64 @@ mod tests {
         assert_eq!(spent(&old), "Actual cost: $0.2500 (0 call(s), 0 input and 0 output tokens).");
     }
 
+    /// The flags given and nothing from the shell for the keys: every
+    /// setting the test depends on is named on the command line or in
+    /// `env`, so it passes the same in any shell.
+    fn config_with(args: &[&str], env: &[(&str, &str)]) -> Result<Config> {
+        let mut all = vec!["reviewer", "--estimate"];
+        for (flag, value) in [("--provider", "api"), ("--llm-url", "https://api.novita.ai/openai/v1"), ("--check-with", "auto"), ("--model", "")] {
+            if !args.contains(&flag) {
+                all.extend([flag, value]);
+            }
+        }
+        all.extend_from_slice(args);
+        let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let lookup = move |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        Args::try_parse_from(all).unwrap().provider.config_in(true, false, &lookup)
+    }
+
     #[test]
     fn the_check_is_chosen_with_check_with_and_auto_follows_the_key() {
-        let config = |args: &[&str]| {
-            let mut all = vec!["reviewer", "--estimate"];
-            all.extend_from_slice(args);
-            Args::try_parse_from(all).unwrap().provider.config(false, false).unwrap()
-        };
-        // On Novita's API (the default) its key serves the decision model too.
-        let c = config(&["--api-key", "k"]);
+        use reviewer::pipeline::Checker;
+        let checker = |args: &[&str], env: &[(&str, &str)]| pipeline::checker(&config_with(args, env).unwrap());
+        // On Novita's API its key serves the decision model too.
+        let c = config_with(&["--api-key", "k"], &[]).unwrap();
         assert_eq!((pipeline::checker(&c), c.classifier.url(), c.classifier.model.as_str(), c.classifier.price), (Checker::Decision, "https://api.novita.ai/v3/autotrust/v1/decide", "autotrust/jev-27b-vl", 0.03));
         assert_eq!(c.classifier.api_key.as_deref(), Some("k"));
-        // Another API server's key is not the decision model's.
-        if std::env::var("NOVITA_API_KEY").is_err() && std::env::var("REVIEWER_CLASSIFIER_KEY").is_err() {
-            assert_eq!(pipeline::checker(&config(&["--api-key", "k", "--llm-url", "https://openrouter.ai/api/v1"])), Checker::Chat);
-            assert_eq!(pipeline::checker(&config(&["--provider", "claude-cli"])), Checker::Chat);
-            // An explicit decision with no key is refused, also on a login.
-            let no_key = Args::try_parse_from(["reviewer", "--provider", "claude-cli", "--check-with", "decision"]).unwrap();
-            assert!(no_key.provider.config(true, false).unwrap_err().to_string().contains("needs a key for it"));
-        }
-        assert_eq!(pipeline::checker(&config(&["--api-key", "k", "--llm-url", "https://openrouter.ai/api/v1", "--classifier-key", "n"])), Checker::Decision);
-        // Claude Code with a key for the decision model: it still checks.
-        let c = config(&["--provider", "claude-cli", "--classifier-key", "n"]);
-        assert_eq!((pipeline::checker(&c), c.model.as_str(), c.cli.effort_for(reviewer::platform::provider::CliFlavour::ClaudeCode).as_deref()), (Checker::Decision, "opus", Some("medium")));
-        assert_eq!(pipeline::checker(&config(&["--provider", "opencode-cli", "--api-key", "n"])), Checker::Decision);
-        assert_eq!(pipeline::checker(&config(&["--api-key", "k", "--check-with", "chat"])), Checker::Chat);
+        assert_eq!(config_with(&[], &[("REVIEWER_API_KEY", "env-k")]).unwrap().classifier.api_key.as_deref(), Some("env-k"));
+        // Another API server's key never goes to Novita; NOVITA_API_KEY does.
+        let openrouter = ["--api-key", "k", "--llm-url", "https://openrouter.ai/api/v1"];
+        assert_eq!(checker(&openrouter, &[]), Checker::Chat);
+        assert_eq!(config_with(&openrouter, &[("NOVITA_API_KEY", "n")]).unwrap().classifier.api_key.as_deref(), Some("n"));
+        assert_eq!(config_with(&[&openrouter[..], &["--classifier-key", "c"]].concat(), &[]).unwrap().classifier.api_key.as_deref(), Some("c"));
+        assert_eq!(config_with(&openrouter, &[("REVIEWER_CLASSIFIER_KEY", "c-env")]).unwrap().classifier.api_key.as_deref(), Some("c-env"));
+        // Claude Code: REVIEWER_API_KEY has no stated owner there; NOVITA_API_KEY is used.
+        assert_eq!(checker(&["--provider", "claude-cli"], &[("REVIEWER_API_KEY", "k")]), Checker::Chat);
+        let c = config_with(&["--provider", "claude-cli", "--cli-effort", "medium"], &[("NOVITA_API_KEY", "n")]).unwrap();
+        assert_eq!((pipeline::checker(&c), c.model.as_str(), c.cli.effort.as_deref()), (Checker::Decision, "opus", Some("medium")));
+        assert_eq!(checker(&["--provider", "opencode-cli", "--classifier-key", "c"], &[]), Checker::Decision);
+        assert_eq!(checker(&["--api-key", "k", "--check-with", "chat"], &[]), Checker::Chat);
+        // An explicit decision with no usable key is refused, also on a login.
+        let e = config_with(&["--provider", "claude-cli", "--check-with", "decision"], &[("REVIEWER_API_KEY", "k")]).unwrap_err();
+        assert!(e.to_string().contains("needs a key for the decision model"), "{e}");
         assert!(Args::try_parse_from(["reviewer", "--check-with", "maybe"]).is_err());
         assert!(Args::try_parse_from(["reviewer", "--cli-effort", "extreme"]).is_err());
-        assert_eq!(config(&["--provider", "claude-cli", "--cli-effort", "high", "--model", "sonnet"]).model, "sonnet");
-        // The decision model's calls are in the line that says what a run used.
-        let mut usage = Usage::new("m");
-        usage.classifier_tool("check-finding").add_reply(Some(650), Some(1));
-        usage.cost_usd = Some(0.0);
-        usage.price_classifier(0.03);
-        assert!(spent(&usage).contains("decision model 1 call(s), 650 input tokens, $0.00002"), "{}", spent(&usage));
+        assert_eq!(config_with(&["--provider", "claude-cli", "--cli-effort", "high", "--model", "sonnet"], &[]).unwrap().model, "sonnet");
+    }
+
+    #[test]
+    fn the_decision_models_cost_is_said_once() {
+        let mut api = Usage::new("m");
+        api.classifier_tool("check-finding").add_reply(Some(650), Some(1));
+        api.price(reviewer::platform::usage::Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+        api.price_classifier(0.03);
+        assert_eq!(spent(&api), "Actual cost: $0.0000 (0 call(s), 0 input and 0 output tokens; the second look used the decision model: 1 call(s), 650 input tokens, $0.00002).");
         let mut login = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
         login.classifier_tool("check-finding").add_reply(Some(4000), None);
         login.on_login();
         login.price_classifier(0.03);
-        assert!(spent(&login).starts_with("Ran on the Claude Code login: no per-call price") && spent(&login).ends_with("The second look used the decision model: $0.0001, billed."), "{}", spent(&login));
+        let line = spent(&login);
+        assert_eq!(line, "Ran on the Claude Code login: no per-call price (0 call(s), 0 input and 0 output tokens); the second look used the decision model: 1 call(s), 4000 input tokens, $0.00012, billed.");
+        assert_eq!(line.matches('$').count(), 1);
     }
 }

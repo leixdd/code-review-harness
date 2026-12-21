@@ -13,8 +13,8 @@
 use crate::config::{guidelines, run_prompts};
 use crate::platform::prompts::{Prompts, PromptsUsed};
 use crate::platform::provider::{
-    is_novita, ChatModel, Classifier, CliChat, CliSettings, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE,
-    DEFAULT_CLASSIFIER_URL,
+    host_of, ChatModel, Classifier, CliChat, CliSettings, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE,
+    DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
 };
 use crate::platform::usage::{ChatUsage, Prices, Usage};
 use crate::shared::git;
@@ -136,15 +136,62 @@ impl ClassifierConfig {
     }
 }
 
-/// The decision model's key: `REVIEWER_CLASSIFIER_KEY`, else
-/// `REVIEWER_API_KEY`, else `NOVITA_API_KEY` (the owner's order,
-/// 2026-12-21). `REVIEWER_API_KEY` is skipped when the chat provider is the
-/// API at another server's address: it is then that server's key, and is
-/// never sent to the decision endpoint.
-pub fn classifier_key(classifier_key: Option<&str>, api_key: Option<&str>, novita_key: Option<&str>, provider: Provider, llm_url: &str) -> Option<String> {
-    let given = |k: Option<&str>| k.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned);
-    let api_key_is_another_servers = provider == Provider::Api && !is_novita(llm_url);
-    given(classifier_key).or_else(|| if api_key_is_another_servers { None } else { given(api_key) }).or_else(|| given(novita_key))
+/// The keys a run may use, from the flags or the environment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeySources {
+    /// `REVIEWER_CLASSIFIER_KEY` (`--classifier-key`): the decision model's own.
+    pub classifier_key: Option<String>,
+    /// `REVIEWER_API_KEY` (`--api-key`): the chat API's.
+    pub api_key: Option<String>,
+    /// `NOVITA_API_KEY`: a Novita key.
+    pub novita_key: Option<String>,
+}
+
+impl KeySources {
+    /// The flags given, else the environment, read through `env` (so a test
+    /// can pass its own). Blank values count as none.
+    pub fn read(api_key_flag: Option<String>, classifier_key_flag: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> KeySources {
+        let given = |v: Option<String>| v.filter(|k| !k.trim().is_empty());
+        KeySources {
+            classifier_key: given(classifier_key_flag.or_else(|| env("REVIEWER_CLASSIFIER_KEY"))),
+            api_key: given(api_key_flag.or_else(|| env("REVIEWER_API_KEY"))),
+            novita_key: given(env("NOVITA_API_KEY")),
+        }
+    }
+
+    /// The chat API's key: `REVIEWER_API_KEY`, else `NOVITA_API_KEY`.
+    pub fn chat_key(&self) -> Option<String> {
+        self.api_key.clone().or_else(|| self.novita_key.clone())
+    }
+
+    /// The decision model's key, chosen knowing where it will be sent
+    /// (`classifier_url`), in this order:
+    /// 1. `REVIEWER_CLASSIFIER_KEY`, always;
+    /// 2. `NOVITA_API_KEY`, only when the decision endpoint is on Novita's
+    ///    host (`api.novita.ai`);
+    /// 3. `REVIEWER_API_KEY`, only when the provider is the API and the
+    ///    decision endpoint is on the same host as `llm_url` (the key is
+    ///    that server's); never under a command-line agent, where it has no
+    ///    stated owner.
+    ///
+    /// Otherwise none, and `auto` checks with the chat model.
+    pub fn classifier_key(&self, provider: Provider, llm_url: &str, classifier_url: &str) -> Option<String> {
+        let host = host_of(classifier_url);
+        if let Some(k) = &self.classifier_key {
+            return Some(k.clone());
+        }
+        if host == NOVITA_HOST {
+            if let Some(k) = &self.novita_key {
+                return Some(k.clone());
+            }
+        }
+        if provider == Provider::Api && !host.is_empty() && host == host_of(llm_url) {
+            if let Some(k) = &self.api_key {
+                return Some(k.clone());
+            }
+        }
+        None
+    }
 }
 
 /// Which model takes the second look with these settings. `auto` is the
@@ -160,20 +207,44 @@ pub fn checker(config: &Config) -> Checker {
     }
 }
 
-/// Which model takes the second look, in words, for a startup log.
+/// Checks the settings before anything runs: the decision model asked for
+/// by name (`--check-with decision`) with no key for it is an error, never
+/// a classifier with an empty key. Both binaries call it at startup.
+pub fn check_settings(config: &Config) -> Result<()> {
+    if config.classifier.check_with == CheckChoice::Decision && config.classifier.api_key.is_none() {
+        bail!(
+            "--check-with decision (REVIEWER_CHECK_WITH) needs a key for the decision model at {}: set REVIEWER_CLASSIFIER_KEY{}, or check with the chat model (--check-with chat or auto)",
+            host_of(config.classifier.url()),
+            if host_of(config.classifier.url()) == NOVITA_HOST { " or NOVITA_API_KEY" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// Where the second look sends the finding and the lines it points at:
+/// the decision endpoint's host, or `None` when the chat model checks (on
+/// the provider the review already uses).
+pub fn check_sent_to(config: &Config) -> Option<String> {
+    (checker(config) == Checker::Decision).then(|| host_of(config.classifier.url()))
+}
+
+/// Which model takes the second look and where it sends what it checks,
+/// in words, for the startup lines and the settings.
 pub fn describe_checks(config: &Config) -> String {
-    match (checker(config), config.classifier.check_with) {
-        (Checker::Decision, _) => format!("second look: the decision model {} at {}", config.classifier.model, config.classifier.url()),
-        (Checker::Chat, CheckChoice::Chat) => "second look: chat (asked for)".to_string(),
-        (Checker::Chat, _) => "second look: chat (no key for the decision model)".to_string(),
+    match (check_sent_to(config), config.classifier.check_with) {
+        (Some(host), _) => format!("second look: the decision model at {host} (the finding and the lines it points at are sent there)"),
+        (None, CheckChoice::Chat) => "second look: chat (asked for; nothing leaves the chat provider)".to_string(),
+        (None, _) => "second look: chat (no key for the decision model)".to_string(),
     }
 }
 
-/// The decision model, when these settings check with it.
-pub fn classifier(config: &Config) -> Option<Box<dyn Classifier>> {
-    (checker(config) == Checker::Decision).then(|| {
-        Box::new(NovitaClassifier { url: config.classifier.url().to_string(), api_key: config.classifier.api_key.clone().unwrap_or_default(), model: config.classifier.model.clone() })
-            as Box<dyn Classifier>
+/// The decision model, when these settings check with it; an error when
+/// they ask for it and there is no key.
+pub fn classifier(config: &Config) -> Result<Option<Box<dyn Classifier>>> {
+    check_settings(config)?;
+    Ok(match (checker(config), &config.classifier.api_key) {
+        (Checker::Decision, Some(key)) => Some(Box::new(NovitaClassifier { url: config.classifier.url().to_string(), api_key: key.clone(), model: config.classifier.model.clone() })),
+        _ => None,
     })
 }
 
@@ -400,8 +471,8 @@ fn settle(usage: &mut Usage, llm: &dyn ChatModel, config: &Config) {
 /// API is priced; a login is settled without prices.
 fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
     match llm.token_prices() {
-        Some((i, o)) => Prices { input_per_m: i, output_per_m: o, from: "provider".into(), classifier_input_per_m: None },
-        None => Prices { input_per_m: config.input_price, output_per_m: config.output_price, from: "settings".into(), classifier_input_per_m: None },
+        Some((i, o)) => Prices { input_per_m: i, output_per_m: o, from: "provider".into() },
+        None => Prices { input_per_m: config.input_price, output_per_m: config.output_price, from: "settings".into() },
     }
 }
 
@@ -426,15 +497,13 @@ pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesU
             estimate::estimate_with(&chars, req.checks, (price.input_per_m, price.output_per_m), decision.then_some(config.classifier.price))
         }
         Route::Login(_) => {
-            let mut e = estimate::estimate_with(&chars, req.checks, (0.0, 0.0), decision.then_some(0.0));
+            // The chat calls have no per-call price, so every dollar field
+            // is 0; the decision model's checks are billed per call even
+            // then, and keep their figure in `checks_billed_usd`.
+            let mut e = estimate::estimate_with(&chars, req.checks, (0.0, 0.0), decision.then_some(config.classifier.price));
+            (e.review_usd, e.checks_usd, e.total_usd, e.up_to_usd) = (0.0, 0.0, 0.0, 0.0);
             e.priced = false;
             e.no_price = Some(format!("Runs on the {} login: no per-call price.", config.provider.tool().unwrap_or("command-line agent's")));
-            // The decision model is billed per call even then: said in
-            // words, as the dollar fields of an unpriced estimate are 0.
-            if decision && e.check_calls > 0 {
-                let billed = e.check_tokens as f64 * config.classifier.price / 1_000_000.0;
-                e.no_price = Some(format!("{} The second look uses the decision model, billed per call: about ${billed:.5}.", e.no_price.unwrap_or_default()));
-            }
             e
         }
     };
@@ -483,7 +552,10 @@ pub fn run_with_host(
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
-    let decision = classifier(config);
+    let decision = match classifier(config) {
+        Ok(d) => d,
+        Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
+    };
     run_with_models(req, config, Models { chat: llm, classifier: decision.as_deref() }, host, on_stage, on_progress)
 }
 
@@ -645,7 +717,8 @@ mod tests {
     use super::*;
     use crate::platform::provider::ChatReply;
     use crate::platform::usage::TokenUsage;
-    use crate::shared::types::{GuidelinesSource, Severity, Verdict};
+    use crate::shared::types::{CheckedBy, GuidelinesSource, Severity, Verdict};
+    use crate::tools::estimate::decision_check_input_tokens;
     use std::sync::Mutex;
 
     const DIFF: &str = "diff --git a/app/page.tsx b/app/page.tsx
@@ -913,13 +986,16 @@ diff --git a/package-lock.json b/package-lock.json
         let cls = Decides(Mutex::new(Vec::new()));
         let r = run_with_models(&request(DIFF), &config(), Models { chat: &llm, classifier: Some(&cls) }, &config().github(), &mut |_| {}, &|_| {}).unwrap();
         let check = r.review.findings[1].check.as_ref().unwrap();
-        assert_eq!((check.verdict, check.probability, check.by.as_str(), check.confidence), (Verdict::Confirmed, Some(0.91), "decision", None));
+        assert_eq!((check.verdict, check.probability, check.by, check.confidence), (Verdict::Confirmed, Some(0.91), CheckedBy::Decision, None));
         assert_eq!(check.reason, "The decision model put the chance that this is a real problem at 91%, above the 70% line.");
         // The chat model reviewed only; the decision model checked, with no secret.
         assert_eq!(llm.seen.lock().unwrap().len(), 1);
         let asked = cls.0.lock().unwrap();
         assert_eq!(asked.len(), 1);
-        assert!(asked[0].contains("<finding>") && asked[0].contains("Title: XSS") && !asked[0].contains("AKIAIOSFODNN7ABCDEFG"));
+        // The diff's fake key, built from two pieces so that no source line
+        // holds a whole key-shaped literal.
+        let fake_key = ["AKIA", "IOSFODNN7ABCDEFG"].concat();
+        assert!(asked[0].contains("<finding>") && asked[0].contains("Title: XSS") && !asked[0].contains(&fake_key));
         assert!(!r.usage.by_tool.contains_key("check-finding"));
         let d = &r.usage.classifier_by_tool["check-finding"];
         assert_eq!((d.calls, d.prompt_tokens, d.completion_tokens), (1, 640, 1));
@@ -928,43 +1004,37 @@ diff --git a/package-lock.json b/package-lock.json
         let decisions = 640.0 * 0.03 / 1e6;
         assert!((r.usage.classifier_cost_usd.unwrap() - decisions).abs() < 1e-15);
         assert!((r.usage.cost_usd.unwrap() - ((1000.0 + 200.0) / 1e6 + decisions)).abs() < 1e-12);
-        assert_eq!(r.usage.prices.as_ref().unwrap().classifier_input_per_m, Some(0.03));
+        assert_eq!(r.usage.classifier_price_per_m, Some(0.03));
     }
 
     #[test]
     fn auto_checks_with_the_decision_model_whenever_it_has_a_key_whatever_the_provider() {
         let with = |provider: Provider, key: Option<&str>, choice: CheckChoice| {
             let c = Config { provider, classifier: ClassifierConfig { check_with: choice, api_key: key.map(str::to_owned), ..ClassifierConfig::default() }, ..config() };
-            (checker(&c), classifier(&c).is_some(), describe_checks(&c))
+            (checker(&c), classifier(&c).map(|c| c.is_some()).map_err(|e| e.to_string()), describe_checks(&c))
         };
         for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
             let (c, built, said) = with(provider, Some("k"), CheckChoice::Auto);
-            assert_eq!((c, built), (Checker::Decision, true), "{provider}");
-            assert!(said.starts_with("second look: the decision model autotrust/jev-27b-vl at https://api.novita.ai/v3/autotrust/v1/decide"), "{said}");
-            assert_eq!(with(provider, None, CheckChoice::Auto), (Checker::Chat, false, "second look: chat (no key for the decision model)".to_string()), "{provider}");
-            assert_eq!(with(provider, Some("k"), CheckChoice::Chat), (Checker::Chat, false, "second look: chat (asked for)".to_string()));
+            assert_eq!((c, built), (Checker::Decision, Ok(true)), "{provider}");
+            assert_eq!(said, "second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)");
+            assert_eq!(with(provider, None, CheckChoice::Auto), (Checker::Chat, Ok(false), "second look: chat (no key for the decision model)".to_string()), "{provider}");
+            assert_eq!(with(provider, Some("k"), CheckChoice::Chat).0, Checker::Chat);
+            assert!(with(provider, Some("k"), CheckChoice::Chat).2.starts_with("second look: chat (asked for"));
         }
         assert_eq!(with(Provider::ClaudeCli, Some("k"), CheckChoice::Decision).0, Checker::Decision);
         assert_eq!("Decision".parse::<CheckChoice>(), Ok(CheckChoice::Decision));
         assert!("both".parse::<CheckChoice>().is_err());
-        // The key: its own, else REVIEWER_API_KEY, else NOVITA_API_KEY.
-        let novita = "https://api.novita.ai/openai/v1";
-        let key = |c: Option<&str>, a: Option<&str>, n: Option<&str>, p: Provider, url: &str| classifier_key(c, a, n, p, url);
-        assert_eq!(key(Some("c"), Some("a"), Some("n"), Provider::Api, novita).as_deref(), Some("c"));
-        assert_eq!(key(None, Some("a"), Some("n"), Provider::Api, novita).as_deref(), Some("a"));
-        assert_eq!(key(Some(" "), None, Some("n"), Provider::ClaudeCli, "").as_deref(), Some("n"));
-        assert_eq!(key(None, Some("a"), None, Provider::ClaudeCli, "").as_deref(), Some("a"));
-        assert_eq!(key(None, None, None, Provider::ClaudeCli, novita), None);
-        // Another API server's key is never sent to the decision endpoint.
-        assert_eq!(key(None, Some("openrouter-key"), None, Provider::Api, "https://openrouter.ai/api/v1"), None);
-        assert_eq!(key(None, Some("openrouter-key"), Some("n"), Provider::Api, "https://openrouter.ai/api/v1").as_deref(), Some("n"));
+        let sent = Config { classifier: ClassifierConfig { api_key: Some("k".into()), url: Some("https://Decide.Example.com:8443/v1/decide".into()), ..ClassifierConfig::default() }, ..config() };
+        assert_eq!(check_sent_to(&sent).as_deref(), Some("decide.example.com"));
+        assert_eq!(check_sent_to(&config()), None);
         // The test settings have no classifier key, so `run_with` asks no real endpoint.
         assert_eq!(checker(&config()), Checker::Chat);
         // The estimate prices decision checks at the decision model's price.
         let decision = Config { classifier: ClassifierConfig { api_key: Some("k".into()), ..ClassifierConfig::default() }, ..config() };
         let (e, _) = estimate(&request(DIFF), &decision).unwrap();
-        assert_eq!((e.checks_by.as_str(), e.check_tokens), ("decision", 4 * 650));
-        assert!((e.checks_usd - 4.0 * 650.0 * 0.03 / 1e6).abs() < 1e-15);
+        assert_eq!((e.checks_by.as_str(), e.check_tokens), ("decision", (4.0 * decision_check_input_tokens()).round() as u64));
+        assert!((e.checks_usd - 4.0 * decision_check_input_tokens() * 0.03 / 1e6).abs() < 1e-15);
+        assert_eq!(e.checks_billed_usd, Some(e.checks_usd));
         let (chat, _) = estimate(&request(DIFF), &config()).unwrap();
         assert_eq!(chat.checks_by, "chat");
     }
@@ -976,13 +1046,69 @@ diff --git a/package-lock.json b/package-lock.json
         let login = Config { provider: Provider::ClaudeCli, model: "opus".into(), classifier: ClassifierConfig { api_key: Some("k".into()), ..ClassifierConfig::default() }, ..config() };
         assert_eq!(checker(&login), Checker::Decision);
         let r = run_with_models(&request(DIFF), &login, Models { chat: &llm, classifier: Some(&cls) }, &login.github(), &mut |_| {}, &|_| {}).unwrap();
-        assert_eq!(r.review.findings[1].check.as_ref().unwrap().by, "decision");
+        assert_eq!(r.review.findings[1].check.as_ref().unwrap().by, CheckedBy::Decision);
         // The review on the login: tokens, no cost; the decision calls: billed.
         assert_eq!((r.usage.provider.as_str(), r.usage.cost_usd, r.usage.total().calls), ("claude-cli", None, 1));
         assert!((r.usage.classifier_cost_usd.unwrap() - 640.0 * 0.03 / 1e6).abs() < 1e-15);
         assert_eq!(r.usage.prices.as_ref().unwrap().from, "subscription");
         let (e, _) = estimate(&request(DIFF), &login).unwrap();
-        assert_eq!((e.priced, e.checks_by.as_str(), e.total_usd), (false, "decision", 0.0));
-        assert_eq!(e.no_price.as_deref(), Some("Runs on the Claude Code login: no per-call price. The second look uses the decision model, billed per call: about $0.00008."));
+        assert_eq!((e.priced, e.checks_by.as_str(), e.total_usd, e.checks_usd), (false, "decision", 0.0, 0.0));
+        assert_eq!(e.no_price.as_deref(), Some("Runs on the Claude Code login: no per-call price."));
+        assert!((e.checks_billed_usd.unwrap() - 4.0 * decision_check_input_tokens() * 0.03 / 1e6).abs() < 1e-15);
+    }
+
+    #[test]
+    fn the_decision_models_key_is_chosen_knowing_where_it_is_sent() {
+        let novita_chat = "https://api.novita.ai/openai/v1";
+        let novita_decide = "https://api.novita.ai/v3/autotrust/v1/decide";
+        let other = "https://openrouter.ai/api/v1";
+        let sources = |c: Option<&str>, a: Option<&str>, n: Option<&str>| KeySources { classifier_key: c.map(Into::into), api_key: a.map(Into::into), novita_key: n.map(Into::into) };
+        let all = sources(Some("own"), Some("api"), Some("novita"));
+        // 1. Its own key, always, wherever it is sent and whatever the provider.
+        for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
+            assert_eq!(all.classifier_key(provider, other, "http://127.0.0.1:9/decide").as_deref(), Some("own"));
+        }
+        // 2. NOVITA_API_KEY only when the endpoint is on api.novita.ai.
+        let novita_and_api = sources(None, Some("api"), Some("novita"));
+        assert_eq!(novita_and_api.classifier_key(Provider::Api, novita_chat, novita_decide).as_deref(), Some("novita"));
+        assert_eq!(novita_and_api.classifier_key(Provider::ClaudeCli, "", novita_decide).as_deref(), Some("novita"));
+        assert_eq!(sources(None, None, Some("novita")).classifier_key(Provider::Api, novita_chat, "https://decide.example.com/v1"), None);
+        // 3. REVIEWER_API_KEY only on the API, with the endpoint on the chat API's host.
+        let api_only = sources(None, Some("api"), None);
+        assert_eq!(api_only.classifier_key(Provider::Api, novita_chat, novita_decide).as_deref(), Some("api"));
+        assert_eq!(api_only.classifier_key(Provider::Api, "http://10.0.0.5:8080/v1", "http://10.0.0.5:8081/decide").as_deref(), Some("api"));
+        assert_eq!(api_only.classifier_key(Provider::Api, other, novita_decide), None, "another server's key never goes to Novita");
+        assert_eq!(api_only.classifier_key(Provider::ClaudeCli, novita_chat, novita_decide), None, "no stated owner under a command-line agent");
+        assert_eq!(api_only.classifier_key(Provider::OpenCodeCli, novita_chat, novita_decide), None);
+        // None at all.
+        assert_eq!(KeySources::default().classifier_key(Provider::Api, novita_chat, novita_decide), None);
+        // Read from the flags, else the environment given (not the shell's).
+        let env = |k: &str| match k {
+            "REVIEWER_CLASSIFIER_KEY" => Some(" ".to_string()),
+            "REVIEWER_API_KEY" => Some("api-env".to_string()),
+            "NOVITA_API_KEY" => Some("novita-env".to_string()),
+            _ => None,
+        };
+        assert_eq!(KeySources::read(None, None, &env), sources(None, Some("api-env"), Some("novita-env")));
+        assert_eq!(KeySources::read(Some("api-flag".into()), Some("own-flag".into()), &env), sources(Some("own-flag"), Some("api-flag"), Some("novita-env")));
+        assert_eq!(KeySources::read(None, None, &|_| None).chat_key(), None);
+        assert_eq!(sources(None, None, Some("n")).chat_key().as_deref(), Some("n"));
+    }
+
+    #[test]
+    fn the_decision_model_asked_for_with_no_key_is_refused_before_anything_runs() {
+        let asked = Config { classifier: ClassifierConfig { check_with: CheckChoice::Decision, api_key: None, ..ClassifierConfig::default() }, ..config() };
+        let e = check_settings(&asked).unwrap_err().to_string();
+        assert!(e.contains("--check-with decision") && e.contains("REVIEWER_CLASSIFIER_KEY or NOVITA_API_KEY"), "{e}");
+        assert!(classifier(&asked).is_err());
+        // A run with these settings fails with the sentence; no model is asked.
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let failure = run_with(&request(DIFF), &asked, &llm, &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(failure.error.contains("needs a key for the decision model"), "{}", failure.error);
+        assert!(llm.seen.lock().unwrap().is_empty());
+        // auto with no key, or chat, is fine.
+        assert!(check_settings(&config()).is_ok());
+        let with_key = Config { classifier: ClassifierConfig { api_key: Some("k".into()), ..asked.classifier.clone() }, ..config() };
+        assert!(check_settings(&with_key).is_ok());
     }
 }

@@ -109,6 +109,11 @@ mod tests {
         assert!(refused(OK.replace("30% and 70%", "60% and 70%")).contains("50% inside it"));
         assert!(refused(OK.replace("30% and 70%", "20% and 70%")).contains("same distance"));
         assert!(refused(OK.replace("## Settings", "## Lines")).contains("not one the reviewer reads"));
+        // A setting given twice makes the file unusable, never last-one-wins.
+        assert!(refused(format!("{OK}- Confirmed at: 90%\n")).contains("\"Confirmed at\" is given twice"));
+        // A bare number could be a fraction or a percentage: refused.
+        assert!(refused(OK.replace("Confirmed at: 70%", "Confirmed at: 70")).contains("not a chance"));
+        assert!(refused(OK.replace("Rejected at: 30%", "Rejected at: 1")).contains("not a chance"));
     }
 
     #[test]
@@ -127,6 +132,10 @@ mod tests {
         let p = Prompts::load(&dir, &[&DECLARATION]);
         assert_eq!(p.used.problems.len(), 1);
         assert!(p.used.problems[0].contains("tools/check-finding/settings.md could not be used") && p.used.problems[0].contains("Rejected at: lots"), "{:?}", p.used.problems);
+        assert_eq!(settings(&p), built_in());
+        std::fs::write(dir.join("tools/check-finding/settings.md"), format!("{OK}- Rejected at: 20%\n")).unwrap();
+        let p = Prompts::load(&dir, &[&DECLARATION]);
+        assert!(p.used.problems[0].contains("given twice"), "{:?}", p.used.problems);
         assert_eq!(settings(&p), built_in());
         std::fs::remove_file(dir.join("tools/check-finding/settings.md")).unwrap();
         let p = Prompts::load(&dir, &[&DECLARATION]);

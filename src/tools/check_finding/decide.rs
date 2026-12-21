@@ -8,7 +8,7 @@ use super::settings::DecisionSettings;
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, Part, Thinking};
 use crate::platform::usage::ClassifierUsage;
-use crate::shared::types::{render_hunks, Check, DiffFile, Finding, Verdict};
+use crate::shared::types::{render_hunks, Check, CheckedBy, DiffFile, Finding, Verdict};
 
 /// How many times a decision is asked before the check is `not_checked`.
 pub const DECISION_ATTEMPTS: u32 = 2;
@@ -39,6 +39,16 @@ pub fn decision_request(prompts: &Prompts, settings: &DecisionSettings, finding:
         ask: Ask::YesNo,
         thinking: settings.reasoning.then_some(Thinking { below: settings.reason_high }),
     })
+}
+
+/// The chance of yes in a yes/no reply: exactly two probabilities (the
+/// options are false, true), each a finite number from 0 to 1. Anything
+/// else is an unusable reply, asked again like a failed call.
+fn chance_of_yes(p: &[f64]) -> Result<f64, String> {
+    match p {
+        [no, yes] if [no, yes].iter().all(|x| x.is_finite() && (0.0..=1.0).contains(*x)) => Ok(*yes),
+        _ => Err(format!("the decision reply's probabilities are not two chances from 0 to 1: {p:?}")),
+    }
 }
 
 /// The verdict for a chance `p` that the finding is real.
@@ -97,7 +107,7 @@ fn reasoning_reason(text: &str) -> Option<String> {
 /// Checks one finding: asks up to `DECISION_ATTEMPTS` times, counting every
 /// call; with no usable answer the check is `not_checked`.
 pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &DecisionSettings, finding: &Finding, files: &[DiffFile], usage: &mut ClassifierUsage) -> Check {
-    let not_checked = |why: String| Check { verdict: Verdict::NotChecked, confidence: None, reason: why, probability: None, by: "decision".into() };
+    let not_checked = |why: String| Check { verdict: Verdict::NotChecked, confidence: None, reason: why, probability: None, by: CheckedBy::Decision };
     let Some(req) = decision_request(prompts, settings, finding, files) else {
         return not_checked("The line this finding points at is not in the diff parts that were reviewed.".into());
     };
@@ -106,8 +116,7 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
         let answer = match classifier.decide(&req.content, &req.question, &req.ask, req.thinking) {
             Ok(d) => {
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
-                // The options are false, true: the second is the chance of yes.
-                d.probabilities.map(|p| (p[1], d.reasoning))
+                d.probabilities.and_then(|p| chance_of_yes(&p)).map(|p| (p, d.reasoning))
             }
             Err(e) => {
                 usage.failed_calls += 1;
@@ -117,7 +126,7 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
         match answer {
             Ok((p, reasoning)) => {
                 let reason = reasoning.as_deref().and_then(reasoning_reason).unwrap_or_else(|| numeric_reason(p, settings));
-                return Check { verdict: verdict(p, settings), confidence: None, reason, probability: Some(p), by: "decision".into() };
+                return Check { verdict: verdict(p, settings), confidence: None, reason, probability: Some(p), by: CheckedBy::Decision };
             }
             Err(e) => {
                 if attempt < DECISION_ATTEMPTS {
@@ -203,7 +212,7 @@ mod tests {
         let s = built_in();
         let f = finding("f-1", 11, "review-changes");
         let c = decide_one(&cls, &prompts, &s, &f, &files(), &mut usage);
-        assert_eq!((c.verdict, c.probability, c.confidence, c.by.as_str()), (Verdict::Unsure, Some(0.55), None, "decision"));
+        assert_eq!((c.verdict, c.probability, c.confidence, c.by), (Verdict::Unsure, Some(0.55), None, CheckedBy::Decision));
         assert_eq!(c.reason, "The value is checked two lines above.");
         let c = decide_one(&cls, &prompts, &s, &f, &files(), &mut usage);
         assert_eq!((c.verdict, c.reason.as_str()), (Verdict::Confirmed, "The decision model put the chance that this is a real problem at 91%, above the 70% line."));
@@ -230,9 +239,29 @@ mod tests {
         let cls = canned(vec![unusable, Err(anyhow!("timed out")), yes(0.9, None)]);
         let mut usage = ClassifierUsage::default();
         let c = decide_one(&cls, &prompts, &s, &f, &files(), &mut usage);
-        assert_eq!((c.verdict, c.probability, c.by.as_str()), (Verdict::NotChecked, None, "decision"));
+        assert_eq!((c.verdict, c.probability, c.by), (Verdict::NotChecked, None, CheckedBy::Decision));
         assert_eq!(c.reason, "The check could not be made: timed out");
         assert_eq!((usage.calls, usage.failed_calls, usage.prompt_tokens), (1, 1, 500));
         assert_eq!(cls.seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_reply_without_two_usable_chances_is_unusable_and_asked_again() {
+        let prompts = Prompts::built_in(&[&DECLARATION]);
+        let s = built_in();
+        let f = finding("f-1", 11, "review-changes");
+        let reply = |p: Vec<f64>| Ok(Decision { probabilities: Ok(p), prompt_tokens: Some(500), completion_tokens: Some(1), thought: false, reasoning: None });
+        for bad in [vec![0.9], vec![0.1, 0.8, 0.1], vec![], vec![f64::NAN, 0.5], vec![0.2, f64::NAN], vec![-0.2, 1.2], vec![0.0, f64::INFINITY]] {
+            // Unusable twice: not checked, both calls counted, nothing indexed blindly.
+            let cls = canned(vec![reply(bad.clone()), reply(bad.clone())]);
+            let mut usage = ClassifierUsage::default();
+            let c = decide_one(&cls, &prompts, &s, &f, &files(), &mut usage);
+            assert_eq!((c.verdict, c.probability, usage.calls), (Verdict::NotChecked, None, 2), "{bad:?}");
+            assert!(c.reason.contains("not two chances from 0 to 1"), "{}", c.reason);
+            // Unusable once, then a good answer: used.
+            let cls = canned(vec![reply(bad.clone()), yes(0.2, None)]);
+            let c = decide_one(&cls, &prompts, &s, &f, &files(), &mut ClassifierUsage::default());
+            assert_eq!((c.verdict, c.probability), (Verdict::Rejected, Some(0.2)), "{bad:?}");
+        }
     }
 }

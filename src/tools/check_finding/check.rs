@@ -4,7 +4,7 @@ use super::settings::{settings, DecisionSettings};
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed, json_object, ChatModel, Classifier};
 use crate::platform::usage::{ChatUsage, ClassifierUsage};
-use crate::shared::types::{render_hunks, Check, DiffFile, Finding, Hunk, Verdict};
+use crate::shared::types::{render_hunks, Check, CheckedBy, DiffFile, Finding, Hunk, Verdict};
 use anyhow::{bail, Result};
 
 /// Which model takes the second look, as the pipeline chose it.
@@ -18,11 +18,11 @@ pub enum CheckWith<'a> {
 }
 
 impl CheckWith<'_> {
-    /// `decision` or `chat`, as a `Check` records it.
-    pub fn name(&self) -> &'static str {
+    /// Which model this is, as a `Check` records it.
+    pub fn by(&self) -> CheckedBy {
         match self {
-            CheckWith::Decision(_) => "decision",
-            CheckWith::Chat(_) => "chat",
+            CheckWith::Decision(_) => CheckedBy::Decision,
+            CheckWith::Chat(_) => CheckedBy::Chat,
         }
     }
 }
@@ -78,11 +78,11 @@ fn parse(reply: &str) -> Result<Check> {
     };
     let confidence = v["confidence"].as_f64().filter(|c| (0.0..=1.0).contains(c));
     let reason: String = v["reason"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(1_000).collect();
-    Ok(Check { verdict, confidence, reason, probability: None, by: "chat".into() })
+    Ok(Check { verdict, confidence, reason, probability: None, by: CheckedBy::Chat })
 }
 
 fn check_one(llm: &dyn ChatModel, prompts: &Prompts, finding: &Finding, files: &[DiffFile], usage: &mut ChatUsage) -> Check {
-    let not_checked = |why: String| Check { verdict: Verdict::NotChecked, confidence: None, reason: why, probability: None, by: "chat".into() };
+    let not_checked = |why: String| Check { verdict: Verdict::NotChecked, confidence: None, reason: why, probability: None, by: CheckedBy::Chat };
     let Some((system, user)) = request(prompts, finding, files) else {
         return not_checked("The line this finding points at is not in the diff parts that were reviewed.".into());
     };
@@ -193,7 +193,7 @@ pub(super) mod tests {
         let verdicts: Vec<Option<Verdict>> = findings.iter().map(|f| f.check.as_ref().map(|c| c.verdict)).collect();
         assert_eq!(verdicts, [Some(Verdict::Rejected), Some(Verdict::NotChecked), None, Some(Verdict::NotChecked)]);
         assert_eq!(findings[0].check.as_ref().unwrap().confidence, Some(0.9));
-        assert_eq!((findings[0].check.as_ref().unwrap().by.as_str(), findings[0].check.as_ref().unwrap().probability), ("chat", None));
+        assert_eq!((findings[0].check.as_ref().unwrap().by, findings[0].check.as_ref().unwrap().probability), (CheckedBy::Chat, None));
         // One call for f-1, three attempts for f-2, none for the others.
         assert_eq!(usage.chat.calls, 4);
         assert_eq!(usage.decision, ClassifierUsage::default());
@@ -204,12 +204,20 @@ pub(super) mod tests {
     fn with_the_decision_model_each_finding_is_one_question_four_at_a_time() {
         use super::super::decide::DecisionRequest;
         use crate::platform::provider::{Ask, Decision, Part, Thinking};
-        /// Answers by the line the finding points at; counts calls at once.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Answers by the line the finding points at; measures how many
+        /// calls are in flight at once.
         struct ByLine {
             seen: Mutex<Vec<DecisionRequest>>,
+            in_flight: AtomicUsize,
+            most: AtomicUsize,
         }
         impl Classifier for ByLine {
             fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 self.seen.lock().unwrap().push(DecisionRequest { content: content.to_vec(), question: question.into(), ask: ask.clone(), thinking });
                 let Part::Text(t) = &content[0];
                 let p = if t.contains("Line: 11") { 0.9 } else { 0.1 };
@@ -217,17 +225,19 @@ pub(super) mod tests {
             }
         }
         let prompts = Prompts::built_in(&[&DECLARATION]);
-        let cls = ByLine { seen: Mutex::new(Vec::new()) };
-        let mut findings: Vec<Finding> = [11, 51, 12, 52, 10].iter().enumerate().map(|(i, l)| finding(&format!("f-{i}"), *l, "review-changes")).collect();
+        let cls = ByLine { seen: Mutex::new(Vec::new()), in_flight: AtomicUsize::new(0), most: AtomicUsize::new(0) };
+        let mut findings: Vec<Finding> = [11, 51, 12, 52, 10, 50, 10, 11, 12].iter().enumerate().map(|(i, l)| finding(&format!("f-{i}"), *l, "review-changes")).collect();
         findings.push(finding("f-s", 11, "scan-secrets"));
         let mut usage = CheckUsage::default();
         check_all(CheckWith::Decision(&cls), &prompts, &mut findings, &files(), "review-changes", &mut usage, &|_, _| {});
         let got: Vec<(Option<Verdict>, Option<f64>)> = findings.iter().map(|f| (f.check.as_ref().map(|c| c.verdict), f.check.as_ref().and_then(|c| c.probability))).collect();
         assert_eq!(got[0], (Some(Verdict::Confirmed), Some(0.9)));
         assert_eq!(got[1], (Some(Verdict::Rejected), Some(0.1)));
-        assert_eq!(got[5], (None, None));
-        assert!(findings[..5].iter().all(|f| f.check.as_ref().unwrap().by == "decision"));
-        assert_eq!((usage.decision.calls, usage.decision.prompt_tokens, usage.chat.calls), (5, 3250, 0));
+        assert_eq!(got[9], (None, None));
+        assert!(findings[..9].iter().all(|f| f.check.as_ref().unwrap().by == CheckedBy::Decision));
+        assert_eq!((usage.decision.calls, usage.decision.prompt_tokens, usage.chat.calls), (9, 9 * 650, 0));
+        // Four at a time: never more in flight, and as many as that.
+        assert_eq!(cls.most.load(Ordering::SeqCst), AT_ONCE);
         assert!(cls.seen.lock().unwrap().iter().all(|r| r.ask == Ask::YesNo));
     }
 }

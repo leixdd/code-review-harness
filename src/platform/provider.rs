@@ -152,8 +152,18 @@ pub fn complete_parsed<T>(
     }
 }
 
-fn http() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder().timeout(Duration::from_secs(600)).build()?)
+/// The longest a chat call may take.
+const CHAT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// One HTTP client for every call to an API, chat and decision alike, built
+/// the first time it is needed (it keeps its connections for the next
+/// call). Each request sets its own timeout.
+fn http() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::blocking::Client::builder().build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| anyhow!("the HTTP client could not be built: {e}"))
 }
 
 /// Any server that speaks the OpenAI chat-completions API.
@@ -181,7 +191,7 @@ impl ChatModel for OpenAiCompatChat {
             body["reasoning_effort"] = json!(effort);
         }
         let send = |body: &serde_json::Value| -> Result<(reqwest::StatusCode, String)> {
-            let resp = http()?.post(&url).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
+            let resp = http()?.post(&url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
             Ok((resp.status(), resp.text()?))
         };
         let (mut status, mut text) = send(&body)?;
@@ -212,7 +222,7 @@ impl ChatModel for OpenAiCompatChat {
 
     fn token_prices(&self) -> Option<(f64, f64)> {
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        let list: serde_json::Value = http().ok()?.get(url).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
+        let list: serde_json::Value = http().ok()?.get(url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
         let model = list["data"].as_array()?.iter().find(|m| m["id"] == self.model.as_str())?;
         let price = |key: &str| Some(model[key].as_f64()? / 10_000.0);
         Some((price("input_token_price_per_m")?, price("output_token_price_per_m")?))
@@ -871,7 +881,8 @@ pub enum Ask {
 }
 
 impl Ask {
-    /// The kind as the decision endpoint names it.
+    /// The kind as the decision endpoint names it. `noul` is the endpoint's
+    /// own name for a yes/no question (options `false`, `true`), not a typo.
     pub fn kind(&self) -> &'static str {
         match self {
             Ask::Choice(_) => "choice",
@@ -933,11 +944,22 @@ pub const DEFAULT_CLASSIFIER_MODEL: &str = "autotrust/jev-27b-vl";
 /// the marketing harness measured.
 pub const DEFAULT_CLASSIFIER_PRICE: f64 = 0.03;
 
-/// Whether an API address is Novita's (where the decision endpoint is).
+/// Novita's API host, where the decision endpoint is.
+pub const NOVITA_HOST: &str = "api.novita.ai";
+
+/// The host of an address, lower case, without scheme, port or path
+/// (`https://API.novita.ai:443/v3` → `api.novita.ai`); empty if none.
+pub fn host_of(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    host.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether an API address is Novita's.
 pub fn is_novita(url: &str) -> bool {
-    let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://")).unwrap_or(url.trim());
-    let host = rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase();
-    host == "api.novita.ai"
+    host_of(url) == NOVITA_HOST
 }
 
 /// Novita's decision endpoint (or one that answers the same way): one
@@ -1020,10 +1042,9 @@ impl Classifier for NovitaClassifier {
     fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
         let body = decide_body(&self.model, content, question, ask, thinking)?;
         let timeout = if thinking.is_some() { 180 } else { 60 };
-        let resp = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(timeout))
-            .build()?
+        let resp = http()?
             .post(&self.url)
+            .timeout(Duration::from_secs(timeout))
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
@@ -1487,5 +1508,77 @@ mod tests {
         assert!(!is_novita("https://api.novita.ai.evil.example/v1"));
         assert!(!is_novita("http://127.0.0.1:9/openai"));
         assert!(!is_novita(""));
+        assert_eq!(host_of("https://user@Example.com:8443/a?b"), "example.com");
+        assert_eq!(host_of("http://127.0.0.1:9/decide"), "127.0.0.1");
+    }
+
+    /// Serves one HTTP request on 127.0.0.1 with the status and body given,
+    /// and hands back the request as received (head and body).
+    fn serve_once(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v3/autotrust/v1/decide", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            conn.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&got).to_string()
+        });
+        (url, handle)
+    }
+
+    fn classifier_at(url: String) -> NovitaClassifier {
+        NovitaClassifier { url, api_key: "k-test".into(), model: "autotrust/jev-27b-vl".into() }
+    }
+
+    #[test]
+    fn the_decision_endpoint_is_asked_as_built_and_its_reasoning_comes_back() {
+        let reply = r#"{"options":["false","true"],"probabilities":[0.45,0.55],"num_model_requests":2,"usage":{"prompt_tokens":3300,"completion_tokens":400},"thinking":{"mode":"auto","used":true,"reasoning":"It depends on the caller."}}"#;
+        let (url, seen) = serve_once("200 OK", reply);
+        let d = classifier_at(url).decide(&[Part::Text("shown".into())], "Q?", &Ask::YesNo, Some(Thinking { below: 0.7 })).unwrap();
+        assert_eq!((d.probabilities, d.prompt_tokens, d.completion_tokens, d.thought), (Ok(vec![0.45, 0.55]), Some(3300), Some(400), true));
+        assert_eq!(d.reasoning.as_deref(), Some("It depends on the caller."));
+        let request = seen.join().unwrap();
+        assert!(request.starts_with("POST /v3/autotrust/v1/decide "), "{request}");
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer k-test"));
+        let body: serde_json::Value = serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body, json!({"model": "autotrust/jev-27b-vl", "kind": "noul", "state": ["shown"], "question": "Q?", "thinking": "auto", "threshold": 0.7, "reasoning_effort": "low", "think_budget": 1024, "return_reasoning": true}));
+    }
+
+    #[test]
+    fn a_decision_endpoint_that_fails_or_answers_other_options_says_so() {
+        // An HTTP error: no reply, an error with the status.
+        let (url, seen) = serve_once("500 Internal Server Error", r#"{"code":500,"reason":"busy"}"#);
+        let e = classifier_at(url).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap_err();
+        assert!(format!("{e:#}").contains("decision request failed (500 Internal Server Error)"), "{e:#}");
+        seen.join().unwrap();
+        // A reply for other options: a reply (it may be billed), unusable.
+        let (url, seen) = serve_once("200 OK", r#"{"options":["true","false"],"probabilities":[0.9,0.1],"usage":{"prompt_tokens":70}}"#);
+        let d = classifier_at(url).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap();
+        assert!(d.probabilities.unwrap_err().contains("does not match the options asked"));
+        assert_eq!(d.prompt_tokens, Some(70));
+        seen.join().unwrap();
+        // Nobody there: an error that names the endpoint.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = classifier_at(format!("http://{closed}/decide")).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap_err();
+        assert!(format!("{e:#}").contains("calling the decision endpoint"), "{e:#}");
+        // Thinking about a score is refused before anything is sent.
+        assert!(classifier_at(format!("http://{closed}/decide")).decide(&[], "Q?", &Ask::Score, Some(Thinking { below: 0.7 })).is_err());
     }
 }

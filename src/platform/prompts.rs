@@ -239,21 +239,29 @@ pub fn settings_items(text: &str) -> Result<Vec<(String, String)>, String> {
         let Some((key, value)) = item.split_once(':') else {
             return Err(format!("\"{}\" under \"## {SETTINGS}\" should be \"Name: value\"", item.trim()));
         };
-        items.push((key.trim().to_string(), value.trim().to_string()));
+        let key = key.trim().to_string();
+        // Given twice, neither can be trusted to be the one meant.
+        if items.iter().any(|(k, _): &(String, String)| k.eq_ignore_ascii_case(&key)) {
+            return Err(format!("\"{key}\" is given twice under \"## {SETTINGS}\""));
+        }
+        items.push((key, value.trim().to_string()));
     }
     Ok(items)
 }
 
-/// `70%`, `70 %`, `0.7`: a chance from 0 to 1. A bare number over 1 is read
-/// as a percentage. 0 and 100% are allowed.
+/// A chance from 0 to 1, written one of two ways only: a percentage with
+/// its sign (`70%`, `70 %`, `12.5%`, from 0% to 100%) or a decimal
+/// fraction with a point (`0.7`, from 0.0 to 1.0). A bare number such as
+/// `70` or `1` is refused: it could mean either.
 pub fn chance(value: &str, key: &str) -> Result<f64, String> {
     let v = value.trim();
-    let (number, percent) = match v.strip_suffix('%') {
-        Some(n) => (n.trim(), true),
-        None => (v, false),
+    let wrong = || format!("\"{key}: {value}\" is not a chance: write a percentage such as 70% or a fraction such as 0.7");
+    let plain_number = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.') && n.matches('.').count() <= 1 && !n.starts_with('.') && !n.ends_with('.');
+    let p = match v.strip_suffix('%') {
+        Some(n) if plain_number(n.trim()) => n.trim().parse::<f64>().map_err(|_| wrong())? / 100.0,
+        None if plain_number(v) && v.contains('.') => v.parse::<f64>().map_err(|_| wrong())?,
+        _ => return Err(wrong()),
     };
-    let n: f64 = number.parse().map_err(|_| format!("\"{key}: {value}\" is not a percentage such as 70%"))?;
-    let p = if percent || n > 1.0 { n / 100.0 } else { n };
     if !p.is_finite() || !(0.0..=1.0).contains(&p) {
         return Err(format!("\"{key}: {value}\" must be from 0% to 100%"));
     }
@@ -382,8 +390,14 @@ mod tests {
         assert!(settings_items("## Settings\n- A: 1\n## Settings\n").unwrap_err().contains("twice"));
         assert!(settings_items("## Settings\nLevel 1").unwrap_err().contains("not a bullet"));
         assert!(settings_items("## Settings\n- Level 1").unwrap_err().contains("Name: value"));
-        assert_eq!((chance("70%", "k"), chance("0.7", "k"), chance("70 %", "k"), chance("0", "k")), (Ok(0.7), Ok(0.7), Ok(0.7), Ok(0.0)));
-        assert!(chance("170%", "k").is_err() && chance("-1", "k").is_err() && chance("lots", "k").is_err());
+        // A percentage with its sign, or a fraction with a point; nothing else.
+        assert_eq!((chance("70%", "k"), chance("0.7", "k"), chance("70 %", "k"), chance("12.5%", "k")), (Ok(0.7), Ok(0.7), Ok(0.7), Ok(0.125)));
+        assert_eq!((chance("0%", "k"), chance("100%", "k"), chance("0.0", "k"), chance("1.0", "k")), (Ok(0.0), Ok(1.0), Ok(0.0), Ok(1.0)));
+        for bad in ["1", "2", "70", "0", "100.5%", "1.01", "-1", "-0.5", "-5%", ".7", "7.", "0.7%%", "1e-1", "inf", "NaN", "lots", "", "%"] {
+            assert!(chance(bad, "k").is_err(), "{bad:?} was accepted");
+        }
+        assert!(chance("70", "k").unwrap_err().contains("percentage such as 70% or a fraction such as 0.7"));
+        assert!(settings_items("## Settings\n- Level: 1%\n- level: 2%").unwrap_err().contains("given twice"));
         assert_eq!((on_off("ON", "k"), on_off("no", "k")), (Ok(true), Ok(false)));
         assert!(on_off("maybe", "k").is_err());
 
@@ -395,7 +409,7 @@ mod tests {
         assert_eq!(p.text(&WITH_SETTINGS, &SETTINGS_FILE), "## Settings\n- Level: 65%");
         // A changed threshold changes the fingerprint: it changes the results.
         assert_ne!(p.used.fingerprint, Prompts::built_in(&[&WITH_SETTINGS]).used.fingerprint);
-        for bad in ["## Settings\n- Level: 150%", "## Settings\n- Depth: 3", "- Level: 50%"] {
+        for bad in ["## Settings\n- Level: 150%", "## Settings\n- Depth: 3", "- Level: 50%", "## Settings\n- Level: 50", "## Settings\n- Level: 50%\n- Level: 60%"] {
             std::fs::write(dir.join("tools/do-thing/settings.md"), bad).unwrap();
             let p = Prompts::load(&dir, &[&WITH_SETTINGS]);
             assert_eq!(p.text(&WITH_SETTINGS, &SETTINGS_FILE), SETTINGS_FILE.built_in, "{bad}");
