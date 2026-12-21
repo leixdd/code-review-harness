@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-21
-decision-makers: the implementer (Claude), not yet reviewed by the owner
+decision-makers: the implementer (Claude) proposed it; the owner (leixdd) confirmed it on 2026-12-21
 ---
 
 # Keep what the models are told in Markdown files next to their owner
