@@ -69,6 +69,11 @@ pub struct PromptsUsed {
     pub from_folder: Vec<String>,
     pub built_in: Vec<String>,
     pub problems: Vec<String>,
+    /// Files whose text the caller replaced for this run (`set_override`:
+    /// the guidelines an owner edited on the server), by logical path. In
+    /// the fingerprint like any file. Empty in runs from before.
+    #[serde(default)]
+    pub overridden: Vec<String>,
 }
 
 /// The instructions of one run.
@@ -91,7 +96,7 @@ impl Prompts {
             }
         }
         let fingerprint = fingerprint(&texts);
-        Prompts { texts, used: PromptsUsed { dir: String::new(), found: false, fingerprint, from_folder: vec![], built_in: names, problems: vec![] } }
+        Prompts { texts, used: PromptsUsed { dir: String::new(), found: false, fingerprint, from_folder: vec![], built_in: names, problems: vec![], overridden: vec![] } }
     }
 
     /// Reads each file from `dir`: from `dir/tools/<folder>/<file>` when
@@ -145,6 +150,38 @@ impl Prompts {
     pub fn text(&self, tool: &Declaration, file: &InstructionFile) -> &str {
         self.texts.get(&tool.path(file)).map(String::as_str).unwrap_or(file.built_in)
     }
+
+    /// Replaces one file's text for this run with `text` (already checked
+    /// and cleaned by its owner), records it as overridden and computes the
+    /// fingerprint again, so a run told something else never shares a
+    /// fingerprint with one told the file.
+    pub fn set_override(&mut self, tool: &Declaration, file: &InstructionFile, text: String) {
+        let logical = tool.path(file);
+        if !self.used.overridden.contains(&logical) {
+            self.used.overridden.push(logical.clone());
+        }
+        // One source per file in the record: it is no longer the folder's or built in.
+        self.used.built_in.retain(|p| p != &logical);
+        self.used.from_folder.retain(|p| p != &logical);
+        self.texts.insert(logical, text);
+        self.used.fingerprint = fingerprint(&self.texts);
+    }
+
+    /// Whether this run's text of a file is an override (`set_override`).
+    pub fn is_overridden(&self, tool: &Declaration, file: &InstructionFile) -> bool {
+        self.used.overridden.contains(&tool.path(file))
+    }
+}
+
+/// The fingerprint of one text: the first 8 hex digits of FNV-1a over it.
+pub fn text_fingerprint(text: &str) -> String {
+    fingerprint(&BTreeMap::from([(String::new(), text.to_string())]))
+}
+
+/// A fingerprint with one more named text folded in: for a text a run
+/// sends that is not one of its files (guidelines stored for a repository).
+pub fn fingerprint_with(base: &str, name: &str, text: &str) -> String {
+    fingerprint(&BTreeMap::from([(String::new(), base.to_string()), (name.to_string(), text.to_string())]))
 }
 
 /// A file's text as sent: `<!-- -->` comments removed (a line holding only
@@ -372,6 +409,27 @@ mod tests {
         let p = Prompts::load(Path::new("/nonexistent/prompts"), &[&TOOL]);
         assert!(!p.used.found && p.used.problems.is_empty());
         assert_eq!(p.used.built_in, ["tools/do-thing/task.md"]);
+    }
+
+    #[test]
+    fn an_override_replaces_a_files_text_and_changes_the_fingerprint() {
+        static F: InstructionFile = InstructionFile { name: "a.md", placeholders: &[], built_in: "Built in.", kind: FileKind::Sent };
+        static D: Declaration = Declaration { folder: "guidelines", home: "nowhere", files: &[&F] };
+        let mut p = Prompts::built_in(&[&D]);
+        let before = p.used.fingerprint.clone();
+        assert!(!p.is_overridden(&D, &F));
+        p.set_override(&D, &F, "Edited.".into());
+        assert_eq!((p.text(&D, &F), p.is_overridden(&D, &F), p.used.overridden.clone()), ("Edited.", true, vec!["guidelines/a.md".to_string()]));
+        assert!(p.used.built_in.is_empty() && p.used.from_folder.is_empty());
+        assert_ne!(p.used.fingerprint, before);
+        // The same text as built in reads as the same instructions.
+        p.set_override(&D, &F, "Built in.".into());
+        assert_eq!(p.used.fingerprint, before);
+        assert_eq!(text_fingerprint("x").len(), 8);
+        assert_ne!(fingerprint_with(&before, "repository", "x"), fingerprint_with(&before, "repository", "y"));
+        // Read from a record written before the field existed.
+        let old: PromptsUsed = serde_json::from_str(r#"{"dir":"","found":false,"fingerprint":"ab","from_folder":[],"built_in":[],"problems":[]}"#).unwrap();
+        assert!(old.overridden.is_empty());
     }
 
     #[test]

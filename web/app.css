@@ -230,3 +230,74 @@ form.job + form.job { border-top: 1px solid var(--line); margin-top: 16px; paddi
 form.job h3 { margin: 0 0 4px; font-size: 15px; }
 .job-in-force { overflow-wrap: anywhere; margin: 6px 0; }
 input:disabled, select:disabled { opacity: .65; cursor: not-allowed; }
+
+/* Costs: the header's budget notice and the Costs page. */
+.cost-notice { font-weight: 600; }
+.now a.cost-notice-warning { color: var(--minor); }
+.now a.cost-notice-over { color: var(--critical); }
+.cost-notice::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: 1px; background: currentColor; }
+.cost-now { margin-bottom: 16px; }
+.cost-big { font-size: 28px; font-weight: 700; margin: 0 0 8px; font-variant-numeric: tabular-nums; }
+.cost-of { font-size: 16px; font-weight: 600; color: var(--muted); }
+.cost-bar { position: relative; height: 14px; border-radius: 7px; background: var(--code-bg); border: 1px solid var(--line); overflow: hidden; }
+.cost-bar-fill { height: 100%; background: var(--ok); }
+.cost-bar-warning .cost-bar-fill { background: var(--warn-line); }
+.cost-bar-over .cost-bar-fill { background: var(--critical); }
+.cost-bar-mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--ink); opacity: 0.6; }
+.cost-state { margin: 8px 0; }
+.cost-form { margin-bottom: 8px; }
+.cost-form input[type=number] { max-width: 220px; }
+.cost-legend { font-weight: 600; margin-bottom: 4px; padding: 0; }
+.cost-choice { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; cursor: pointer; }
+.cost-choice input { width: auto; flex: none; margin-top: 4px; accent-color: var(--accent); }
+.cost-months { margin-top: 24px; }
+.cost-chart { width: 100%; height: auto; display: block; }
+.cost-col-bar { fill: var(--accent); }
+.cost-col.chosen .cost-hit { fill: var(--line); fill-opacity: 0.6; }
+.cost-hit { fill: transparent; cursor: pointer; }
+.cost-col:hover .cost-hit { fill: var(--line); fill-opacity: 0.4; }
+.cost-axis { stroke: var(--muted); stroke-width: 1; }
+.cost-tick { fill: var(--muted); font-size: 11px; }
+.cost-budget-line { stroke: var(--major); stroke-width: 1.5; stroke-dasharray: 5 3; }
+.cost-budget-text { fill: var(--major); font-size: 11px; font-weight: 600; }
+.cost-months details summary { cursor: pointer; color: var(--accent); margin-top: 8px; }
+.cost-tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.cost-tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; min-width: 0; }
+.cost-tile p { margin: 0; overflow-wrap: anywhere; }
+.cost-tile-label { font-size: 13px; color: var(--muted); font-weight: 600; }
+.cost-tile-value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 2px 0 !important; }
+.cost-tile-sub { font-size: 12px; color: var(--muted); }
+.cost-apart { margin: 8px 0 0; }
+.cost-table-box { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; margin-top: 8px; }
+table.cost-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.cost-wide { min-width: 680px; }
+.cost-table th, .cost-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; font-variant-numeric: tabular-nums; }
+.cost-table thead th { color: var(--muted); font-weight: 600; }
+.cost-table tbody th { font-weight: 600; }
+.cost-table tr:last-child td, .cost-table tr:last-child th { border-bottom: 0; }
+.cost-key { overflow-wrap: anywhere; min-width: 9em; }
+.cost-top { padding-left: 24px; }
+.cost-top li { margin: 8px 0; }
+.cost-top-what { font-weight: 600; overflow-wrap: anywhere; }
+.cost-top-money { margin-left: 8px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.cost-top-sub { display: block; }
+@media (max-width: 600px) {
+  .cost-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cost-big { font-size: 24px; }
+}
+/* Guidelines (B-07): the files and repositories, the editor, the preview. */
+.gl-lead { margin-top: 0; }
+.gl-order { margin: 6px 0; }
+.badge.gl-edited { color: var(--accent); }
+.badge.gl-builtin { color: var(--muted); }
+#gl-text { min-height: 280px; }
+.gl-pre { max-height: 480px; overflow: auto; overflow-wrap: anywhere; }
+.gl-checks { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0 12px; }
+.gl-check { display: inline-flex; align-items: center; gap: 6px; }
+.gl-check input { width: 18px; height: 18px; accent-color: var(--accent); margin: 0; }
+.gl-legend { font-weight: 600; padding: 0; }
+.gl-repo-field select { max-width: 420px; }
+.gl-message:empty, .error:empty { display: none; }
+.gl-builtin-box { margin-top: 16px; }
+.gl-builtin-box summary, .gl-preview-out details summary { cursor: pointer; color: var(--accent); }
+.gl-preview-out { margin-top: 12px; overflow-wrap: anywhere; }

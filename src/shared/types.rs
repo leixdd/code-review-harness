@@ -71,6 +71,10 @@ pub enum GuidelinesSource {
     Repository,
     /// The built-in defaults for the stacks detected.
     Default,
+    /// Guidelines stored on the server for the repository (the guidelines
+    /// page), used because the repository has no file of its own.
+    #[serde(rename = "repository_override")]
+    RepositoryOverride,
 }
 
 /// The guidelines a review used, for its record and its report.
@@ -84,6 +88,46 @@ pub struct GuidelinesUsed {
     /// What the user should know: that the repository has no guidelines of
     /// its own and which defaults were used instead, with how to override.
     pub notice: Option<String>,
+    /// The default files whose text was an override edited on the server
+    /// (the guidelines page), not the built-in. Empty in reviews from before.
+    #[serde(default)]
+    pub overridden: Vec<String>,
+    /// Each text sent as guidelines, with a short fingerprint of it: each
+    /// default file by name, or `request`, `repository` (its own file) or
+    /// `repository_override`. Empty in reviews from before.
+    #[serde(default)]
+    pub texts: Vec<TextUsed>,
+}
+
+/// One guidelines text a review used, by name, with the first 8 hex
+/// digits of FNV-1a over the text sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextUsed {
+    pub name: String,
+    pub fingerprint: String,
+}
+
+impl GuidelinesUsed {
+    /// Where the guidelines came from, as a phrase after "Guidelines: ".
+    pub fn source_phrase(&self) -> String {
+        match self.source {
+            GuidelinesSource::Request => "given with the request".to_string(),
+            GuidelinesSource::Repository => "the repository's own".to_string(),
+            GuidelinesSource::RepositoryOverride => "stored on this server for the repository, which has no .reviewer/guidelines.md".to_string(),
+            GuidelinesSource::Default if self.overridden.is_empty() => format!("the built-in defaults ({})", self.defaults.join(", ")),
+            GuidelinesSource::Default => format!("the defaults ({}), with {} as edited on this server", self.defaults.join(", "), self.overridden.join(", ")),
+        }
+    }
+
+    /// The texts used with their fingerprints, as one line; none for a
+    /// review from before they were recorded.
+    pub fn texts_line(&self) -> Option<String> {
+        if self.texts.is_empty() {
+            return None;
+        }
+        let each: Vec<String> = self.texts.iter().map(|t| format!("{} {}", t.name, t.fingerprint)).collect();
+        Some(format!("Guideline texts: {}.", each.join(", ")))
+    }
 }
 
 /// How serious a finding is, most serious first. The labels are kept as the

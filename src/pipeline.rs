@@ -34,7 +34,7 @@ use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
 use crate::shared::symbols::{Index, MemoryCache, SymbolCache};
-use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesUsed, Review, Since, Skipped, Status};
+use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesSource, GuidelinesUsed, Review, Since, Skipped, Status};
 use crate::shared::vulns::{self, VulnSource};
 use crate::tools::detect_stack::{self, Manifests};
 use crate::tools::estimate::{self, Estimate};
@@ -103,6 +103,10 @@ pub struct Config {
     /// resolves them into the fields above; empty (the tests'), the fields
     /// above are used as they are.
     pub jobs: JobSettings,
+    /// Where the guidelines the owner keeps on the server are read when a
+    /// run starts (the guidelines module's store, put here by the shell;
+    /// decision 0031). `None`: the files alone, as on the CLI.
+    pub guidelines: Option<Arc<dyn guidelines::Store>>,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -656,9 +660,67 @@ pub fn check_pasted(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The pull request's repository a request names, if it names one.
+fn repository_of(req: &Request) -> Option<&str> {
+    match &req.source {
+        Source::Pull { repo, .. } => Some(repo.as_str()),
+        _ => None,
+    }
+}
+
+/// The run's instructions, with the guidelines the owner stored on the
+/// server in place (`config.guidelines`, read now, once), and the
+/// guidelines stored for `repository`. Stored guidelines that cannot be
+/// read fail the run: the built-in ones could say what the owner replaced.
+fn instructions(config: &Config, repository: Option<&str>) -> Result<(Prompts, Option<String>)> {
+    let stored = match &config.guidelines {
+        Some(store) => store.read(repository).map_err(|e| anyhow!("The guidelines stored on this server could not be read, so nothing was sent to a model: {e:#}"))?,
+        None => guidelines::Overrides::default(),
+    };
+    Ok((run_prompts::load_with(&config.prompts_dir, &stored.defaults), stored.repository))
+}
+
+/// The instructions fingerprint of a run: its files' (overrides included),
+/// with the repository's stored guidelines folded in when they were used.
+fn instructions_fingerprint(used: &PromptsUsed, g: &GuidelinesUsed) -> PromptsUsed {
+    let mut used = used.clone();
+    if g.source == GuidelinesSource::RepositoryOverride {
+        if let Some(t) = g.texts.first() {
+            used.fingerprint = crate::platform::prompts::fingerprint_with(&used.fingerprint, "guidelines/repository_override", &t.fingerprint);
+            used.overridden.push("guidelines/repository_override".into());
+        }
+    }
+    used
+}
+
+/// What the reviewer is told for a change on `stacks` (of `repository`,
+/// when it has no `.reviewer/guidelines.md` of its own), built as a review
+/// builds its requests, with the stored guidelines read the same way; no
+/// change is read and no model is called. The diff's block is left empty:
+/// a review puts each part of the change there.
+pub fn preview(config: &Config, stacks: &[crate::shared::types::Stack], repository: Option<&str>) -> Result<Preview> {
+    let (prompts, stored) = instructions(config, repository)?;
+    let (text, used) = guidelines::resolve_with(&prompts, None, None, stored.as_deref(), stacks, repository.is_some());
+    let (system, user) = review_changes::request(&prompts, &[], &text);
+    let instructions = instructions_fingerprint(&prompts.used, &used).fingerprint;
+    Ok(Preview { system, user, guidelines: used, instructions })
+}
+
+/// `preview`'s answer.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Preview {
+    pub system: String,
+    /// The first request's user message, the diff's block empty.
+    pub user: String,
+    pub guidelines: GuidelinesUsed,
+    /// The instructions fingerprint a review would record.
+    pub instructions: String,
+}
+
 /// Everything before a model is called. `on_fetched` is called once the
-/// change has been fetched, before it is split.
-fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost, on_fetched: &mut dyn FnMut()) -> Result<Prepared> {
+/// change has been fetched, before it is split. `stored`: the guidelines
+/// stored on the server for the repository.
+fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&str>, host: &dyn GitHost, on_fetched: &mut dyn FnMut()) -> Result<Prepared> {
     // What the repository says about itself: its own guidelines (from the
     // base, never the head) and its manifests. None for a pasted diff.
     let mut from_repo: Option<String> = None;
@@ -715,7 +777,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, host: &dyn GitHost
     let stacks = detect_stack::detect(&paths, &manifests);
     // The repository's own guidelines come from the base revision, so the
     // change under review cannot rewrite the rules it is reviewed by.
-    let (guidelines, guidelines_used) = guidelines::resolve(prompts, req.guidelines.as_deref(), from_repo.as_deref(), &stacks, has_repo);
+    let (guidelines, guidelines_used) = guidelines::resolve_with(prompts, req.guidelines.as_deref(), from_repo.as_deref(), stored, &stacks, has_repo);
     let plan = split_diff::plan(files, config.batch_chars);
     Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow })
 }
@@ -857,9 +919,9 @@ pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesU
 /// `estimate`, and the context beyond the diff it counted (the repository
 /// is indexed to count it; no model is called).
 pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed, Option<ContextUsed>)> {
-    let prompts = run_prompts::load(&config.prompts_dir);
+    let (prompts, stored) = instructions(config, repository_of(req))?;
     let host = config.github();
-    let p = prepare(req, config, &prompts, &host, &mut || {})?;
+    let p = prepare(req, config, &prompts, stored.as_deref(), &host, &mut || {})?;
     let context = preview_context(&p, config, &host);
     let chars: Vec<usize> = p
         .plan
@@ -900,14 +962,15 @@ pub fn show_prompt(req: &Request, config: &Config) -> Result<String> {
 
 /// `show_prompt` with the git host given (the seam the tests use).
 pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> Result<String> {
-    let prompts = run_prompts::load(&config.prompts_dir);
-    let p = prepare(req, config, &prompts, host, &mut || {})?;
+    let (prompts, stored) = instructions(config, repository_of(req))?;
+    let p = prepare(req, config, &prompts, stored.as_deref(), host, &mut || {})?;
     let Some(first) = p.plan.batches.first() else { return Ok("Nothing would be sent: the diff holds no reviewable changes.".to_string()) };
     let context = preview_context(&p, config, host);
     let c = context.as_ref().and_then(|c| c.per_batch[0].as_deref());
     let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c);
     let said = context.map(|c| format!(" {}", c.used.line())).unwrap_or_default();
-    Ok(format!("Request 1 of {} (instructions {}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len(), prompts.used.fingerprint))
+    let fingerprint = instructions_fingerprint(&prompts.used, &p.guidelines_used).fingerprint;
+    Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len()))
 }
 
 /// A whole review with the model these settings name.
@@ -1018,17 +1081,29 @@ pub fn run_with_files(
 ) -> Result<RunResult, RunFailure> {
     let llm = models.chat;
     let started = Instant::now();
-    let prompts = run_prompts::load(&config.prompts_dir);
+    let (prompts, stored) = match instructions(config, repository_of(req)) {
+        Ok(read) => read,
+        Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
+    };
     for problem in &prompts.used.problems {
         eprintln!("Instructions: {problem}");
     }
     let mut usage = Usage::new(&config.model);
-    let result = stages(req, config, models, host, sources, files, &prompts, &mut usage, on_stage, on_progress);
+    // The guidelines chosen, once they are: a run that fails after that
+    // records the fingerprint of what it was told, as a finished one does.
+    let mut chosen: Option<GuidelinesUsed> = None;
+    let result = stages(req, config, models, host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     settle(&mut usage, llm, models.check_chat, config);
     match result {
-        Ok((review, pull)) => Ok(RunResult { review, usage, prompts: prompts.used, pull }),
-        Err(e) => Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(prompts.used) }),
+        Ok((review, pull)) => Ok(RunResult { prompts: instructions_fingerprint(&prompts.used, &review.guidelines), review, usage, pull }),
+        Err(e) => {
+            let used = match &chosen {
+                Some(g) => instructions_fingerprint(&prompts.used, g),
+                None => prompts.used,
+            };
+            Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(used) })
+        }
     }
 }
 
@@ -1041,6 +1116,8 @@ fn stages(
     sources: &[&dyn VulnSource],
     given_files: Option<&dyn SourceFiles>,
     prompts: &Prompts,
+    stored: Option<&str>,
+    chosen: &mut Option<GuidelinesUsed>,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
@@ -1059,7 +1136,8 @@ fn stages(
         lap(usage, Stage::Fetching.name());
         on_stage(Stage::Splitting);
     };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow } = prepare(req, config, prompts, host, &mut fetched).context("reading the change")?;
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow } = prepare(req, config, prompts, stored, host, &mut fetched).context("reading the change")?;
+    *chosen = Some(guidelines_used.clone());
     on_progress(Progress::Guidelines(guidelines_used.clone()));
     lap(usage, Stage::Splitting.name());
 
@@ -1339,7 +1417,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     pub(crate) fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, jobs: Default::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -2251,5 +2329,154 @@ diff --git a/Cargo.lock b/Cargo.lock
         let flagged = Config { check_lines: Some(CheckLines { confirm_at: 0.9, reject_at: 0.2, source: LinesSource::Flag }), ..config() };
         assert_eq!(lines_in_force(&flagged).unwrap(), (0.9, 0.2, LinesSource::Flag));
         assert_eq!(file_lines(&flagged), (0.7, 0.3));
+    }
+
+    /// The guidelines stored on the server, as a store hands them to a run;
+    /// records which repository each read named.
+    #[derive(Debug)]
+    struct Stored {
+        reads: Mutex<Vec<Option<String>>>,
+        defaults: Vec<(&'static str, &'static str)>,
+        repository: Option<&'static str>,
+        broken: bool,
+    }
+    impl guidelines::Store for Stored {
+        fn read(&self, repository: Option<&str>) -> Result<guidelines::Overrides> {
+            self.reads.lock().unwrap().push(repository.map(str::to_owned));
+            if self.broken {
+                bail!("the database is down");
+            }
+            Ok(guidelines::Overrides {
+                defaults: self.defaults.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect(),
+                repository: self.repository.filter(|_| repository == Some("ann/shop")).map(str::to_owned),
+            })
+        }
+    }
+
+    /// The pull request's host, with no `.reviewer/guidelines.md` anywhere.
+    struct Bare(Host);
+    impl GitHost for Bare {
+        fn repository(&self, r: &str) -> Result<crate::shared::types::RepoInfo> {
+            self.0.repository(r)
+        }
+        fn open_pulls(&self, r: &str) -> Result<Vec<crate::shared::types::PullRequest>> {
+            self.0.open_pulls(r)
+        }
+        fn pull(&self, r: &str, n: u64) -> Result<crate::shared::types::PullRequest> {
+            self.0.pull(r, n)
+        }
+        fn pull_diff(&self, r: &str, n: u64) -> Result<String> {
+            self.0.pull_diff(r, n)
+        }
+        fn file_at(&self, r: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+            if path == guidelines::REPO_FILE {
+                return Ok(None);
+            }
+            self.0.file_at(r, path, git_ref)
+        }
+        fn post_review(&self, r: &str, n: u64, review: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> {
+            self.0.post_review(r, n, review)
+        }
+    }
+
+    fn stored(defaults: Vec<(&'static str, &'static str)>, repository: Option<&'static str>) -> Arc<Stored> {
+        Arc::new(Stored { reads: Mutex::new(Vec::new()), defaults, repository, broken: false })
+    }
+
+    #[test]
+    fn stored_overrides_reach_the_request_are_recorded_and_change_the_instructions_fingerprint() {
+        let store = stored(vec![("react", "- Never fetch in render (ours).")], None);
+        let with = Config { guidelines: Some(store.clone()), ..config() };
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let r = run_with(&request(DIFF), &with, &llm, &mut |_| {}, &|_| {}).unwrap();
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen[0].contains("React:\n- Never fetch in render (ours).") && !seen[0].contains("Hooks called conditionally"), "{}", seen[0]);
+        // The text sits where the guidelines go, before the diff's block.
+        assert!(seen[0].find("(ours)").unwrap() < seen[0].find("<diff>").unwrap());
+        assert_eq!(r.review.guidelines.overridden, ["react"]);
+        assert_eq!(r.prompts.overridden, ["guidelines/react.md"]);
+        let plain = run_with(&request(DIFF), &config(), &Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) }, &mut |_| {}, &|_| {}).unwrap();
+        assert_ne!(r.prompts.fingerprint, plain.prompts.fingerprint);
+        assert!(plain.review.guidelines.overridden.is_empty());
+        // A pasted diff names no repository.
+        assert_eq!(*store.reads.lock().unwrap(), [None]);
+        // The preview is the request that was sent, the diff's block aside.
+        let p = preview(&with, &[crate::shared::types::Stack::TypeScript, crate::shared::types::Stack::React], None).unwrap();
+        let before = |s: &str| s[..s.find("<diff>").unwrap()].to_string();
+        assert_eq!(before(&p.user), before(&seen[0]));
+        assert_eq!(p.instructions, r.prompts.fingerprint);
+        assert_eq!(p.guidelines.texts, r.review.guidelines.texts);
+        // The estimate and the CLI's prompt use them too.
+        assert!(show_prompt(&request(DIFF), &with).unwrap().contains("(ours)"));
+    }
+
+    #[test]
+    fn a_repositorys_stored_guidelines_are_used_only_without_its_own_file() {
+        let store = stored(vec![], Some("Stored rule: report SQL."));
+        let with = Config { guidelines: Some(store.clone()), ..config() };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: false };
+        // The repository has its own file: it wins.
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let host = Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) };
+        let r = run_with_host(&req, &with, &llm, &host, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r.review.guidelines.source, GuidelinesSource::Repository);
+        assert!(!llm.seen.lock().unwrap()[0].contains("Stored rule"));
+        // Without one, the stored guidelines are used, and fold into the fingerprint.
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) };
+        let bare = Bare(Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) });
+        let r2 = run_with_host(&req, &with, &llm, &bare, &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(r2.review.guidelines.source, GuidelinesSource::RepositoryOverride);
+        let seen = llm.seen.lock().unwrap();
+        assert!(seen[0].contains("Stored rule: report SQL.") && !seen[0].contains("Hooks called conditionally"));
+        assert_ne!(r2.prompts.fingerprint, r.prompts.fingerprint);
+        assert_eq!(r2.prompts.overridden, ["guidelines/repository_override"]);
+        assert_eq!(*store.reads.lock().unwrap(), [Some("ann/shop".to_string()), Some("ann/shop".to_string())]);
+        let p = preview(&with, &[], Some("ann/shop")).unwrap();
+        assert_eq!((p.guidelines.source, p.instructions.clone()), (GuidelinesSource::RepositoryOverride, r2.prompts.fingerprint.clone()));
+    }
+
+    #[test]
+    fn a_run_that_fails_after_its_guidelines_are_chosen_records_their_fingerprint() {
+        let store = stored(vec![], Some("Stored rule: report SQL."));
+        let with = Config { guidelines: Some(store), ..config() };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: false };
+        let bare = || Bare(Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) });
+        let done = run_with_host(&req, &with, &Fake { seen: Mutex::new(Vec::new()), review: Some(r#"{"findings": []}"#) }, &bare(), &mut |_| {}, &|_| {}).unwrap();
+        // Lines the decision check cannot use fail the run at the checks, after the guidelines were chosen.
+        let unusable = Config { check_lines: Some(CheckLines { confirm_at: 0.2, reject_at: 0.5, source: LinesSource::Profile }), ..with.clone() };
+        let req_checked = Request { checks: true, ..req.clone() };
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        struct Sure;
+        impl Classifier for Sure {
+            fn decide(&self, _: &[crate::platform::provider::Part], _: &str, _: &crate::platform::provider::Ask, _: Option<crate::platform::provider::Thinking>) -> Result<crate::platform::provider::Decision> {
+                Ok(crate::platform::provider::Decision { probabilities: Ok(vec![0.1, 0.9]), prompt_tokens: Some(1), completion_tokens: Some(1), thought: false, reasoning: None })
+            }
+        }
+        let failed = run_with_models(&req_checked, &unusable, Models::new(&llm, Some(&Sure)), &bare(), &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(failed.error.contains("must be lower"), "{}", failed.error);
+        assert_eq!((failed.prompts.fingerprint.clone(), failed.prompts.overridden.clone()), (done.prompts.fingerprint.clone(), done.prompts.overridden.clone()));
+        // A run that fails before (the change cannot be read) records the files'.
+        struct Broken;
+        impl GitHost for Broken {
+            fn repository(&self, _: &str) -> Result<crate::shared::types::RepoInfo> { bail!("down") }
+            fn open_pulls(&self, _: &str) -> Result<Vec<crate::shared::types::PullRequest>> { bail!("down") }
+            fn pull(&self, _: &str, _: u64) -> Result<crate::shared::types::PullRequest> { bail!("down") }
+            fn pull_diff(&self, _: &str, _: u64) -> Result<String> { bail!("down") }
+            fn file_at(&self, _: &str, _: &str, _: &str) -> Result<Option<String>> { bail!("down") }
+            fn post_review(&self, _: &str, _: u64, _: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> { bail!("down") }
+        }
+        let failed = run_with_host(&req, &with, &Fake { seen: Mutex::new(Vec::new()), review: None }, &Broken, &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(failed.prompts.overridden.is_empty() && failed.prompts.fingerprint != done.prompts.fingerprint);
+    }
+
+    #[test]
+    fn stored_guidelines_that_cannot_be_read_fail_the_run_with_a_sentence() {
+        let store = Arc::new(Stored { reads: Mutex::new(Vec::new()), defaults: vec![], repository: None, broken: true });
+        let with = Config { guidelines: Some(store), ..config() };
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let failed = run_with(&request(DIFF), &with, &llm, &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(failed.error.starts_with("The guidelines stored on this server could not be read, so nothing was sent to a model"), "{}", failed.error);
+        assert!(llm.seen.lock().unwrap().is_empty());
+        assert!(estimate(&request(DIFF), &with).is_err());
     }
 }

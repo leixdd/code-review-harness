@@ -251,13 +251,15 @@ pub async fn connect(State(state): AppState, ApiJson(new): ApiJson<NewRepository
 
 /// `GET /api/repositories`.
 pub async fn repositories(State(state): AppState) -> Result<Json<serde_json::Value>, ApiError> {
-    let list: Vec<RepositoryJson> = db::repositories(&state.pool).await?.into_iter().map(RepositoryJson::from).collect();
+    let paused = state.auto_paused_now().await;
+    let list: Vec<RepositoryJson> = db::repositories(&state.pool).await?.into_iter().map(|r| RepositoryJson::from(r).paused(paused.clone())).collect();
     Ok(Json(json!({ "repositories": list })))
 }
 
 /// `GET /api/repositories/{id}`.
 pub async fn repository(State(state): AppState, Path(id): Path<String>) -> Result<Json<RepositoryJson>, ApiError> {
-    Ok(Json(find_repository(&state, &id).await?.into()))
+    let row = find_repository(&state, &id).await?;
+    Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))
 }
 
 /// `PUT /api/repositories/{id}`: `{auto_review?, auto_post?}`; only the
@@ -275,7 +277,8 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
         db::set_review_new_commits(&state.pool, row.id, on).await?;
     }
     state.events.publish("repository.changed", notify::repository(row.id));
-    Ok(Json(find_repository(&state, &id).await?.into()))
+    let row = find_repository(&state, &id).await?;
+    Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))
 }
 
 /// `DELETE /api/repositories/{id}`: its reviews are kept; those still
@@ -326,7 +329,8 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
             v
         })
         .collect();
-    Ok(Json(json!({ "repository": RepositoryJson::from(row), "pulls": list })))
+    let paused = state.auto_paused_now().await;
+    Ok(Json(json!({ "repository": RepositoryJson::from(row).paused(paused), "pulls": list })))
 }
 
 /// `POST /api/repositories/{id}/pulls/{number}/reviews`: queues a review

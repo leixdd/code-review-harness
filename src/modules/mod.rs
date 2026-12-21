@@ -3,3 +3,5 @@
 //! migrations and web page. A module never imports another.
 pub mod code_reviewer;
 pub mod insights;
+pub mod costs;
+pub mod guidelines;

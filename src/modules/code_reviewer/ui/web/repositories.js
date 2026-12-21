@@ -76,6 +76,7 @@ export function drawRepositories(main, go) {
         toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }), null, `Auto post for ${r.full_name}`),
         toggle(`new-commits-${r.id}`, "New commits", r.review_new_commits, (on) => put("/repositories/" + r.id, { review_new_commits: on }), null, `Review new commits for ${r.full_name}`)),
       h("p", { class: "muted small" }, r.last_polled_at ? `Last checked ${when(r.last_polled_at)}.` : r.auto_review ? "Not checked yet." : "Automatic review is off."),
+      r.auto_paused ? h("p", { class: "notice small" }, r.auto_paused) : null,
       r.last_error ? h("p", { class: "error small" }, r.last_error) : null,
       removeArea);
   }
@@ -182,6 +183,7 @@ export function drawRepository(main, id) {
         repo.auto_review && repo.auto_since ? `Pull requests opened after ${when(repo.auto_since)} are reviewed automatically. ` : "",
         repo.auto_review && repo.review_new_commits ? "New commits on reviewed pull requests are reviewed too. " : "",
         repo.last_polled_at ? `Last checked ${when(repo.last_polled_at)}.` : ""),
+      repo.auto_paused ? h("p", { class: "notice" }, repo.auto_paused) : null,
       repo.last_error ? h("p", { class: "error" }, repo.last_error) : null));
   }
 

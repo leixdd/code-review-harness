@@ -265,6 +265,8 @@ impl ModelArgs {
             context: ContextSetting { on: self.context, budget_chars: self.context_chars, cache: None },
             check_lines,
             jobs: JobSettings { globals, env: self.jobs.read(env), saved: Default::default(), keys, resolved: Vec::new() },
+            // The CLI has no database: the guidelines are the files.
+            guidelines: None,
         };
         // Each job resolved: its provider, model, effort, base URL and key.
         pipeline::apply_jobs(&mut config, need_key)?;

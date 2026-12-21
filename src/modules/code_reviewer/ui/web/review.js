@@ -143,16 +143,27 @@ function contextLine(c) {
   return line + ".";
 }
 
+// Where the guidelines came from; the default files edited on the server
+// (the guidelines page) are named (decision 0031).
+function guidelinesSource(g) {
+  const edited = g.overridden || [];
+  if (g.source === "default") return edited.length ? `the defaults (${g.defaults.join(", ")}), with ${edited.join(", ")} as edited on this server` : `the built-in defaults (${g.defaults.join(", ")})`;
+  if (g.source === "repository") return "the repository's own";
+  if (g.source === "repository_override") return "stored on this server for the repository, which has no .reviewer/guidelines.md";
+  return "given with the request";
+}
+
 function done(r, marks) {
   const review = r.review;
   const kept = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
   const doubtful = review.findings.filter(rejected);
   const g = review.guidelines;
-  const source = g.source === "default" ? `the built-in defaults (${g.defaults.join(", ")})` : g.source === "repository" ? "the repository's own" : "given with the request";
+  const source = guidelinesSource(g);
   const out = [
     h("section", { class: "card " + (review.status === "complete" ? "" : "warn") },
       h("p", { class: "headline" }, r.headline),
       h("p", { class: "muted" }, `Compared: ${review.scope}. Guidelines: ${source}.` + (g.stacks.length ? ` Stack detected: ${g.stacks.join(", ")}.` : "")),
+      g.texts && g.texts.length ? h("p", { class: "muted small guideline-texts" }, "Guideline texts: " + g.texts.map((t) => `${t.name} ${t.fingerprint}`).join(", ") + ".") : null,
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
       // The models each job used, and where each value came from.

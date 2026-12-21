@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, GuidelinesSource, Review, Severity};
+use crate::shared::types::{by_owasp, security_tag, Finding, Review, Severity};
 use serde::{Deserialize, Serialize};
 
 /// Line comments posted at most; the rest are listed in the summary.
@@ -315,11 +315,7 @@ pub fn draft(review: &Review) -> Draft {
         }
     }
     let g = &review.guidelines;
-    let source = match g.source {
-        GuidelinesSource::Request => "given with the request".to_string(),
-        GuidelinesSource::Repository => "the repository's own".to_string(),
-        GuidelinesSource::Default => format!("the built-in defaults ({})", g.defaults.join(", ")),
-    };
+    let source = g.source_phrase();
     body.push_str(&format!("Guidelines: {source}."));
     if !g.stacks.is_empty() {
         body.push_str(&format!(" Stack detected: {}.", g.stacks.join(", ")));
@@ -398,7 +394,7 @@ pub fn draft(review: &Review) -> Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{Check, CheckedBy, GuidelinesUsed, Skipped, Status, Verdict};
+    use crate::shared::types::{Check, CheckedBy, GuidelinesSource, GuidelinesUsed, Skipped, Status, Verdict};
 
     pub fn finding(id: &str, severity: Severity, verdict: Option<Verdict>) -> Finding {
         Finding {
@@ -425,7 +421,7 @@ mod tests {
             skipped: vec![Skipped { file: "package-lock.json".into(), reason: "a lock file".into(), by_design: true }],
             dropped: 0,
             checked: true,
-            guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()) },
+            guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()), overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
         }

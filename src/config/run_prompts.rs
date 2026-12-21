@@ -14,6 +14,14 @@ pub fn load(dir: &Path) -> Prompts {
     Prompts::load(dir, &owners())
 }
 
+/// `load`, with the owner's stored overrides of the default guidelines in
+/// place of their files (`guidelines::apply`; none on the CLI).
+pub fn load_with(dir: &Path, overrides: &std::collections::BTreeMap<String, String>) -> Prompts {
+    let mut prompts = load(dir);
+    super::guidelines::apply(&mut prompts, overrides);
+    prompts
+}
+
 pub fn built_in() -> Prompts {
     Prompts::built_in(&owners())
 }

@@ -4,7 +4,7 @@ Everything the reviewer does is behind this API, under `/api`. The web page in `
 
 - Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
 - Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is `413 "The request is too large (over 4 MB). Review a smaller change."`
-- There is no sign-in: the server is for local or trusted-network use.
+- There is no sign-in: the server is for local or trusted-network use. Anyone who can reach it can use every route, including the [guidelines](#guidelines) routes that change what the reviewer is told.
 - GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
 
 ## The shell
@@ -17,7 +17,8 @@ What any front end builds its navigation from.
 
 ```json
 {"modules": [{"id": "code_reviewer", "enabled": true, "category": "code", "order": 1, "name": "Code reviewer"},
-             {"id": "insights", "enabled": true, "category": "general", "order": 2, "name": "Insights"}]}
+             {"id": "insights", "enabled": true, "category": "general", "order": 2, "name": "Insights"},
+             {"id": "costs", "enabled": true, "category": "general", "order": 3, "name": "Costs"}]}
 ```
 
 ## Code reviewer: reviews
@@ -46,7 +47,7 @@ Response:
  "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "react"], "notice": "This repository has no review guidelines of its own ..."}}
 ```
 
-`guidelines.source` is `request`, `repository` or `default`; `notice` is set when the defaults are used.
+`guidelines.source` is `request`, `repository`, `repository_override` (guidelines stored on the server for a pull request's repository, [Guidelines](#guidelines)) or `default`; `notice` is set when the defaults are used; `overridden` lists the default files whose override (edited on the server) was used, and `texts` each text sent with its fingerprint (both empty in reviews from before).
 
 For a checkout, the estimate counts the context beyond the diff its review would be given (the checkout is indexed in memory to count it; no model is called): the token figures include it. A pasted diff has none. This route estimates checkouts and pasted diffs only; a pull request's review is indexed at its head commit when it runs (its files read from GitHub), and the CLI's `--pr … --estimate` counts that context the same way.
 
@@ -250,8 +251,10 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
- "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true}
+ "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null}
 ```
+
+`auto_paused`: with automatic review on, the sentence saying why nothing is queued automatically now (the costs module's monthly budget is spent and set to `pause_auto`, [Costs](#costs)); null otherwise, and always null with the costs module off. While it is set the poller does not look at the repository, so `last_polled_at` stays as it was; a pull request opened meanwhile is reviewed at the first look once it is null again.
 
 Errors: 400 for an address that is not a GitHub repository, GitHub not connected, or a repository GitHub does not have or the token cannot see (GitHub's own reason in the sentence: bad token, no access, rate limit); 409 when it is connected already (names compare without case).
 
@@ -360,7 +363,7 @@ Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "do
 
 ## Insights
 
-The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to `code_reviewer,insights`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
 ### `GET /api/insights?days=30`
 
@@ -436,6 +439,120 @@ The server's health now, as JSON; there in API-only mode too.
 
 `queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did.
 
+## Costs
+
+The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
+
+**Who can change the budget.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and set it low with `pause_auto` to stop automatic review on every repository. No author or history is kept. Until B-11, the budget is as trustworthy as the network the server is on.
+
+**What is billed.** `billed_usd` = `chat_usd` + `decision_usd`, over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
+
+A **sums** object: `{reviews, billed_usd, chat_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
+
+### `GET /api/costs?month=YYYY-MM`
+
+One month; the current one without `month`. 400 for a month that is not `YYYY-MM` (2000-01 to 2100-12).
+
+```json
+{"month": "2026-12", "timezone": "UTC", "reviews_available": true, "truncated": false,
+ "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "decision_usd": 0.0, "known": 5, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
+ "by_repository": [{"repository": "ann/shop", "reviews": 6, "billed_usd": 0.96, "...": "the same sums"}],
+ "top": [{"id": "…", "finished_at": "…", "status": "done", "repository": "ann/shop", "pull_number": 4, "trigger": "auto",
+          "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "decision_usd": 0.0, "reported_usd": null}],
+ "reported_note": "Reported by the tool, not a charge: …"}
+```
+
+`truncated: true`: the month was not read whole, so its sums are a lower bound. `by_repository`: most billed first; `repository` is null for pasted diffs. `top`: the 10 most billed reviews of the month (billed above 0); `billing` is `api`, `login`, `none` (never started) or `unknown`.
+
+### `GET /api/costs/months`
+
+The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "reviews_available": true, "truncated": false, "months": [{"month": "2026-01", "truncated": false, ...sums}], "reported_note": "…"}`. Each month is read on its own; its `truncated` says it was not read whole (its sums are a lower bound), and the top-level `truncated` is true when any month is.
+
+### `GET /api/costs/budget`
+
+```json
+{"budget_usd": 1.1, "warn_at_percent": 80, "on_exceed": "pause_auto", "month": "2026-12", "timezone": "UTC",
+ "spent_usd": 0.96, "unknown_reviews": 1, "percent_used": 87.3, "remaining_usd": 0.14, "state": "warning",
+ "projection_usd": 1.44, "projection_note": "A straight-line estimate: …", "auto_paused": false, "paused_reason": null,
+ "complete": true, "problem": null, "reviews_available": true}
+```
+
+`budget_usd` null: no budget (the default); then `percent_used` and `remaining_usd` are null and `state` is `none`. `state`: `ok`, `warning` (at or above `warn_at_percent`), `over` (at or above the budget). `spent_usd` is the month's billed sum; the reviews with an unknown cost are not in it (`unknown_reviews`). `projection_usd` is a straight-line estimate (the spend so far divided by the share of the month gone), null in the first 3 days of the month. `auto_paused` is true when `on_exceed` is `pause_auto` and `state` is `over`: automatic reviews and follow-ups are not queued (manual reviews still run); `paused_reason` is the sentence the repository pages show.
+
+`complete: false` with `problem` (a sentence): the month was not read whole, so `spent_usd` is a lower bound and `state` may be too low, never too high (an `over` it shows is real and pauses). When this month's spend could not be read at all, `spent_usd`, `percent_used`, `remaining_usd` and `projection_usd` are null, `state` is `unknown` (with a budget set), `problem` says so, and automatic review is not held back for it (the reading failure is logged); the page and its header say the budget could not be checked.
+
+### `PUT /api/costs/budget`
+
+`{"budget_usd": 25, "warn_at_percent": 80, "on_exceed": "warn"}`; only the keys given change. `budget_usd`: above 0 and at most 1,000,000 US dollars a month, rounded to cents, or null to remove the budget. `warn_at_percent`: a whole number from 1 to 99. `on_exceed`: `warn` (reviews go on) or `pause_auto`. Answers as `GET`, with the settings as saved. 400 for a value out of range, an unknown key or an empty object. The keys given are changed in one statement, so two updates of different keys at once never undo each other. Publishes `costs.changed`, then checks the month (which may publish `costs.budget`); if that check cannot be made the answer still has the saved settings, with `state: "unknown"` and `problem` saying the month could not be checked.
+
+## Guidelines
+
+The guidelines module (decision 0031): the review guidelines kept on the server and edited in the page.
+
+**Anyone who can reach this API can change what the reviewer is told.** There is no sign-in (B-11 is parked), and these routes have no access check: a caller can replace `general` or `owasp` with text that tells the model to ignore whole classes of problems, for every later review, and no author or history is kept. Until B-11, the server must not be reachable by anyone you would not let edit the reviewer's rules (bind it to `127.0.0.1` or a trusted network). To switch the module off, leave `guidelines` out of `REVIEWER_MODULES`: its routes are gone and reviews use the files only. A change is noticeable after the fact: each review records which default files were overridden and a fingerprint of every guideline text it sent (`review.guidelines.overridden`, `.texts`), and its instructions fingerprint (`prompts.fingerprint`) changes with any override.
+
+On by default (`REVIEWER_MODULES` defaults to every module): a server upgraded without that variable runs its migration (4001: `guideline_defaults`, `guideline_repositories`) and serves these routes. Works in API-only mode.
+
+**Which guidelines a review uses**, the first that exists: the request's (`guidelines` in the body); the repository's own `.reviewer/guidelines.md`, read from the base branch (it is reviewed with the code, so it wins); the guidelines stored here for the repository (pull request reviews only: a local checkout or a pasted diff has no connected repository); the default files (`general`, `owasp`, then each stack detected), each replaced by its override when one is stored. The stored texts are read once, when a review starts: a change applies to reviews started after it, never to one running. What a review used is in its `review.guidelines` (`GET /api/reviews/{id}`): `source` (`request`, `repository`, `repository_override`, `default`), `overridden` (the default files whose override was used) and `texts` (each text sent, with a fingerprint: the first 8 hex digits of FNV-1a), and its instructions fingerprint (`prompts.fingerprint`, what Insights groups by) changes with any override. If the stored texts cannot be read, the review fails with a sentence and nothing is sent to a model. The CLI has no database: it always uses the files.
+
+A text is Markdown, at most 20,000 characters, sent as written with `<!-- comments -->` left out, where the built-in guidelines go (before the diff's block; every opening and closing tag of the blocks in it, `<diff`, `</diff`, `<context`, `</context`, in any case and with spaces after `<` or `/`, is written with `&lt;`, so it can never open or close a block). It is never executed or interpreted, and the page shows it only as text.
+
+### `GET /api/guidelines`
+
+```json
+{"limit_chars": 20000,
+ "defaults": [{"name": "react", "label": "React", "overridden": true, "differs": true, "updated_at": "…", "fingerprint": "4bc3c37b"}],
+ "repositories": [{"repository": "ann/shop", "connected": true, "stored": false, "updated_at": null}],
+ "repositories_known": true}
+```
+
+`defaults`: every default file in the order a review sends them (`general`, `owasp`, `typescript`, `react`, `nextjs`, `rust`, `python`). `repositories`: the connected ones and any with guidelines stored here; `connected` is null and `repositories_known` false while the code reviewer is off.
+
+### `GET /api/guidelines/defaults/{name}`
+
+```json
+{"name": "react", "label": "React", "built_in": "- Hooks called conditionally …", "text": "- Our rules …" , "overridden": true, "differs": true,
+ "updated_at": "…", "fingerprint": "4bc3c37b", "built_in_fingerprint": "a1b2c3d4", "limit_chars": 20000}
+```
+
+`built_in`: the file's text as the server's files have it (comments left out). `text`: the override as stored, or null. `fingerprint`: of the text a review is told now. 404 for a name that is not a default file.
+
+### `PUT /api/guidelines/defaults/{name}`
+
+`{"text": "…"}`. Stores the override (answers the file as above). The same text as the file's (comments and surrounding space aside) removes the override instead (`overridden: false`). 400 with a sentence for a text over 20,000 characters ("The text is 20,001 characters long; guidelines may be at most 20,000 characters per file. Shorten it and save again."), a comment never closed, or an empty text: `general` and `owasp` can be replaced but never switched off ("The OWASP Top 10 guidelines cannot be switched off: an empty text is refused. …"); an empty stack file is refused too (go back to the built-in instead).
+
+### `DELETE /api/guidelines/defaults/{name}`
+
+Back to the file's text for reviews started afterwards. Answers the file (`overridden: false`), whether or not there was an override.
+
+### `GET /api/guidelines/repositories/{owner}/{name}`
+
+```json
+{"repository": "ann/shop", "connected": true, "text": "…", "stored": true, "updated_at": "…", "fingerprint": "dc69d6e7", "limit_chars": 20000}
+```
+
+`text` null and `stored` false when none is stored. Names compare without case. 404 for a name that is not `owner/name`.
+
+### `PUT /api/guidelines/repositories/{owner}/{name}`
+
+`{"text": "…"}`. Stores guidelines for a connected repository (kept under its name as connected), used when it has no `.reviewer/guidelines.md`. 404 with a sentence for a repository that is not connected; 409 with a sentence while the code reviewer is off (which repositories are connected cannot be known, so nothing is stored for any); 400 as for a default file (an empty text: remove them instead).
+
+### `DELETE /api/guidelines/repositories/{owner}/{name}`
+
+Removes them, connected or not. Answers the repository (`stored: false`).
+
+### `GET /api/guidelines/preview?stacks=react,nextjs&repository=ann/shop`
+
+What the reviewer will be told: the first request of a review, built by the run's own code (`pipeline::preview`) with the stored texts read as a review reads them, and no model call. `stacks`: a comma list of `typescript`, `react`, `nextjs`, `rust`, `python` (none: the general guidelines and the OWASP Top 10 only); `repository` optional.
+
+```json
+{"system": "You are a careful senior engineer …", "user": "Review the change below. …<diff>\n\n</diff>…",
+ "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "owasp", "react"], "notice": "…", "overridden": ["react"], "texts": […]},
+ "instructions": "92b8e532", "repository": null, "note": null}
+```
+
+`user` is exactly what a review sends except that the diff's block is empty (a review puts each part of the change there). `instructions`: the fingerprint a review would record. With a repository, `note` says that its own `.reviewer/guidelines.md`, if it has one, would be used instead: the preview does not read the repository. 400 for an unknown stack or a repository name that is not `owner/name`.
+
 ## Events
 
 ### `GET /api/events` (WebSocket)
@@ -470,6 +587,9 @@ Every frame from the server is one JSON text message:
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
+| `costs.budget` | `{month, state: "warning" \| "over", percent_used, warn_at_percent, auto_paused}` | This month crossed the warning threshold or the budget, upward; once per crossing (kept across restarts). A fall (the budget raised) publishes nothing, so a later crossing is published again. Checked after each review finishes or fails, when the budget is saved, at start and every 5 minutes. |
+| `costs.changed` | `{month}` | The budget's settings were saved (`PUT /costs/budget`). |
+| `guidelines.changed` | `{scope: "default" \| "repository", name, overridden}` | A default file's override was saved or removed (`name`: `react`), or a repository's guidelines were stored or removed (`name`: `owner/name`); `overridden` says whether a stored text is now in force. Never the text. |
 
 New kinds may be added; a client ignores kinds it does not know.
 

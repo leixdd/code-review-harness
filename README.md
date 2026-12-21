@@ -226,7 +226,7 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |
 | `REVIEWER_REASONING_EFFORT` | low | How hard a reasoning model thinks before answering: `minimal`, `low`, `medium`, `high`, or `default` to send no setting (environment only). Higher costs much more and takes much longer; left to the model's own default, large batches never got an answer. |
 | `DATABASE_URL` | none (server) | Postgres. |
-| `REVIEWER_MODULES` | `code_reviewer` | The modules switched on. |
+| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines` | The modules switched on. |
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
 | `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
 | `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |

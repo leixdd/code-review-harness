@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, GuidelinesSource, Review, Severity};
+use crate::shared::types::{by_owasp, security_tag, Finding, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
     f.rejected()
@@ -57,14 +57,13 @@ fn labelled(f: &Finding, review: &Review) -> String {
 pub fn markdown(review: &Review) -> String {
     let mut out = format!("# Code review\n\n**{}**\n\nCompared: {}.\n", headline(review), review.scope);
     let g = &review.guidelines;
-    let source = match g.source {
-        GuidelinesSource::Request => "given with the request".to_string(),
-        GuidelinesSource::Repository => "the repository's own".to_string(),
-        GuidelinesSource::Default => format!("the built-in defaults ({})", g.defaults.join(", ")),
-    };
+    let source = g.source_phrase();
     out.push_str(&format!("\nGuidelines: {source}."));
     if !g.stacks.is_empty() {
         out.push_str(&format!(" Stack detected: {}.", g.stacks.join(", ")));
+    }
+    if let Some(texts) = g.texts_line() {
+        out.push_str(&format!(" {texts}"));
     }
     out.push('\n');
     if let Some(notice) = &g.notice {
@@ -130,7 +129,7 @@ pub fn markdown(review: &Review) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{Check, CheckedBy, GuidelinesUsed, Skipped, Status, Verdict};
+    use crate::shared::types::{Check, CheckedBy, GuidelinesSource, GuidelinesUsed, Skipped, Status, Verdict};
 
     fn review(status: Status, findings: Vec<Finding>, skipped: usize) -> Review {
         Review {
@@ -141,7 +140,7 @@ mod tests {
             skipped: (0..skipped).map(|i| Skipped { file: format!("s{i}.ts"), reason: "the review request failed".into(), by_design: false }).collect(),
             dropped: 0,
             checked: true,
-            guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()) },
+            guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()), overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
         }
@@ -215,6 +214,12 @@ mod tests {
         f.check = Some(Check { verdict: Verdict::Confirmed, confidence: None, reason: "The decision model put it at 91%.".into(), probability: Some(0.91), by: CheckedBy::Decision });
         assert!(one(&f).contains("Check: confirmed (91% likely real · decision model). The decision model put it at 91%."), "{}", one(&f));
         assert!(md.contains("> No guidelines of its own."));
+        // Overrides and the texts' fingerprints are said with the source.
+        let mut edited = review(Status::Complete, vec![], 0);
+        edited.guidelines.overridden = vec!["react".into()];
+        edited.guidelines.texts = vec![crate::shared::types::TextUsed { name: "general".into(), fingerprint: "0a1b2c3d".into() }, crate::shared::types::TextUsed { name: "react".into(), fingerprint: "4e5f6a7b".into() }];
+        let said = markdown(&edited);
+        assert!(said.contains("Guidelines: the defaults (general, react), with react as edited on this server. Stack detected: React. Guideline texts: general 0a1b2c3d, react 4e5f6a7b."), "{said}");
         assert!(md.contains("Suggested fix: `fix`"));
         let mut risky = finding("f-9", Severity::Major, Verdict::Confirmed);
         risky.title = "<script>alert(1)</script> & more".into();

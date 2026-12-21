@@ -183,6 +183,8 @@ async fn main() -> Result<()> {
         context: ContextSetting { on: args.context, budget_chars: args.context_chars, cache: None },
         check_lines: CheckLines::from_flags_or_env(args.confirm_at, args.reject_at, &env).map_err(|e| anyhow::anyhow!("{e}"))?,
         jobs: JobSettings { globals, env: job_env, saved: BTreeMap::new(), keys, resolved: Vec::new() },
+        // The guidelines module's store, put in by the shell when it is on.
+        guidelines: None,
     };
     // The jobs as the environment and the defaults set them. Each review
     // resolves them again with the Settings page's stored "Models per job",

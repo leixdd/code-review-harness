@@ -11,6 +11,7 @@
 //! module imports the other.
 
 use crate::platform::prompts::PromptsUsed;
+use crate::platform::provider::{Provider, StoredProvider};
 use crate::platform::usage::{LinesUsed, Usage};
 use crate::shared::types::{CheckedBy, Review, Status, Verdict};
 use chrono::{DateTime, Utc};
@@ -66,6 +67,9 @@ pub struct ReviewRecord {
     pub stacks: Vec<String>,
     /// What it was billed (`None` when unknown or on a login with nothing billed).
     pub cost_usd: Option<f64>,
+    /// What it was billed, split by model, and how: on the API, on a
+    /// login, never run, or unknown (for the costs module).
+    pub charges: Charges,
     pub requests: Requests,
     /// Findings the reviewer proposed that pointed at no line of the diff.
     pub dropped: u32,
@@ -75,6 +79,63 @@ pub struct ReviewRecord {
     /// Findings per severity (every severity present, 0 included).
     pub severities: BTreeMap<String, u32>,
     pub findings: Vec<FindingRecord>,
+}
+
+/// What a review was billed, split into the chat model and the decision
+/// model, and how it ran. A figure is `None` when it is not known, never 0
+/// in its place; a login's own reported figure is kept apart and is not a
+/// charge.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Charges {
+    /// `api`: every call billed per call; `login`: the chat calls ran on a
+    /// subscription's login (Claude Code, OpenCode) and are not charged,
+    /// only the decision model's calls are; `none`: it never started, so
+    /// nothing was called; `unknown`: nothing stored though it ran, or a
+    /// provider this build does not know.
+    pub billing: String,
+    /// The chat model's calls billed: on a login only a second look on a
+    /// chat model of its own on the API (0 with none); 0 with no call;
+    /// `None` when not known (no price).
+    pub chat_usd: Option<f64>,
+    /// The decision model's calls billed (on a login too): 0 with no call;
+    /// `None` when it was called and has no price.
+    pub decision_usd: Option<f64>,
+    /// On a login: the tool's own reported figure. Not a charge: never
+    /// part of a billed sum.
+    pub reported_usd: Option<f64>,
+}
+
+impl Charges {
+    /// Chat and decision together; `None` when either is not known.
+    pub fn billed_usd(&self) -> Option<f64> {
+        Some(self.chat_usd? + self.decision_usd?)
+    }
+}
+
+/// The charges of a review from its stored usage; `ran` is whether it
+/// started at all.
+pub fn charges(usage: Option<&Usage>, ran: bool) -> Charges {
+    let unknown = |billing: &str| Charges { billing: billing.into(), chat_usd: None, decision_usd: None, reported_usd: None };
+    let Some(u) = usage else {
+        return if ran { unknown("unknown") } else { Charges { billing: "none".into(), chat_usd: Some(0.0), decision_usd: Some(0.0), reported_usd: None } };
+    };
+    // Only calls that got a reply are counted in tokens and priced.
+    let decision = if u.classifier_total().calls == 0 { Some(0.0) } else { u.classifier_cost_usd };
+    match Provider::from_stored(&u.provider) {
+        StoredProvider::Known(Provider::Api) => {
+            // `cost_usd` is the chat calls plus the decision model's cost when priced.
+            let chat = match u.cost_usd {
+                Some(all) => Some((all - u.classifier_cost_usd.unwrap_or(0.0)).max(0.0)),
+                None if u.total().calls == 0 => Some(0.0),
+                None => None,
+            };
+            Charges { billing: "api".into(), chat_usd: chat, decision_usd: decision, reported_usd: None }
+        }
+        // On a login the chat calls are not charged, except a second look on
+        // a chat model of its own on the API (decision 0032), billed per call.
+        StoredProvider::Known(_) => Charges { billing: "login".into(), chat_usd: Some(u.other_billed_usd.unwrap_or(0.0)), decision_usd: decision, reported_usd: u.reported_cost_usd },
+        StoredProvider::Unknown(_) => unknown("unknown"),
+    }
 }
 
 /// The model requests of a review, chat and decision.
@@ -242,6 +303,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         guideline_files: review.map(|r| r.guidelines.defaults.clone()).unwrap_or_default(),
         stacks: review.map(|r| r.guidelines.stacks.clone()).unwrap_or_default(),
         cost_usd: row.cost_usd,
+        charges: charges(usage, row.started_at.is_some()),
         requests,
         dropped: review.map(|r| r.dropped).unwrap_or(0),
         not_reviewed: review.map(|r| r.skipped.iter().filter(|s| !s.by_design).count() as u32).unwrap_or(0),
@@ -329,6 +391,69 @@ mod tests {
         r.findings[1].check.as_mut().unwrap().by = CheckedBy::Chat;
         assert_eq!(record(row("done"), Some(&r), None, None).second_look.by.as_deref(), Some("mixed"));
         assert_eq!(record(row("done"), Some(&review()), None, None).second_look.by.as_deref(), Some("decision"));
+    }
+
+    #[test]
+    fn a_second_look_on_its_own_api_is_charged_on_a_login_and_on_the_api() {
+        use crate::platform::usage::{Prices, TokenUsage};
+        let api = || Prices { input_per_m: 1.0, output_per_m: 0.0, from: "provider".into() };
+        let mut login = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
+        login.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 5_000, completion_tokens: 10 }));
+        login.tool("check-finding").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        login.price_tool("check-finding", api());
+        login.on_login();
+        let c = charges(Some(&login), true);
+        assert_eq!((c.billing.as_str(), c.chat_usd, c.billed_usd()), ("login", Some(1.0), Some(1.0)));
+        // On the API both are in the chat charge, each at its own prices.
+        let mut both = Usage::new("m");
+        both.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        both.tool("check-finding").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        both.price_tool("check-finding", api());
+        both.price(Prices { input_per_m: 0.3, output_per_m: 0.0, from: "settings".into() });
+        assert!((charges(Some(&both), true).chat_usd.unwrap() - 1.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn charges_are_split_by_model_and_unknown_is_never_zero() {
+        use crate::platform::usage::Prices;
+        let mut api = Usage::new("m");
+        api.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        api.classifier_tool("check-finding").add_reply(Some(1_000_000), None);
+        api.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+        api.price_classifier(0.05);
+        let c = charges(Some(&api), true);
+        assert_eq!(c.billing, "api");
+        assert!((c.chat_usd.unwrap() - 0.3).abs() < 1e-12 && (c.decision_usd.unwrap() - 0.05).abs() < 1e-12);
+        assert!((c.billed_usd().unwrap() - 0.35).abs() < 1e-12);
+        // The decision model called with no price: the bill is not known.
+        let mut unpriced = api.clone();
+        unpriced.classifier_price_per_m = None;
+        unpriced.classifier_cost_usd = None;
+        unpriced.cost_usd = Some(0.3);
+        let c = charges(Some(&unpriced), true);
+        assert_eq!((c.decision_usd, c.billed_usd()), (None, None));
+        // The API with no chat price: chat unknown; with no call at all: 0.
+        let mut no_price = Usage::new("m");
+        no_price.tool("review-changes").add_reply(None);
+        assert_eq!(charges(Some(&no_price), true).chat_usd, None);
+        assert_eq!(charges(Some(&Usage::new("m")), true).billed_usd(), Some(0.0));
+        // A login: chat not charged, the decision model billed, the tool's figure apart.
+        let mut login = Usage::new("");
+        login.provider = "claude-cli".into();
+        login.tool("review-changes").add_reported_cost(Some(0.42));
+        login.tool("review-changes").add_reply(None);
+        login.on_login();
+        let c = charges(Some(&login), true);
+        assert_eq!((c.billing.as_str(), c.chat_usd, c.decision_usd, c.reported_usd), ("login", Some(0.0), Some(0.0), Some(0.42)));
+        assert_eq!(c.billed_usd(), Some(0.0));
+        // Unknown provider, or nothing stored though it ran: unknown; never started: nothing.
+        let mut other = Usage::new("m");
+        other.provider = "gemini-cli".into();
+        other.cost_usd = Some(1.0);
+        assert_eq!(charges(Some(&other), true).billed_usd(), None);
+        assert_eq!(charges(None, true).billing, "unknown");
+        assert_eq!(charges(None, true).billed_usd(), None);
+        assert_eq!((charges(None, false).billing.as_str(), charges(None, false).billed_usd()), ("none", Some(0.0)));
     }
 
     #[test]

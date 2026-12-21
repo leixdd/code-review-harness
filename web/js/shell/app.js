@@ -13,13 +13,30 @@ const nav = document.getElementById("nav");
 const now = document.getElementById("now");
 const live = document.getElementById("live");
 let leave = null;
+let shown = null; // the path and query the view on screen was drawn for
+// Our place in the history (history.state.i), so a refused back or forward
+// is undone by going the other way, never by adding an entry.
+let index = 0;
+let undoing = false;
 
 function pageFor(path) {
   return allPages().find((p) => p.paths.some((prefix) => path === prefix || path.startsWith(prefix + "/")));
 }
 
+const here = () => location.pathname + location.search;
+const placeOf = (state) => (state && typeof state.i === "number" ? state.i : 0);
+
+// A view's leave function may carry stay(): true keeps the view (it asked
+// the person, e.g. about unsaved text). Every navigation redraws the view,
+// so every one asks: another path, another query, or the same address.
+function staying() {
+  return Boolean(leave && leave.stay && shown !== null && leave.stay());
+}
+
 export function go(path) {
-  history.pushState(null, "", path);
+  if (staying()) return;
+  index += 1;
+  history.pushState({ i: index }, "", path);
   route();
 }
 
@@ -30,7 +47,7 @@ function route() {
   let page = pageFor(location.pathname);
   if (!page && pages.length) {
     // The landing page is the first module's.
-    history.replaceState(null, "", pages[0].paths[0]);
+    history.replaceState({ i: index }, "", pages[0].paths[0]);
     page = pages[0];
   }
   clear(nav);
@@ -42,6 +59,7 @@ function route() {
     main.append(h("p", { class: "muted" }, "No module is switched on."));
     return;
   }
+  shown = here();
   leave = page.draw(main, location.pathname, go) || null;
   main.focus();
 }
@@ -54,7 +72,22 @@ document.addEventListener("click", (event) => {
   event.preventDefault();
   go(a.pathname + a.search);
 });
-window.addEventListener("popstate", route);
+window.addEventListener("popstate", (event) => {
+  if (undoing) {
+    // The step back to the kept view's entry: nothing to draw.
+    undoing = false;
+    return;
+  }
+  const to = placeOf(event.state);
+  if (staying()) {
+    // Kept: go back to the view's own entry, by as many steps as were taken.
+    undoing = index !== to;
+    if (undoing) history.go(index - to);
+    return;
+  }
+  index = to;
+  route();
+});
 
 // "Live" while the page hears the server; "Reconnecting…" while not.
 function liveState({ connected }) {
@@ -64,6 +97,8 @@ function liveState({ connected }) {
 }
 
 async function start() {
+  index = placeOf(history.state);
+  history.replaceState({ ...(history.state || {}), i: index }, "");
   on("live.state", liveState);
   live.textContent = "Connecting…";
   live.className = "live";
