@@ -73,16 +73,20 @@ pub fn complete_parsed<T>(
         let answer = match llm.complete_json(system, user) {
             Ok(reply) => {
                 usage.add_reply(reply.usage);
-                match reply.content {
+                // Out of output tokens (nothing said, or an answer cut off
+                // part-way): the same request would end the same way, so it
+                // is not asked again.
+                let out = ran_out(llm.output_limit(), reply.usage);
+                let parsed = match reply.content {
                     Some(text) => parse(&text),
-                    // Out of output tokens: the same request would end the
-                    // same way, so it is not asked again.
-                    None => match ran_out(llm.output_limit(), reply.usage) {
-                        Some(limit) => bail!(
-                            "the model used all {limit} output tokens thinking and gave no answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)"
-                        ),
-                        None => Err(anyhow!("the model sent a reply with no text")),
-                    },
+                    None => Err(anyhow!("the model sent a reply with no text")),
+                };
+                match (parsed, out) {
+                    (Ok(v), _) => Ok(v),
+                    (Err(_), Some(limit)) => bail!(
+                        "the model used all {limit} output tokens before finishing its answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)"
+                    ),
+                    (Err(e), None) => Err(e),
                 }
             }
             Err(e) => {
@@ -129,6 +133,10 @@ impl ChatModel for OpenAiCompatChat {
         let status = resp.status();
         let text = resp.text()?;
         if !status.is_success() {
+            // Some models allow fewer output tokens than the limit asked for.
+            if status.as_u16() == 400 && text.contains("max_tokens") {
+                bail!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens());
+            }
             bail!("chat request failed ({status}): {text}");
         }
         read_chat_reply(&text)
@@ -213,6 +221,20 @@ mod tests {
         assert!(e.to_string().contains("used all 4000 output tokens"), "{e}");
         // One call, counted, no retry.
         assert_eq!((*llm.0.lock().unwrap(), usage.calls, usage.completion_tokens), (1, 1, 4_000));
+        // An answer cut off part-way by the limit is not asked again either.
+        struct CutOff(Mutex<u32>);
+        impl ChatModel for CutOff {
+            fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+                *self.0.lock().unwrap() += 1;
+                Ok(ChatReply { content: Some("{\"findings\": [{\"file\": \"a".into()), usage: Some(TokenUsage { prompt_tokens: 100, completion_tokens: 4_000 }) })
+            }
+            fn output_limit(&self) -> Option<u64> {
+                Some(4_000)
+            }
+        }
+        let cut = CutOff(Mutex::new(0));
+        assert!(complete_parsed(&cut, "s", "u", "test", json_object, &mut ChatUsage::default()).unwrap_err().to_string().contains("before finishing"));
+        assert_eq!(*cut.0.lock().unwrap(), 1);
         assert_eq!(ran_out(Some(8_000), Some(TokenUsage { prompt_tokens: 1, completion_tokens: 7_990 })), Some(8_000));
         assert_eq!(ran_out(Some(8_000), Some(TokenUsage { prompt_tokens: 1, completion_tokens: 900 })), None);
         assert_eq!(ran_out(None, Some(TokenUsage { prompt_tokens: 1, completion_tokens: 9_000 })), None);

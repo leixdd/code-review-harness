@@ -49,7 +49,7 @@ fn cut(hunk: Hunk, budget: usize) -> Vec<Hunk> {
     let mut size = 0;
     for line in hunk.lines {
         let chars = line.text.len() + 12;
-        if groups.is_empty() || (size + chars > room && !groups.last().is_some_and(|g| g.2.is_empty())) {
+        if groups.is_empty() || size + chars > room {
             groups.push((old_at, new_at, Vec::new()));
             size = 0;
         }
