@@ -175,7 +175,8 @@ export function drawRepository(main, id) {
   function drawConfig() {
     clear(config).append(
       h("h2", {}, "Configuration"),
-      needs("admin", toggle("auto-review", AUTO_REVIEW, repo.auto_review, async (on) => {
+      // `append` is the browser's: it takes no list, as `needs` may give, and no null.
+      ...[needs("admin", toggle("auto-review", AUTO_REVIEW, repo.auto_review, async (on) => {
         repo = await put("/repositories/" + id, { auto_review: on });
         drawInfo();
       }, "When on, each pull request opened from now on is reviewed once, as soon as the server sees it."),
@@ -187,7 +188,7 @@ export function drawRepository(main, id) {
         repo = await put("/repositories/" + id, { auto_post: on });
         drawInfo();
         loadPulls();
-      }, "When off, a finished review waits here until you post it with the Post button. The merge check, if it is on in the review rules, is set either way.")),
+      }, "When off, a finished review waits here until you post it with the Post button. The merge check, if it is on in the review rules, is set either way."))].flat(),
       info);
     drawInfo();
   }
@@ -279,7 +280,7 @@ export function drawRepository(main, id) {
         h("p", { class: "muted" }, repo.auto_post
           ? "The review is posted to the pull request when it finishes."
           : "When a review finishes, preview it and post it with the Post button."),
-        may("reviewer") ? null : needs("reviewer"),
+        ...(may("reviewer") ? [] : [needs("reviewer")]),
         pulls.length ? table : h("p", { class: "muted" }, "No open pull requests."));
       drawInfo();
       shown = new Set(pulls.filter((p) => p.review).map((p) => p.review.id));
