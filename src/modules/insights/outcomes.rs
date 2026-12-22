@@ -14,6 +14,10 @@
 //! - `left_as_is`: the pull request was merged or closed, and the last
 //!   review here covered the head it was closed at and still had it (found
 //!   again, its lines left as they were, or reported by that review itself).
+//! - `dismissed`: a person turned the finding down ("Don't flag this
+//!   here", decision 0035), whatever became of its lines (`dismiss`). Who,
+//!   when and the learning made of it are said. Taking it back (removing
+//!   the learning) leaves the outcome it had before (decision 0044).
 //! - `unknown`: anything else, a finding held back from posting included
 //!   (decisions 0034 and 0035). Never a guess.
 
@@ -30,6 +34,7 @@ pub enum Outcome {
     Addressed,
     StillThere,
     LeftAsIs,
+    Dismissed,
     Unknown,
 }
 
@@ -39,6 +44,7 @@ impl Outcome {
             Outcome::Addressed => "addressed",
             Outcome::StillThere => "still_there",
             Outcome::LeftAsIs => "left_as_is",
+            Outcome::Dismissed => "dismissed",
             Outcome::Unknown => "unknown",
         }
     }
@@ -78,6 +84,58 @@ pub struct FindingOutcome {
     /// again): that finding, whose outcome this is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first: Option<EarlierRef>,
+    /// Who turned it down, when, and the learning made of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<Dismissed>,
+    /// Held back from posting as first reported: no outcome, a dismissal's either.
+    #[serde(skip)]
+    pub held_back: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Dismissed {
+    pub learning: Uuid,
+    /// `null`: not recorded.
+    pub by: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// A finding a person turned down, as the shell hands them over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dismissal {
+    pub review_id: Uuid,
+    pub finding_id: String,
+    pub what: Dismissed,
+}
+
+/// Gives the findings people turned down that outcome. One found again is
+/// the same finding: turned down in either review, it is in both. Of two
+/// dismissals of one finding the first counts. One held back from posting
+/// keeps `unknown`, so the figures of what is held back do not change.
+pub fn dismiss(out: &mut Outcomes, dismissals: &[Dismissal]) {
+    let root = |review: Uuid, o: &FindingOutcome| match &o.first {
+        Some(f) => (f.review_id.clone(), f.finding_id.clone()),
+        None => (review.to_string(), o.finding_id.clone()),
+    };
+    let mut roots: HashMap<(String, String), &Dismissed> = HashMap::new();
+    for d in dismissals {
+        let Some(o) = out.get(&(d.review_id, d.finding_id.clone())) else { continue };
+        let known = roots.entry(root(d.review_id, o)).or_insert(&d.what);
+        if d.what.at < known.at {
+            *known = &d.what;
+        }
+    }
+    if roots.is_empty() {
+        return;
+    }
+    for ((review, _), o) in out.iter_mut().filter(|(_, o)| !o.held_back) {
+        if let Some(d) = roots.get(&root(*review, o)) {
+            o.outcome = Outcome::Dismissed;
+            o.why = format!("{} turned it down on {} (\"Don't flag this here\").", d.by.as_deref().unwrap_or("A person"), day(Some(d.at)));
+            o.told_by = None;
+            o.dismissed = Some((*d).clone());
+        }
+    }
 }
 
 /// Outcomes by (review, finding).
@@ -209,21 +267,25 @@ pub fn outcomes(records: &[ReviewRecord], states: &HashMap<PullKey, PullState>) 
                 } else {
                     follow(&list, start, &first, tracked, state)
                 };
-                out.insert((r.id, f.id.clone()), FindingOutcome { finding_id: f.id.clone(), outcome, why, told_by, first: again });
+                out.insert((r.id, f.id.clone()), FindingOutcome { finding_id: f.id.clone(), outcome, why, told_by, first: again, dismissed: None, held_back });
             }
         }
     }
     out
 }
 
-/// Outcomes counted: each of the four, and `known` (the first three).
+/// Outcomes counted: each of the five, and `known` (all but `unknown`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct OutcomeCounts {
     pub addressed: u32,
     pub still_there: u32,
     pub left_as_is: u32,
+    pub dismissed: u32,
+    /// Of `dismissed`, those also marked wrong: in both counts, so whoever
+    /// adds the two takes this off once.
+    pub dismissed_marked_wrong: u32,
     pub unknown: u32,
-    /// Addressed, still there and left as is: the denominator of the
+    /// Addressed, still there, left as is and dismissed: the denominator of the
     /// acted-on rate (`addressed` of `known`).
     pub known: u32,
 }
@@ -234,6 +296,7 @@ impl OutcomeCounts {
             Outcome::Addressed => self.addressed += 1,
             Outcome::StillThere => self.still_there += 1,
             Outcome::LeftAsIs => self.left_as_is += 1,
+            Outcome::Dismissed => self.dismissed += 1,
             Outcome::Unknown => self.unknown += 1,
         }
         if o != Outcome::Unknown {
@@ -409,11 +472,37 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_finding_is_that_in_every_review_of_it_until_it_is_taken_back() {
+        let held = FindingRecord { held_back: true, ..f("f-3", None) };
+        let records = vec![
+            r(1, 0, "h1", vec![f("f-1", Some("confirmed")), f("f-2", Some("confirmed")), held], None),
+            r(2, 10, "h2", vec![f("f-1", Some("confirmed"))], up(1, false, vec![("f-1", e(1, "f-1"))], vec![e(1, "f-2")], vec![])),
+        ];
+        let by = |review: u128, id: &str, who: Option<&str>, at: i64| Dismissal { review_id: Uuid::from_u128(review), finding_id: id.into(), what: Dismissed { learning: Uuid::from_u128(at as u128), by: who.map(str::to_owned), at: t(at) } };
+        let before = outcomes(&records, &state("open", "h2"));
+        // Turned down on the follow-up's card, and again later on the first's: the first act counts.
+        let mut o = before.clone();
+        dismiss(&mut o, &[by(1, "f-1", Some("bob"), 30), by(2, "f-1", Some("ada"), 20), by(1, "f-3", None, 5), by(9, "f-1", None, 5)]);
+        assert_eq!((of(&o, 1, "f-1"), of(&o, 2, "f-1"), of(&o, 1, "f-2")), (Outcome::Dismissed, Outcome::Dismissed, Outcome::Addressed));
+        let x = &o[&(Uuid::from_u128(1), "f-1".to_string())];
+        assert_eq!((x.dismissed.as_ref().unwrap().by.as_deref(), x.dismissed.as_ref().unwrap().learning), (Some("ada"), Uuid::from_u128(20)));
+        assert!(x.why.starts_with("ada turned it down on "), "{}", x.why);
+        // Held back from posting: unknown, as without it.
+        assert_eq!(o[&(Uuid::from_u128(1), "f-3".to_string())], before[&(Uuid::from_u128(1), "f-3".to_string())]);
+        // Even addressed, a dismissal is what is told; none leaves everything as it was.
+        dismiss(&mut o, &[by(1, "f-2", None, 40)]);
+        assert_eq!(of(&o, 1, "f-2"), Outcome::Dismissed);
+        let mut same = before.clone();
+        dismiss(&mut same, &[]);
+        assert!(same == before);
+    }
+
+    #[test]
     fn counts_say_how_many_are_known() {
         let mut c = OutcomeCounts::default();
-        for o in [Outcome::Addressed, Outcome::Unknown, Outcome::LeftAsIs, Outcome::StillThere, Outcome::Addressed] {
+        for o in [Outcome::Addressed, Outcome::Unknown, Outcome::LeftAsIs, Outcome::StillThere, Outcome::Addressed, Outcome::Dismissed] {
             c.add(o);
         }
-        assert_eq!(c, OutcomeCounts { addressed: 2, still_there: 1, left_as_is: 1, unknown: 1, known: 4 });
+        assert_eq!(c, OutcomeCounts { addressed: 2, still_there: 1, left_as_is: 1, dismissed: 1, unknown: 1, known: 5, ..OutcomeCounts::default() });
     }
 }

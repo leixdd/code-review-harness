@@ -231,7 +231,7 @@ li > code { overflow-wrap: anywhere; }
 .oc-badge { cursor: help; }
 /* The outcome's "how it is known", under the mark buttons, never wider than the card. */
 .oc-badge:hover::after, .oc-badge:focus::after { content: attr(data-tip); position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 5; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 400; white-space: normal; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15); }
-.oc-addressed { color: var(--ok); } .oc-still_there { color: var(--major); } .oc-left_as_is { color: var(--critical); } .oc-unknown { color: var(--muted); }
+.oc-addressed { color: var(--ok); } .oc-still_there { color: var(--major); } .oc-left_as_is { color: var(--critical); } .oc-dismissed { color: var(--accent); } .oc-unknown { color: var(--muted); }
 .fb-github { overflow-wrap: anywhere; }
 .fb-note { flex-basis: 100%; }
 .fb-note:empty { display: none; }
@@ -260,7 +260,7 @@ li > code { overflow-wrap: anywhere; }
 .ins-table-box { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
 table.ins-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .ins-breakdown table.ins-table { min-width: 1240px; }
-table.oc-table { min-width: 560px; }
+table.oc-table { min-width: 660px; }
 .oc-table th[scope=row] { text-align: left; font-weight: 600; white-space: nowrap; }
 .oc-legend { margin: 4px 0 8px; padding-left: 18px; }
 .ins-table th, .ins-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; font-variant-numeric: tabular-nums; }

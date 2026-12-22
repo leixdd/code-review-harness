@@ -4,6 +4,7 @@
 //! as it would be without it. Whether one is wanted, and on which model, is
 //! the pipeline's.
 
+use crate::platform::log;
 use crate::platform::prompts::Prompts;
 use crate::platform::provider::{ChatModel, GivenUp, Stop};
 use crate::platform::usage::{ChatUsage, Usage};
@@ -112,14 +113,15 @@ impl<'s> Running<'s> {
             return settled(ChangeSummary::none(&why, since.clone()));
         }
         if let Some(problem) = problem {
-            eprintln!("  no summary of the change: {problem}");
+            log::warn("summary.none", "no summary of the change: the model set for it cannot be used").say(|| format!("  no summary of the change: {problem}"));
             return settled(ChangeSummary::failed("the model set for it cannot be used", problem, since.clone()));
         }
         let stop = Stop::default();
         let (open, done) = channel();
         let answer = scope.spawn({
-            let stop = stop.clone();
+            let (stop, review) = (stop.clone(), log::about_now());
             move || {
+                let _review = review.here();
                 let _open = open;
                 let mut used = ChatUsage::default();
                 let r = input.ask(llm, prompts, &stop, &mut used);
@@ -154,11 +156,11 @@ impl<'s> Running<'s> {
             Ok(s) => ChangeSummary { since: self.since, ..s },
             Err(e) if super::budget::refused(&e) => ChangeSummary::failed(&e.to_string(), "its call was not made".into(), self.since),
             Err(e) if e.is::<GivenUp>() => {
-                eprintln!("  the summary of the change was not ready: its call was given up");
+                log::warn("summary.given_up", "the summary of the change was not ready: its call was given up").say(|| "  the summary of the change was not ready: its call was given up".to_string());
                 ChangeSummary::failed("it was not ready in time", if limit.is_zero() { "its call was given up: no request of the review was answered".into() } else { format!("its call was given up {} s after the rest of the review was done", limit.as_secs_f32()) }, self.since)
             }
             Err(e) => {
-                eprintln!("  the change could not be summarised: {e:#}");
+                log::warn("summary.failed", "the change could not be summarised").reason(&e).say(|| format!("  the change could not be summarised: {e:#}"));
                 let detail = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();
                 ChangeSummary::failed("the model gave no usable answer", detail, self.since)
             }

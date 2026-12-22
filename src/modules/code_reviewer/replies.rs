@@ -26,6 +26,7 @@
 use super::{api, db, job_models, limits, notify, withdrawals, ReviewerState};
 use crate::pipeline::record::{charges, host_review_id, posted_lines, Charges};
 use crate::pipeline::{self, reply};
+use crate::platform::log::{self, instead, ours, Reason, Told};
 use crate::platform::provider::Provider;
 use crate::platform::usage::Usage;
 use crate::server::access::{Actor, Note};
@@ -103,11 +104,24 @@ macro_rules! row {
 /// Runs a call to GitHub off the async runtime; its error as it came.
 async fn on_host<T: Send + 'static>(state: &ReviewerState, f: impl FnOnce(&dyn GitHost) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
     let host = state.config.github();
-    tokio::task::spawn_blocking(move || f(&host)).await.map_err(|e| anyhow::anyhow!("asking GitHub stopped unexpectedly: {e}"))?
+    tokio::task::spawn_blocking(move || f(&host)).await.map_err(|e| instead("asking GitHub: {}", &[&e.why()], format!("asking GitHub stopped unexpectedly: {e}")))?
 }
 
 fn told(state: &ReviewerState, row: &Row) {
+    // Told once of each status it comes to. An answered one is counted
+    // where it is known whether it withdrew the finding (`sent`).
+    if let Some(ended) = ["nothing", "skipped", "failed", "dropped"].into_iter().find(|s| *s == row.status) {
+        ended_as(state, row, ended);
+    }
     state.events.publish("reply.changed", notify::reply(row.review_id, row.id, &row.finding_id, &row.status));
+}
+
+/// A reply came to its end, which it does once: counted, and a line in the
+/// log. Never its text, its author or the answer.
+fn ended_as(state: &ReviewerState, row: &Row, outcome: &'static str) {
+    state.counters.reply(outcome);
+    let line = if outcome == "failed" { log::error("reply.failed", "a reply was given up after its tries: its review's page says why") } else { log::info("reply.ended", "a reply was dealt with") };
+    line.id("reply", row.id).review(row.review_id).finding(&row.finding_id).pull(row.pr_number as u64).word("outcome", outcome).write();
 }
 
 // ---- Seeing ----
@@ -131,7 +145,7 @@ pub async fn notice(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, 
         match take(state, repository, on, c).await {
             Ok(new) => out.new += usize::from(new),
             // The others are taken up all the same.
-            Err(e) => failed = failed.or(Some(e.context(format!("review comment {}", c.id)))),
+            Err(e) => failed = failed.or(Some(e.context(Told::ours("review comment {}", &[&c.id])))),
         }
     }
     if out.new > 0 {
@@ -290,7 +304,7 @@ pub async fn look(state: &Arc<ReviewerState>) {
     .await;
     let due = match due {
         Ok(d) => d,
-        Err(e) => return eprintln!("replies: reading the repositories failed: {e}"),
+        Err(e) => return log::error("reply.look_failed", "the repositories that ask for answers could not be read").reason(e).write(),
     };
     for (id, since, tag) in due {
         if last_rate_limit().is_some_and(|r| r.remaining < SPARE && r.resets_at.is_some_and(|t| t > Utc::now())) {
@@ -300,12 +314,12 @@ pub async fn look(state: &Arc<ReviewerState>) {
         let repository = match db::get_repository(&state.pool, id).await {
             Ok(Some(r)) => r,
             Ok(None) => continue,
-            Err(e) => return eprintln!("replies: reading a repository failed: {e}"),
+            Err(e) => return log::error("reply.look_failed", "a repository could not be read").id("repository_id", id).reason(e).write(),
         };
         let read = read_new(state, &repository, since, tag).await;
         let error = read.as_ref().err().map(|e| format!("{e:#}"));
-        if let Some(why) = &error {
-            eprintln!("replies: reading the review comments of {} failed: {why}", repository.full_name);
+        if let Err(e) = &read {
+            log::warn("reply.look_failed", "a repository's review comments could not be read").repository(&repository.full_name).reason(e).write();
         }
         let next = read.ok().flatten();
         let before: sqlx::Result<Option<String>> = sqlx::query_scalar(
@@ -326,7 +340,7 @@ pub async fn look(state: &Arc<ReviewerState>) {
         match before {
             Ok(before) if before != error => state.events.publish("repository.changed", notify::repository(id)),
             Ok(_) => {}
-            Err(e) => eprintln!("replies: saving the look at {} failed: {e}", repository.full_name),
+            Err(e) => log::error("reply.write_failed", "a look for replies could not be saved").repository(&repository.full_name).reason(e).write(),
         }
     }
 }
@@ -363,7 +377,7 @@ pub async fn named(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, c
         return Ok(Named::Off);
     }
     if state.config.github_token.is_none() {
-        anyhow::bail!("{}", api::NOT_CONNECTED);
+        return Err(ours("{}", &[&api::NOT_CONNECTED]));
     }
     let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM replies WHERE comment_id = $1 OR answer_id = $1)").bind(comment).fetch_one(&state.pool).await?;
     if taken {
@@ -382,7 +396,7 @@ pub async fn run(state: Arc<ReviewerState>) {
     // An answer it was posting is looked for at once (while one is posted, its
     // row is left alone for some minutes: `not_before`).
     if let Err(e) = sqlx::query("UPDATE replies SET status = CASE WHEN status = 'working' THEN 'waiting' ELSE status END, not_before = NULL WHERE status IN ('working', 'posting')").execute(&state.pool).await {
-        eprintln!("replies: taking up what was left failed: {e}");
+        log::error("reply.write_failed", "taking up the replies left at the last stop failed").reason(e).write();
     }
     loop {
         match step(&state).await {
@@ -391,7 +405,7 @@ pub async fn run(state: Arc<ReviewerState>) {
                 let _ = tokio::time::timeout(Duration::from_secs(15), state.replies.notified()).await;
             }
             Err(e) => {
-                eprintln!("replies: {e:#}");
+                log::error("reply.step_failed", "taking up the next reply failed").reason(&e).write();
                 tokio::time::sleep(Duration::from_secs(15)).await;
             }
         }
@@ -441,7 +455,7 @@ pub(super) async fn step(state: &Arc<ReviewerState>) -> anyhow::Result<bool> {
     .await?;
     let Some(row) = row else { return Ok(false) };
     told(state, &row);
-    let id = row.id;
+    let (id, review, finding) = (row.id, row.review_id, row.finding_id.clone());
     match one(state, row).await {
         Ok(()) => {}
         Err(e) => {
@@ -449,7 +463,7 @@ pub(super) async fn step(state: &Arc<ReviewerState>) -> anyhow::Result<bool> {
             // GitHub's rate limit is waited out, and is no try.
             let why = format!("{e:#}");
             let wait = rate_limited(&e);
-            eprintln!("reply {id}: {why}");
+            log::warn("reply.try_failed", "a try at answering a reply failed").id("reply", id).review(review).finding(&finding).reason(&e).write();
             let row: Option<Row> = sqlx::query_as(concat!(
                 "UPDATE replies SET status = CASE WHEN CASE WHEN $5::float8 IS NULL THEN tries < $2 ELSE COALESCE(limited_since, now()) > now() - make_interval(hours => $6) END THEN 'waiting' ELSE 'failed' END, why = $3,
                         tries = tries - CASE WHEN $5 IS NULL THEN 0 ELSE 1 END, not_before = now() + COALESCE(make_interval(secs => $5), make_interval(mins => $4 * tries)),
@@ -655,7 +669,7 @@ async fn one(state: &Arc<ReviewerState>, row: Row) -> anyhow::Result<()> {
 /// Asks the models, and keeps what it used, however it went. `None`: the
 /// subscription's limit was reached, and the reply waits again.
 async fn decided(state: &Arc<ReviewerState>, row: &Row, repo: &str, head: &str, finding: &Finding, line: Option<u32>, said: Vec<Said>) -> anyhow::Result<Option<reply::Outcome>> {
-    let mut config = job_models::config_with_saved(state, false).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut config = job_models::config_with_saved(state, false).await?;
     let refused = Arc::new(AtomicBool::new(false));
     let model = config.jobs.get(pipeline::Job::Reply).map(|j| j.model.value.clone()).unwrap_or_default();
     config.cli.on_limits = Some(limits::sink(state, &model, refused.clone()));
@@ -664,7 +678,15 @@ async fn decided(state: &Arc<ReviewerState>, row: &Row, repo: &str, head: &str, 
     // Before the code is read: what a review finds from now on is newer.
     let since: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(&state.pool).await?;
     let asked = on_host(state, move |h| reply::about(h, &repo, &head, &finding, line, said)).await?;
-    let (result, usage) = tokio::task::spawn_blocking(move || reply::answer(&asked, &config)).await?;
+    // The log's lines about its requests name the review.
+    let review = row.review_id;
+    let (result, usage) = tokio::task::spawn_blocking(move || {
+        let _review = log::about(review).here();
+        reply::answer(&asked, &config)
+    })
+    .await?;
+    // This try's calls, however it goes on: the next try's are its own.
+    state.counters.used(&usage);
     sqlx::query("UPDATE replies SET usage = $2, asked_at = $3 WHERE id = $1").bind(row.id).bind(sqlx::types::Json(add(state, row.id, usage).await?)).bind(since).execute(&state.pool).await?;
     if result.is_err() && on_claude && refused.load(Ordering::Relaxed) {
         // Not a failure of its own: again once the limit is over.
@@ -705,7 +727,7 @@ async fn send(state: &Arc<ReviewerState>, row: Row) -> anyhow::Result<Row> {
         Ok(c) => sent(state, &repository, row, c.id, &c.html_url, None).await,
         Err(e) => {
             let why = format!("Posting the answer failed: {e:#}");
-            eprintln!("reply {}: {why}", row.id);
+            log::error("reply.post_failed", "posting an answer failed").id("reply", row.id).review(row.review_id).finding(&row.finding_id).reason(&e).write();
             if e.downcast_ref::<HostError>().is_some_and(|h| h.status < 500 && !h.rate_limited) {
                 return Ok(back_to_draft(state, &row, &why).await?.unwrap_or(row));
             }
@@ -780,6 +802,7 @@ async fn sent(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, row: R
     }
     let withdrawn = withdraws && !back && withdrawals::insert(&mut tx, done.review_id, &done.finding_id, done.id).await?;
     tx.commit().await?;
+    ended_as(state, &done, if withdrawn { "withdrawn" } else { "answered" });
     told(state, &done);
     if done.handled_by.is_none() {
         (state.automatic)("reply.sent", format!("{} #{}", repository.full_name, done.pr_number), url.to_string()).await;
@@ -1158,6 +1181,17 @@ mod tests {
             self.rules("UPDATE replies SET not_before = NULL WHERE $1::uuid IS NOT NULL").await;
             self.work().await;
         }
+        /// The metrics have each reply that ended once, by how it did.
+        async fn counted_once(&self) {
+            let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, count(*) FROM replies WHERE status IN ('answered', 'nothing', 'skipped', 'failed', 'dropped') GROUP BY status").fetch_all(&self.state.pool).await.unwrap();
+            let mut counted = self.state.counters.snapshot().replies;
+            let withdrawn = counted.remove("withdrawn").unwrap();
+            *counted.get_mut("answered").unwrap() += withdrawn;
+            let counted: Vec<(String, i64)> = counted.into_iter().filter(|(_, n)| *n > 0).map(|(s, n)| (s.to_string(), n as i64)).collect();
+            let mut rows = rows;
+            rows.sort();
+            assert_eq!(counted, rows);
+        }
         async fn rules(&self, sql: &'static str) {
             sqlx::query(sql).bind(self.repo).execute(&self.state.pool).await.unwrap();
         }
@@ -1224,6 +1258,10 @@ mod tests {
             // Billed, and counted for the month.
             let c = charged_between(&w.state.pool, Utc::now() - chrono::Duration::hours(1), Utc::now() + chrono::Duration::hours(1)).await.unwrap();
             assert_eq!((c.len(), c[0].repository.as_deref()), (1, Some("o/r")));
+            // And in the metrics, as the reply job's.
+            let s = w.state.counters.snapshot();
+            let used = s.used.iter().filter(|(k, _)| k.job == "reply").map(|(k, u)| (k.provider, u.answered, u.input_tokens)).collect::<Vec<_>>();
+            assert_eq!((used, s.replies["answered"], s.used.keys().any(|k| k.job == "other")), (vec![("api", 1, 1000)], 1, false));
         });
     }
 
@@ -1343,6 +1381,7 @@ mod tests {
             assert!(list["replies"].as_array().unwrap().iter().any(|r| r["status"] == "draft" && r["why"].is_string()));
             w.hub.broken.store(0, Ordering::Relaxed);
             assert_eq!(call(&w.state, "POST", format!("/replies/{}/send", row.id), json!({})).await.0, 200);
+            w.counted_once().await;
         });
     }
 
@@ -1516,6 +1555,7 @@ mod tests {
             w.look().await;
             w.work().await;
             assert_eq!(w.status(author).await, "answered");
+            w.counted_once().await;
         });
     }
 
@@ -1529,6 +1569,7 @@ mod tests {
             }
             let answers = w.hub.answers();
             assert_eq!((answers.len(), answers[3].as_str(), w.hub.asked.load(Ordering::Relaxed)), (4, reply::TAKE_OVER, 3));
+            w.counted_once().await;
         });
     }
 
@@ -1554,6 +1595,8 @@ mod tests {
             w.work().await;
             assert!(w.hub.answers()[1].contains("Withdrawn") && w.hub.answers()[1].contains("still counts for the merge check"), "{:?}", w.hub.answers());
             assert_eq!(state_now().await.state.name(), "failure");
+            let counted = w.state.counters.snapshot().replies;
+            assert_eq!((counted["answered"], counted["withdrawn"]), (1, 1));
             let (_, list) = call(&w.state, "GET", format!("/reviews/{}/replies", w.review), Value::Null).await;
             assert_eq!((list["withdrawn"][0]["finding_id"].as_str(), list["withdrawn"][0]["counts"].as_bool(), list["replies"].as_array().unwrap().len()), (Some("f-1"), Some(true), 2));
             let records = super::super::finished_one(&w.state.pool, w.review).await.unwrap().unwrap();
@@ -1568,6 +1611,7 @@ mod tests {
             // Found again on changed lines by a follow-up: it counts again.
             sqlx::query("UPDATE withdrawals SET found_again_in = $1").bind(Uuid::new_v4()).execute(&w.state.pool).await.unwrap();
             assert_eq!(state_now().await.state.name(), "failure");
+            w.counted_once().await;
         });
     }
 
@@ -1673,6 +1717,7 @@ mod tests {
             assert_eq!(call(&w.state, "POST", path(&two, "/drop"), json!({})).await.1["status"], "dropped");
             assert_eq!(call(&w.state, "POST", path(&two, "/send"), json!({})).await.0, 409);
             assert_eq!((w.hub.answers().len(), w.row(ids[0]).await.unwrap().handled_by.as_deref()), (1, Some("ada")));
+            w.counted_once().await;
         });
     }
 }

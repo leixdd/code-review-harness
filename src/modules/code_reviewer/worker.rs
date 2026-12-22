@@ -7,8 +7,9 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{check, db, limits, model, notify, withdrawals, ReviewerState};
+use super::{check, db, limits, model, notify, observed, withdrawals, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
+use crate::platform::log::{self, Reason, Told};
 use crate::platform::provider::Provider;
 use crate::shared::types::{Review, Since};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +40,7 @@ pub async fn run(state: Arc<ReviewerState>) {
                 let _ = tokio::time::timeout(Duration::from_secs(5), state.queued.notified()).await;
             }
             Err(e) => {
-                eprintln!("claiming a review failed: {e}");
+                log::error("review.claim_failed", "claiming a review failed").reason(e).write();
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -50,15 +51,15 @@ pub async fn run(state: Arc<ReviewerState>) {
 /// and its findings (`model::earlier_findings`), read when it starts, and
 /// only once that review is checked to be a finished review of the same
 /// repository and pull request at that head (`model::check_followed`).
-async fn since_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Option<Since>, String> {
+async fn since_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Option<Since>, Told> {
     let (Some(earlier), Some(head)) = (row.follows, row.since_sha.as_deref()) else { return Ok(None) };
-    let unreadable = "The earlier review this one follows could not be read, so its findings could not be compared.".to_string();
+    let unreadable = Told::ours("The earlier review this one follows could not be read, so its findings could not be compared.", &[]);
     let found = db::get(&state.pool, earlier).await.map_err(|e| {
-        eprintln!("review: reading the earlier review {earlier} failed: {e}");
+        log::error("review.read_failed", "the earlier review could not be read").review(row.id).id("follows", earlier).reason(e).write();
         unreadable.clone()
     })?;
     let found = found.ok_or_else(|| unreadable.clone())?;
-    model::check_followed(row, &found).map_err(str::to_string)?;
+    model::check_followed(row, &found).map_err(|why| Told::ours(why, &[]))?;
     let review = found.result.ok_or(unreadable)?;
     Ok(Some(since_review(earlier, head, &review.0, row.rest)))
 }
@@ -77,7 +78,7 @@ fn since_review(id: uuid::Uuid, head: &str, review: &Review, rest: bool) -> Sinc
 }
 
 /// The pipeline's request for a stored one, read when the review starts.
-async fn request_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Request, String> {
+async fn request_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Request, Told> {
     let stored = &row.request.0;
     if let (Some(repo), Some(number)) = (&stored.pull_repo, stored.pull_number) {
         let since = since_of(state, row).await?;
@@ -85,28 +86,30 @@ async fn request_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Reques
     }
     let source = match (&stored.repo, &stored.diff_file) {
         (Some(name), _) => {
-            let path = model::repo_path(&state.repos_dir, name).ok_or_else(|| format!("The checkout \"{name}\" is no longer there."))?;
+            let path = model::repo_path(&state.repos_dir, name).ok_or_else(|| Told::instead("the checkout is no longer there", &[], format!("The checkout \"{name}\" is no longer there.")))?;
             Source::Repo { path, base: stored.base.clone().unwrap_or_default(), head: stored.head.clone() }
         }
         (None, Some(file)) => {
-            let text = tokio::fs::read_to_string(state.diffs_dir.join(file)).await.map_err(|_| "The pasted diff is no longer there.".to_string())?;
+            let text = tokio::fs::read_to_string(state.diffs_dir.join(file)).await.map_err(|e| Told::instead("the pasted diff could not be read: {}", &[&e.why()], "The pasted diff is no longer there."))?;
             Source::Diff { text, folder: None }
         }
-        (None, None) => return Err("The review names nothing to review.".into()),
+        (None, None) => return Err(Told::ours("The review names nothing to review.", &[])),
     };
     Ok(Request { source, guidelines: stored.guidelines.clone(), checks: stored.checks })
 }
 
 async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
+    let told = observed::began(&row);
     let request = request_of(state, &row).await;
     let (id, stored, post, follows, auto) = (row.id, row.request.0, row.post, row.follows, row.trigger == model::Trigger::Auto.name());
     let request = match request {
         Ok(r) => r,
         Err(why) => {
-            match db::fail(&state.pool, id, &why, None, None).await {
+            match db::fail(&state.pool, id, &why.to_string(), None, None).await {
                 Ok(()) => state.events.publish("review.failed", notify::failed(id)),
-                Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
+                Err(e) => log::error("review.write_failed", "saving the failure failed").review(id).reason(e).write(),
             }
+            told.ended(&state.counters, told.failed(None, &why));
             notify::queue_changed(&state.pool, &state.events).await;
             return;
         }
@@ -130,7 +133,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             };
             match saved {
                 Ok(()) => events.publish(event.0, event.1),
-                Err(e) => eprintln!("review {id}: saving its progress failed: {e}"),
+                Err(e) => log::error("review.write_failed", "saving its progress failed").review(id).reason(e).write(),
             }
         }
     });
@@ -150,8 +153,8 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 Ok(pipeline::Config { rules, ..c })
             }
             Err(e) => {
-                eprintln!("review {id}: reading its repository's review rules failed: {e}");
-                Err("This repository's review rules could not be read, so the review did not run.".to_string())
+                log::error("review.read_failed", "its repository's review rules could not be read").review(id).reason(e).write();
+                Err(Told::ours("This repository's review rules could not be read, so the review did not run.", &[]))
             }
         },
         Err(why) => Err(why),
@@ -161,10 +164,11 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         Err(why) => {
             drop(tx);
             let _ = writer.await;
-            match db::fail(&state.pool, id, &why, None, None).await {
+            match db::fail(&state.pool, id, &why.to_string(), None, None).await {
                 Ok(()) => state.events.publish("review.failed", notify::failed(id)),
-                Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
+                Err(e) => log::error("review.write_failed", "saving the failure failed").review(id).reason(e).write(),
             }
+            told.ended(&state.counters, told.failed(None, &why));
             notify::queue_changed(&state.pool, &state.events).await;
             if let Some(file) = &stored.diff_file {
                 let _ = tokio::fs::remove_file(state.diffs_dir.join(file)).await;
@@ -175,7 +179,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     match db::vulnerability_sources(&state.pool).await {
         Ok(sources) => config.vuln_sources = sources,
         Err(e) => {
-            eprintln!("review {id}: reading the vulnerability sources failed, so known vulnerabilities are not checked: {e}");
+            log::error("review.read_failed", "the vulnerability sources could not be read, so known vulnerabilities are not checked").review(id).reason(e).write();
             config.vuln_sources = Vec::new();
             config.vuln_sources_unreadable = Some("the settings could not be read".into());
         }
@@ -189,6 +193,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     config.cli.on_limits = Some(limits::sink(state, &config.model, refused.clone()));
     let on_claude = config.provider == Provider::ClaudeCli;
     let mut result = tokio::task::spawn_blocking(move || {
+        let _review = log::about(id).here();
         let progress_tx = tx.clone();
         pipeline::run(
             &request,
@@ -212,12 +217,15 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         match after_refusal(&result, limits::now(state).await.reached().is_some()) {
             AfterRefusal::Wait => match db::requeue_auto(&state.pool, id).await {
                 Ok(true) => {
-                    eprintln!("review {id}: the subscription's limit is reached, so it waits in the queue for the reset");
+                    if let Ok(run) = &result {
+                        told.put_back(&state.counters, run.as_ref().map_or_else(|f| &*f.usage, |done| &done.usage));
+                    }
+                    log::info("review.waits", "the subscription's limit is reached, so it waits in the queue for the reset").review(id).write();
                     notify::review_queued(&state.pool, &state.events, id, &stored, model::Trigger::Auto.name(), follows, true).await;
                     return;
                 }
                 Ok(false) => {}
-                Err(e) => eprintln!("review {id}: putting it back in the queue failed: {e}"),
+                Err(e) => log::error("review.write_failed", "putting it back in the queue failed").review(id).reason(e).write(),
             },
             AfterRefusal::Fail => result = result.map(refused_for_good),
             AfterRefusal::Keep => {}
@@ -226,6 +234,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
 
     // What to publish once the end is written.
     let mut ended: Vec<(&str, serde_json::Value)> = Vec::new();
+    let end;
     let saved = match result {
         Ok(Ok(done)) => {
             let head = done.pull.as_ref().map(|p| p.head_sha.clone());
@@ -245,7 +254,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                     }
                     Ok(Err(why)) => Some(Err(why.to_string())),
                     Err(e) => {
-                        eprintln!("review {id}: reading its repository before posting failed: {e}");
+                        log::error("review.read_failed", "its repository could not be read before posting").review(id).reason(e).write();
                         Some(Err("Not posted: whether its repository is still connected could not be read.".to_string()))
                     }
                 },
@@ -263,22 +272,27 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             if posting.error.is_some() {
                 ended.push(("review.post_failed", notify::post_failed(id)));
             }
+            end = told.done(&done);
             db::finish(&state.pool, id, &done.review, &done.usage, &done.prompts, head.as_deref(), posting).await
         }
         Ok(Err(failure)) => {
             ended.push(("review.failed", notify::failed(id)));
+            end = told.failed(Some(&failure.usage), &failure.why);
             db::fail(&state.pool, id, &failure.error, Some(&failure.usage), Some(&failure.prompts)).await
         }
         Err(e) => {
             let error = format!("the review stopped unexpectedly: {e}");
             ended.push(("review.failed", notify::failed(id)));
+            end = told.failed(None, &e);
             db::fail(&state.pool, id, &error, None, None).await
         }
     };
     match saved {
         Ok(()) => ended.into_iter().for_each(|(kind, data)| state.events.publish(kind, data)),
-        Err(e) => eprintln!("review {id}: saving how it ended failed: {e}"),
+        Err(e) => log::error("review.write_failed", "saving how it ended failed").review(id).reason(e).write(),
     }
+    // It ended, whether or not that could be saved.
+    told.ended(&state.counters, end);
     notify::queue_changed(&state.pool, &state.events).await;
     // The pasted diff is not kept once its review has ended.
     if let Some(file) = &stored.diff_file {
@@ -329,10 +343,11 @@ fn nothing_done<E>(result: &Result<Ran, E>) -> bool {
 
 /// The run as a failure that says why, with what it used.
 fn refused_for_good(ran: Ran) -> Ran {
-    let error = "Claude Code refused the review: the subscription's limit is reached, and it gave no time when it resets, so there is nothing to wait for. Start the review by hand once the limit is over.".to_string();
+    let error = "Claude Code refused the review: the subscription's limit is reached, and it gave no time when it resets, so there is nothing to wait for. Start the review by hand once the limit is over.";
+    let (error, why) = (error.to_string(), error.why());
     Err(match ran {
-        Ok(done) => pipeline::RunFailure { error, usage: Box::new(done.usage), prompts: Box::new(done.prompts) },
-        Err(failure) => pipeline::RunFailure { error, ..failure },
+        Ok(done) => pipeline::RunFailure { error, why, usage: Box::new(done.usage), prompts: Box::new(done.prompts) },
+        Err(failure) => pipeline::RunFailure { error, why, ..failure },
     })
 }
 
@@ -344,21 +359,28 @@ pub(super) async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &Rev
     let again = |r: &str, f: &str| review.follow_up.iter().flat_map(|u| &u.already_reported).any(|s| s.lines_changed && s.review_id == r && s.earlier_id == f);
     let mut gone = withdrawals::confirmed(&state.pool, id, review).await.unwrap_or_else(|e| {
         // The drafted line stays, which counts every finding.
-        eprintln!("review {id}: reading the withdrawn findings for its summary failed, so it counts them all: {e}");
+        log::warn("review.withdrawn_not_read", "reading the withdrawn findings for the posted summary failed, so it counts them all").review(id).reason(e).write();
         Vec::new()
     });
     gone.retain(|(r, f)| !again(r, f));
     model::with_check_line(review, &mut draft, None, id, &gone);
     let (config, pull) = (state.config.clone(), pull.clone());
+    let (pull_repo, pull_number) = (pull.repo.clone(), pull.number);
     match tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await {
         Ok(Ok(posted)) => {
             if let Some(note) = posted.note() {
-                eprintln!("posted {}: {note}", posted.html_url);
+                log::warn("review.posted_with_note", "GitHub refused the review as it was, and took it in a simpler form").review(id).repository(&pull_repo).pull(pull_number).word("note", note).write();
             }
             Ok(posted)
         }
-        Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
-        Err(e) => Err(format!("Posting to the pull request stopped unexpectedly: {e}")),
+        Ok(Err(e)) => {
+            log::warn("review.not_posted", "a review could not be posted").review(id).repository(&pull_repo).pull(pull_number).reason(&e).write();
+            Err(format!("Posting to the pull request failed: {e:#}"))
+        }
+        Err(e) => {
+            log::error("review.not_posted", "posting a review stopped unexpectedly").review(id).repository(&pull_repo).pull(pull_number).reason(&e).write();
+            Err(format!("Posting to the pull request stopped unexpectedly: {e}"))
+        }
     }
 }
 
@@ -377,7 +399,7 @@ mod tests {
     }
 
     fn failed() -> Result<Ran, ()> {
-        Ok(Err(pipeline::RunFailure { error: "no part could be reviewed".into(), usage: Box::default(), prompts: Box::default() }))
+        Ok(Err(pipeline::RunFailure { error: "no part could be reviewed".into(), why: Default::default(), usage: Box::default(), prompts: Box::default() }))
     }
 
     /// The decision model (paid per call) was asked.
@@ -405,7 +427,7 @@ mod tests {
             if on == "api" {
                 usage.price_tool("summarize-changes", crate::platform::usage::Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
             }
-            nothing_done(&Ok::<Ran, ()>(Err(pipeline::RunFailure { error: String::new(), usage: Box::new(usage), prompts: Box::default() })))
+            nothing_done(&Ok::<Ran, ()>(Err(pipeline::RunFailure { error: String::new(), why: Default::default(), usage: Box::new(usage), prompts: Box::default() })))
         };
         assert_eq!((summary("login", 0), summary("login", 1), summary("api", 0), summary("api", 1)), (true, true, false, false));
         // A run that stopped unexpectedly is reported, never run again.
@@ -464,5 +486,88 @@ mod tests {
         }
         // What was found without a model is reported, not lost.
         assert_eq!((after_refusal(&ended(&[], 1), true), after_refusal(&ended(&[], 1), false)), (AfterRefusal::Wait, AfterRefusal::Keep));
+    }
+
+    /// The counters after each end, through `one`: done, failed, put back in
+    /// the queue, and an end that could not be saved. Each once, and what the
+    /// calls used in every case. `claude` is a script; only when
+    /// `REVIEWER_TEST_DATABASE_URL` names a database.
+    #[cfg(unix)]
+    #[test]
+    fn every_end_is_counted_once_also_when_it_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let schema = format!("ends_{}", uuid::Uuid::new_v4().simple());
+            let mut state = Arc::try_unwrap(super::super::check::tests::module(&url, &schema, Default::default()).await).ok().unwrap();
+            let pool = state.pool.clone();
+            let dir = std::env::temp_dir().join(&schema);
+            std::fs::create_dir_all(&dir).unwrap();
+            let claude = dir.join("claude");
+            state.config.cli.claude_bin = claude.display().to_string();
+            let answers = move |events: &[serde_json::Value]| {
+                let lines: Vec<String> = events.iter().map(|e| format!("echo '{e}'\n")).collect();
+                std::fs::write(&claude, format!("#!/bin/sh\ncat > /dev/null\n{}", lines.concat())).unwrap();
+                std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            state.config.jobs.globals.provider = Some(Provider::ClaudeCli);
+            state.diffs_dir = dir.clone();
+            let state = Arc::new(state);
+            let review = |n: u32, auto: bool, file: bool| {
+                let (state, name) = (state.clone(), format!("{n}.diff"));
+                if file {
+                    std::fs::write(dir.join(&name), "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n").unwrap();
+                }
+                async move {
+                    let id = uuid::Uuid::new_v4();
+                    let stored = model::StoredRequest { repo: None, base: None, head: None, diff_file: Some(name), guidelines: None, checks: false, pull_repo: None, pull_number: None, pull_url: None };
+                    db::insert(&state.pool, id, &stored).await.unwrap();
+                    if auto {
+                        let repository = uuid::Uuid::new_v4();
+                        db::insert_repository(&state.pool, repository, "o/r").await.unwrap().unwrap();
+                        sqlx::query("UPDATE reviews SET trigger = 'auto', repository_id = $2 WHERE id = $1").bind(id).bind(repository).execute(&state.pool).await.unwrap();
+                    }
+                    let row = db::claim(&state.pool, false).await.unwrap().unwrap();
+                    assert_eq!(row.id, id);
+                    one(&state, row).await;
+                    // Reviews by outcome, those timed, and the calls' input tokens.
+                    let c = state.counters.snapshot();
+                    let status: String = sqlx::query_scalar("SELECT status FROM reviews WHERE id = $1").bind(id).fetch_one(&state.pool).await.unwrap();
+                    (status, c.reviews.clone(), c.durations.iter().sum::<u64>(), c.used.values().map(|u| u.input_tokens).sum::<u64>())
+                }
+            };
+            let ran = tokio::spawn({
+                let state = state.clone();
+                let counted = |complete, failed| std::collections::BTreeMap::from([("complete", complete), ("failed", failed), ("incomplete", 0), ("nothing_to_review", 0)]);
+                let result = json!({"type": "result", "subtype": "success", "is_error": false, "result": "{\"findings\": []}", "usage": {"input_tokens": 7, "output_tokens": 1}});
+                let limit = json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": chrono::Utc::now().timestamp() + 3600}});
+                let refused = json!({"type": "result", "subtype": "success", "is_error": true, "result": "usage limit reached"});
+                answers(std::slice::from_ref(&result));
+                let done = review(1, false, true);
+                // Its diff is gone before it starts.
+                let failed = review(2, false, false);
+                let unsaved = review(3, false, true);
+                let unsaved_start = review(4, false, false);
+                let put_back = review(5, true, true);
+                let answers_refused = move || answers(&[limit, refused]);
+                async move {
+                    assert_eq!(done.await, ("done".into(), counted(1, 0), 1, 7));
+                    assert_eq!(failed.await, ("failed".into(), counted(1, 1), 2, 7));
+                    sqlx::raw_sql("CREATE FUNCTION no_end() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$; CREATE TRIGGER no_end BEFORE UPDATE ON reviews FOR EACH ROW WHEN (NEW.status IN ('done', 'failed')) EXECUTE FUNCTION no_end()").execute(&state.pool).await.unwrap();
+                    assert_eq!(unsaved.await, ("running".into(), counted(2, 1), 3, 14));
+                    assert_eq!(unsaved_start.await, ("running".into(), counted(2, 2), 4, 14));
+                    sqlx::raw_sql("DROP TRIGGER no_end ON reviews; UPDATE reviews SET status = 'done' WHERE status = 'running'").execute(&state.pool).await.unwrap();
+                    answers_refused();
+                    assert_eq!(put_back.await, ("queued".into(), counted(2, 2), 4, 14));
+                    // It asked the model, which is told of, and is still to end.
+                    assert!(state.counters.snapshot().used.values().map(|u| u.no_answer).sum::<u64>() > 0);
+                }
+            })
+            .await;
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&pool).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            ran.unwrap();
+        });
     }
 }

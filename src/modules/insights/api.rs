@@ -3,6 +3,7 @@
 //! answers what `model` works out. A mark, once written, is published as
 //! `insights.feedback` (ids and the mark only).
 
+use super::metrics;
 use super::model::{self, Feedback, Mark, NewMark, Reaction};
 use super::outcomes::{self, pull_key, FindingOutcome, Outcomes, PullKey, PullState};
 use super::{db, InsightsState};
@@ -10,10 +11,12 @@ use crate::pipeline::record::ReviewRecord;
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::{Duration, Utc};
+#[cfg(test)]
+use chrono::Duration;
+use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,8 +29,8 @@ fn review_id(text: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(text).map_err(|_| ApiError::not_found("review"))
 }
 
-fn upstream(context: &str, e: anyhow::Error) -> ApiError {
-    ApiError::internal(context, format!("{e:#}"))
+fn upstream(context: &'static str, e: anyhow::Error) -> ApiError {
+    ApiError::internal(context, e)
 }
 
 /// What is known about the findings of some records besides the records:
@@ -83,7 +86,11 @@ async fn known(state: &InsightsState, records: &[ReviewRecord]) -> Result<(Known
     let feedback = db::for_reviews(&state.pool, &ids).await?;
     let reactions = db::reactions_for(&state.pool, &ids).await?;
     let (all, cut) = with_history(state, records).await?;
-    let outcomes = outcomes::outcomes(&all, &states_for(state, &all).await?);
+    let mut outcomes = outcomes::outcomes(&all, &states_for(state, &all).await?);
+    if let Some(dismissed) = &state.handed.dismissed {
+        let of = dismissed(all.iter().map(|r| r.id).collect()).await.map_err(|e| upstream("reading what was turned down", e))?;
+        outcomes::dismiss(&mut outcomes, &of);
+    }
     Ok((Known { feedback, reactions, outcomes }, cut))
 }
 
@@ -307,26 +314,14 @@ pub async fn unmark(State(state): AppState, note: Note, Path((id, finding)): Pat
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/metrics`: the server's health now.
-pub async fn metrics(State(state): AppState) -> Result<Json<Value>, ApiError> {
-    let now = Utc::now();
-    let (queue, hour, day, truncated) = match &state.reviews {
-        Some(reviews) => {
-            let queue = (reviews.queue_now)().await.map_err(|e| upstream("reading the queue", e))?;
-            let (records, more) = (reviews.finished_since)(now - Duration::days(1)).await.map_err(|e| upstream("reading the reviews", e))?;
-            (Some(queue), Some(model::window(&records, now - Duration::hours(1))), Some(model::window(&records, now - Duration::days(1))), more)
-        }
-        None => (None, None, None, false),
-    };
-    Ok(Json(json!({
-        "at": now,
-        "reviews_available": state.reviews.is_some(),
-        "queue": queue,
-        "last_hour": hour,
-        "last_day": day,
-        "truncated": truncated,
-        "github": {"rate_limit": crate::shared::github::last_rate_limit()},
-    })))
+/// `GET /api/metrics`: the server's health now, as JSON.
+pub async fn metrics(State(state): AppState) -> Json<Value> {
+    Json(metrics::figures(&state).await.json())
+}
+
+/// `GET /api/metrics/prometheus`: the same figures as Prometheus reads them.
+pub async fn prometheus(State(state): AppState) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], metrics::figures(&state).await.prometheus())
 }
 
 #[cfg(test)]

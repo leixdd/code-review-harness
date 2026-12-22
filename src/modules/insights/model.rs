@@ -6,7 +6,7 @@
 //! Every rate is sent as its two counts, never as a fraction alone, so a
 //! front end always shows the denominator.
 
-use super::outcomes::{OutcomeCounts, Outcomes};
+use super::outcomes::{Outcome, OutcomeCounts, Outcomes};
 use crate::pipeline::record::ReviewRecord;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,9 @@ pub struct Group {
     /// Findings the model withdrew after a reply (decision 0043), apart
     /// from people's marks: never in `feedback`.
     pub withdrawn: u32,
+    /// Of `withdrawn`, those a person also dismissed: in both counts, so
+    /// whoever adds the two takes these off once.
+    pub withdrawn_dismissed: u32,
     /// What the reviews were billed, summed over the `cost_known` reviews
     /// whose cost is known.
     pub cost_usd: Option<f64>,
@@ -369,8 +372,12 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
         // follow-up is the earlier finding, counted there.
         if let Some(o) = known.outcomes.get(&key).filter(|o| o.first.is_none()) {
             g.outcomes.add(o.outcome);
+            let marked_wrong = u32::from(o.outcome == Outcome::Dismissed && known.marks.get(&key) == Some(&Mark::Wrong));
+            g.outcomes.dismissed_marked_wrong += marked_wrong;
+            g.withdrawn_dismissed += u32::from(o.outcome == Outcome::Dismissed && f.withdrawn);
             if let Some(c) = f.verdict.as_deref().and_then(|v| VERDICTS.iter().find(|x| **x == v)).and_then(|v| g.outcomes_by_verdict.get_mut(v)) {
                 c.add(o.outcome);
+                c.dismissed_marked_wrong += marked_wrong;
             }
         }
         if let Some(m) = known.marks.get(&key) {
@@ -655,7 +662,7 @@ mod tests {
             rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.04), Some(30.0), vec![finding("f-1", "major", "review-changes", Some("confirmed")), finding("f-2", "minor", "review-changes", Some("rejected"))]),
             rec(2, "2026-12-21T11:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.02), Some(30.0), vec![finding("f-1", "major", "review-changes", Some("confirmed"))]),
         ];
-        let o = |n: u128, id: &str, outcome: Outcome, first: Option<EarlierRef>| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, first });
+        let o = |n: u128, id: &str, outcome: Outcome, first: Option<EarlierRef>| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, dismissed: None, held_back: false, first });
         let outcomes: Outcomes = [
             o(1, "f-1", Outcome::Addressed, None),
             o(1, "f-2", Outcome::LeftAsIs, None),
@@ -678,7 +685,7 @@ mod tests {
         let feedback = vec![marked(1, "f-1", Mark::Wrong)];
         let d = dashboard(&records, Facts { feedback: &feedback, reactions: &reacted, outcomes: &outcomes }, 7, now, true, false);
         let g = &d.totals;
-        assert_eq!(g.outcomes, OutcomeCounts { addressed: 1, still_there: 0, left_as_is: 1, unknown: 0, known: 2 });
+        assert_eq!(g.outcomes, OutcomeCounts { addressed: 1, still_there: 0, left_as_is: 1, known: 2, ..OutcomeCounts::default() });
         assert_eq!((g.outcomes_by_verdict["confirmed"].addressed, g.outcomes_by_verdict["rejected"].left_as_is, g.outcomes_by_verdict["unsure"].known), (1, 1, 0));
         assert_eq!(g.reactions, ReactionCounts { read: 2, useful: 1, wrong: 0, even: 0, none: 1, up: 2, down: 1 });
         assert_eq!(g.feedback, MarkCounts { useful: 0, wrong: 1, marked: 1 });
@@ -688,6 +695,46 @@ mod tests {
         assert_eq!(sev.iter().map(|g| (g.key.clone().unwrap(), g.outcomes.known)).collect::<Vec<_>>(), [("major".to_string(), 1), ("minor".to_string(), 1)]);
         assert!(sev.iter().all(|g| g.cost_per_addressed_usd.is_none()));
         assert_eq!(d.by["repository"][0].outcomes.addressed, 1);
+    }
+
+    /// A finding turned down and marked wrong is one finding, counted once
+    /// in each of the two figures the page shows apart.
+    #[test]
+    fn a_dismissed_finding_marked_wrong_is_counted_as_both_and_once() {
+        use super::super::outcomes::{FindingOutcome, Outcome};
+        use crate::pipeline::record::EarlierRef;
+        let all = || ["f-1", "f-2", "f-3", "f-4"].map(|id| finding(id, "major", "review-changes", Some("confirmed"))).to_vec();
+        let records = vec![rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), None, None, all()), rec(2, "2026-12-21T11:00:00Z", "done", Some("complete"), Some("o/a"), None, None, all())];
+        let o = |n: u128, id: &str, outcome, first| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, dismissed: None, held_back: false, first });
+        let again = Some(EarlierRef { review_id: Uuid::from_u128(1).to_string(), finding_id: "f-1".into() });
+        // Turned down and marked wrong; turned down, marked useful; turned
+        // down, no mark; marked wrong only; and the first found again.
+        let outcomes: Outcomes = [o(1, "f-1", Outcome::Dismissed, None), o(1, "f-2", Outcome::Dismissed, None), o(1, "f-3", Outcome::Dismissed, None), o(1, "f-4", Outcome::StillThere, None), o(2, "f-1", Outcome::Dismissed, again)].into_iter().collect();
+        let feedback = [marked(1, "f-1", Mark::Wrong), marked(1, "f-2", Mark::Useful), marked(1, "f-4", Mark::Wrong), marked(2, "f-1", Mark::Wrong)];
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &[], outcomes: &outcomes }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let got = &d.totals.outcomes;
+        assert_eq!((got.dismissed, got.dismissed_marked_wrong, got.still_there, got.known), (3, 1, 1, 4));
+        let confirmed = &d.totals.outcomes_by_verdict["confirmed"];
+        assert_eq!((confirmed.dismissed, confirmed.dismissed_marked_wrong), (3, 1));
+        assert_eq!(d.totals.feedback.wrong, 3);
+    }
+
+    /// One the model withdrew stays the one finding it is: in `withdrawn`
+    /// beside the outcome it has, and the overlap with the dismissed is said.
+    #[test]
+    fn a_withdrawn_finding_stands_beside_the_dismissed_and_is_counted_once() {
+        use super::super::outcomes::{FindingOutcome, Outcome};
+        let mut all = ["f-1", "f-2", "f-3"].map(|id| finding(id, "major", "review-changes", Some("confirmed"))).to_vec();
+        (all[0].withdrawn, all[1].withdrawn) = (true, true);
+        let records = vec![rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), None, None, all)];
+        let o = |id: &str, outcome| ((Uuid::from_u128(1), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, dismissed: None, held_back: false, first: None });
+        // Withdrawn and dismissed; withdrawn only; dismissed only.
+        let with: Outcomes = [o("f-1", Outcome::Dismissed), o("f-2", Outcome::StillThere), o("f-3", Outcome::Dismissed)].into_iter().collect();
+        let d = dashboard(&records, Facts { feedback: &[], reactions: &[], outcomes: &with }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let g = &d.totals;
+        assert_eq!((g.findings, g.withdrawn, g.outcomes.dismissed, g.withdrawn_dismissed), (3, 2, 2, 1));
+        assert_eq!((g.outcomes.still_there, g.outcomes.known, g.outcomes.unknown, g.feedback.wrong), (1, 3, 0, 0));
+        assert_eq!((d.by["severity"][0].withdrawn, d.by["severity"][0].withdrawn_dismissed), (2, 1));
     }
 
     #[test]

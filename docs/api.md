@@ -813,6 +813,7 @@ The insights module (decision 0028): each finished review's record added up, a p
 | `addressed` | A later follow-up listed it among the earlier findings whose lines the new commits changed, and did not find it again. Its lines were changed afterwards; whether the problem is gone was not checked. |
 | `still_there` | Later follow-ups found it again or left its lines as they were, and the pull request was open when last read. |
 | `left_as_is` | The pull request was merged or closed at the head the last review covered, with the finding still there (found again, its lines left as they were, or reported by that review). |
+| `dismissed` | A person turned it down ("Don't flag this here", decision 0035), whatever became of its lines; it is no other outcome then. `dismissed` says it: `{learning, by, at}` (`by` null when not recorded). Removing the learning brings the outcome before it back; switching it off does not. Not for a finding held back from posting (decision 0044). |
 | `unknown` | No later review yet; a whole review after a force-push (or a merge of the base branch) did not find it again; a fresh whole review came after it; the second look rejected it and a later review did not follow it; the pull request was closed after commits no review covered; or its state was not read. Never a guess. |
 
 Each comes with `why`, a sentence of ours saying how it is known (the badge's tooltip), `told_by` (the later review that last said something about it) and, for a finding a follow-up found again, `first` (`{review_id, finding_id}` of the finding as first reported, whose outcome it is). Counts count each finding once, as first reported. A follow-up changing outcomes is announced by its own `review.finished`; a pull request's state changing by `insights.outcomes`.
@@ -832,22 +833,22 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "verdicts": {"confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
             "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
             "held_back": {"findings": 0, "dismissed": {"findings": 0, "useful": 0, "wrong": 0}, "below_severity": {"findings": 0, "useful": 0, "wrong": 0}},
-            "withdrawn": 0,
+            "withdrawn": 0, "withdrawn_dismissed": 0,
             "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3,
             "reactions": {"read": 2, "useful": 1, "wrong": 0, "even": 0, "none": 1, "up": 2, "down": 1},
-            "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "unknown": 1, "known": 2},
-            "outcomes_by_verdict": {"confirmed": {"addressed": 1, "still_there": 0, "left_as_is": 0, "unknown": 0, "known": 1},
-                                    "unsure": {"addressed": 0, "still_there": 0, "left_as_is": 0, "unknown": 0, "known": 0},
-                                    "rejected": {"addressed": 0, "still_there": 0, "left_as_is": 1, "unknown": 0, "known": 1}},
+            "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 1, "known": 2},
+            "outcomes_by_verdict": {"confirmed": {"addressed": 1, "still_there": 0, "left_as_is": 0, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 0, "known": 1},
+                                    "unsure": {"addressed": 0, "still_there": 0, "left_as_is": 0, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 0, "known": 0},
+                                    "rejected": {"addressed": 0, "still_there": 0, "left_as_is": 1, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 0, "known": 1}},
             "cost_per_addressed_usd": 0.03},
  "by": {"repository": [{"key": "o/a", ...}, {"key": null, ...}], "stack": [...], "severity": [...], "tool": [...], "model": [...], "instructions": [...]},
  "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": null, "cost_known": 0}, {"day": "2026-12-16", "reviews": 2, "cost_usd": 0.01, "cost_known": 2}, ...],
  "github_reads": {"reactions_mins": 60, "reactions_days": 14, "pull_states_mins": 60}}
 ```
 
-- `outcomes`: the findings of the group's pull request reviews, each once as first reported (in the example, the three findings are of pull request reviews: the confirmed one addressed, the rejected one left as is, and the one never sent to the second look unknown, which `outcomes_by_verdict` has no row for) (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is`; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
+- `outcomes`: the findings of the group's pull request reviews, each once as first reported (in the example, the three findings are of pull request reviews: the confirmed one addressed, the rejected one left as is, and the one never sent to the second look unknown, which `outcomes_by_verdict` has no row for) (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is + dismissed` (so turning a finding down never raises the acted-on rate); `dismissed_marked_wrong` is how many of `dismissed` also have the page's mark `wrong`, and so are in `feedback.wrong` too: take it off once when adding the two; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
 - `held_back`: findings held back from posting (decisions 0034 and 0035), each under one reason, and the marks on them. They are in `findings` and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
-- `withdrawn`: findings the model withdrew after a reply (decision 0043), each once as first reported, confirmed or not. A count beside the others, which it does not change: a withdrawn finding is in `findings`, `verdicts`, `outcomes`, `feedback` and `reactions` as any other, and the withdrawal itself is no mark of a person's in `feedback`.
+- `withdrawn`: findings the model withdrew after a reply (decision 0043), each once as first reported, confirmed or not. A count beside the others, which it does not change: a withdrawn finding is in `findings`, `verdicts`, `outcomes`, `feedback` and `reactions` as any other, and the withdrawal itself is no mark of a person's in `feedback`. `withdrawn_dismissed`: those of them a person also dismissed, in `outcomes.dismissed` too: take them off once when adding the two.
 - `reactions` (source `github`, apart from `feedback`, source `page`): of the `read` findings whose posted comment's reactions were read, `useful` with more `+1` than `-1`, `wrong` with more `-1`, `even` with as many (at least one), `none` with neither; `up` and `down` the reactions themselves.
 - `github_reads`: how often GitHub is read for them (0: never; all 0 with the code reviewer off).
 
@@ -946,17 +947,57 @@ Takes the mark back (undo): 204 whether or not there was one; `insights.feedback
 
 Role: viewer.
 
-The server's health now, as JSON; there in API-only mode too.
+The server's health now, as JSON; there in API-only mode too. The same figures as `/api/metrics/prometheus`.
 
 ```json
-{"at": "2026-12-21T12:00:00Z", "reviews_available": true,
+{"at": "2026-12-21T12:00:00Z", "reviews_available": true, "database_reads_failed": [],
  "queue": {"queued": 2, "running": 3, "limit": 3, "oldest_wait_secs": 41.2},
  "last_hour": {"done": 4, "failed": 0, "incomplete": 1, "requests": 20, "no_answer": 2, "out_of_tokens": 0, "unusable": 1, "retries": 3, "decision_requests": 9, "decision_no_answer": 0},
  "last_day": {...}, "truncated": false,
- "github": {"rate_limit": {"remaining": 4321, "limit": 5000, "resets_at": "2026-12-21T12:40:00Z", "seen_at": "2026-12-21T11:59:02Z"}}}
+ "github": {"rate_limit": {"remaining": 4321, "limit": 5000, "resets_at": "2026-12-21T12:40:00Z", "seen_at": "2026-12-21T11:59:02Z"}},
+ "subscription": {"windows": [{"window": "five_hour", "used": 0.24}], "automatic_reviews_held": {"subscription": false, "budget": false}},
+ "started_at": "2026-12-20T08:00:00Z",
+ "since_start": {"reviews": {"complete": 40, "incomplete": 3, "nothing_to_review": 1, "failed": 2}, "review_secs": 3120.5, "cost_unknown": 0,
+                 "models": [{"job": "review", "provider": "api", "answered": 180, "no_answer": 6, "out_of_tokens": 1, "unusable": 2, "given_up": 0, "retries": 8, "input_tokens": 900000, "output_tokens": 61000, "cost_usd": 0.21}],
+                 "findings": [{"severity": "major", "verdict": "confirmed", "count": 21}, "..."],
+                 "webhook_deliveries": {"queued": 12, "refused": 0, "...": 0}, "polls": {"queued": 3, "nothing_new": 900, "failed": 1, "paused": 0},
+                 "replies": {"answered": 4, "withdrawn": 1, "nothing": 2, "skipped": 3, "failed": 0, "dropped": 1}}}
 ```
 
-`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did.
+`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery, and `replies` one for each reply to a review comment once it is dealt with (a draft when a person sends or drops it).
+
+### `GET /api/metrics/prometheus`
+
+Role: viewer.
+
+The same figures in Prometheus's text format (version 0.0.4), there in API-only mode too. A scraper signs in with an API token: [deploying.md](deploying.md#metrics-and-logs) has the scrape settings and alerts.
+
+| Metric (`reviewer_…`) | Type | Labels | From |
+|---|---|---|---|
+| `build_info` | gauge | `version` | the build |
+| `start_time_seconds` | gauge | | memory |
+| `queue_reviews` | gauge | `state` (`queued`, `running`) | database |
+| `queue_running_limit`, `queue_oldest_wait_seconds` | gauge | | database |
+| `metrics_read_failed` | gauge | `read` (`queue`, `last_day`) | 1 when the last read of the database for these metrics failed: its gauges are then missing, the counters are not |
+| `reviews_last_day` | gauge | `outcome` | database; falls as reviews age |
+| `reviews_finished_total` | counter | `outcome` (`complete`, `incomplete`, `nothing_to_review`, `failed`) | memory |
+| `repository_reviews_finished_total` | counter | `repository`, `outcome` | memory; only with `REVIEWER_METRICS_REPOSITORIES` |
+| `review_duration_seconds` | histogram | `le` | memory |
+| `model_requests_total` | counter | `model_job`, `provider`, `outcome` (`answered`, `no_answer`, `out_of_tokens`, `unusable`, `given_up`) | memory |
+| `model_retries_total` | counter | `model_job`, `provider` | memory |
+| `model_tokens_total` | counter | `model_job`, `provider`, `direction` (`input`, `output`) | memory |
+| `model_cost_usd_total` | counter | `model_job`, `provider` | memory; the least it was when `model_cost_unknown_total` grew |
+| `model_cost_unknown_total` | counter | | memory; reviews, and tries at a reply, with calls whose cost is not known |
+| `model_info` | gauge | `model_job`, `provider`, `model` | the settings of the last review, or the last reply |
+| `findings_total` | counter | `severity`, `verdict` | memory |
+| `webhook_deliveries_total` | counter | `result` | memory |
+| `polls_total` | counter | `result` (`queued`, `nothing_new`, `failed`, `paused`) | memory |
+| `replies_total` | counter | `outcome` (`answered`, `withdrawn`, `nothing`, `skipped`, `failed`, `dropped`) | memory; each reply once, when it is dealt with |
+| `github_rate_limit_remaining`, `github_rate_limit`, `github_rate_limit_reset_time_seconds` | gauge | | GitHub's last answer; not there before one |
+| `subscription_used_ratio` | gauge | `window` | the last review on the subscription; not there when not reported |
+| `automatic_reviews_held` | gauge | `reason` (`subscription`, `budget`) | the database, and the last poll |
+
+What comes from memory starts at 0 with the server, which `rate()` and `increase()` expect; a review's model calls are added when it ends, a reply's after each try. `model_job` is `review`, `check`, `summary`, `reply`, `learnings` or `other`. No label holds a review, a pull request, a person, a file or a text.
 
 ## Costs
 

@@ -10,7 +10,8 @@
 use super::git;
 use super::github::GitHost;
 use super::types::FileEntry;
-use anyhow::{bail, Context, Result};
+use crate::platform::log::{instead, ours, Reason, Told};
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,7 +80,7 @@ pub fn check_path(path: &str) -> Result<()> {
         && !path.chars().any(|c| c.is_control())
         && path.split('/').all(|p| !p.is_empty() && p != ".." && p != ".");
     if !ok {
-        bail!("\"{}\" is not a path inside the repository", path.chars().take(200).collect::<String>());
+        return Err(instead("a path is not inside the repository", &[], format!("\"{}\" is not a path inside the repository", path.chars().take(200).collect::<String>())));
     }
     Ok(())
 }
@@ -126,7 +127,7 @@ fn records(out: &str) -> impl Iterator<Item = &str> {
 impl Checkout {
     fn on_disk(&self, path: &str) -> Result<Option<PathBuf>> {
         check_path(path)?;
-        let root = self.repo.canonicalize().with_context(|| format!("reading {}", self.repo.display()))?;
+        let root = self.repo.canonicalize().with_context(|| Told::instead("reading the checkout", &[], format!("reading {}", self.repo.display())))?;
         within(&root, path)
     }
 }
@@ -138,7 +139,7 @@ fn within(root: &Path, path: &str) -> Result<Option<PathBuf>> {
     let full = root.join(path);
     let Ok(real) = full.canonicalize() else { return Ok(None) };
     if !real.starts_with(root) {
-        bail!("\"{path}\" leads outside the repository");
+        return Err(instead("a path leads outside the repository", &[], format!("\"{path}\" leads outside the repository")));
     }
     Ok(real.is_file().then_some(real))
 }
@@ -169,7 +170,7 @@ impl SourceFiles for Checkout {
                 }
             }
             None => {
-                let root = self.repo.canonicalize().with_context(|| format!("reading {}", self.repo.display()))?;
+                let root = self.repo.canonicalize().with_context(|| Told::instead("reading the checkout", &[], format!("reading {}", self.repo.display())))?;
                 let staged = git::run(&self.repo, &["ls-files", "-z", "-s"])?;
                 let modified: Vec<String> = records(&git::run(&self.repo, &["ls-files", "-z", "-m"])?).map(str::to_owned).collect();
                 let untracked = git::run(&self.repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
@@ -213,7 +214,7 @@ impl SourceFiles for Checkout {
     fn read_many(&self, paths: &[&str]) -> Vec<Result<Option<String>>> {
         let Some(rev) = &self.revision else { return paths.iter().map(|p| self.read(p)).collect() };
         if let Err(e) = git::check_revision(rev) {
-            return paths.iter().map(|_| Err(anyhow::anyhow!("{e}"))).collect();
+            return paths.iter().map(|_| Err(instead("{}", &[&e.why()], e.to_string()))).collect();
         }
         let mut input = Vec::new();
         let mut asked: Vec<usize> = Vec::new();
@@ -235,7 +236,7 @@ impl SourceFiles for Checkout {
             Ok(a) => a,
             Err(e) => {
                 for i in asked {
-                    out[i] = Err(anyhow::anyhow!("{e:#}"));
+                    out[i] = Err(instead("{}", &[&e.why()], format!("{e:#}")));
                 }
                 return out;
             }
@@ -264,7 +265,7 @@ impl SourceFiles for Checkout {
                 }
                 None => {
                     for &j in &asked[k..] {
-                        out[j] = Err(anyhow::anyhow!("git cat-file's answer could not be read"));
+                        out[j] = Err(ours("git cat-file's answer could not be read", &[]));
                     }
                     break;
                 }
@@ -351,13 +352,13 @@ const MAX_WALK: usize = 200_000;
 
 impl SourceFiles for Folder {
     fn list(&self) -> Result<Vec<FileEntry>> {
-        let root = self.root.canonicalize().with_context(|| format!("reading the folder {}", self.root.display()))?;
+        let root = self.root.canonicalize().with_context(|| Told::instead("reading the folder", &[], format!("reading the folder {}", self.root.display())))?;
         let mut out = Vec::new();
         let mut todo = vec![root.clone()];
         let mut walked = 0;
         self.truncated.store(false, Ordering::SeqCst);
         'walk: while let Some(dir) = todo.pop() {
-            let mut entries: Vec<_> = std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?.flatten().collect();
+            let mut entries: Vec<_> = std::fs::read_dir(&dir).with_context(|| Told::instead("reading a folder", &[], format!("reading {}", dir.display())))?.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
                 walked += 1;
@@ -385,7 +386,7 @@ impl SourceFiles for Folder {
         if !readable(path)? {
             return Ok(None);
         }
-        let root = self.root.canonicalize().with_context(|| format!("reading the folder {}", self.root.display()))?;
+        let root = self.root.canonicalize().with_context(|| Told::instead("reading the folder", &[], format!("reading the folder {}", self.root.display())))?;
         Ok(within(&root, path)?.and_then(|f| read_file(&f)))
     }
 
@@ -433,7 +434,7 @@ impl SourceFiles for Remembering<'_> {
             let mut read = self.inner.read_many(&asked).into_iter();
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             for i in missing {
-                let r = read.next().unwrap_or_else(|| Err(anyhow::anyhow!("the source gave no answer for {}", paths[i])));
+                let r = read.next().unwrap_or_else(|| Err(instead("the source gave no answer for a file", &[], format!("the source gave no answer for {}", paths[i]))));
                 if let Ok(t) = &r {
                     seen.insert(paths[i].to_string(), t.clone());
                 }

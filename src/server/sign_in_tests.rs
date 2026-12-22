@@ -39,13 +39,14 @@ fn everything(door: Door) -> Parts {
         check_locks: Default::default(),
         limits_outages: Default::default(),
         webhooks: Default::default(),
+        counters: Default::default(),
         replies: Default::default(),
     };
     Parts {
         enabled: Enabled::parse(DEFAULT_MODULES).unwrap(),
         events: events.clone(),
         code_reviewer: Some(Arc::new(reviewer)),
-        insights: Some(insights::start(pool.clone(), events.clone(), None, None)),
+        insights: Some(insights::start(pool.clone(), events.clone(), None, None, Default::default())),
         costs: Some(costs::start(pool.clone(), events.clone(), None, None)),
         guidelines: Some(guidelines::start(pool.clone(), events.clone(), config, None)),
         learnings: Some(learnings::start(pool.clone(), events, None)),

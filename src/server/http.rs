@@ -3,6 +3,7 @@
 //! rejections are 400s in that shape. It knows no module; the modules use
 //! it, and the shell (`server`) puts them together.
 
+use crate::platform::log::{self, Reason, Told, Why};
 use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{DefaultBodyLimit, Extension, FromRequest};
 use axum::http::StatusCode;
@@ -27,10 +28,18 @@ impl ApiError {
     pub fn not_found(what: &str) -> Self {
         Self::new(StatusCode::NOT_FOUND, format!("{what} not found"))
     }
-    /// Logs the detail and answers a 500 without it.
-    pub fn internal(context: &str, err: impl std::fmt::Display) -> Self {
-        eprintln!("{context}: {err}");
+    /// Logs what the log may show of the detail and answers a 500 without it.
+    pub fn internal(context: &'static str, err: impl Reason) -> Self {
+        log::error("request.failed", "a request could not be answered").word("doing", context).reason(err).write();
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{context} failed"))
+    }
+}
+
+/// For the log of who goes on without what was asked; the cause of a 500
+/// is in the `request.failed` line before it.
+impl Reason for ApiError {
+    fn why(&self) -> Why {
+        Told::ours("it would be answered with HTTP {}", &[&self.status.as_u16()]).why()
     }
 }
 

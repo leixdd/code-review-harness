@@ -10,7 +10,8 @@
 use super::merge_check::{CommitStatus, MAX_DESCRIPTION};
 use super::threads::{Heard, ReviewComment, Thread, ThreadMessage};
 use super::types::{InlineComment, short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::platform::log::{instead, ours, told, Named, Reason, Told, ToldWith};
+use anyhow::{Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -33,7 +34,7 @@ pub trait GitHost: Sync {
     /// once it is closed or merged.
     fn open_pull(&self, full_name: &str, number: u64) -> Result<Option<PullRequest>> {
         let _ = (full_name, number);
-        bail!("this git host cannot say whether one pull request is open")
+        Err(ours("this git host cannot say whether one pull request is open", &[]))
     }
     /// The pull request's unified diff (its base's merge base against its head).
     fn pull_diff(&self, full_name: &str, number: u64) -> Result<String>;
@@ -46,34 +47,34 @@ pub trait GitHost: Sync {
     /// against this commit, since `since`; `None` when there is none.
     fn find_review(&self, full_name: &str, number: u64, review: &ReviewPost, since: chrono::DateTime<chrono::Utc>) -> Result<Option<PostedReview>> {
         let _ = (full_name, number, review, since);
-        bail!("this git host cannot look for a posted review")
+        Err(ours("this git host cannot look for a posted review", &[]))
     }
     /// Every file of the repository at a commit (blobs only: no folders,
     /// links or submodules), saying when the host listed only part of
     /// them. A host that cannot list files says so as an error.
     fn tree(&self, full_name: &str, sha: &str) -> Result<Tree> {
         let _ = (full_name, sha);
-        bail!("this git host cannot list a repository's files")
+        Err(ours("this git host cannot list a repository's files", &[]))
     }
     /// How `head` compares with `base` (two commit ids), and, when `head`
     /// descends from `base` (`ahead`), the unified diff between them. A
     /// host that cannot compare says so as an error.
     fn compare(&self, full_name: &str, base: &str, head: &str) -> Result<Comparison> {
         let _ = (full_name, base, head);
-        bail!("this git host cannot compare two commits")
+        Err(ours("this git host cannot compare two commits", &[]))
     }
     /// The merge base of `base` (a branch or commit) and `head` (a commit):
     /// the commit id where they last met. A host that cannot say so
     /// answers an error.
     fn merge_base(&self, full_name: &str, base: &str, head: &str) -> Result<String> {
         let _ = (full_name, base, head);
-        bail!("this git host cannot find a merge base")
+        Err(ours("this git host cannot find a merge base", &[]))
     }
     /// Whether a pull request is open, closed or merged, and its head. A
     /// host that cannot say answers an error.
     fn pull_state(&self, full_name: &str, number: u64) -> Result<PullState> {
         let _ = (full_name, number);
-        bail!("this git host cannot say whether a pull request is open")
+        Err(ours("this git host cannot say whether a pull request is open", &[]))
     }
     /// The line comments of one posted review (`review_id`: the host's id
     /// of the review), each with its reaction counts. One request for up
@@ -81,46 +82,46 @@ pub trait GitHost: Sync {
     /// them answers an error.
     fn review_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<CommentReactions>> {
         let _ = (full_name, number, review_id);
-        bail!("this git host cannot list a review's comments")
+        Err(ours("this git host cannot list a review's comments", &[]))
     }
     /// Sets a commit's status (the merge check), replacing the one of the
     /// same context. An error the host answered carries its status as a
     /// `HostError`. A host that has no commit statuses answers an error.
     fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
         let _ = (full_name, sha, status);
-        bail!("this git host cannot set a commit's status")
+        Err(ours("this git host cannot set a commit's status", &[]))
     }
     /// The login this host is asked and posted to as.
     fn login(&self) -> Result<String> {
-        bail!("this git host cannot say whose login it is asked with")
+        Err(ours("this git host cannot say whose login it is asked with", &[]))
     }
     /// The line comments of one posted review, with their ids and texts.
     fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
         let _ = (full_name, number, review_id);
-        bail!("this git host cannot list a review's comments")
+        Err(ours("this git host cannot list a review's comments", &[]))
     }
     /// The repository's line comments written or edited since a time, of
     /// all its pull requests. With the tag of the last answer to the same
     /// question, a host answers `Unchanged` at no cost.
     fn comments_since(&self, full_name: &str, since: chrono::DateTime<chrono::Utc>, tag: Option<&str>) -> Result<Heard> {
         let _ = (full_name, since, tag);
-        bail!("this git host cannot list a repository's comments")
+        Err(ours("this git host cannot list a repository's comments", &[]))
     }
     /// One line comment; `None` when it is not there (removed).
     fn comment(&self, full_name: &str, id: i64) -> Result<Option<ReviewComment>> {
         let _ = (full_name, id);
-        bail!("this git host cannot give a comment")
+        Err(ours("this git host cannot give a comment", &[]))
     }
     /// The thread whose first comment is `root`; `None` when the pull
     /// request has none (its comments were removed).
     fn thread(&self, full_name: &str, number: u64, root: i64) -> Result<Option<Thread>> {
         let _ = (full_name, number, root);
-        bail!("this git host cannot give a thread")
+        Err(ours("this git host cannot give a thread", &[]))
     }
     /// Posts a reply in the thread whose first comment is `root`.
     fn reply(&self, full_name: &str, number: u64, root: i64, body: &str) -> Result<ReviewComment> {
         let _ = (full_name, number, root, body);
-        bail!("this git host cannot post a reply")
+        Err(ours("this git host cannot post a reply", &[]))
     }
 }
 
@@ -145,6 +146,13 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// A host's error for the server's log: its status in our words, never the
+/// host's, which can repeat what it was sent.
+pub fn status_only(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let h = e.downcast_ref::<HostError>()?;
+    Some(if h.rate_limited { format!("GitHub's rate limit was reached ({})", h.status) } else { format!("GitHub answered {}", h.status) })
+}
+
 /// The status of a host's answer inside an error, when it was one.
 pub fn host_status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<HostError>().map(|h| h.status)
@@ -152,21 +160,12 @@ pub fn host_status(e: &anyhow::Error) -> Option<u16> {
 
 /// A request that was sent and whose answer never came whole: a timeout, a
 /// lost connection. What it asked for may have been done.
-#[derive(Debug)]
-pub struct AnswerLost(String);
-
-impl std::fmt::Display for AnswerLost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for AnswerLost {}
+struct AnswerLost;
 
 /// Whether a request that failed like this may have been done all the same:
 /// its answer was lost, or it was the host's own failure (a 5xx).
 pub fn may_be_done(e: &anyhow::Error) -> bool {
-    e.is::<AnswerLost>() || host_status(e).is_some_and(|s| s >= 500)
+    e.downcast_ref::<ToldWith>().is_some_and(|t| t.fact::<AnswerLost>().is_some()) || host_status(e).is_some_and(|s| s >= 500)
 }
 
 /// An app's login has `[bot]` at its end in one of GitHub's APIs only.
@@ -265,7 +264,7 @@ pub fn parse_repo(input: &str) -> Result<String> {
     let parts: Vec<&str> = rest.split('/').collect();
     let part_ok = |p: &str| !p.is_empty() && p.len() <= 100 && !p.contains("..") && p != "." && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     if parts.len() != 2 || !parts.iter().all(|p| part_ok(p)) {
-        bail!("\"{}\" is not a GitHub repository: give owner/name or https://github.com/owner/name.", s.chars().take(200).collect::<String>());
+        return Err(instead("not a GitHub repository: give owner/name or https://github.com/owner/name", &[], format!("\"{}\" is not a GitHub repository: give owner/name or https://github.com/owner/name.", s.chars().take(200).collect::<String>())));
     }
     Ok(format!("{}/{}", parts[0], parts[1]))
 }
@@ -275,7 +274,7 @@ pub fn parse_repo(input: &str) -> Result<String> {
 /// such as `/files`, is ignored).
 pub fn parse_pull(input: &str) -> Result<(String, u64)> {
     let s = input.trim();
-    let bad = || anyhow!("\"{}\" is not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12.", s.chars().take(200).collect::<String>());
+    let bad = || instead("not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12", &[], format!("\"{}\" is not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12.", s.chars().take(200).collect::<String>()));
     let (repo, number) = if let Some(rest) = s.strip_prefix("https://github.com/") {
         let (repo, after) = rest.split_once("/pull/").ok_or_else(bad)?;
         (repo, after.split(['/', '?', '#']).next().unwrap_or(""))
@@ -298,15 +297,15 @@ fn str_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
 }
 
-fn time_of(v: &Value, key: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    let s = v[key].as_str().ok_or_else(|| anyhow!("GitHub's answer had no {key}"))?;
-    Ok(chrono::DateTime::parse_from_rfc3339(s).with_context(|| format!("GitHub's {key} \"{s}\" is not a time"))?.with_timezone(&chrono::Utc))
+fn time_of(v: &Value, key: &'static str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let s = v[key].as_str().ok_or_else(|| ours("GitHub's answer had no {}", &[&key]))?;
+    Ok(chrono::DateTime::parse_from_rfc3339(s).with_context(|| Told::instead("GitHub's {} is not a time", &[&key], format!("GitHub's {key} \"{s}\" is not a time")))?.with_timezone(&chrono::Utc))
 }
 
 /// A pull request from GitHub's JSON.
 fn pull_of(v: &Value) -> Result<PullRequest> {
     Ok(PullRequest {
-        number: v["number"].as_u64().ok_or_else(|| anyhow!("GitHub's answer is not a pull request"))?,
+        number: v["number"].as_u64().ok_or_else(|| ours("GitHub's answer is not a pull request", &[]))?,
         title: str_of(v, "title"),
         author: v["user"]["login"].as_str().unwrap_or("someone").to_string(),
         author_is_bot: v["user"]["type"].as_str() == Some("Bot"),
@@ -331,7 +330,7 @@ fn open_pull_of(v: &Value) -> Result<Option<PullRequest>> {
 /// a blob whose size is not given (its size limit could not be applied)
 /// are left out.
 fn tree_of(v: &Value) -> Result<Tree> {
-    let items = v["tree"].as_array().ok_or_else(|| anyhow!("GitHub's answer is not a tree of files"))?;
+    let items = v["tree"].as_array().ok_or_else(|| ours("GitHub's answer is not a tree of files", &[]))?;
     let files = items
         .iter()
         .filter(|i| i["type"].as_str() == Some("blob") && i["mode"].as_str() != Some("120000"))
@@ -344,7 +343,7 @@ fn tree_of(v: &Value) -> Result<Tree> {
 fn comparison_status(v: &Value) -> Result<String> {
     match v["status"].as_str() {
         Some(s @ ("ahead" | "behind" | "diverged" | "identical")) => Ok(s.to_string()),
-        _ => bail!("GitHub's answer is not a comparison of two commits"),
+        _ => Err(ours("GitHub's answer is not a comparison of two commits", &[])),
     }
 }
 
@@ -352,7 +351,7 @@ fn comparison_status(v: &Value) -> Result<String> {
 fn merge_base_of(v: &Value) -> Result<String> {
     match v["merge_base_commit"]["sha"].as_str() {
         Some(s) if !s.is_empty() => Ok(s.to_string()),
-        _ => bail!("GitHub's comparison did not say where the two met (no merge base)"),
+        _ => Err(ours("GitHub's comparison did not say where the two met (no merge base)", &[])),
     }
 }
 
@@ -364,11 +363,11 @@ fn pull_state_of(v: &Value) -> Result<PullState> {
         Some("closed") if merged => PullStatus::Merged,
         Some("closed") => PullStatus::Closed,
         Some("open") => PullStatus::Open,
-        _ => bail!("GitHub's answer did not say whether the pull request is open"),
+        _ => return Err(ours("GitHub's answer did not say whether the pull request is open", &[])),
     };
     let head_sha = str_of(&v["head"], "sha");
     if head_sha.is_empty() {
-        bail!("GitHub's answer did not say the pull request's head");
+        return Err(ours("GitHub's answer did not say the pull request's head", &[]));
     }
     let closed_at = match state {
         PullStatus::Open => None,
@@ -381,11 +380,11 @@ fn pull_state_of(v: &Value) -> Result<PullState> {
 /// counts; nothing else of them is kept (no author, no text). A comment
 /// without a `reactions` summary is an error: no counts is not zero.
 fn review_comments_of(v: &Value) -> Result<Vec<CommentReactions>> {
-    let items = v.as_array().ok_or_else(|| anyhow!("GitHub's list of review comments could not be read"))?;
+    let items = v.as_array().ok_or_else(|| ours("GitHub's list of review comments could not be read", &[]))?;
     items
         .iter()
         .map(|c| {
-            let r = c["reactions"].as_object().ok_or_else(|| anyhow!("GitHub's review comments carried no reaction counts"))?;
+            let r = c["reactions"].as_object().ok_or_else(|| ours("GitHub's review comments carried no reaction counts", &[]))?;
             let count = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let line = c["original_line"].as_u64().or(c["line"].as_u64()).and_then(|n| u32::try_from(n).ok());
             Ok(CommentReactions { review_id: c["pull_request_review_id"].as_u64(), path: str_of(c, "path"), line, up: count("+1"), down: count("-1") })
@@ -398,9 +397,9 @@ fn comment_of(v: &Value) -> Result<ReviewComment> {
     let pull = v["pull_request_url"].as_str().and_then(|u| u.rsplit('/').next()).and_then(|n| n.parse().ok());
     let author = v["user"]["login"].as_str().unwrap_or("someone").to_string();
     Ok(ReviewComment {
-        id: v["id"].as_i64().ok_or_else(|| anyhow!("GitHub's answer is not a review comment"))?,
+        id: v["id"].as_i64().ok_or_else(|| ours("GitHub's answer is not a review comment", &[]))?,
         in_reply_to: v["in_reply_to_id"].as_i64(),
-        pull: pull.ok_or_else(|| anyhow!("GitHub's review comment did not say its pull request"))?,
+        pull: pull.ok_or_else(|| ours("GitHub's review comment did not say its pull request", &[]))?,
         path: str_of(v, "path"),
         line: v["original_line"].as_u64().or(v["line"].as_u64()).and_then(|n| u32::try_from(n).ok()),
         body: str_of(v, "body"),
@@ -414,7 +413,7 @@ fn comment_of(v: &Value) -> Result<ReviewComment> {
 }
 
 fn comments_of(v: &Value) -> Result<Vec<ReviewComment>> {
-    v.as_array().ok_or_else(|| anyhow!("GitHub's list of review comments could not be read"))?.iter().map(comment_of).collect()
+    v.as_array().ok_or_else(|| ours("GitHub's list of review comments could not be read", &[]))?.iter().map(comment_of).collect()
 }
 
 /// Whether a thread is resolved is only in GitHub's GraphQL API. A comment's
@@ -430,17 +429,17 @@ fn comment_id(v: &Value) -> Option<i64> {
 /// and where the next page starts when there is one.
 fn thread_of(v: &Value, root: i64) -> Result<(Option<Thread>, Option<String>)> {
     if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
-        bail!("GitHub would not give the pull request's threads: {}", e["message"].as_str().unwrap_or("no reason given").chars().take(300).collect::<String>());
+        return Err(told("GitHub would not give the pull request's threads: ", &[], e["message"].as_str().unwrap_or("no reason given").chars().take(300).collect::<String>()));
     }
     let threads = &v["data"]["repository"]["pullRequest"]["reviewThreads"];
-    let nodes = threads["nodes"].as_array().ok_or_else(|| anyhow!("GitHub's answer has no review threads"))?;
+    let nodes = threads["nodes"].as_array().ok_or_else(|| ours("GitHub's answer has no review threads", &[]))?;
     let found = nodes.iter().find(|t| comment_id(&t["root"]["nodes"][0]) == Some(root));
     let thread = found
         .map(|t| -> Result<Thread> {
             let messages = t["newest"]["nodes"].as_array().into_iter().flatten();
             Ok(Thread {
                 // Not said is not "open": an answer must not go to a resolved thread.
-                resolved: t["isResolved"].as_bool().ok_or_else(|| anyhow!("GitHub did not say whether the thread is resolved"))?,
+                resolved: t["isResolved"].as_bool().ok_or_else(|| ours("GitHub did not say whether the thread is resolved", &[]))?,
                 line: t["line"].as_u64().and_then(|n| u32::try_from(n).ok()),
                 messages: messages
                     .filter_map(|m| {
@@ -559,9 +558,9 @@ impl GitHubApi {
     /// asked for ("owner/name", "pull request #3 of owner/name").
     fn send(&self, builder: RequestBuilder, accept: &str, what: &str) -> Result<Response> {
         let resp = self.request(builder, accept).send().map_err(|e| {
-            let sent = !e.is_connect();
-            let why = format!("GitHub could not be reached ({}): {}", self.api_url, e.without_url());
-            if sent { AnswerLost(why).into() } else { anyhow!(why) }
+            let (sent, why) = (!e.is_connect(), e.why());
+            let told = Told::instead("GitHub could not be reached ({}): {}", &[&Named(&self.api_url), &why], format!("GitHub could not be reached ({}): {}", self.api_url, e.without_url()));
+            if sent { ToldWith::new(told, AnswerLost).into() } else { anyhow::Error::from(told) }
         })?;
         if let (Some(seen), Ok(mut last)) = (rate_limit_of(resp.headers()), LAST_RATE_LIMIT.lock()) {
             if replaces(last.as_ref(), &seen) {
@@ -622,7 +621,7 @@ impl GitHost for GitHubApi {
         let mut out = Vec::new();
         for page in 1..=MAX_PAGES {
             let v = self.json(&format!("/repos/{full_name}/pulls?state=open&per_page=100&page={page}"), &format!("repository {full_name}"))?;
-            let items = v.as_array().ok_or_else(|| anyhow!("GitHub's list of pull requests could not be read"))?;
+            let items = v.as_array().ok_or_else(|| ours("GitHub's list of pull requests could not be read", &[]))?;
             for item in items {
                 out.push(pull_of(item)?);
             }
@@ -696,13 +695,13 @@ impl GitHost for GitHubApi {
 
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
         if self.token.is_none() {
-            bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+            return Err(ours("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).", &[]));
         }
         let comments: Vec<Value> = review.comments.iter().map(comment_body).collect();
         let body = json!({"commit_id": review.commit_id, "body": review.body, "event": "COMMENT", "comments": comments});
         let what = format!("pull request #{number} of {full_name}");
         let resp = self.send(Self::client()?.post(self.url(&format!("/repos/{full_name}/pulls/{number}/reviews"))).json(&body), "application/vnd.github+json", &what)?;
-        let v: Value = resp.json().map_err(|e| AnswerLost(format!("GitHub's answer to the posted review could not be read: {}", e.without_url())))?;
+        let v: Value = resp.json().map_err(|e| ToldWith::new(Told::ours("GitHub's answer to the posted review could not be read: {}", &[&e.why()]), AnswerLost))?;
         Ok(PostedReview { html_url: str_of(&v, "html_url") })
     }
 
@@ -715,7 +714,7 @@ impl GitHost for GitHubApi {
         let mut found = None;
         for page in 1..=MAX_PAGES {
             let v = self.json(&format!("/repos/{full_name}/pulls/{number}/reviews?per_page=100&page={page}"), &what)?;
-            let Some(items) = v.as_array() else { bail!("GitHub's answer about {what} could not be read") };
+            let Some(items) = v.as_array() else { return Err(instead("GitHub's answer about a pull request's reviews could not be read", &[], format!("GitHub's answer about {what} could not be read"))) };
             // Listed the oldest first: the last one that fits is the newest.
             found = items
                 .iter()
@@ -729,7 +728,7 @@ impl GitHost for GitHubApi {
                 return Ok(found);
             }
         }
-        bail!("{what} are more than are read")
+        Err(instead("a pull request has more reviews than are read", &[], format!("{what} are more than are read")))
     }
 
     fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
@@ -743,14 +742,14 @@ impl GitHost for GitHubApi {
                 return Ok(out);
             }
         }
-        bail!("{what} are more than are read ({})", out.len())
+        Err(instead("a review's comments are more than are read ({})", &[&out.len()], format!("{what} are more than are read ({})", out.len())))
     }
 
     fn login(&self) -> Result<String> {
         let what = "whose the token is";
         let resp = self.send(Self::client()?.post(self.graphql_url()).json(&json!({"query": "query{viewer{login}}"})), "application/vnd.github+json", what)?;
         let v: Value = resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))?;
-        v["data"]["viewer"]["login"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("GitHub did not say {what}"))
+        v["data"]["viewer"]["login"].as_str().map(str::to_owned).ok_or_else(|| ours("GitHub did not say {}", &[&what]))
     }
 
     fn comments_since(&self, full_name: &str, since: chrono::DateTime<chrono::Utc>, tag: Option<&str>) -> Result<Heard> {
@@ -790,7 +789,7 @@ impl GitHost for GitHubApi {
         // Not all: the caller goes on from the newest of these. From nowhere,
         // it would read the same ones for ever.
         if from == since {
-            bail!("{what} changed within one second are more than are read ({})", out.len());
+            return Err(instead("the review comments changed within one second are more than are read ({})", &[&out.len()], format!("{what} changed within one second are more than are read ({})", out.len())));
         }
         Ok(Heard::New(out, None))
     }
@@ -804,7 +803,7 @@ impl GitHost for GitHubApi {
     }
 
     fn thread(&self, full_name: &str, number: u64, root: i64) -> Result<Option<Thread>> {
-        let (owner, name) = full_name.split_once('/').ok_or_else(|| anyhow!("\"{full_name}\" is not owner/name"))?;
+        let (owner, name) = full_name.split_once('/').ok_or_else(|| instead("the repository's name is not owner/name", &[], format!("\"{full_name}\" is not owner/name")))?;
         let what = format!("the review threads of pull request #{number} of {full_name}");
         let mut after: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -817,12 +816,12 @@ impl GitHost for GitHubApi {
                 (None, next) => after = next,
             }
         }
-        bail!("pull request #{number} of {full_name} has more review threads than are read")
+        Err(instead("pull request #{} has more review threads than are read", &[&number], format!("pull request #{number} of {full_name} has more review threads than are read")))
     }
 
     fn reply(&self, full_name: &str, number: u64, root: i64, body: &str) -> Result<ReviewComment> {
         if self.token.is_none() {
-            bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+            return Err(ours("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).", &[]));
         }
         let what = format!("a reply on pull request #{number} of {full_name}");
         let url = self.url(&format!("/repos/{full_name}/pulls/{number}/comments/{root}/replies"));
@@ -832,10 +831,10 @@ impl GitHost for GitHubApi {
 
     fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
         if !crate::shared::git::is_commit_id(sha) {
-            bail!("\"{}\" is not a full commit id, so no status can be set on it.", sha.chars().take(80).collect::<String>());
+            return Err(instead("not a full commit id, so no status can be set on it", &[], format!("\"{}\" is not a full commit id, so no status can be set on it.", sha.chars().take(80).collect::<String>())));
         }
         if self.token.is_none() {
-            bail!("No GitHub token is set, so no commit status can be set: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+            return Err(ours("No GitHub token is set, so no commit status can be set: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).", &[]));
         }
         let what = format!("the status of commit {} of {full_name}", short_sha(sha));
         let url = self.url(&format!("/repos/{full_name}/statuses/{sha}"));

@@ -6,6 +6,7 @@
 //! sign-in it was opened with has ended. A plain GET without the upgrade is a 426 in
 //! the API's error shape.
 
+use crate::platform::log;
 use super::access::Until;
 use super::events::{Event, Events, Received};
 use super::http::ApiError;
@@ -54,7 +55,7 @@ const SIGNED_OUT: u16 = 4401;
 
 async fn session(mut socket: WebSocket, mut sub: super::events::Subscription, until: Option<Until>) {
     let Some(Until(ended)) = until else {
-        eprintln!("live connection refused: the request did not pass the guard");
+        log::error("live.refused", "a live connection was refused: the request did not pass the guard").write();
         return signed_out(socket).await;
     };
     let ended = ended();

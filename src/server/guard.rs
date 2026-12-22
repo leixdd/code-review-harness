@@ -15,6 +15,7 @@
 //! a client that goes away can neither stop it half-way nor keep it out of
 //! the log.
 
+use crate::platform::log;
 use super::access::{Actor, ClientAddress, Log, Need, Note, Route, Until};
 use super::http::ApiError;
 use crate::modules::accounts::{self, AccountsState, Caller, NewEntry, Via, FIRST_ADMIN};
@@ -90,7 +91,7 @@ impl Guard {
     /// called at all. `HEAD` is a `GET` without its body.
     fn declared(&self, path: &str, method: &Method) -> Result<Route, Response> {
         let undeclared = || {
-            eprintln!("refused {method} {path}: the route does not declare the role it needs (Module.routes)");
+            log::error("request.undeclared", "refused: the route does not declare the role it needs (Module.routes)").route(path).write();
             ApiError::new(StatusCode::FORBIDDEN, "This route does not say which role it needs, so it is refused.").into_response()
         };
         let Some(all) = self.routes.get(path) else { return Err(undeclared()) };
@@ -196,6 +197,25 @@ fn client_address(peer: Option<IpAddr>, headers: &HeaderMap, front: &Front) -> I
 /// itself also gets) answers 404.
 fn no_route(path: Option<&str>) -> bool {
     path.is_none_or(|p| p == "/api/" || p.contains("{*__private__axum"))
+}
+
+/// One line for each request, at debug: the route as declared, never the
+/// path or the query asked for.
+pub async fn told(req: Request, next: Next) -> Response {
+    if !log::on(log::Level::Debug) {
+        return next.run(req).await;
+    }
+    let api = req.uri().path().starts_with("/api");
+    let matched = req.extensions().get::<MatchedPath>().map(|p| p.as_str().to_owned()).filter(|p| !no_route(Some(p)));
+    let line = log::debug("http.request", "a request was answered").one_of("method", req.method().as_str(), &["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]);
+    let line = match &matched {
+        Some(pattern) => line.route(pattern),
+        None => line.word("route", if api { "(none)" } else { "(file)" }),
+    };
+    let began = std::time::Instant::now();
+    let res = next.run(req).await;
+    line.count("status", res.status().as_u16()).secs(began.elapsed().as_secs_f64()).write();
+    res
 }
 
 pub async fn check(State(guard): State<Guard>, req: Request, next: Next) -> Response {

@@ -127,6 +127,12 @@ impl Store for PgStore {
     }
 }
 
+/// The findings of these reviews that people turned down (review, finding,
+/// learning, who, when), for the insights module, through the shell.
+pub async fn dismissals(pool: &PgPool, reviews: &[Uuid]) -> sqlx::Result<Vec<(Uuid, String, Uuid, Option<String>, DateTime<Utc>)>> {
+    db::dismissals(pool, reviews).await
+}
+
 /// The store the shell puts in the pipeline's `Config` (call it from the
 /// runtime: it keeps the current handle).
 pub fn store(pool: PgPool) -> Arc<dyn Store> {

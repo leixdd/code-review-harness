@@ -15,6 +15,7 @@
 
 use super::model::{self, NewPass, ReviewJson};
 use super::{api, db, notify, withdrawals, ReviewerState};
+use crate::platform::log::{self, Reason, Told, Why};
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
 use crate::shared::github::{GitHost, HostError};
@@ -174,7 +175,7 @@ pub async fn queued(state: &Arc<ReviewerState>, row: &db::ReviewRow, line: Optio
             }
         }
         Ok(false) => {}
-        Err(e) => eprintln!("review {}: writing its merge check failed: {e}", row.id),
+        Err(e) => log::error("check.write_failed", "a review's merge check could not be written").review(row.id).reason(e).write(),
     }
 }
 
@@ -187,10 +188,10 @@ pub async fn started(state: &Arc<ReviewerState>, id: Uuid, line: Option<Severity
     match db::get(&state.pool, id).await {
         Ok(Some(row)) => queued(state, &row, Some(line)).await,
         Ok(None) => {}
-        Err(e) => eprintln!("review {id}: reading it for its merge check failed: {e}"),
+        Err(e) => log::error("check.read_failed", "a review could not be read for its merge check").review(id).reason(e).write(),
     }
     if let Err(e) = sqlx::query("UPDATE merge_checks SET fail_at = $2 WHERE review_id = $1").bind(id).bind(line.name()).execute(&state.pool).await {
-        eprintln!("review {id}: writing its merge check's line failed: {e}");
+        log::error("check.write_failed", "a merge check's line could not be written").review(id).reason(e).write();
     }
 }
 
@@ -204,7 +205,7 @@ pub async fn ended(state: &Arc<ReviewerState>, id: Uuid) {
                 tokio::spawn(tell(state.clone(), commit, 1 + WAITS.len()));
             }
         }
-        Err(e) => eprintln!("review {id}: working out its merge check failed: {e}"),
+        Err(e) => log::error("check.failed", "a merge check could not be worked out").review(id).reason(e).write(),
     }
 }
 
@@ -256,7 +257,7 @@ async fn tell(state: Arc<ReviewerState>, commit: Commit, tries: usize) {
         match tell_once(&state, &commit, wait).await {
             Ok(None) => return,
             Ok(Some(wait)) => tokio::time::sleep(wait).await,
-            Err(e) => return eprintln!("the merge check of {} in {}: the database failed: {e}", commit.1, commit.0),
+            Err(e) => return log::error("check.not_set", "a merge check was not sent: the database failed").repository(&commit.0).commit(&commit.1).reason(e).write(),
         }
     }
 }
@@ -287,6 +288,7 @@ async fn tell_once(state: &Arc<ReviewerState>, commit: &Commit, usual: Option<u6
         let status = CommitStatus { state: shown.state(), context: CONTEXT.into(), description, target_url: shown.target_url.clone() };
         let (host, c) = (state.config.github(), commit.clone());
         let sent = tokio::task::spawn_blocking(move || host.set_status(&c.0, &c.1, &status)).await;
+        let mut why = Why::default();
         let error = match sent {
             Ok(Ok(())) => None,
             Ok(Err(e)) => {
@@ -294,12 +296,16 @@ async fn tell_once(state: &Arc<ReviewerState>, commit: &Commit, usual: Option<u6
                 if let Some(wait) = next_try(&e, usual.filter(|_| state.config.github_token.is_some())) {
                     return Ok(Some(wait));
                 }
+                why = e.why();
                 Some(format!("{e:#}"))
             }
-            Err(e) => Some(format!("Setting the status stopped unexpectedly: {e}")),
+            Err(e) => {
+                why = Told::ours("setting it stopped unexpectedly: {}", &[&e.why()]).why();
+                Some(format!("Setting the status stopped unexpectedly: {e}"))
+            }
         };
-        if let Some(why) = &error {
-            eprintln!("the merge check of {} in {} was not set: {why}", commit.1, commit.0);
+        if error.is_some() {
+            log::warn("check.not_set", "a merge check was not set: its repository's page says why").repository(&commit.0).commit(&commit.1).reason(&why).write();
         }
         // Only on what was sent: a row changed meanwhile goes round again.
         for r in &rows {
@@ -332,12 +338,12 @@ pub async fn sweep(state: Arc<ReviewerState>) {
     let ended: sqlx::Result<Vec<Uuid>> =
         sqlx::query_scalar("SELECT DISTINCT c.review_id FROM merge_checks c JOIN reviews v ON v.id = c.review_id WHERE c.state = 'pending' AND v.status IN ('done', 'failed')").fetch_all(&state.pool).await;
     let ended = ended.unwrap_or_else(|e| {
-        eprintln!("reading the merge checks left pending failed: {e}");
+        log::error("check.read_failed", "the merge checks left pending could not be read").reason(e).write();
         Vec::new()
     });
     for id in ended {
         if let Err(e) = judge(&state.pool, id, None, false).await {
-            eprintln!("review {id}: working out its merge check failed: {e}");
+            log::error("check.failed", "a merge check could not be worked out").review(id).reason(e).write();
         }
     }
     let unsent: sqlx::Result<Vec<Commit>> = sqlx::query_as("SELECT DISTINCT repo, sha FROM merge_checks WHERE set_at IS NULL AND send_error IS NULL AND NOT superseded").fetch_all(&state.pool).await;
@@ -354,7 +360,7 @@ pub async fn sweep(state: Arc<ReviewerState>) {
             }
             while sending.join_next().await.is_some() {}
         }
-        Err(e) => eprintln!("reading the merge checks not sent failed: {e}"),
+        Err(e) => log::error("check.read_failed", "the merge checks not sent could not be read").reason(e).write(),
     }
 }
 
@@ -598,7 +604,7 @@ pub(super) mod tests {
         let nowhere = "http://127.0.0.1:9";
         let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, ceiling: Default::default(), jobs: Default::default() };
         let dir = std::env::temp_dir();
-        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default(), limits_outages: Default::default(), webhooks: Default::default(), replies: Default::default() })
+        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default(), limits_outages: Default::default(), webhooks: Default::default(), counters: Default::default(), replies: Default::default() })
     }
 
     /// Runs `body` as its own task, so the schema goes away also when an

@@ -7,6 +7,7 @@
 //! per call, and `CliChat`, a command-line coding agent (Claude Code or
 //! OpenCode) run in headless mode on the machine's own login.
 
+use super::log::{self, instead, ours, told, Named, Reason, Told, ToldWith};
 use super::limits::{self, LimitsSink};
 use super::usage::{ChatUsage, TokenUsage};
 use anyhow::{anyhow, bail, Context, Result};
@@ -89,7 +90,7 @@ fn effort_from(setting: Option<&str>) -> Option<String> {
         Some(v @ ("minimal" | "low" | "medium" | "high")) => Some(v.to_string()),
         other => {
             if let Some(unknown) = other {
-                eprintln!("REVIEWER_REASONING_EFFORT=\"{unknown}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}.");
+                log::warn("model.effort_unknown", "REVIEWER_REASONING_EFFORT is not minimal, low, medium, high or default: the default is used").say(|| format!("REVIEWER_REASONING_EFFORT=\"{unknown}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}."));
             }
             Some(DEFAULT_REASONING_EFFORT.to_string())
         }
@@ -167,7 +168,7 @@ pub fn complete_parsed_within<T>(
                     (Ok(v), _) => Ok(v),
                     (Err(_), Some(limit)) => {
                         usage.out_of_tokens += 1;
-                        bail!("the model used all {limit} output tokens before finishing its answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)")
+                        return Err(ours("the model used all {} output tokens before finishing its answer (raise REVIEWER_MAX_OUTPUT_TOKENS or lower REVIEWER_BATCH_CHARS)", &[&limit]));
                     }
                     (Err(e), None) => {
                         usage.unusable_replies += 1;
@@ -189,7 +190,7 @@ pub fn complete_parsed_within<T>(
         match answer {
             Ok(v) => return Ok(v),
             Err(e) if attempt < attempts && !stopped() => {
-                eprintln!("  {what} request failed (attempt {attempt}), retrying: {e:#}");
+                log::warn("model.request_failed", "a model request failed and is asked again").one_of("job", what, &["review", "check", "summary", "reply"]).attempt(attempt).reason(&e).say(|| format!("  {what} request failed (attempt {attempt}), retrying: {e:#}"));
                 usage.retries += 1;
                 attempt += 1;
             }
@@ -247,28 +248,14 @@ pub enum Spent {
 }
 
 /// A failed call's message, with what it used when that is known.
-#[derive(Debug)]
-struct CallFailed {
-    message: String,
-    spent: Spent,
-}
-
-impl std::fmt::Display for CallFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for CallFailed {}
-
-fn failed(spent: Spent, message: String) -> anyhow::Error {
-    CallFailed { message, spent }.into()
+fn failed(spent: Spent, why: Told) -> anyhow::Error {
+    ToldWith::new(why, spent).into()
 }
 
 /// What a call that ended with this error used.
 pub fn spent(e: &anyhow::Error) -> Spent {
-    if let Some(f) = e.downcast_ref::<CallFailed>() {
-        return f.spent;
+    if let Some(s) = e.downcast_ref::<ToldWith>().and_then(|f| f.fact::<Spent>()) {
+        return *s;
     }
     if let Some(g) = e.downcast_ref::<GivenUp>() {
         return if g.started { Spent::Unknown } else { Spent::Nothing };
@@ -303,7 +290,7 @@ fn post_unless(url: &str, key: &str, body: &serde_json::Value, stop: &Stop) -> R
     let answer = runtime.block_on(async {
         let call = async {
             let client = client_settings().build().context("the HTTP client could not be built")?;
-            let resp = client.post(url).timeout(CHAT_TIMEOUT).bearer_auth(key).json(body).send().await.with_context(|| format!("calling {url}"))?;
+            let resp = client.post(url).timeout(CHAT_TIMEOUT).bearer_auth(key).json(body).send().await.with_context(|| Told::ours("calling {}", &[&Named(&url)]))?;
             Ok((resp.status(), resp.text().await?))
         };
         let stopped = async {
@@ -335,7 +322,7 @@ fn http() -> Result<&'static reqwest::blocking::Client> {
     CLIENT
         .get_or_init(|| reqwest::blocking::ClientBuilder::from(client_settings()).build().map_err(|e| e.to_string()))
         .as_ref()
-        .map_err(|e| anyhow!("the HTTP client could not be built: {e}"))
+        .map_err(|e| instead("the HTTP client could not be built: {}", &[&e.why()], format!("the HTTP client could not be built: {e}")))
 }
 
 /// Any server that speaks the OpenAI chat-completions API.
@@ -353,7 +340,7 @@ impl OpenAiCompatChat {
         // No key, no request: nothing is ever sent without the key chosen
         // for this place (`JobSettings::key_for`).
         if self.api_key.trim().is_empty() {
-            return Err(failed(Spent::Nothing, format!("no key for {}: nothing was sent", place_of(&self.base_url))));
+            return Err(failed(Spent::Nothing, Told::ours("no key for {}: nothing was sent", &[&Named(place_of(&self.base_url))])));
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut body = json!({
@@ -378,7 +365,7 @@ impl OpenAiCompatChat {
                 }
                 return post_unless(&url, &self.api_key, body, stop);
             }
-            let resp = http()?.post(&url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
+            let resp = http()?.post(&url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).json(body).send().with_context(|| Told::ours("calling {}", &[&Named(&url)]))?;
             Ok((resp.status(), resp.text()?))
         };
         let (mut status, mut text) = send(&body)?;
@@ -387,16 +374,16 @@ impl OpenAiCompatChat {
         // sent once more without the setting, so such a model works with
         // no configuration.
         if effort.is_some() && refuses_effort(status.as_u16(), &text) {
-            eprintln!("  the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)");
+            log::warn("model.no_effort", "the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)").say(|| "  the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)".to_string());
             body.as_object_mut().expect("the body is an object").remove("reasoning_effort");
             (status, text) = send(&body)?;
         }
         if !status.is_success() {
             // Some models allow fewer output tokens than the limit asked for.
             if status.as_u16() == 400 && text.contains("max_tokens") {
-                return Err(failed(Spent::Nothing, format!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens())));
+                return Err(failed(Spent::Nothing, Told::and("chat request failed ({}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: ", &[&status, &max_output_tokens()], text)));
             }
-            return Err(failed(spent_at(status), format!("chat request failed ({status}): {text}")));
+            return Err(failed(spent_at(status), Told::and("chat request failed ({}): ", &[&status], text)));
         }
         read_chat_reply(&text)
     }
@@ -431,7 +418,7 @@ impl ChatModel for OpenAiCompatChat {
 
 /// The text and the reported usage of an OpenAI-style chat completion.
 fn read_chat_reply(text: &str) -> Result<ChatReply> {
-    let v: serde_json::Value = serde_json::from_str(text).with_context(|| format!("unreadable chat reply: {text}"))?;
+    let v: serde_json::Value = serde_json::from_str(text).with_context(|| Told::and("unreadable chat reply: ", &[], text))?;
     let u = &v["usage"];
     let usage = u["prompt_tokens"]
         .as_u64()
@@ -991,7 +978,7 @@ impl EmptyDir {
         // Only its owner may open it, from the moment it exists.
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).with_context(|| format!("could not create the agent's empty working folder {} with only its owner allowed in", path.display()))?;
+        builder.create(&path).with_context(|| Told::ours("could not create the agent's empty working folder {} with only its owner allowed in", &[&Named(path.display())]))?;
         let dir = EmptyDir(path);
         #[cfg(unix)]
         {
@@ -1002,7 +989,7 @@ impl EmptyDir {
             if mode(&dir.0).ok() != Some(0o700) {
                 let _ = std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700));
                 if mode(&dir.0).ok() != Some(0o700) {
-                    bail!("could not make the agent's working folder {} open to its owner only (mode 0700)", dir.0.display());
+                    return Err(ours("could not make the agent's working folder {} open to its owner only (mode 0700)", &[&Named(dir.0.display())]));
                 }
             }
         }
@@ -1122,9 +1109,17 @@ impl CliChat {
 
     fn failed(&self, code: Option<i32>, detail: &str, used: Option<TokenUsage>) -> anyhow::Error {
         let detail: String = detail.trim().chars().take(STDERR_KEPT).collect();
-        let how = code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "stopped by a signal".into());
-        let detail = if detail.is_empty() { "no error output; is it logged in on the server's machine?".to_string() } else { detail };
-        failed(used.map_or(Spent::Unknown, Spent::Tokens), format!("`{}` failed ({how}): {detail}", self.program))
+        let spent = used.map_or(Spent::Unknown, Spent::Tokens);
+        let how = Named(code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "stopped by a signal".into()));
+        let program = Named(&self.program);
+        if detail.is_empty() {
+            return failed(spent, Told::ours("`{}` failed ({}): no error output; is it logged in on the server's machine?", &[&program, &how]));
+        }
+        // Claude Code's own name for an ending (`error_max_turns`): a word, no sentence.
+        if detail.starts_with("error_") && detail.len() <= 60 && detail.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return failed(spent, Told::ours("`{}` failed ({}): {}", &[&program, &how, &Named(detail)]));
+        }
+        failed(spent, Told::and("`{}` failed ({}): ", &[&program, &how], detail))
     }
 
     /// The reply in what the program wrote.
@@ -1152,8 +1147,8 @@ impl CliChat {
             // Events with no result among them are named, not quoted.
             let text = out.stdout.trim();
             let events = text.lines().last().is_some_and(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v.is_object()));
-            let shown: String = if events { "its output ended without one".into() } else { text.chars().take(STDERR_KEPT).collect() };
-            bail!("`{}` sent no JSON result: {shown}", self.program);
+            let program = Named(&self.program);
+            return Err(if events { ours("`{}` sent no JSON result: its output ended without one", &[&program]) } else { told("`{}` sent no JSON result: ", &[&program], text.chars().take(STDERR_KEPT).collect::<String>()) });
         };
         let u = &v["usage"];
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
@@ -1239,17 +1234,23 @@ impl CliChat {
         }
         let out = match ran {
             Ok(out) => out,
-            Err(ProgramFailure::NotFound) => return Err(failed(Spent::Nothing, format!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program))),
-            Err(ProgramFailure::NotStarted(e)) => return Err(failed(Spent::Nothing, format!("`{}` could not be run: {e}", self.program))),
-            Err(ProgramFailure::TimedOut(_)) => bail!("`{}` gave no answer within {} s and was stopped", self.program, self.timeout.as_secs()),
+            Err(ProgramFailure::NotFound) => return Err(failed(Spent::Nothing, Told::ours("`{}` was not found on the PATH of the server's machine: install it and log in there", &[&Named(&self.program)]))),
+            Err(ProgramFailure::NotStarted(e)) => return Err(failed(Spent::Nothing, Told::and("`{}` could not be run: ", &[&Named(&self.program)], e))),
+            Err(ProgramFailure::TimedOut(_)) => return Err(ours("`{}` gave no answer within {} s and was stopped", &[&Named(&self.program), &self.timeout.as_secs()])),
             Err(ProgramFailure::GivenUp(_)) => return Err(GivenUp { started: true }.into()),
-            Err(ProgramFailure::OutputIncomplete(e)) => bail!("`{}` ended, but its output could not be read completely, so its reply is not used: {e}", self.program),
-            Err(ProgramFailure::Other(e)) => bail!("`{}` could not be run: {e}", self.program),
+            Err(ProgramFailure::OutputIncomplete(e)) => return Err(told("`{}` ended, but its output could not be read completely, so its reply is not used: ", &[&Named(&self.program)], e)),
+            Err(ProgramFailure::Other(e)) => return Err(told("`{}` could not be run: ", &[&Named(&self.program)], e)),
         };
         self.read(&out).map_err(|e| {
             // Refused for the subscription's limit: no model ran.
             let refused = self.flavour == CliFlavour::ClaudeCode && spent(&e) == Spent::Unknown && limits::read_events(&out.stdout, chrono::Utc::now()).is_some_and(|r| r.refused());
-            if refused { failed(Spent::Nothing, format!("{e:#}")) } else { e }
+            if !refused {
+                return e;
+            }
+            match e.downcast::<ToldWith>() {
+                Ok(t) => failed(Spent::Nothing, t.told),
+                Err(e) => e.downcast::<Told>().map_or_else(|e| e, |t| failed(Spent::Nothing, t)),
+            }
         })
     }
 }
@@ -1351,7 +1352,7 @@ pub struct Decision {
     /// One per option, in the options' order; an error when the reply does
     /// not answer the options asked (the call was still made and may be
     /// billed).
-    pub probabilities: std::result::Result<Vec<f64>, String>,
+    pub probabilities: std::result::Result<Vec<f64>, Told>,
     /// Input tokens the call was billed for, when the reply says.
     pub prompt_tokens: Option<u64>,
     /// Output tokens (1 without thinking; not billed).
@@ -1463,8 +1464,8 @@ fn read_decision(text: &str, options: &[String]) -> Decision {
         || reasoning.is_some();
     let probabilities = match serde_json::from_str::<DecideResponse>(text) {
         Ok(r) if r.options == options && r.probabilities.len() == options.len() && r.probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)) => Ok(r.probabilities),
-        Ok(_) => Err(format!("the decision reply does not match the options asked: {}", short(text))),
-        Err(e) => Err(format!("unexpected decision reply ({e}): {}", short(text))),
+        Ok(_) => Err(Told::and("the decision reply does not match the options asked: ", &[], short(text))),
+        Err(e) => Err(Told::instead("unexpected decision reply: {}", &[&e.why()], format!("unexpected decision reply ({e}): {}", short(text)))),
     };
     Decision { probabilities, prompt_tokens, completion_tokens, thought, reasoning }
 }
@@ -1477,7 +1478,7 @@ fn short(text: &str) -> String {
 impl Classifier for NovitaClassifier {
     fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
         if self.api_key.trim().is_empty() {
-            return Err(failed(Spent::Nothing, format!("no key for the decision endpoint at {}: nothing was sent", place_of(&self.url))));
+            return Err(failed(Spent::Nothing, Told::ours("no key for the decision endpoint at {}: nothing was sent", &[&Named(place_of(&self.url))])));
         }
         let body = decide_body(&self.model, content, question, ask, thinking)?;
         let timeout = if thinking.is_some() { 180 } else { 60 };
@@ -1487,11 +1488,11 @@ impl Classifier for NovitaClassifier {
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
-            .with_context(|| format!("calling the decision endpoint {}", self.url))?;
+            .with_context(|| Told::ours("calling the decision endpoint {}", &[&Named(&self.url)]))?;
         let status = resp.status();
         let text = resp.text()?;
         if !status.is_success() {
-            return Err(failed(spent_at(status), format!("decision request failed ({status}): {}", short(&text))));
+            return Err(failed(spent_at(status), Told::and("decision request failed ({}): ", &[&status], short(&text))));
         }
         Ok(read_decision(&text, &ask.options()))
     }
@@ -1717,6 +1718,23 @@ mod tests {
         assert!(e.starts_with("`claude` failed (exit code 2): not logged in xxx") && e.len() < 360, "{e}");
         let out = ProgramOutput { stdout: "not json".into(), stderr: String::new(), code: Some(0) };
         assert!(agent(CliFlavour::ClaudeCode, None, Ok(out)).complete_json("s", "u").unwrap_err().to_string().contains("no JSON result"));
+    }
+
+    /// What the log says of an agent's failure: its exit code and kind, our
+    /// own words in full, and never the agent's.
+    #[test]
+    fn an_agents_failure_is_logged_by_its_kind() {
+        let said = |stdout: &str, stderr: &str, code| {
+            let out = ProgramOutput { stdout: stdout.into(), stderr: stderr.into(), code: Some(code) };
+            format!("{:?}", agent(CliFlavour::ClaudeCode, None, Ok(out)).complete_json("s", "u").unwrap_err().why())
+        };
+        assert_eq!(said("", "", 1), "Why(\"`claude` failed (exit code 1): no error output; is it logged in on the server's machine?\")");
+        assert_eq!(said("", "PLANTED: not logged in", 1), "Why(\"`claude` failed (exit code 1): it reads like: not logged in (a text of 22 characters, not logged)\")");
+        assert_eq!(said(r#"{"subtype":"error_max_turns"}"#, "", 0), "Why(\"`claude` failed (exit code 0): error_max_turns\")");
+        assert_eq!(said(r#"{"type":"system","x":"PLANTED"}"#, "", 0), "Why(\"`claude` sent no JSON result: its output ended without one\")");
+        assert_eq!(said("PLANTED", "", 0), "Why(\"`claude` sent no JSON result: of no kind known here (a text of 7 characters, not logged)\")");
+        let gone = agent(CliFlavour::ClaudeCode, None, Err(ProgramFailure::TimedOut("PLANTED".into()))).complete_json("s", "u").unwrap_err();
+        assert!(format!("{:?}", gone.why()).contains("gave no answer within") && !format!("{:?}", gone.why()).contains("PLANTED"));
     }
 
     /// Claude Code 2.1.354's output, cut down: its ids replaced, the events
@@ -2238,7 +2256,7 @@ mod tests {
         // A reply for other options: a reply (it may be billed), unusable.
         let (url, seen) = serve_once("200 OK", r#"{"options":["true","false"],"probabilities":[0.9,0.1],"usage":{"prompt_tokens":70}}"#);
         let d = classifier_at(url).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap();
-        assert!(d.probabilities.unwrap_err().contains("does not match the options asked"));
+        assert!(d.probabilities.unwrap_err().to_string().contains("does not match the options asked"));
         assert_eq!(d.prompt_tokens, Some(70));
         seen.join().unwrap();
         // Nobody there: an error that names the endpoint.

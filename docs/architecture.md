@@ -10,6 +10,7 @@ src/
   platform/        0  knows no code, no diff, no finding, no tool by name
     provider.rs       the ChatModel trait; the OpenAI-compatible API; Claude Code and OpenCode headless;
                       the Classifier trait (the decision model: Novita's decision endpoint)
+    log.rs            the server's log: what a line may hold, both formats, never in the way of the work
     limits.rs         a subscription's limits, as Claude Code's output reports them (every field optional)
     prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
     usage.rs          counting what calls used; prices and cost
@@ -45,10 +46,11 @@ src/
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/access.rs 4  who asks and what a route needs: Role, Route, Actor, Note
+  server/counters.rs 4 what was counted since the start, for the metrics: Counters
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs limits.rs webhooks.rs signed.rs replies.rs withdrawals.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
-    insights/         mod.rs api.rs model.rs outcomes.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs limits.rs observed.rs webhooks.rs signed.rs replies.rs withdrawals.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
+    insights/         mod.rs api.rs model.rs outcomes.rs metrics.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)
     learnings/        mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what a repository's team dismissed)

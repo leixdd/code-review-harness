@@ -3,6 +3,7 @@
 
 use super::model::{CheckedJobs, CheckedRules, Progress, QueuedPull, RepositorySettings, StoredRequest};
 use crate::platform::limits::Reading;
+use crate::platform::log;
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
 use crate::shared::ceiling::Ceiling;
@@ -592,7 +593,7 @@ pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, pro
             Ok(first) => Some((first, s.earlier_id.as_str())),
             // No withdrawal is of it: `withdrawals::confirmed` reads the id the same way.
             Err(_) => {
-                eprintln!("review {id}: finding {} is said to be reported first by \"{}\", which is no review's id", s.finding_id, s.review_id.escape_debug());
+                log::warn("review.first_not_known", "a finding is said to be reported first by what is no review's id").review(id).finding(&s.finding_id).write();
                 None
             }
         })

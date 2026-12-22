@@ -3,7 +3,8 @@
 //! never through a shell, and a revision is checked before use so it can
 //! never be read as an option.
 
-use anyhow::{bail, Context, Result};
+use crate::platform::log::{instead, ours, told, Named, Told};
+use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::Command;
 
@@ -17,7 +18,7 @@ pub fn check_revision(rev: &str) -> Result<()> {
         && !rev.contains("..")
         && rev.chars().all(|c| c.is_ascii_alphanumeric() || "._-/@^~{}".contains(c));
     if !ok {
-        bail!("\"{rev}\" is not a branch, tag or commit this tool accepts");
+        return Err(instead("a revision is not a branch, tag or commit this tool accepts", &[], format!("\"{rev}\" is not a branch, tag or commit this tool accepts")));
     }
     Ok(())
 }
@@ -40,9 +41,9 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
-        .context("starting git (is it installed and on the PATH?)")?;
+        .context(Told::ours("starting git (is it installed and on the PATH?)", &[]))?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
+        return Err(told("git {} failed: ", &[&Named(args.first().copied().unwrap_or(""))], String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -64,19 +65,19 @@ pub fn run_with_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("starting git (is it installed and on the PATH?)")?;
+        .context(Told::ours("starting git (is it installed and on the PATH?)", &[]))?;
     // Written from its own thread, so a large answer cannot block the write.
-    let mut stdin = child.stdin.take().context("git's standard input")?;
+    let mut stdin = child.stdin.take().context(Told::ours("git's standard input", &[]))?;
     let input = input.to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().context("waiting for git")?;
+    let out = child.wait_with_output().context(Told::ours("waiting for git", &[]))?;
     let written = writer.join();
     // git's own failure first: it explains a write it stopped reading.
     if !out.status.success() {
-        bail!("git {} failed: {}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim());
+        return Err(told("git {} failed: ", &[&Named(args.first().copied().unwrap_or(""))], String::from_utf8_lossy(&out.stderr).trim()));
     }
     // An answer to part of the input is no answer.
-    written.map_err(|_| anyhow::anyhow!("writing to git's standard input stopped unexpectedly"))?.context("writing to git's standard input")?;
+    written.map_err(|_| ours("writing to git's standard input stopped unexpectedly", &[]))?.context(Told::ours("writing to git's standard input", &[]))?;
     Ok(out.stdout)
 }
 

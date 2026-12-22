@@ -5,6 +5,7 @@
 use super::check::{blocks, hunk_for, said, Beside};
 use super::instructions::{DECLARATION, QUESTION, SHOWN};
 use super::settings::DecisionSettings;
+use crate::platform::log::{self, Reason, Told};
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, GivenUp, Part, Thinking};
 use crate::platform::usage::ClassifierUsage;
@@ -55,10 +56,10 @@ pub fn decision_request_beside(prompts: &Prompts, settings: &DecisionSettings, f
 /// The chance of yes in a yes/no reply: exactly two probabilities (the
 /// options are false, true), each a finite number from 0 to 1. Anything
 /// else is an unusable reply, asked again like a failed call.
-fn chance_of_yes(p: &[f64]) -> Result<f64, String> {
+fn chance_of_yes(p: &[f64]) -> Result<f64, Told> {
     match p {
         [no, yes] if [no, yes].iter().all(|x| x.is_finite() && (0.0..=1.0).contains(*x)) => Ok(*yes),
-        _ => Err(format!("the decision reply's probabilities are not two chances from 0 to 1: {p:?}")),
+        _ => Err(Told::instead("the decision reply's probabilities are not two chances from 0 to 1", &[], format!("the decision reply's probabilities are not two chances from 0 to 1: {p:?}"))),
     }
 }
 
@@ -127,13 +128,13 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
         let answer = match classifier.decide(&req.content, &req.question, &req.ask, req.thinking) {
             Ok(d) => {
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
-                d.probabilities.and_then(|p| chance_of_yes(&p)).map(|p| (p, d.reasoning))
+                d.probabilities.and_then(|p| chance_of_yes(&p)).map(|p| (p, d.reasoning)).map_err(|e| (e.why(), e.to_string()))
             }
             // Never sent: not a failed call, and not asked again.
             Err(e) if e.is::<GivenUp>() => return not_checked(format!("The check was not made: {e}.")),
             Err(e) => {
                 usage.failed_calls += 1;
-                Err(format!("{e:#}"))
+                Err((e.why(), format!("{e:#}")))
             }
         };
         match answer {
@@ -141,9 +142,9 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
                 let reason = reasoning.as_deref().and_then(reasoning_reason).unwrap_or_else(|| numeric_reason(p, settings));
                 return Check { verdict: verdict(p, settings), confidence: None, reason, probability: Some(p), by: CheckedBy::Decision };
             }
-            Err(e) => {
+            Err((why, e)) => {
                 if attempt < DECISION_ATTEMPTS {
-                    eprintln!("  decision request failed (attempt {attempt}), retrying: {e}");
+                    log::warn("model.request_failed", "a decision request failed and is asked again").word("job", "check").attempt(attempt).reason(&why).say(|| format!("  decision request failed (attempt {attempt}), retrying: {e}"));
                     usage.retries += 1;
                 }
                 last_error = e;
@@ -255,7 +256,7 @@ mod tests {
         let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
         assert_eq!((c.verdict, usage.calls, usage.failed_calls), (Verdict::Rejected, 1, 1));
         // An unusable reply, then a failure: two attempts, no third.
-        let unusable = Ok(Decision { probabilities: Err("the decision reply does not match the options asked".into()), prompt_tokens: Some(500), completion_tokens: None, thought: false, reasoning: None });
+        let unusable = Ok(Decision { probabilities: Err(Told::ours("the decision reply does not match the options asked", &[])), prompt_tokens: Some(500), completion_tokens: None, thought: false, reasoning: None });
         let cls = canned(vec![unusable, Err(anyhow!("timed out")), yes(0.9, None)]);
         let mut usage = ClassifierUsage::default();
         let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);

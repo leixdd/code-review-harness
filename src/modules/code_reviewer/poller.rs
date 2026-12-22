@@ -35,6 +35,7 @@
 
 use super::model::{self, Trigger};
 use super::{check, db, limits, notify, replies, webhooks, ReviewerState};
+use crate::platform::log;
 use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
     let repositories = match db::auto_repositories(&state.pool).await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("automatic review: reading the repositories failed: {e}");
+            log::error("poll.read_failed", "the repositories could not be read").reason(e).write();
             return;
         }
     };
@@ -66,16 +67,18 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
         changed
     };
     if changed {
-        if let Some(why) = &paused {
-            eprintln!("automatic review: {why}");
+        if paused.is_some() {
+            log::warn("poll.paused", "automatic review is paused: the repositories' pages say why").write();
         } else {
-            eprintln!("automatic review: going on again");
+            log::info("poll.resumed", "automatic review goes on again").write();
         }
         for repository in &repositories {
             state.events.publish("repository.changed", notify::repository(repository.id));
         }
     }
     if paused.is_some() {
+        // One for each repository, as every other look is counted.
+        repositories.iter().for_each(|_| state.counters.poll("paused"));
         return;
     }
     let quiet = webhooks::left_out(state).await;
@@ -83,9 +86,15 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
         let look = webhooks::look_begins(state, repository.id).await;
         let outcome = one(state, &repository).await.map(|n| n.queued.len());
         look.ended(state, matches!(outcome, Ok(0))).await;
+        state.counters.poll(match &outcome {
+            Ok(0) => "nothing_new",
+            Ok(_) => "queued",
+            Err(_) => "failed",
+        });
+        log::debug("poll.looked", "a repository was looked at").repository(&repository.full_name).word("status", if outcome.is_ok() { "done" } else { "failed" }).write();
         if let Ok(n) = outcome {
             if n > 0 {
-                eprintln!("automatic review: queued {n} pull request(s) of {}", repository.full_name);
+                log::info("poll.queued", "pull requests were queued").repository(&repository.full_name).count("reviews", n as u64).write();
             }
         }
         let queued = *outcome.as_ref().unwrap_or(&0);
@@ -96,7 +105,7 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
                     state.events.publish("repository.changed", notify::repository(repository.id));
                 }
             }
-            Err(e) => eprintln!("automatic review: saving the look at {} failed: {e}", repository.full_name),
+            Err(e) => log::error("poll.write_failed", "saving a look failed").repository(&repository.full_name).reason(e).write(),
         }
     }
 }
@@ -112,8 +121,17 @@ pub(super) async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryR
     let (host, name) = (state.config.github(), repository.full_name.clone());
     let pulls = tokio::task::spawn_blocking(move || list_pull_requests::list(&host, &name))
         .await
-        .map_err(|e| format!("Listing the pull requests stopped unexpectedly: {e}"))?
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| {
+            log::error("poll.stopped", "listing the pull requests stopped unexpectedly").repository(&repository.full_name).reason(&e).write();
+            format!("Listing the pull requests stopped unexpectedly: {e}")
+        })?
+        .map_err(|e| {
+            let why = format!("{e:#}");
+            // Once for each reason: GitHub may be away for hours.
+            let line = if repository.last_error.as_deref() == Some(why.as_str()) { log::debug } else { log::warn };
+            line("poll.github_failed", "the pull requests could not be read").repository(&repository.full_name).reason(&e).write();
+            why
+        })?;
     queue_new(state, repository, &pulls).await
 }
 
@@ -137,12 +155,12 @@ pub(super) struct Found {
 pub(super) async fn queue_new(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, pulls: &[PullRequest]) -> Result<Found, String> {
     let Some(since) = repository.auto_since else { return Ok(Found::default()) };
     let reviewed = db::reviewed_numbers(&state.pool, repository.id).await.map_err(|e| {
-        eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
+        log::error("poll.read_failed", "a repository's reviews could not be read").repository(&repository.full_name).reason(e).write();
         "Reading this repository's reviews failed.".to_string()
     })?;
     let history = if repository.review_new_commits {
         db::pull_history(&state.pool, repository.id).await.map_err(|e| {
-            eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
+            log::error("poll.read_failed", "a repository's reviews could not be read").repository(&repository.full_name).reason(e).write();
             "Reading this repository's reviews failed.".to_string()
         })?
     } else {
@@ -164,7 +182,7 @@ pub(super) async fn queue_new(state: &Arc<ReviewerState>, repository: &db::Repos
             Ok(db::Queued::InFlight) => in_flight = true,
             Ok(db::Queued::NothingNew(_)) => {}
             Err(e) => {
-                eprintln!("automatic review: queueing #{} of {} failed: {e}", q.number, repository.full_name);
+                log::error("poll.queue_failed", "queueing a pull request failed").repository(&repository.full_name).pull(q.number).reason(e).write();
                 failed = Some(format!("Queueing pull request #{} failed.", q.number));
                 break;
             }

@@ -1,8 +1,9 @@
 use super::draft::{Draft, DraftComment, FOOTER_START};
 use super::section::with_section;
+use crate::platform::log::{instead, Reason};
 use crate::shared::github::{host_status, may_be_done, GitHost};
 use crate::shared::types::{InlineComment, PostedReview, ReviewPost};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -82,10 +83,10 @@ fn post(host: &dyn GitHost, repo: &str, number: u64, review: &ReviewPost) -> Res
             Err(why) => unread = Some(why),
         }
     }
-    Err(anyhow!(match unread {
-        None => format!("{e} The review was looked for on the pull request and is not there."),
-        Some(why) => format!("{e} The review may be on the pull request all the same, and looking for it failed ({why}): look there before posting it again."),
-    }))
+    Err(match unread {
+        None => instead("{} The review was looked for and is not there.", &[&e.why()], format!("{e} The review was looked for on the pull request and is not there.")),
+        Some(why) => instead("{} Looking for the review failed: {}", &[&e.why(), &why.why()], format!("{e} The review may be on the pull request all the same, and looking for it failed ({why}): look there before posting it again.")),
+    })
 }
 
 /// Sends the draft as one review that only comments, against `commit_id`

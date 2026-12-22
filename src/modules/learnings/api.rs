@@ -41,7 +41,7 @@ async fn applied(state: &LearningsState, mut repositories: Vec<String>) -> Resul
     repositories.dedup();
     match &state.reviews {
         Some(_) if repositories.is_empty() => Ok(Some(Vec::new())),
-        Some(r) => (r.applied)(repositories).await.map(Some).map_err(|e| ApiError::internal("reading what the learnings held back", format!("{e:#}"))),
+        Some(r) => (r.applied)(repositories).await.map(Some).map_err(|e| ApiError::internal("reading what the learnings held back", e)),
         None => Ok(None),
     }
 }
@@ -71,7 +71,7 @@ pub async fn list(State(state): AppState, Query(q): Query<HashMap<String, String
     let rows = db::list(&state.pool, repository, review).await?;
     let did = applied(&state, rows.iter().map(|r| r.repository.to_lowercase()).collect()).await?;
     let connected = match &state.reviews {
-        Some(r) => Some((r.connected)().await.map_err(|e| ApiError::internal("reading the connected repositories", format!("{e:#}")))?),
+        Some(r) => Some((r.connected)().await.map_err(|e| ApiError::internal("reading the connected repositories", e))?),
         None => None,
     };
     let known = connected.is_some();
@@ -97,7 +97,7 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
 async fn from_finding(state: &LearningsState, review: Uuid, finding: &str, n: &NewLearning) -> Result<New, ApiError> {
     let mut found = (reviews(state)?.finding)(review, finding.to_string())
         .await
-        .map_err(|e| ApiError::internal("reading the review", format!("{e:#}")))?
+        .map_err(|e| ApiError::internal("reading the review", e))?
         .ok_or_else(|| ApiError::not_found("finished review"))?;
     let finding = found.finding.take().ok_or_else(|| ApiError::not_found("finding"))?;
     model::from_finding(review, found, finding, n).map_err(ApiError::bad_request)
@@ -113,7 +113,7 @@ async fn by_hand(state: &LearningsState, actor: &Actor, n: &NewLearning) -> Resu
     if !model::repository_ok(name) {
         return Err(ApiError::bad_request("Give review_id and finding_id, or repository (owner/name) and title."));
     }
-    let connected = (reviews(state)?.connected)().await.map_err(|e| ApiError::internal("reading the connected repositories", format!("{e:#}")))?;
+    let connected = (reviews(state)?.connected)().await.map_err(|e| ApiError::internal("reading the connected repositories", e))?;
     let Some(name) = connected.into_iter().find(|r| r.eq_ignore_ascii_case(name)) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, format!("{name} is not a connected repository: connect it on the Repositories page first.")));
     };

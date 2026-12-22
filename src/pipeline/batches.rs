@@ -7,6 +7,7 @@
 //! ones are tried.
 
 use super::budget::{refused, Batch, Metered, Size};
+use crate::platform::log;
 use crate::platform::provider::ChatModel;
 use crate::platform::usage::ChatUsage;
 use crate::shared::types::DiffFile;
@@ -144,7 +145,9 @@ pub(super) fn send<'a>(queue: &mut Queue, metered: Option<&Metered<'a>>, model: 
             let request = queue.waiting.pop_front().expect("the next one was just looked at");
             under_way += 1;
             let tx = tx.clone();
+            let review = log::about_now();
             s.spawn(move || {
+                let _review = review.here();
                 let mut used = ChatUsage::default();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let r = match &own {

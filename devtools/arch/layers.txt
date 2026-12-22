@@ -15,6 +15,7 @@
 platform/usage 0       # counting what calls used; prices and cost
 platform/limits 0      # a subscription's limits, as a command-line agent's output reports them
 platform/provider 0    # the model trait, the API model, the command-line agents
+platform/log 0         # the server's log: what a line may hold, both formats, never in the way of the work
 platform/prompts 0     # the prompt engine: files, comments, placeholders, fingerprint
 
 # 1. Shared (src/shared/): plain data types, running git, a git host's API.
@@ -89,11 +90,12 @@ pipeline/jobs 3      # a model choice per job: provider, model, effort, base URL
 # (src/server/http.rs); what a module says about itself (src/server/module.rs);
 # the in-process event bus a module publishes to (src/server/events.rs);
 # the roles, who a request comes from and what a route needs
-# (src/server/access.rs).
+# (src/server/access.rs); the figures counted in memory (src/server/counters.rs).
 server/http 4
 server/access 4
 server/module 4
 server/events 4
+server/counters 4   # what the server counted since it started
 
 # 5. Modules (src/modules/<module>/): the features the team uses. Closed
 # and sealed: a module never imports another; where one needs another's

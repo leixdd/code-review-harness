@@ -7,7 +7,7 @@
 // tooltip says how it is known) and the +1/-1 reactions read from its posted
 // comment on GitHub. Neither ever changes the page mark. They are loaded
 // from GET /insights/reviews/{id}/outcomes and loaded again on
-// "insights.outcomes", "insights.reactions" and a follow-up's
+// "insights.outcomes", "insights.reactions", "learnings.changed" and a follow-up's
 // "review.finished".
 //
 //   const fb = feedbackFor(reviewId);   // on opening the review
@@ -23,6 +23,7 @@ const OUTCOME = {
   addressed: "Lines changed afterwards",
   still_there: "Still there",
   left_as_is: "Left as is",
+  dismissed: "Dismissed",
   unknown: "Outcome unknown",
 };
 
@@ -107,6 +108,10 @@ export function feedbackFor(reviewId) {
   function heardOutcomes(d) {
     if (d && samePull(d.repository, d.pull_number)) loadOutcomes();
   }
+  // A finding turned down, or that taken back, in this repository.
+  function heardLearnings(d) {
+    if (drawn && d && pull && String(d.repository).toLowerCase() === String(pull.repository).toLowerCase()) loadOutcomes();
+  }
   // This review finishing (it was opened while it ran), or a follow-up of
   // its pull request finishing, which may change what is known of its findings.
   function heardFinished(d) {
@@ -133,6 +138,7 @@ export function feedbackFor(reviewId) {
   on("insights.feedback", heard);
   on("insights.reactions", heardReactions);
   on("insights.outcomes", heardOutcomes);
+  on("learnings.changed", heardLearnings);
   on("review.finished", heardFinished);
   on("live.resync", resync);
   load();
@@ -218,6 +224,7 @@ export function feedbackFor(reviewId) {
       off("insights.feedback", heard);
       off("insights.reactions", heardReactions);
       off("insights.outcomes", heardOutcomes);
+      off("learnings.changed", heardLearnings);
       off("review.finished", heardFinished);
       off("live.resync", resync);
       views.clear();

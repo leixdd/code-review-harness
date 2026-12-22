@@ -6,6 +6,7 @@
 use super::model::{self, AccountChange, NewAccount, NewPassword, NewToken, Retention, SignIn};
 use super::throttle::{self, Attempt, Key};
 use super::{cookies, db, no_accounts, secrets, AccountsState, Caller, NewEntry, Via};
+use crate::platform::log;
 use crate::server::access::{Actor, ClientAddress, Note, Role};
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Extension, Path, Query, State};
@@ -56,6 +57,12 @@ fn too_many(secs: i64) -> Response {
     res
 }
 
+/// Someone may be guessing: a warning, without the name, which can be a
+/// password typed in the wrong field.
+fn refused(message: &'static str, address: std::net::IpAddr) -> log::Line {
+    log::warn("sign_in.refused", message).address(address)
+}
+
 /// `POST /api/session` `{name, password}`, open to anyone: signs in and
 /// sets the session cookie (a new id every time). An unknown name, a
 /// disabled account and a wrong password get the same answer after the
@@ -92,6 +99,7 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
                 if *key != keys[0] {
                     throttle::forgive(&state.pool, &keys[0], own[0]).await?;
                 }
+                refused("a sign-in was refused: too many failed before it", address).count("wait_secs", secs).write();
                 return Ok(too_many(secs));
             }
         }
@@ -108,6 +116,7 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
         let target = account.map(|a| a.name).unwrap_or_else(|| model::NO_ACCOUNTS_NAME.into());
         let detail = own.iter().flatten().max().map(|t| format!("the next try has to wait {}", wait_words(throttle::secs_until(*t)))).unwrap_or_default();
         super::record(&state, NewEntry { target, detail, ..entry("sign_in.failed") }).await;
+        refused("a sign-in was refused: the name or the password is not right", address).write();
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, model::NOT_RIGHT));
     };
     for (key, own) in keys.iter().zip(own) {
@@ -420,9 +429,20 @@ pub async fn set_retention(State(state): AppState, note: Note, ApiJson(new): Api
     note.detail(&changed);
     // Saved already, so a failure here is not the answer: the hourly sweep
     // does it.
-    let removed = db::sweep_audit(&state.pool).await.map_err(|e| eprintln!("accounts: removing audit entries past the new retention failed: {e}")).ok();
+    let removed = db::sweep_audit(&state.pool).await.map_err(|e| log::warn("audit.sweep_failed", "removing audit entries past the new retention failed").reason(e).write()).ok();
     if let Some(n) = removed.filter(|n| *n > 0) {
         note.detail(format!("{changed}; {n} older entries removed"));
     }
     Ok(Json(json!({"keep_days": days, "removed": removed})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_sign_in_is_a_warning() {
+        let setup = log::Setup { level: log::Level::Warn, format: log::Format::Text, redact: |_| 0, describe: |_| None };
+        assert!(refused("m", "198.51.100.7".parse().unwrap()).as_written(&setup).contains(" WARN  sign_in.refused m address=198.51.100.7"));
+    }
 }

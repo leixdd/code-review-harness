@@ -114,6 +114,57 @@ GitHub's addresses change and are listed at `https://api.github.com/meta` (`hook
 
 If GitHub shows **401** for its deliveries, the secrets differ; **404**, no secret is set on the server; **400**, the content type is not `application/json`; **413**, the event was over 1 MB, and polling takes the pull request.
 
+## Metrics and logs
+
+**Metrics** (decision 0044): `GET /api/metrics/prometheus`. Prometheus signs in with an API token, as any other program. Make an account of its own with the role `viewer`, sign in as it, make a token on "Your account", and put it alone in a file only Prometheus can read. The token reads everything a viewer can, findings included, not only the metrics: treat it so, and revoke it on that page when it is not used any more.
+
+```yaml
+scrape_configs:
+  - job_name: reviewer
+    scheme: https
+    metrics_path: /api/metrics/prometheus
+    scrape_interval: 30s
+    scrape_timeout: 25s
+    authorization:
+      credentials_file: /etc/prometheus/reviewer-token
+    static_configs:
+      - targets: ["reviews.example.com"]
+```
+
+Alerts to start from (the lines are ours; set your own):
+
+```yaml
+groups:
+  - name: reviewer
+    rules:
+      - alert: ReviewerQueueStuck
+        expr: reviewer_queue_oldest_wait_seconds > 1800 and on(instance, job) max by (instance, job) (reviewer_automatic_reviews_held) == 0
+        for: 10m
+        annotations: {summary: "A review has waited over 30 minutes and nothing holds it"}
+      - alert: ReviewerDatabaseNotRead
+        expr: max by (instance, job) (reviewer_metrics_read_failed) == 1
+        for: 5m
+        annotations: {summary: "The metrics cannot be read from the database: the server's log says why"}
+      - alert: ReviewerReviewsFailing
+        expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="failed"}[1h])) >= 3
+        annotations: {summary: "3 or more reviews failed in an hour: each one's page says why"}
+      - alert: ReviewerIncompleteRising
+        expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="incomplete"}[6h])) > 0.2 * sum by (instance, job) (increase(reviewer_reviews_finished_total[6h]))
+        for: 30m
+        annotations: {summary: "More than a fifth of the reviews were incomplete"}
+      - alert: ReviewerModelNotAnswering
+        expr: sum by (instance, job) (rate(reviewer_model_requests_total{outcome="no_answer"}[30m])) > 0.2 * sum by (instance, job) (rate(reviewer_model_requests_total[30m]))
+        for: 10m
+        annotations: {summary: "More than a fifth of the requests to a model got no answer"}
+      - alert: ReviewerLimitNear
+        expr: reviewer_subscription_used_ratio > 0.9 or (reviewer_github_rate_limit_remaining < 500 and reviewer_github_rate_limit_reset_time_seconds > time())
+        annotations: {summary: "The subscription's or GitHub's limit is nearly used up"}
+```
+
+Which job a model did is the label `model_job` (`job` is Prometheus's own): `sum by (model_job) (rate(reviewer_model_tokens_total[1h]))`. `REVIEWER_METRICS_REPOSITORIES=20` also counts reviews by repository, the first 20 by name and the rest as `other`; repository names are then readable to whoever reads your Prometheus.
+
+**Logs** go to standard error. `REVIEWER_LOG_FORMAT=json` writes one JSON object per line (`time`, `level`, `event`, `message` and fields such as `review`, `repository`, `pull`, `secs`), which Promtail, Vector, Fluent Bit or `journalctl -o cat` pass on as they are; `REVIEWER_LOG_LEVEL` is `error`, `warn`, `info` (the default) or `debug`, which has a line for each request. Filter on `event`: `review.failed`, `model.request_failed`, `sign_in.refused` (a warning), `stop.failed`. The field `error` says what kind of failure it was: our own sentence in full, the HTTP status or the database's code, `no connection: connection refused`, `no answer in time`, which rule a model's reply broke; of a text GitHub, a provider or an agent wrote, only what it reads like (`not logged in`, `out of credit`, `a limit was reached`) and its length. Lines about a model's requests carry the `review` they were for. A line never holds code, a prompt or an answer, a title, a comment or a secret; the whole sentence of a failed review is on its page. Two things still come out as plain text: a wrong argument or variable refused before the log starts, and what the `account` commands print.
+
 ## On the server's machine
 
 ```bash

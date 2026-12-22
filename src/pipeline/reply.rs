@@ -12,6 +12,7 @@
 
 use super::{chat_model_for, classifier, job_prices, redacted, Config, Job, JobModel};
 use crate::config::run_prompts;
+use crate::platform::log::{self, ours};
 use crate::platform::prompts::Prompts;
 use crate::platform::provider::{ChatModel, Classifier, Provider, StoredProvider};
 use crate::platform::usage::Usage;
@@ -20,7 +21,7 @@ use crate::shared::sources::skip_reason;
 use crate::shared::types::{Finding, Severity, SECRET_SOURCE};
 use crate::tools::answer_reply::{self, Asked, Code, Decision, Evidence, Said};
 use crate::tools::post_review;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 
 /// The tool's name in the usage.
 pub const TOOL: &str = "answer-reply";
@@ -122,8 +123,8 @@ pub fn decide(asked: &Asked, prompts: &Prompts, models: Models, usage: &mut Usag
                 Ok(p) if p >= answer_reply::withdraw_at(prompts) => Outcome::Withdrawn { text, evidence, chance: Some(p) },
                 Ok(p) => Outcome::Kept { text, stands: Stands::SecondLook(p) },
                 Err(why) => {
-                    eprintln!("  the second look at a withdrawal gave no answer: {why}");
-                    Outcome::Kept { text, stands: Stands::NotChecked(why) }
+                    log::warn("reply.not_checked", "the second look at a withdrawal gave no answer, so the finding stands").reason(&why).write();
+                    Outcome::Kept { text, stands: Stands::NotChecked(format!("{why:#}")) }
                 }
             }
         }
@@ -132,9 +133,9 @@ pub fn decide(asked: &Asked, prompts: &Prompts, models: Models, usage: &mut Usag
 
 /// The job as it runs, or why it cannot, as a sentence.
 fn job(config: &Config) -> Result<&JobModel> {
-    let j = config.jobs.get(Job::Reply).ok_or_else(|| anyhow!("the reply job was not resolved"))?;
+    let j = config.jobs.get(Job::Reply).ok_or_else(|| ours("the reply job was not resolved", &[]))?;
     match &j.problem {
-        Some(p) => Err(anyhow!("{p}")),
+        Some(p) => Err(super::cannot_run(Job::Reply.name(), p)),
         None => Ok(j),
     }
 }
@@ -191,7 +192,7 @@ pub fn answer(asked: &Asked, config: &Config) -> (Result<Outcome>, Usage) {
 
 fn run(asked: &Asked, config: &Config, usage: &mut Usage) -> Result<Outcome> {
     let job = job(config)?;
-    let chat = chat_model_for(job, config).ok_or_else(|| anyhow!("the reply job needs a chat model"))?;
+    let chat = chat_model_for(job, config).ok_or_else(|| ours("the reply job needs a chat model", &[]))?;
     // `None`: the second look is on a chat model, which is not asked twice.
     let second = classifier(config)?;
     let prompts = run_prompts::load(&config.prompts_dir);
@@ -288,7 +289,7 @@ mod tests {
             *self.1.lock().unwrap() += 1;
             match self.0 {
                 Some(p) => Ok(crate::platform::provider::Decision { probabilities: Ok(vec![1.0 - p, p]), prompt_tokens: Some(5), completion_tokens: None, thought: false, reasoning: None }),
-                None => Err(anyhow!("down")),
+                None => Err(anyhow::anyhow!("down")),
             }
         }
     }

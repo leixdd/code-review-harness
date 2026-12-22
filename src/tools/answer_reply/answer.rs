@@ -1,12 +1,13 @@
 //! What is sent, and what is taken from the reply.
 
 use super::instructions::{DECLARATION, QUESTION, SHOWN, SYSTEM, TASK};
+use crate::platform::log::ours;
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed_within, json_object, Ask, ChatModel, Classifier, Part};
 use crate::platform::usage::{ChatUsage, ClassifierUsage};
 use crate::shared::types::{neutralise_tag, Finding};
 use crate::shared::unseen::cleared;
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 /// The last messages of a thread shown, and the most of each.
 pub const MAX_MESSAGES: usize = 12;
@@ -204,11 +205,11 @@ fn parse(reply: &str, asked: &Asked) -> Result<Answered> {
         Some("answer") => Decision::Answer,
         Some("withdraw") => Decision::Withdraw,
         Some("nothing") => return Ok(Answered { decision: Decision::Nothing, text: String::new(), evidence: None }),
-        _ => bail!("the reply has no \"decision\" of answer, withdraw or nothing"),
+        _ => return Err(ours("the reply has no \"decision\" of answer, withdraw or nothing", &[])),
     };
     let text: String = cleared(v["text"].as_str().unwrap_or("")).trim().to_string();
     if text.is_empty() {
-        bail!("the reply has no \"text\"");
+        return Err(ours("the reply has no \"text\"", &[]));
     }
     let evidence = if decision == Decision::Withdraw { found(&v["reason"], asked) } else { None };
     Ok(Answered { decision, text: cut(&text, MAX_ANSWER_CHARS), evidence })
@@ -234,34 +235,34 @@ pub fn second_request(prompts: &Prompts, asked: &Asked, text: &str, evidence: &E
 }
 
 /// The chance that the reason shows the finding to be wrong; asked again
-/// once. An error is a sentence, and never a yes.
-pub fn second_look(model: &dyn Classifier, prompts: &Prompts, asked: &Asked, text: &str, evidence: &Evidence, usage: &mut ClassifierUsage) -> Result<f64, String> {
+/// once. An error is never a yes.
+pub fn second_look(model: &dyn Classifier, prompts: &Prompts, asked: &Asked, text: &str, evidence: &Evidence, usage: &mut ClassifierUsage) -> Result<f64> {
     let (shown, question) = second_request(prompts, asked, text, evidence);
     let content = [Part::Text(shown)];
-    let mut last = String::new();
+    let mut last = None;
     for attempt in 1..=ATTEMPTS {
         let answer = match model.decide(&content, &question, &Ask::YesNo, None) {
             Ok(d) => {
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
-                d.probabilities.and_then(|p| match p[..] {
+                d.probabilities.map_err(Into::into).and_then(|p| match p[..] {
                     [no, yes] if [no, yes].iter().all(|x: &f64| x.is_finite() && (0.0..=1.0).contains(x)) => Ok(yes),
-                    _ => Err("the decision reply is not two chances from 0 to 1".into()),
+                    _ => Err(ours("the decision reply is not two chances from 0 to 1", &[])),
                 })
             }
             Err(e) => {
                 usage.failed_calls += 1;
-                Err(format!("{e:#}"))
+                Err(e)
             }
         };
         match answer {
             Ok(p) => return Ok(p),
-            Err(e) => last = e,
+            Err(e) => last = Some(e),
         }
         if attempt < ATTEMPTS {
             usage.retries += 1;
         }
     }
-    Err(last)
+    Err(last.unwrap_or_else(|| ours("the decision model was not asked", &[])))
 }
 
 #[cfg(test)]

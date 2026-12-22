@@ -21,6 +21,7 @@
 //! is handed. `live` (here, layer 6) serves that bus as `GET /api/events`.
 
 pub mod access;
+pub mod counters;
 pub mod events;
 pub mod guard;
 pub mod http;
@@ -29,6 +30,7 @@ pub mod migrate;
 pub mod module;
 pub mod pages;
 
+use crate::platform::log;
 use crate::modules::{accounts, code_reviewer, costs, guidelines, insights, learnings};
 use crate::pipeline::Config;
 use access::{Automatic, Log, Role, Route};
@@ -139,6 +141,8 @@ pub struct Settings {
     pub modules_dir: PathBuf,
     /// The evaluation set a calibration run reviews (`REVIEWER_EVAL_DIR`).
     pub eval_dir: PathBuf,
+    /// Repositories the metrics count by name (`REVIEWER_METRICS_REPOSITORIES`; 0: none).
+    pub metrics_repositories: usize,
 }
 
 /// What the router is put together from.
@@ -177,7 +181,7 @@ pub fn router(parts: Parts) -> Router {
             app.merge(pages::app_routes(&web_dir, &page_paths, &module_webs))
         }
     };
-    app.layer(middleware::map_response(not_in_a_frame))
+    app.layer(middleware::map_response(not_in_a_frame)).layer(middleware::from_fn(guard::told))
 }
 
 /// The shell's own routes. The events carry ids and names a viewer may read.
@@ -247,6 +251,17 @@ pub async fn account_command(database_url: &str, command: accounts::command::Com
     accounts::command::run(&pool, command).await
 }
 
+/// Starts the server's log (`platform/log`) with what it needs of the
+/// layers above it: the secret scanner's redaction, and what may be said of
+/// a git host's error (its status; not its words, which can quote a title).
+pub fn start_log(level: log::Level, format: log::Format) {
+    log::install(log_setup(level, format));
+}
+
+fn log_setup(level: log::Level, format: log::Format) -> log::Setup {
+    log::Setup { level, format, redact: crate::tools::scan_secrets::redact_lines, describe: crate::shared::github::status_only }
+}
+
 /// What the server does by itself, for the audit log.
 fn automatic(accounts: Arc<accounts::AccountsState>) -> Automatic {
     Arc::new(move |action, target, detail| {
@@ -258,7 +273,7 @@ fn automatic(accounts: Arc<accounts::AccountsState>) -> Automatic {
 pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     let pool = connect(&settings.database_url).await?;
     let enabled = settings.modules.clone();
-    eprintln!("Modules on: {}", enabled.names());
+    log::info("start.modules", "modules on").setting("modules", &enabled.names()).write();
     migrate::run(&pool, &enabled.modules().collect::<Vec<_>>()).await.context("running migrations")?;
     let front = settings.front.clone();
     let https = front.public_url.as_ref().is_some_and(|p| p.https);
@@ -296,25 +311,31 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
         states_mins: settings.pull_states_mins,
     });
     let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone())), reviews_on.then(|| replies_between(pool.clone()))));
+    let counters = counters::Counters::new(settings.metrics_repositories);
     let code_reviewer = if reviews_on {
         let gate = costs.clone().map(auto_gate);
         let webhooks = code_reviewer::WebhookSetup { secrets: settings.webhook_secrets, public_origin: front.public_url.as_ref().map(|p| p.origin.clone()) };
-        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir, gate, automatic(accounts.clone()), webhooks).await?;
+        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir, gate, automatic(accounts.clone()), webhooks, counters.clone()).await?;
         Some(state)
     } else {
         None
     };
-    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone())), reads));
-    eprintln!("reviewer-server listening on http://{at}, checkouts in {}", settings.repos_dir.display());
+    let handed = insights::Handed {
+        dismissed: enabled.has(learnings::MODULE.id).then(|| dismissed_for_insights(pool.clone())),
+        counters: reviews_on.then_some(counters),
+        subscription: code_reviewer.clone().map(subscription_for_insights),
+    };
+    let insights = enabled.has(insights::MODULE.id).then(|| insights::start(pool.clone(), events.clone(), code_reviewer.as_ref().map(|_| reviews_for_insights(pool.clone())), reads, handed));
+    log::info("start.listening", "reviewer-server listening").setting("address", &format!("http://{at}")).setting("checkouts", &settings.repos_dir.display().to_string()).write();
     if settings.web_dir.is_none() {
-        eprintln!("Serving the API only (REVIEWER_WEB_DIR=none): no page");
+        log::info("start.api_only", "serving the API only (REVIEWER_WEB_DIR=none): no page").write();
     }
     let door = Door::Accounts(accounts.clone());
     let app = router(Parts { enabled, events, code_reviewer, insights, costs, guidelines: guidelines_state, learnings: learnings_state, accounts: Some(accounts), door, front, web_dir: settings.web_dir, modules_dir: settings.modules_dir });
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
-            eprintln!("Shutting down; running reviews are requeued at the next start");
+            log::info("stop.asked", "shutting down; running reviews are requeued at the next start").write();
         })
         .await?;
     Ok(())
@@ -324,16 +345,16 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
 /// reach it.
 fn say_how_reached(at: std::net::SocketAddr, front: &Front, any_account: bool) {
     if !any_account {
-        eprintln!("Sign-in: none, there is no account: whoever uses this machine can do everything. {}", accounts::FIRST_ADMIN);
+        log::warn("start.no_sign_in", "no sign-in, there is no account: whoever uses this machine can do everything").word("next", accounts::FIRST_ADMIN).write();
         return;
     }
-    eprintln!("Sign-in: needed");
+    log::info("start.sign_in", "sign-in is needed").write();
     let https = front.public_url.as_ref().is_some_and(|p| p.https);
     if !https && !at.ip().is_loopback() {
-        eprintln!("Warning: {at} is plain http, so passwords and sessions cross the network unencrypted. Put a proxy with TLS in front and set REVIEWER_PUBLIC_URL to its https address (docs/deploying.md).");
+        log::warn("start.plain_http", "plain http, so passwords and sessions cross the network unencrypted: put a proxy with TLS in front and set REVIEWER_PUBLIC_URL to its https address (docs/deploying.md)").setting("address", &at.to_string()).write();
     }
     if https && !front.behind_proxy {
-        eprintln!("Warning: REVIEWER_PUBLIC_URL is https, so a proxy is in front, but REVIEWER_BEHIND_PROXY is not set: failed sign-ins of everyone are counted under the proxy's address, and strangers can make everyone wait.");
+        log::warn("start.proxy_not_said", "REVIEWER_PUBLIC_URL is https, so a proxy is in front, but REVIEWER_BEHIND_PROXY is not set: failed sign-ins of everyone are counted under the proxy's address, and strangers can make everyone wait").write();
     }
 }
 
@@ -406,6 +427,29 @@ fn reviews_for_learnings(pool: sqlx::PgPool) -> learnings::Reviews {
             })
         }),
     }
+}
+
+/// The findings people turned down, from the learnings module, as the
+/// insights module asks for them (an outcome of their own).
+fn dismissed_for_insights(pool: sqlx::PgPool) -> insights::AskDismissed {
+    Arc::new(move |reviews| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            let list = learnings::dismissals(&pool, &reviews).await?;
+            Ok(list.into_iter().map(|(review_id, finding_id, learning, by, at)| insights::Dismissal { review_id, finding_id, what: insights::Dismissed { learning, by, at } }).collect())
+        })
+    })
+}
+
+/// The subscription's limits and what holds automatic reviews, for the metrics.
+fn subscription_for_insights(state: Arc<code_reviewer::ReviewerState>) -> insights::AskSubscription {
+    Arc::new(move || {
+        let state = state.clone();
+        Box::pin(async move {
+            let (windows, held, paused) = code_reviewer::held_now(&state).await;
+            Ok(insights::Subscription { windows, held, paused })
+        })
+    })
 }
 
 /// The code reviewer's records and queue, as the insights module asks for
@@ -484,7 +528,7 @@ mod tests {
         use tower::ServiceExt;
         // No query runs without the code reviewer: the pool is never connected.
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
-        let state = insights::start(pool, events::Events::new(), None, None);
+        let state = insights::start(pool, events::Events::new(), None, None, Default::default());
         let dir = std::env::temp_dir().join(format!("reviewer-insights-{}", std::process::id()));
         let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: dir });
         let get = |path: &'static str| {
@@ -507,6 +551,101 @@ mod tests {
         assert_eq!(get("/api/insights/reviews/00000000-0000-0000-0000-000000000000").await.0, 404);
         // The code reviewer's routes are not there.
         assert_eq!(get("/api/reviews").await.0, 404);
+    }
+
+    /// The log with what the server really hands it: the secret scanner and
+    /// the git host's errors.
+    #[test]
+    fn no_secret_title_or_forged_line_reaches_the_log_in_either_format() {
+        let key = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+        let said = format!("Validation Failed: PLANTED-TITLE x\n2026-12-22T00:00:00.000Z ERROR forged.line oh Authorization: Bearer {key}");
+        let host = || anyhow::Error::new(crate::shared::github::HostError { status: 422, message: said.clone(), rate_limited: false, retry_after: None });
+        for format in [log::Format::Text, log::Format::Json] {
+            let setup = log_setup(log::Level::Debug, format);
+            let lines = [
+                log::warn("a.b", "m").reason(host()),
+                log::warn("a.b", "m").reason(host().context(said.clone())),
+                log::warn("a.b", "m").reason(said.clone()),
+                log::warn("a.b", "m").reason(anyhow::anyhow!("{said}")),
+                log::warn("a.b", "m").repository(&said).route(&said).commit(&said),
+            ];
+            for line in lines {
+                let text = line.as_written(&setup);
+                assert_eq!(text.matches('\n').count(), 1, "{text}");
+                assert!(!text.contains("PLANTED") && !text.contains(&key) && !text.contains("forged"), "{text}");
+            }
+            // Only the status is said of the host's answer (`describe`, asked once the log is on).
+            assert_eq!((setup.describe)(host().root_cause()).as_deref(), Some("GitHub answered 422"));
+            // What the operator set is said, without a secret or a password in it.
+            let text = log::warn("a.b", "m").setting("model", &format!("key {key} at https://u:hunter2@h.example/v1?token=PLANTED\nERROR forged")).as_written(&setup);
+            assert!(!text.contains(&key) && !text.contains("hunter2") && !text.contains("PLANTED") && text.contains("h.example/v1") && text.matches('\n').count() == 1, "{text}");
+        }
+    }
+
+    /// On Postgres (as below): a finding turned down through the learnings
+    /// module's table is `dismissed` in every answer, once, beside a "wrong"
+    /// mark; with the learning gone the outcome before is back; and the
+    /// metrics in both formats.
+    #[tokio::test]
+    async fn a_dismissal_reaches_insights_through_the_shell_and_can_be_taken_back() {
+        use tower::ServiceExt;
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let _turn = THIS_MONTH.lock().await;
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        migrate::run(&pool, &[&code_reviewer::MODULE, &insights::MODULE, &learnings::MODULE]).await.unwrap();
+        let (review, learning) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let body = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let finding = |id: &str| serde_json::json!({"id": id, "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes"});
+                sqlx::query("INSERT INTO reviews (id, status, request, result, started_at, finished_at) VALUES ($1, 'done', $2, $3, now(), now())")
+                    .bind(review)
+                    .bind(serde_json::json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "o/test-dismissed", "pull_number": 3}))
+                    .bind(serde_json::json!({"status": "complete", "scope": "x", "files_reviewed": ["a.rs"], "dropped": 0, "checked": false, "skipped": [], "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null}, "findings": [finding("f-1"), finding("f-2")]}))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO finding_feedback (review_id, finding_id, mark) VALUES ($1, 'f-1', 'wrong')").bind(review).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO learnings (id, repository, title, review_id, finding_id, made_by) VALUES ($1, 'o/test-dismissed', 'T', $2, 'f-1', 'ada')").bind(learning).bind(review).execute(&pool).await.unwrap();
+                let counters = counters::Counters::new(0);
+                counters.review("complete", 12.0, None, None);
+                let handed = insights::Handed { dismissed: Some(dismissed_for_insights(pool.clone())), counters: Some(counters), subscription: None };
+                let state = insights::start(pool.clone(), events::Events::new(), Some(reviews_for_insights(pool.clone())), None, handed);
+                let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Viewer)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
+                let get = |path: String| {
+                    let app = app.clone();
+                    async move {
+                        let res = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                        let kind = res.headers().get("content-type").unwrap().to_str().unwrap().to_string();
+                        (res.status().as_u16(), kind, String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap().to_vec()).unwrap())
+                    }
+                };
+                let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+                let of = |v: &serde_json::Value, id: &str| v["outcomes"].as_array().unwrap().iter().find(|o| o["finding_id"] == id).unwrap().clone();
+                let v = json(&get(format!("/api/insights/reviews/{review}/outcomes")).await.2);
+                let (first, second) = (of(&v, "f-1"), of(&v, "f-2"));
+                assert_eq!((first["outcome"].as_str(), first["dismissed"]["by"].as_str(), first["dismissed"]["learning"].as_str()), (Some("dismissed"), Some("ada"), Some(learning.to_string().as_str())));
+                assert_eq!((second["outcome"].as_str(), second.get("dismissed")), (Some("unknown"), None));
+                let group = |v: serde_json::Value| v["by"]["repository"].as_array().unwrap().iter().find(|g| g["key"] == "o/test-dismissed").unwrap().clone();
+                let g = group(json(&get("/api/insights?days=1".into()).await.2));
+                let o = &g["outcomes"];
+                assert_eq!((o["dismissed"].as_u64(), o["dismissed_marked_wrong"].as_u64(), o["known"].as_u64(), o["unknown"].as_u64(), g["feedback"]["wrong"].as_u64()), (Some(1), Some(1), Some(1), Some(1), Some(1)));
+                let (status, kind, text) = get("/api/metrics/prometheus".into()).await;
+                assert_eq!((status, kind.as_str()), (200, "text/plain; version=0.0.4; charset=utf-8"));
+                assert!(text.contains("\nreviewer_reviews_finished_total{outcome=\"complete\"} 1\n") && text.contains("reviewer_queue_reviews{state=\"queued\"}") && !text.contains("test-dismissed"), "{text}");
+                assert_eq!(json(&get("/api/metrics".into()).await.2)["since_start"]["reviews"]["complete"].as_u64(), Some(1));
+                sqlx::query("DELETE FROM learnings WHERE id = $1").bind(learning).execute(&pool).await.unwrap();
+                let v = json(&get(format!("/api/insights/reviews/{review}/outcomes")).await.2);
+                assert_eq!((of(&v, "f-1")["outcome"].as_str(), of(&v, "f-1").get("dismissed")), (Some("unknown"), None));
+            }
+        });
+        let outcome = body.await;
+        sqlx::query("DELETE FROM learnings WHERE id = $1").bind(learning).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM finding_feedback WHERE review_id = $1").bind(review).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM reviews WHERE id = $1").bind(review).execute(&pool).await.unwrap();
+        if let Err(e) = outcome {
+            std::panic::resume_unwind(e.into_panic());
+        }
     }
 
     /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
@@ -553,7 +692,7 @@ mod tests {
                 .unwrap();
             let events = events::Events::new();
             let mut heard = events.subscribe();
-            let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())), None);
+            let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())), None, Default::default());
             let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
             let call = |method: &'static str, path: String, body: Option<&'static str>| {
                 let app = app.clone();

@@ -81,7 +81,7 @@ fn measure_the_line_on_the_decision_model() {
             p.learning.reason.clear();
         }
         let (shown, question) = request(&prompts, &p.finding(), &p.learning());
-        let answer = model.decide(&[Part::Text(shown)], &question, &Ask::YesNo, None).and_then(|d| d.probabilities.map_err(anyhow::Error::msg));
+        let answer = model.decide(&[Part::Text(shown)], &question, &Ask::YesNo, None).and_then(|d| d.probabilities.map_err(anyhow::Error::from));
         match answer {
             Ok(c) => {
                 println!("{} {:<10} {:.4} {}", p.id, p.class, c[1], p.finding.title);

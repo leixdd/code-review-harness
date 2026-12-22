@@ -1,6 +1,7 @@
 //! The filter, the question and the rule without a model.
 
 use super::instructions::{same_at, DECLARATION, QUESTION, SHOWN};
+use crate::platform::log;
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, GivenUp, Part};
 use crate::platform::usage::ClassifierUsage;
@@ -114,7 +115,7 @@ fn ask(model: &dyn Classifier, prompts: &Prompts, f: &Finding, l: &Learning, usa
         let answer = match model.decide(&content, &question, &Ask::YesNo, None) {
             Ok(d) => {
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
-                d.probabilities.and_then(|p| chance_of_yes(&p))
+                d.probabilities.map_err(|e| e.to_string()).and_then(|p| chance_of_yes(&p))
             }
             // Never sent: not a failed call, and not asked again.
             Err(e) if e.is::<GivenUp>() => return Err(e.to_string()),
@@ -203,12 +204,14 @@ pub fn compare_all(with: Option<&dyn Classifier>, prompts: &Prompts, findings: &
     }
     on_ask();
     let line = same_at(prompts);
+    let review = log::about_now();
     for group in near.chunks(AT_ONCE) {
         let answers: Vec<(Closest, ClassifierUsage)> = std::thread::scope(|s| {
             let handles: Vec<_> = group
                 .iter()
                 .map(|(f, near)| {
                     s.spawn(move || {
+                        let _review = review.here();
                         let mut used = ClassifierUsage::default();
                         let answer = best(model, prompts, f, near, line, &mut used);
                         (answer, used)

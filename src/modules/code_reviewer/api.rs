@@ -5,6 +5,7 @@
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
 use super::{check, db, limits, notify, withdrawals, ReviewerState};
 use crate::pipeline::{self, Request, Source};
+use crate::platform::log;
 use crate::platform::provider::Provider;
 use crate::server::access::Note;
 use crate::server::http::{self, ApiError, ApiJson};
@@ -63,7 +64,7 @@ pub async fn estimate(State(state): AppState, ApiJson(new): ApiJson<NewReview>) 
     let (checked, guidelines, checks) = model::check(&new).map_err(ApiError::bad_request)?;
     let request = to_request(&state, checked, guidelines, checks)?;
     // With the models and the ceilings a review started now would have.
-    let config = super::job_models::config_with_saved(&state, false).await.map_err(ApiError::bad_request)?;
+    let config = super::job_models::config_with_saved(&state, false).await.map_err(|e| ApiError::bad_request(e.to_string()))?;
     let (estimate, used) = tokio::task::spawn_blocking(move || pipeline::estimate(&request, &config))
         .await
         .map_err(|e| ApiError::internal("estimating", e))?
@@ -143,11 +144,11 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
 /// logged, and does not turn the answer into a failure.
 async fn done(state: &ReviewerState, row: db::ReviewRow) -> ReviewJson {
     let check = check::json(&state.pool, &row).await.unwrap_or_else(|e| {
-        eprintln!("review {}: reading its merge check failed: {e}", row.id);
+        log::warn("check.read_failed", "a review's merge check could not be read").review(row.id).reason(e).write();
         None
     });
     let rest = rest_now(&state.pool, &row).await.unwrap_or_else(|e| {
-        eprintln!("review {}: reading whether its rest can be reviewed failed: {e}", row.id);
+        log::warn("rest.read_failed", "whether the rest of a review can be reviewed could not be read").review(row.id).reason(&e).write();
         Some("Whether the rest can be reviewed could not be read.".into())
     });
     with_rest(ReviewJson::from_row(row, true), check, rest)
@@ -193,7 +194,7 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
             let j = super::job_models::json(&c.jobs, &c);
             (c, j)
         }
-        Err(why) => (state.config.clone(), json!({ "error": why })),
+        Err(why) => (state.config.clone(), json!({ "error": why.to_string() })),
     };
     let subscription = limits::now(state).await;
     let (provider, model) = (shown.provider, &shown.model);
@@ -247,7 +248,7 @@ pub async fn update_settings(State(state): AppState, note: Note, ApiJson(new): A
                 // Unreadable: only a change that replaces every job can be checked.
                 Err(_) if model::names_every_job(v) => Default::default(),
                 Err(why) => {
-                    eprintln!("the stored models per job cannot be read: {why}");
+                    log::error("settings.unreadable", "the stored models per job cannot be read").reason("not in the form expected").write();
                     return Err(ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("The stored models per job cannot be read ({why}). Give every job (null for the defaults) to replace them."),
@@ -287,7 +288,7 @@ pub async fn report(State(state): AppState, Path(id): Path<String>) -> Result<im
 }
 
 /// Runs a git host call off the async runtime.
-async fn on_host<T: Send + 'static>(state: &ReviewerState, what: &str, f: impl FnOnce(&dyn GitHost) -> anyhow::Result<T> + Send + 'static) -> Result<anyhow::Result<T>, ApiError> {
+async fn on_host<T: Send + 'static>(state: &ReviewerState, what: &'static str, f: impl FnOnce(&dyn GitHost) -> anyhow::Result<T> + Send + 'static) -> Result<anyhow::Result<T>, ApiError> {
     let host = state.config.github();
     tokio::task::spawn_blocking(move || f(&host)).await.map_err(|e| ApiError::internal(what, e))
 }
@@ -586,7 +587,7 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
             Ok(Ok(posted)) => {
                 refused = posted.note();
                 if let Some(note) = refused {
-                    eprintln!("posted {}: {note}", posted.html_url);
+                    log::warn("review.posted_with_note", "GitHub refused the review as it was, and took it in a simpler form").review(row.id).word("note", note).write();
                 }
                 // It is on GitHub now, whatever comes after.
                 note.target(format!("review {}", row.id));
@@ -594,8 +595,14 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
                 note.happened();
                 Ok(posted.html_url)
             }
-            Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
-            Err(e) => return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("Posting to the pull request stopped unexpectedly: {e}"))),
+            Ok(Err(e)) => {
+                log::warn("review.not_posted", "a review could not be posted").review(row.id).reason(&e).write();
+                Err(format!("Posting to the pull request failed: {e:#}"))
+            }
+            Err(e) => {
+                log::error("review.not_posted", "posting a review stopped unexpectedly").review(row.id).reason(&e).write();
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("Posting to the pull request stopped unexpectedly: {e}")));
+            }
         };
         // Written while the guard is still held: the review is free to be
         // posted again only once this is stored.
@@ -609,7 +616,7 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
                 state.events.publish(kind, data);
                 check::ended(&state, row.id).await;
             }
-            None => eprintln!("review {}: the post's outcome was not written (posted already or removed meanwhile); nothing published", row.id),
+            None => log::warn("review.post_not_written", "the post's outcome was not written (posted already or removed meanwhile); nothing published").review(row.id).write(),
         }
         // The answer is what is stored: the failure when it was written,
         // the review as it now is otherwise.
@@ -629,8 +636,8 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
     // It is posted: that is the answer, also when reading it again fails.
     let row = match (find(&state, &id).await, kept) {
         (Ok(row), _) => row,
-        (Err(_), Some(row)) => {
-            eprintln!("review {id}: it was posted, but reading it again failed");
+        (Err(e), Some(row)) => {
+            log::warn("review.read_failed", "it was posted, but reading it again failed").review(row.id).reason(&e).write();
             row
         }
         (Err(e), None) => return Err(e),

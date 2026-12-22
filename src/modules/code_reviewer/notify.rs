@@ -9,6 +9,7 @@
 
 use super::db;
 use super::model::{Progress, StoredRequest};
+use crate::platform::log;
 use crate::server::events::Events;
 use crate::shared::types::Review;
 use serde_json::{json, Value};
@@ -111,7 +112,7 @@ pub fn withdrawn(review_id: Uuid, finding_id: &str, confirmed: bool) -> Value {
 pub async fn queue_changed(pool: &PgPool, events: &Events) {
     match db::settings(pool).await {
         Ok((limit, running, queued)) => events.publish("queue.changed", queue(running, queued, limit)),
-        Err(e) => eprintln!("counting the queue for its event failed: {e}"),
+        Err(e) => log::warn("queue.count_failed", "counting the queue for its event failed").reason(e).write(),
     }
 }
 

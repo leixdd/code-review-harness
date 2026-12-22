@@ -23,6 +23,8 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#learnings).
 | `POST /learnings` | Dismiss a review's finding (`{review_id, finding_id, reason?, scope?}`), or add one by hand (`{repository, title, …}`). |
 | `GET\|PUT\|DELETE /learnings/{id}` | One; change `reason`, `scope`, `enabled`; remove. |
 
+**An outcome too.** The finding a learning was made from has the outcome `dismissed` in Insights while the learning exists, switched on or off; removing it brings the earlier outcome back (decision 0044; `dismissals`, through the shell).
+
 **Events.** `learnings.changed` `{id, repository, change: "added" | "updated" | "removed"}` after each change is written; never the text.
 
 ## Tables (migrations 5000-5999)
