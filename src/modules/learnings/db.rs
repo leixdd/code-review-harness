@@ -47,6 +47,13 @@ pub async fn list(pool: &PgPool, repository: Option<&str>, review: Option<Uuid>)
     sqlx::query_as(sql).bind(repository).bind(review).bind(MAX_ROWS).fetch_all(pool).await
 }
 
+/// The findings of these reviews that were turned down: review, finding,
+/// learning, who, when. A learning switched off still says that; one
+/// removed says nothing any more.
+pub async fn dismissals(pool: &PgPool, reviews: &[Uuid]) -> sqlx::Result<Vec<(Uuid, String, Uuid, Option<String>, DateTime<Utc>)>> {
+    sqlx::query_as("SELECT review_id, finding_id, id, made_by, created_at FROM learnings WHERE review_id = ANY($1) AND finding_id IS NOT NULL").bind(reviews).fetch_all(pool).await
+}
+
 /// Those of a repository that are switched on, as a run reads them.
 pub async fn in_force(pool: &PgPool, repository: &str) -> sqlx::Result<Vec<Row>> {
     let sql = concat!("SELECT ", columns!(), " FROM learnings WHERE lower(repository) = lower($1) AND enabled ORDER BY created_at DESC, id LIMIT $2");

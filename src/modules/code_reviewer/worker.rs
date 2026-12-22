@@ -7,8 +7,9 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{check, db, limits, model, notify, ReviewerState};
+use super::{check, db, limits, model, notify, observed, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
+use crate::platform::log;
 use crate::platform::provider::Provider;
 use crate::shared::types::Since;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +40,7 @@ pub async fn run(state: Arc<ReviewerState>) {
                 let _ = tokio::time::timeout(Duration::from_secs(5), state.queued.notified()).await;
             }
             Err(e) => {
-                eprintln!("claiming a review failed: {e}");
+                log::error("review.claim_failed", "claiming a review failed").reason(e).write();
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -54,7 +55,7 @@ async fn since_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Option<S
     let (Some(earlier), Some(head)) = (row.follows, row.since_sha.as_deref()) else { return Ok(None) };
     let unreadable = "The earlier review this one follows could not be read, so its findings could not be compared.".to_string();
     let found = db::get(&state.pool, earlier).await.map_err(|e| {
-        eprintln!("review: reading the earlier review {earlier} failed: {e}");
+        log::error("review.read_failed", "the earlier review could not be read").review(row.id).id("follows", earlier).reason(e).write();
         unreadable.clone()
     })?;
     let found = found.ok_or_else(|| unreadable.clone())?;
@@ -85,14 +86,18 @@ async fn request_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Reques
 }
 
 async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
+    let told = observed::began(&row);
     let request = request_of(state, &row).await;
     let (id, stored, post, follows, auto) = (row.id, row.request.0, row.post, row.follows, row.trigger == model::Trigger::Auto.name());
     let request = match request {
         Ok(r) => r,
         Err(why) => {
             match db::fail(&state.pool, id, &why, None, None).await {
-                Ok(()) => state.events.publish("review.failed", notify::failed(id)),
-                Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
+                Ok(()) => {
+                    state.events.publish("review.failed", notify::failed(id));
+                    told.ended(&state.counters, told.failed(None));
+                }
+                Err(e) => log::error("review.write_failed", "saving the failure failed").review(id).reason(e).write(),
             }
             notify::queue_changed(&state.pool, &state.events).await;
             return;
@@ -117,7 +122,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             };
             match saved {
                 Ok(()) => events.publish(event.0, event.1),
-                Err(e) => eprintln!("review {id}: saving its progress failed: {e}"),
+                Err(e) => log::error("review.write_failed", "saving its progress failed").review(id).reason(e).write(),
             }
         }
     });
@@ -137,7 +142,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 Ok(pipeline::Config { rules, ..c })
             }
             Err(e) => {
-                eprintln!("review {id}: reading its repository's review rules failed: {e}");
+                log::error("review.read_failed", "its repository's review rules could not be read").review(id).reason(e).write();
                 Err("This repository's review rules could not be read, so the review did not run.".to_string())
             }
         },
@@ -149,8 +154,11 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             drop(tx);
             let _ = writer.await;
             match db::fail(&state.pool, id, &why, None, None).await {
-                Ok(()) => state.events.publish("review.failed", notify::failed(id)),
-                Err(e) => eprintln!("review {id}: saving the failure failed: {e}"),
+                Ok(()) => {
+                    state.events.publish("review.failed", notify::failed(id));
+                    told.ended(&state.counters, told.failed(None));
+                }
+                Err(e) => log::error("review.write_failed", "saving the failure failed").review(id).reason(e).write(),
             }
             notify::queue_changed(&state.pool, &state.events).await;
             if let Some(file) = &stored.diff_file {
@@ -162,7 +170,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     match db::vulnerability_sources(&state.pool).await {
         Ok(sources) => config.vuln_sources = sources,
         Err(e) => {
-            eprintln!("review {id}: reading the vulnerability sources failed, so known vulnerabilities are not checked: {e}");
+            log::error("review.read_failed", "the vulnerability sources could not be read, so known vulnerabilities are not checked").review(id).reason(e).write();
             config.vuln_sources = Vec::new();
             config.vuln_sources_unreadable = Some("the settings could not be read".into());
         }
@@ -199,12 +207,15 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         match after_refusal(&result, limits::now(state).await.reached().is_some()) {
             AfterRefusal::Wait => match db::requeue_auto(&state.pool, id).await {
                 Ok(true) => {
-                    eprintln!("review {id}: the subscription's limit is reached, so it waits in the queue for the reset");
+                    if let Ok(run) = &result {
+                        told.put_back(&state.counters, run.as_ref().map_or_else(|f| &*f.usage, |done| &done.usage));
+                    }
+                    log::info("review.waits", "the subscription's limit is reached, so it waits in the queue for the reset").review(id).write();
                     notify::review_queued(&state.pool, &state.events, id, &stored, model::Trigger::Auto.name(), follows, true).await;
                     return;
                 }
                 Ok(false) => {}
-                Err(e) => eprintln!("review {id}: putting it back in the queue failed: {e}"),
+                Err(e) => log::error("review.write_failed", "putting it back in the queue failed").review(id).reason(e).write(),
             },
             AfterRefusal::Fail => result = result.map(refused_for_good),
             AfterRefusal::Keep => {}
@@ -213,6 +224,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
 
     // What to publish once the end is written.
     let mut ended: Vec<(&str, serde_json::Value)> = Vec::new();
+    let end;
     let saved = match result {
         Ok(Ok(done)) => {
             let head = done.pull.as_ref().map(|p| p.head_sha.clone());
@@ -232,7 +244,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                     }
                     Ok(Err(why)) => Some(Err(why.to_string())),
                     Err(e) => {
-                        eprintln!("review {id}: reading its repository before posting failed: {e}");
+                        log::error("review.read_failed", "its repository could not be read before posting").review(id).reason(e).write();
                         Some(Err("Not posted: whether its repository is still connected could not be read.".to_string()))
                     }
                 },
@@ -250,21 +262,28 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
             if posting.error.is_some() {
                 ended.push(("review.post_failed", notify::post_failed(id)));
             }
+            end = told.done(&done);
             db::finish(&state.pool, id, &done.review, &done.usage, &done.prompts, head.as_deref(), posting).await
         }
         Ok(Err(failure)) => {
             ended.push(("review.failed", notify::failed(id)));
+            end = told.failed(Some(&failure.usage));
             db::fail(&state.pool, id, &failure.error, Some(&failure.usage), Some(&failure.prompts)).await
         }
         Err(e) => {
             let error = format!("the review stopped unexpectedly: {e}");
             ended.push(("review.failed", notify::failed(id)));
+            log::error("review.stopped", "a review stopped unexpectedly").review(id).reason(&e).write();
+            end = told.failed(None);
             db::fail(&state.pool, id, &error, None, None).await
         }
     };
     match saved {
-        Ok(()) => ended.into_iter().for_each(|(kind, data)| state.events.publish(kind, data)),
-        Err(e) => eprintln!("review {id}: saving how it ended failed: {e}"),
+        Ok(()) => {
+            ended.into_iter().for_each(|(kind, data)| state.events.publish(kind, data));
+            told.ended(&state.counters, end);
+        }
+        Err(e) => log::error("review.write_failed", "saving how it ended failed").review(id).reason(e).write(),
     }
     notify::queue_changed(&state.pool, &state.events).await;
     // The pasted diff is not kept once its review has ended.
@@ -324,14 +343,18 @@ fn refused_for_good(ran: Ran) -> Ran {
 /// review, or why it could not be posted, as a sentence.
 async fn post_now(state: &ReviewerState, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
     let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
+    let (pull_repo, pull_number) = (pull.repo.clone(), pull.number);
     match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
         Ok(Ok(posted)) => {
             if let Some(note) = posted.note() {
-                eprintln!("posted {}: {note}", posted.html_url);
+                log::warn("review.posted_with_note", "GitHub refused the review as it was, and took it in a simpler form").repository(&pull_repo).pull(pull_number).word("note", note).write();
             }
             Ok(posted)
         }
-        Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
+        Ok(Err(e)) => {
+            log::warn("review.not_posted", "a review could not be posted").repository(&pull_repo).pull(pull_number).reason(&e).write();
+            Err(format!("Posting to the pull request failed: {e:#}"))
+        }
         Err(e) => Err(format!("Posting to the pull request stopped unexpectedly: {e}")),
     }
 }

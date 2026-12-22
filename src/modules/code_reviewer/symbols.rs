@@ -11,6 +11,7 @@
 //! writes go in batches. A failure is never a review's failure: a read
 //! that fails is a miss, a write that fails is said in the log.
 
+use crate::platform::log;
 use crate::shared::symbols::{Symbol, SymbolCache};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -57,7 +58,7 @@ impl SymbolCache for PgSymbols {
                         }
                     }
                 }
-                Err(e) => eprintln!("reading cached symbols failed, so those files are parsed again: {e}"),
+                Err(e) => log::warn("symbols.read_failed", "reading cached symbols failed, so those files are parsed again").reason(e).write(),
             }
         }
         out
@@ -77,7 +78,7 @@ impl SymbolCache for PgSymbols {
                         paths.push(p.to_string());
                         symbols.push(v);
                     }
-                    Err(e) => eprintln!("the symbols of {p} could not be kept: {e}"),
+                    Err(e) => log::warn("symbols.write_failed", "the symbols of a file could not be kept").reason(e).write(),
                 }
             }
             if blobs.is_empty() {
@@ -92,7 +93,7 @@ impl SymbolCache for PgSymbols {
                     .execute(&self.pool),
             );
             if let Err(e) = written {
-                eprintln!("keeping the symbols of {n} file(s) failed (they will be parsed again next time): {e}");
+                log::warn("symbols.write_failed", "keeping symbols failed: those files are parsed again next time").count("files", n as u64).reason(e).write();
             }
         }
     }

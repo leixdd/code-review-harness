@@ -25,6 +25,7 @@ mod db;
 pub mod model;
 
 use crate::pipeline::record::ReviewRecord;
+use crate::platform::log;
 use crate::server::access::{Log, Role, Route};
 use crate::server::events::{Events, Received};
 use crate::server::module::Module;
@@ -175,7 +176,7 @@ pub(crate) async fn spend(state: &CostsState, month: Month) -> Spend {
         }
         Ok(None) => Spend::Read { sums: Sums::default(), complete: true },
         Err(e) => {
-            eprintln!("costs: reading this month's reviews failed: {e:#}");
+            log::error("costs.read_failed", "this month's reviews could not be read").reason(e).write();
             Spend::Failed("This month's spend could not be read, so the budget could not be checked: automatic review is not held back for it. See the server's log.".into())
         }
     }
@@ -255,12 +256,12 @@ pub async fn auto_paused(state: &CostsState) -> Option<String> {
     match check(state).await {
         Ok(now) => {
             if let Spend::Failed(_) = now.spend {
-                eprintln!("costs: the budget could not be checked, automatic review goes on");
+                log::warn("costs.not_checked", "the budget could not be checked, automatic review goes on").write();
             }
             now.paused
         }
         Err(e) => {
-            eprintln!("costs: reading the budget failed, automatic review goes on: {e:#}");
+            log::error("costs.read_failed", "the budget could not be read, automatic review goes on").reason(e).write();
             None
         }
     }
@@ -282,7 +283,7 @@ async fn watch(state: Arc<CostsState>) {
             },
         }
         if let Err(e) = check(&state).await {
-            eprintln!("costs: checking the month against the budget failed: {e:#}");
+            log::error("costs.not_checked", "the month could not be checked against the budget").reason(e).write();
         }
     }
 }

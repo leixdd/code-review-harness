@@ -8,13 +8,14 @@
 use super::{db, model, ReviewerState};
 use crate::pipeline::jobs::{self, JobModel, Layer};
 use crate::pipeline::{self, Config, Job, JobSettings};
+use crate::platform::log;
 use crate::platform::provider::{program_found, JobProvider, Provider, DEFAULT_CLASSIFIER_URL};
 use serde_json::{json, Value};
 
 /// The stored models per job, read now; a sentence when they cannot be.
 async fn stored_now(state: &ReviewerState) -> Result<Value, String> {
     db::job_models(&state.pool).await.map_err(|e| {
-        eprintln!("reading the models per job failed: {e}");
+        log::error("settings.read_failed", "the models per job could not be read").reason(e).write();
         "The models per job could not be read from the settings, so the review was not started on models it was not set to use.".to_string()
     })
 }

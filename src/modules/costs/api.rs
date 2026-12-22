@@ -7,6 +7,7 @@
 
 use super::model::{self, Month, Spend};
 use super::{db, read_month, save_and_check, CostsState};
+use crate::platform::log;
 use crate::server::access::Note;
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Query, State};
@@ -19,8 +20,8 @@ use std::sync::Arc;
 type AppState = State<Arc<CostsState>>;
 type Params = Query<HashMap<String, String>>;
 
-fn upstream(context: &str, e: anyhow::Error) -> ApiError {
-    ApiError::internal(context, format!("{e:#}"))
+fn upstream(context: &'static str, e: anyhow::Error) -> ApiError {
+    ApiError::internal(context, e)
 }
 
 /// `GET /api/costs?month=YYYY-MM`: one month (the current one by default).
@@ -78,7 +79,7 @@ pub async fn update_budget(State(state): AppState, note: Note, ApiJson(body): Ap
     let spend = match checked {
         Ok(current) => current.spend,
         Err(e) => {
-            eprintln!("costs: the budget was saved, but checking the month failed: {e:#}");
+            log::error("costs.not_checked", "the budget was saved, but the month could not be checked").reason(e).write();
             Spend::Failed("The budget was saved, but the month could not be checked against it: see the server's log.".into())
         }
     };

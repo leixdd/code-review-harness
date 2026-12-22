@@ -5,6 +5,7 @@
 use super::check::{blocks, hunk_for, said, Beside};
 use super::instructions::{DECLARATION, QUESTION, SHOWN};
 use super::settings::DecisionSettings;
+use crate::platform::log::{self, Reason};
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, Part, Thinking};
 use crate::platform::usage::ClassifierUsage;
@@ -124,6 +125,7 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
     };
     let mut last_error = String::new();
     for attempt in 1..=DECISION_ATTEMPTS {
+        let mut why = "its reply could not be used".why();
         let answer = match classifier.decide(&req.content, &req.question, &req.ask, req.thinking) {
             Ok(d) => {
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
@@ -131,6 +133,7 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
             }
             Err(e) => {
                 usage.failed_calls += 1;
+                why = e.why();
                 Err(format!("{e:#}"))
             }
         };
@@ -141,7 +144,7 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
             }
             Err(e) => {
                 if attempt < DECISION_ATTEMPTS {
-                    eprintln!("  decision request failed (attempt {attempt}), retrying: {e}");
+                    log::warn("model.request_failed", "a decision request failed and is asked again").word("job", "check").attempt(attempt).reason(&why).say(|| format!("  decision request failed (attempt {attempt}), retrying: {e}"));
                     usage.retries += 1;
                 }
                 last_error = e;

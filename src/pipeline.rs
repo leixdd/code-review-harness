@@ -30,6 +30,7 @@ pub fn tests_config() -> Config {
 pub use jobs::{CheckChoice, Globals, Job, JobChoice, JobModel, JobSettings, KeySources};
 
 use crate::config::{guidelines, run_prompts};
+use crate::platform::log;
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};
 use crate::platform::provider::{
     host_of, origin_of, reasoning_effort, ChatModel, Classifier, CliChat, CliSettings, JobProvider, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL,
@@ -878,7 +879,7 @@ fn read_contexts(files: &dyn SourceFiles, batches: &[Vec<DiffFile>], setting: &C
     match index_repository::index(files, cache, index_repository::Budget::default()) {
         Err(e) => {
             let why: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();
-            eprintln!("  the repository could not be indexed, so the review goes on without context: {why}");
+            log::warn("context.failed", "the repository could not be indexed, so the review goes on without context").reason(&e).say(|| format!("  the repository could not be indexed, so the review goes on without context: {why}"));
             RunContext { index: None, per_batch: vec![None; batches.len()], used: ContextUsed { error: Some(why), seconds: started.elapsed().as_secs_f64(), ..ContextUsed::default() } }
         }
         Ok(index) => {
@@ -1174,7 +1175,7 @@ pub fn run_with_files(
         Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
     for problem in &prompts.used.problems {
-        eprintln!("Instructions: {problem}");
+        log::warn("instructions.problem", "an instruction file could not be used as it is").reason(problem).say(|| format!("Instructions: {problem}"));
     }
     let mut usage = Usage::new(&config.model);
     // The guidelines chosen, once they are: a run that fails after that
@@ -1360,7 +1361,7 @@ fn review_prepared<'s>(
                     answered += 1;
                 }
                 Err(e) => {
-                    eprintln!("  a batch could not be reviewed: {e:#}");
+                    log::warn("model.batch_failed", "a batch could not be reviewed").word("job", "review").reason(&e).say(|| format!("  a batch could not be reviewed: {e:#}"));
                     let cause: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(160).collect();
                     let reason = format!("the review request got no usable answer ({cause})");
                     skipped.extend(batch.iter().map(|f| Skipped { file: f.path.clone(), reason: reason.clone(), by_design: false }));
@@ -1508,7 +1509,7 @@ fn compare_with_learnings(store: &dyn learnings::Store, repository: &str, mut fi
         Ok(known) => known,
         Err(e) => {
             // The details stay in the server's own log: the review may be posted.
-            eprintln!("  the repository's learnings could not be read: {e:#}");
+            log::error("learnings.read_failed", "the repository's learnings could not be read").reason(&e).say(|| format!("  the repository's learnings could not be read: {e:#}"));
             return Some(LearningsApplied { error: Some("the server's database gave no answer".into()), ..Default::default() });
         }
     };

@@ -106,6 +106,13 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// A host's error for the server's log: its status in our words, never the
+/// host's, which can repeat what it was sent.
+pub fn status_only(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let h = e.downcast_ref::<HostError>()?;
+    Some(if h.rate_limited { format!("GitHub's rate limit was reached ({})", h.status) } else { format!("GitHub answered {}", h.status) })
+}
+
 /// The status of a host's answer inside an error, when it was one.
 pub fn host_status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<HostError>().map(|h| h.status)

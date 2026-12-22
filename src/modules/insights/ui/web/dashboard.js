@@ -8,7 +8,7 @@
 // second-look verdict and in every breakdown; reactions read from GitHub are
 // shown apart from the page's marks.
 // It refetches on "review.finished", "review.failed", "insights.feedback",
-// "insights.reactions", "insights.outcomes" and "live.resync", and when the
+// "insights.reactions", "insights.outcomes", "learnings.changed" and "live.resync", and when the
 // live connection comes back. Names from GitHub
 // or a checkout are set as text only.
 
@@ -151,12 +151,13 @@ const OUTCOMES = [
   ["addressed", "Addressed", "a later follow-up found its lines changed and did not find it again (whether the problem is gone was not checked)"],
   ["still_there", "Still there", "later follow-ups found it again or its lines unchanged, and the pull request was open when last read"],
   ["left_as_is", "Left as is", "the pull request was merged or closed at a head the last review covered, with the finding still there"],
+  ["dismissed", "Dismissed", "a person turned it down (\"Don't flag this here\"), whatever became of its lines; it is counted here and in no other column"],
   ["unknown", "Unknown", "no later review, its lines could not be followed, or the pull request's state was not read"],
 ];
 const VERDICTS = [["confirmed", "Confirmed"], ["unsure", "Unsure"], ["rejected", "Rejected"]];
 
 function shares(o) {
-  return OUTCOMES.slice(0, 3).map(([k]) => rate(o[k], o.known));
+  return OUTCOMES.slice(0, 4).map(([k]) => rate(o[k], o.known));
 }
 
 function readsNote(r) {
@@ -197,7 +198,7 @@ function breakdown(d, dim, choose) {
     ? "Counted per finding: a review shows under each of its findings' kinds. Cost and time belong to a whole review, so they are not split here."
     : key === "stack" ? "A review of two stacks counts under each." : null;
   const head = ["Name", "Reviews", "Incomplete", "Findings", "Marked useful", "Marked wrong", "+1 / −1 on GitHub", "Second look: confirmed / unsure / rejected",
-    "Acted on", "Still there / left as is", "Acted on: confirmed / unsure / rejected", "Cost", "Per useful finding", "Per addressed finding", "Median time"];
+    "Acted on", "Still there / left as is / dismissed", "Acted on: confirmed / unsure / rejected", "Cost", "Per useful finding", "Per addressed finding", "Median time"];
   const rows = groups.map((g) => {
     const v = g.verdicts;
     const cells = [
@@ -296,7 +297,7 @@ export function drawDashboard(main) {
     t = setTimeout(load, 400);
   };
   const state = ({ connected: up }) => up && soon();
-  const kinds = ["review.finished", "review.failed", "insights.feedback", "insights.reactions", "insights.outcomes", "live.resync"];
+  const kinds = ["review.finished", "review.failed", "insights.feedback", "insights.reactions", "insights.outcomes", "learnings.changed", "live.resync"];
   kinds.forEach((k) => on(k, soon));
   on("live.state", state);
   // While the live connection is down, ask every 30 s.

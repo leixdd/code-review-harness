@@ -6,7 +6,7 @@
 //! Every rate is sent as its two counts, never as a fraction alone, so a
 //! front end always shows the denominator.
 
-use super::outcomes::{OutcomeCounts, Outcomes};
+use super::outcomes::{Outcome, OutcomeCounts, Outcomes};
 use crate::pipeline::record::ReviewRecord;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -365,6 +365,9 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
         // follow-up is the earlier finding, counted there.
         if let Some(o) = known.outcomes.get(&key).filter(|o| o.first.is_none()) {
             g.outcomes.add(o.outcome);
+            if o.outcome == Outcome::Dismissed && known.marks.get(&key) == Some(&Mark::Wrong) {
+                g.outcomes.dismissed_marked_wrong += 1;
+            }
             if let Some(c) = f.verdict.as_deref().and_then(|v| VERDICTS.iter().find(|x| **x == v)).and_then(|v| g.outcomes_by_verdict.get_mut(v)) {
                 c.add(o.outcome);
             }
@@ -651,7 +654,7 @@ mod tests {
             rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.04), Some(30.0), vec![finding("f-1", "major", "review-changes", Some("confirmed")), finding("f-2", "minor", "review-changes", Some("rejected"))]),
             rec(2, "2026-12-21T11:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.02), Some(30.0), vec![finding("f-1", "major", "review-changes", Some("confirmed"))]),
         ];
-        let o = |n: u128, id: &str, outcome: Outcome, first: Option<EarlierRef>| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, first });
+        let o = |n: u128, id: &str, outcome: Outcome, first: Option<EarlierRef>| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, dismissed: None, held_back: false, first });
         let outcomes: Outcomes = [
             o(1, "f-1", Outcome::Addressed, None),
             o(1, "f-2", Outcome::LeftAsIs, None),
@@ -674,7 +677,7 @@ mod tests {
         let feedback = vec![marked(1, "f-1", Mark::Wrong)];
         let d = dashboard(&records, Facts { feedback: &feedback, reactions: &reacted, outcomes: &outcomes }, 7, now, true, false);
         let g = &d.totals;
-        assert_eq!(g.outcomes, OutcomeCounts { addressed: 1, still_there: 0, left_as_is: 1, unknown: 0, known: 2 });
+        assert_eq!(g.outcomes, OutcomeCounts { addressed: 1, still_there: 0, left_as_is: 1, known: 2, ..OutcomeCounts::default() });
         assert_eq!((g.outcomes_by_verdict["confirmed"].addressed, g.outcomes_by_verdict["rejected"].left_as_is, g.outcomes_by_verdict["unsure"].known), (1, 1, 0));
         assert_eq!(g.reactions, ReactionCounts { read: 2, useful: 1, wrong: 0, even: 0, none: 1, up: 2, down: 1 });
         assert_eq!(g.feedback, MarkCounts { useful: 0, wrong: 1, marked: 1 });

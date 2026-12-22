@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 use clap::Parser;
 use reviewer::pipeline::{self, jobs, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, Globals, Job, JobChoice, JobSettings, KeySources};
+use reviewer::platform::log;
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
@@ -140,6 +141,16 @@ struct Args {
     #[arg(long, env = "REVIEWER_EVAL_DIR", default_value = "devtools/eval/cases")]
     eval_dir: PathBuf,
 
+    /// The server's log on standard error: `text` (readable lines) or `json` (one object per line).
+    #[arg(long, env = "REVIEWER_LOG_FORMAT", default_value = "text")]
+    log_format: log::Format,
+    /// The least serious lines logged: error, warn, info or debug (debug has a line for each request).
+    #[arg(long, env = "REVIEWER_LOG_LEVEL", default_value = "info")]
+    log_level: log::Level,
+    /// The metrics also count reviews by repository, for so many of them, the rest as `other`; 0: not at all.
+    #[arg(long, env = "REVIEWER_METRICS_REPOSITORIES", default_value_t = 0)]
+    metrics_repositories: usize,
+
     /// Each job's own provider, model, effort and base URL (see the CLI's
     /// --review-provider): over the old global ones and the Settings page's
     /// stored "Models per job". Else REVIEWER_REVIEW_PROVIDER and so on.
@@ -172,10 +183,24 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
-    if let Some(Command::Account(command)) = args.command {
+    let mut args = Args::parse();
+    if let Some(Command::Account(command)) = args.command.take() {
         return server::account_command(&args.database_url, command).await;
     }
+    let json = args.log_format == log::Format::Json;
+    server::start_log(args.log_level, args.log_format);
+    let ended = run(args).await;
+    if let (Err(e), true) = (&ended, json) {
+        // As text the reason is printed for people as `main` answers it.
+        log::error("stop.failed", "the server did not start, or stopped").setting("reason", &format!("{e:#}")).write();
+        log::flush();
+        std::process::exit(1);
+    }
+    log::flush();
+    ended
+}
+
+async fn run(args: Args) -> Result<()> {
     let front = Front {
         public_url: args.public_url.filter(|u| !u.trim().is_empty()).map(|u| PublicUrl::parse(&u)).transpose()?,
         behind_proxy: args.behind_proxy,
@@ -203,8 +228,8 @@ async fn main() -> Result<()> {
         None => github::resolve_token(),
     };
     match &github {
-        Some((_, source)) => eprintln!("GitHub: using {}", source.describe()),
-        None => eprintln!("GitHub: not connected (no REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, and no `gh auth login`); pull requests cannot be reviewed or posted"),
+        Some((_, source)) => log::info("start.github", "GitHub is connected").word("with", source.describe()).write(),
+        None => log::warn("start.no_github", "GitHub is not connected (no REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, and no `gh auth login`): pull requests cannot be reviewed or posted").write(),
     }
     let mut config = Config {
         provider: Provider::Api,
@@ -246,7 +271,7 @@ async fn main() -> Result<()> {
     pipeline::apply_jobs(&mut config, false)?;
     // A summary's model that cannot be used never stops a review, or the server.
     if let Some(problem) = pipeline::summary_problem(&config) {
-        eprintln!("Warning: {problem}. Reviews have no summary of the change until it is put right.");
+        log::warn("start.no_summary", "reviews have no summary of the change until this is put right").setting("problem", &problem).write();
     }
     for j in config.jobs.resolved.iter().filter(|j| j.job != Job::Summary) {
         if let Some(problem) = &j.problem {
@@ -259,17 +284,17 @@ async fn main() -> Result<()> {
                 bail!("{problem}");
             }
             if needed {
-                eprintln!("Warning: {problem}. Reviews that use it fail with this sentence until it is set, or another model is saved on the Settings page.");
+                log::warn("start.model_problem", "reviews that use this model fail until it is put right, or another model is saved on the Settings page").setting("problem", problem).write();
             }
         }
     }
-    eprintln!("Model: {}", config.provider.describe(&config.model));
+    log::info("start.model", "the review's model").setting("model", &config.provider.describe(&config.model)).write();
     if let Some(m) = pipeline::combination(&config) {
-        eprintln!("Models per job: {m} (the Settings page's stored choice applies where the environment sets nothing)");
+        log::info("start.models", "models per job (the Settings page's stored choice applies where the environment sets nothing)").setting("models", &m).write();
     }
     pipeline::check_settings(&config)?;
-    eprintln!("{}", pipeline::describe_checks(&config));
-    eprintln!("Context beyond the diff: {}", if config.context.on { format!("on, up to {} characters per batch", config.context.budget_chars) } else { "off".to_string() });
+    log::info("start.checks", "how findings are checked").setting("checks", &pipeline::describe_checks(&config)).write();
+    log::info("start.context", "context beyond the diff").word("status", if config.context.on { "on" } else { "off" }).count("chars_per_batch", if config.context.on { config.context.budget_chars } else { 0 }).write();
     let settings = Settings {
         database_url: args.database_url,
         repos_dir: args.repos_dir.unwrap_or_else(|| args.data_dir.join("repos")),
@@ -287,6 +312,7 @@ async fn main() -> Result<()> {
         modules: Enabled::parse(&args.modules)?,
         modules_dir: args.modules_dir,
         eval_dir: args.eval_dir,
+        metrics_repositories: args.metrics_repositories,
     };
     server::serve(settings, config).await
 }

@@ -12,6 +12,7 @@
 //! (`KeySources`), and a key is only sent to the place it was given for
 //! (`JobSettings::key_for`).
 
+use crate::platform::log;
 use crate::platform::provider::{
     check_base_url, check_stored_base_url, origin_of, place_of, JobProvider, Provider, DEFAULT_API_MODEL, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_URL, DEFAULT_CLAUDE_EFFORT,
     DEFAULT_CLAUDE_MODEL, DEFAULT_REASONING_EFFORT, NOVITA_HOST,
@@ -612,7 +613,7 @@ impl JobSettings {
                     // The old API variable kept its forgiving reading: an
                     // unknown value is the default, said in the log.
                     Err(_) if provider == JobProvider::Chat(Provider::Api) && env.effort.is_none() && effort_given.from == Layer::Env => {
-                        eprintln!("REVIEWER_REASONING_EFFORT=\"{given}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}.");
+                        log::warn("model.effort_unknown", "REVIEWER_REASONING_EFFORT is not minimal, low, medium, high or default: the default is used").say(|| format!("REVIEWER_REASONING_EFFORT=\"{given}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}."));
                         Some(DEFAULT_REASONING_EFFORT.to_string())
                     }
                     Err(e) => return Err(format!("the {} job's effort: {e}", job.name())),

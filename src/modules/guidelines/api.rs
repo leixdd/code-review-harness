@@ -43,7 +43,7 @@ fn file(name: &str) -> Result<DefaultFile, ApiError> {
 /// The connected repositories, or `None` when that is not known.
 async fn repositories(state: &GuidelinesState) -> Result<Option<Vec<super::Repository>>, ApiError> {
     match &state.connected {
-        Some(f) => f().await.map(Some).map_err(|e| ApiError::internal("reading the connected repositories", format!("{e:#}"))),
+        Some(f) => f().await.map(Some).map_err(|e| ApiError::internal("reading the connected repositories", e)),
         None => Ok(None),
     }
 }
@@ -222,7 +222,7 @@ pub async fn preview(State(state): AppState, Query(q): Query<HashMap<String, Str
     let p = tokio::task::spawn_blocking(move || pipeline::preview(&config, &stacks, asked.as_deref()))
         .await
         .map_err(|e| ApiError::internal("building the preview", e))?
-        .map_err(|e| ApiError::internal("building the preview", format!("{e:#}")))?;
+        .map_err(|e| ApiError::internal("building the preview", e))?;
     let note = repository.as_ref().map(|r| format!("If {r} has its own {} on its base branch, a review of it uses that file instead: the preview does not read the repository.", crate::config::guidelines::REPO_FILE));
     Ok(Json(json!({"system": p.system, "user": p.user, "guidelines": p.guidelines, "instructions": p.instructions, "repository": repository, "note": note, "one_click_fixes": one_click_fixes})))
 }

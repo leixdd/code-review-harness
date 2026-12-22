@@ -6,6 +6,7 @@
 use super::model::{self, AccountChange, NewAccount, NewPassword, NewToken, Retention, SignIn};
 use super::throttle::{self, Attempt, Key};
 use super::{cookies, db, no_accounts, secrets, AccountsState, Caller, NewEntry, Via};
+use crate::platform::log;
 use crate::server::access::{Actor, ClientAddress, Note, Role};
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Extension, Path, Query, State};
@@ -92,6 +93,7 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
                 if *key != keys[0] {
                     throttle::forgive(&state.pool, &keys[0], own[0]).await?;
                 }
+                log::info("sign_in.refused", "a sign-in was refused: too many failed before it").address(address).count("wait_secs", secs).write();
                 return Ok(too_many(secs));
             }
         }
@@ -108,6 +110,7 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
         let target = account.map(|a| a.name).unwrap_or_else(|| model::NO_ACCOUNTS_NAME.into());
         let detail = own.iter().flatten().max().map(|t| format!("the next try has to wait {}", wait_words(throttle::secs_until(*t)))).unwrap_or_default();
         super::record(&state, NewEntry { target, detail, ..entry("sign_in.failed") }).await;
+        log::info("sign_in.refused", "a sign-in was refused: the name or the password is not right").address(address).write();
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, model::NOT_RIGHT));
     };
     for (key, own) in keys.iter().zip(own) {
@@ -420,7 +423,7 @@ pub async fn set_retention(State(state): AppState, note: Note, ApiJson(new): Api
     note.detail(&changed);
     // Saved already, so a failure here is not the answer: the hourly sweep
     // does it.
-    let removed = db::sweep_audit(&state.pool).await.map_err(|e| eprintln!("accounts: removing audit entries past the new retention failed: {e}")).ok();
+    let removed = db::sweep_audit(&state.pool).await.map_err(|e| log::warn("audit.sweep_failed", "removing audit entries past the new retention failed").reason(e).write()).ok();
     if let Some(n) = removed.filter(|n| *n > 0) {
         note.detail(format!("{changed}; {n} older entries removed"));
     }

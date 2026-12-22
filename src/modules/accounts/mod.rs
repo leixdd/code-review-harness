@@ -30,6 +30,7 @@ mod throttle;
 pub use db::NewEntry;
 pub use model::FIRST_ADMIN;
 
+use crate::platform::log;
 use crate::server::access::{Log, Role, Route};
 use crate::server::http::{with_body_limit, ApiError};
 use crate::server::module::Module;
@@ -146,7 +147,7 @@ pub fn start(pool: PgPool, secure: bool) -> Arc<AccountsState> {
             every.tick().await;
             for (what, done) in [("sessions", db::sweep(&sweeping.pool).await), ("counts", throttle::sweep(&sweeping.pool).await), ("audit log", db::sweep_audit(&sweeping.pool).await.map(|_| ()))] {
                 if let Err(e) = done {
-                    eprintln!("accounts: removing what has passed its limit failed ({what}): {e}");
+                    log::warn("accounts.sweep_failed", "removing what has passed its limit failed").word("what", what).reason(e).write();
                 }
             }
         }
@@ -235,11 +236,11 @@ async fn ended_within(state: &AccountsState, caller: Option<Caller>, look_again:
         match tokio::time::timeout_at(patience, still_good(state, caller.as_ref())).await {
             Ok(Ok(true)) => (close_at, named) = (Instant::now() + unconfirmed, false),
             Ok(Ok(false)) => return,
-            Ok(Err(e)) => eprintln!("accounts: whether a sign-in still holds could not be read: {e}"),
+            Ok(Err(e)) => log::warn("accounts.read_failed", "whether a sign-in still holds could not be read").reason(e).write(),
             Err(_) => {}
         }
         if named || Instant::now() >= close_at {
-            eprintln!("accounts: a live connection is closed: its sign-in could not be confirmed");
+            log::warn("accounts.connection_closed", "a live connection is closed: its sign-in could not be confirmed").write();
             return;
         }
         let again = tokio::time::sleep(look_again);
@@ -277,7 +278,7 @@ async fn write(pool: &PgPool, mut entry: NewEntry) {
         text.retain(|c| c != '\0');
     }
     if let Err(e) = db::write(pool, &entry).await {
-        eprintln!("accounts: the audit log entry {:?} on {:?} could not be written: {e}", entry.action, entry.target);
+        log::error("audit.write_failed", "an audit log entry could not be written").action(&entry.action).reason(e).write();
     }
 }
 

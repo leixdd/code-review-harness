@@ -45,6 +45,7 @@ mod job_models;
 mod limits;
 pub mod model;
 mod notify;
+mod observed;
 mod poller;
 mod records;
 mod signed;
@@ -58,7 +59,9 @@ pub use webhooks::{Setup as WebhookSetup, Webhooks};
 pub use records::{finding_of, finished_between, finished_of_pulls, finished_one, finished_since, learnings_applied, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;
+use crate::platform::log;
 use crate::server::access::{Automatic, Log, Role, Route};
+use crate::server::counters::Counters;
 use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::github::TokenSource;
@@ -164,6 +167,8 @@ pub struct ReviewerState {
     pub limits_outages: limits::Outages,
     /// GitHub's webhooks: the secrets, and the looks they asked for.
     pub webhooks: webhooks::Webhooks,
+    /// What the server counts since it started (the shell's).
+    pub counters: Counters,
 }
 
 impl ReviewerState {
@@ -211,24 +216,24 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
 /// at once is the `settings` table's limit, checked where a review is
 /// claimed (`db::claim`), so it can change while the server runs.
 #[allow(clippy::too_many_arguments)]
-pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>, automatic: Automatic, webhooks: WebhookSetup) -> Result<Arc<ReviewerState>> {
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>, automatic: Automatic, webhooks: WebhookSetup, counters: Counters) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
     let requeued = db::requeue_running(&pool).await?;
     if requeued > 0 {
-        eprintln!("Requeued {requeued} review(s) left running by a previous process");
+        log::info("start.requeued", "reviews left running by a previous process were requeued").count("reviews", requeued).write();
     }
     let stopped = db::fail_unfinished_calibration_runs(&pool, "The server stopped while this calibration run was going: start it again.").await?;
     if stopped > 0 {
-        eprintln!("Marked {stopped} calibration run(s) left unfinished by a previous process as failed");
+        log::info("start.calibration_failed", "calibration runs left unfinished by a previous process were marked failed").count("runs", stopped).write();
     }
     let github = config.github_token.is_some();
     // Each file's names and definitions are kept by content id, shared by
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default(), webhooks: webhooks::Webhooks::new(webhooks) });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default(), webhooks: webhooks::Webhooks::new(webhooks), counters });
     webhooks::left_over(&state).await?;
     tokio::spawn(check::sweep(state.clone()));
     tokio::spawn(limits::watch(state.clone()));
@@ -238,9 +243,18 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     if github {
         tokio::spawn(poller::run(state.clone(), Duration::from_secs(poll_secs.max(15))));
     } else {
-        eprintln!("Automatic review is off: GitHub is not connected");
+        log::info("start.no_polling", "automatic review is off: GitHub is not connected").write();
     }
     Ok(state)
+}
+
+/// For the metrics, through the shell: the subscription's shares by window,
+/// whether automatic reviews wait for its limit, and whether the last poll
+/// found them paused (the budget).
+pub async fn held_now(state: &ReviewerState) -> (Vec<(&'static str, f64)>, bool, bool) {
+    let (windows, held) = limits::shares(state).await;
+    let paused = state.auto_paused.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    (windows, held, paused)
 }
 
 /// The full names (`owner/name`) of the connected GitHub repositories, as

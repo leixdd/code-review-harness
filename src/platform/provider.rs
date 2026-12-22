@@ -7,6 +7,7 @@
 //! per call, and `CliChat`, a command-line coding agent (Claude Code or
 //! OpenCode) run in headless mode on the machine's own login.
 
+use super::log::{self, told, Told};
 use super::limits::{self, LimitsSink};
 use super::usage::{ChatUsage, TokenUsage};
 use anyhow::{anyhow, bail, Context, Result};
@@ -89,7 +90,7 @@ fn effort_from(setting: Option<&str>) -> Option<String> {
         Some(v @ ("minimal" | "low" | "medium" | "high")) => Some(v.to_string()),
         other => {
             if let Some(unknown) = other {
-                eprintln!("REVIEWER_REASONING_EFFORT=\"{unknown}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}.");
+                log::warn("model.effort_unknown", "REVIEWER_REASONING_EFFORT is not minimal, low, medium, high or default: the default is used").say(|| format!("REVIEWER_REASONING_EFFORT=\"{unknown}\" is not minimal, low, medium, high or default: using {DEFAULT_REASONING_EFFORT}."));
             }
             Some(DEFAULT_REASONING_EFFORT.to_string())
         }
@@ -189,7 +190,7 @@ pub fn complete_parsed_within<T>(
         match answer {
             Ok(v) => return Ok(v),
             Err(e) if attempt < attempts && !stopped() => {
-                eprintln!("  {what} request failed (attempt {attempt}), retrying: {e:#}");
+                log::warn("model.request_failed", "a model request failed and is asked again").one_of("job", what, &["review", "check", "summary"]).attempt(attempt).reason(&e).say(|| format!("  {what} request failed (attempt {attempt}), retrying: {e:#}"));
                 usage.retries += 1;
                 attempt += 1;
             }
@@ -331,16 +332,16 @@ impl OpenAiCompatChat {
         // sent once more without the setting, so such a model works with
         // no configuration.
         if effort.is_some() && refuses_effort(status.as_u16(), &text) {
-            eprintln!("  the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)");
+            log::warn("model.no_effort", "the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)").say(|| "  the model does not take a reasoning effort: asking without it (set the job's effort, or REVIEWER_REASONING_EFFORT, to default to skip this)".to_string());
             body.as_object_mut().expect("the body is an object").remove("reasoning_effort");
             (status, text) = send(&body)?;
         }
         if !status.is_success() {
             // Some models allow fewer output tokens than the limit asked for.
             if status.as_u16() == 400 && text.contains("max_tokens") {
-                bail!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens());
+                return Err(told(format!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: ", max_output_tokens()), text));
             }
-            bail!("chat request failed ({status}): {text}");
+            return Err(told(format!("chat request failed ({status}): "), text));
         }
         read_chat_reply(&text)
     }
@@ -375,7 +376,7 @@ impl ChatModel for OpenAiCompatChat {
 
 /// The text and the reported usage of an OpenAI-style chat completion.
 fn read_chat_reply(text: &str) -> Result<ChatReply> {
-    let v: serde_json::Value = serde_json::from_str(text).with_context(|| format!("unreadable chat reply: {text}"))?;
+    let v: serde_json::Value = serde_json::from_str(text).with_context(|| Told { ours: "unreadable chat reply: ".into(), theirs: text.into() })?;
     let u = &v["usage"];
     let usage = u["prompt_tokens"]
         .as_u64()
@@ -1066,7 +1067,7 @@ impl CliChat {
         let detail: String = detail.trim().chars().take(STDERR_KEPT).collect();
         let how = code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "stopped by a signal".into());
         let detail = if detail.is_empty() { "no error output; is it logged in on the server's machine?".to_string() } else { detail };
-        anyhow!("`{}` failed ({how}): {detail}", self.program)
+        told(format!("`{}` failed ({how}): ", self.program), detail)
     }
 
     /// The reply in what the program wrote.
@@ -1095,7 +1096,7 @@ impl CliChat {
             let text = out.stdout.trim();
             let events = text.lines().last().is_some_and(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v.is_object()));
             let shown: String = if events { "its output ended without one".into() } else { text.chars().take(STDERR_KEPT).collect() };
-            bail!("`{}` sent no JSON result: {shown}", self.program);
+            return Err(told(format!("`{}` sent no JSON result: ", self.program), shown));
         };
         let subtype = v["subtype"].as_str().unwrap_or("");
         if v["is_error"].as_bool() == Some(true) || subtype.starts_with("error") {
@@ -1428,7 +1429,7 @@ impl Classifier for NovitaClassifier {
         let status = resp.status();
         let text = resp.text()?;
         if !status.is_success() {
-            bail!("decision request failed ({status}): {}", short(&text));
+            return Err(told(format!("decision request failed ({status}): "), short(&text)));
         }
         Ok(read_decision(&text, &ask.options()))
     }

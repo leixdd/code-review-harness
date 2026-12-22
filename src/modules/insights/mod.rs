@@ -19,7 +19,8 @@
 //! `GET /insights/reviews/{id}/feedback`, `GET /insights/reviews/{id}/outcomes`,
 //! `PUT|DELETE /insights/reviews/{id}/findings/{finding}/feedback`,
 //! `GET /insights/findings?days=` (each finding's chance, verdict, mark,
-//! reactions and outcome), `GET /metrics`. The whole API is in
+//! reactions and outcome), `GET /metrics` and `GET /metrics/prometheus`
+//! (the same figures in two formats, `metrics.rs`). The whole API is in
 //! docs/api.md. Tables: `finding_feedback`, `pull_states`,
 //! `finding_reactions`, `github_reads` (migrations 2000-2999). Page:
 //! `/insights`; it also offers the code reviewer's finding cards their mark
@@ -39,13 +40,16 @@
 mod api;
 mod db;
 pub mod jobs;
+mod metrics;
 pub mod model;
 pub mod outcomes;
 
 pub use jobs::GitHubReads;
+pub use outcomes::{Dismissal, Dismissed};
 
 use crate::pipeline::record::ReviewRecord;
 use crate::server::access::{Log, Role, Route};
+use crate::server::counters::Counters;
 use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::types::Material;
@@ -82,6 +86,7 @@ const ROUTES: &[Route] = &[
     Route::put("/insights/reviews/{id}/findings/{finding}/feedback", Role::Reviewer, Log::As("finding.marked")),
     Route::delete("/insights/reviews/{id}/findings/{finding}/feedback", Role::Reviewer, Log::As("finding.mark_removed")),
     Route::get("/metrics", Role::Viewer),
+    Route::get("/metrics/prometheus", Role::Viewer),
 ];
 
 /// Its tables: `migrations/*.sql`, versions 2000-2999.
@@ -124,6 +129,32 @@ pub struct Reviews {
     pub queue_now: Arc<dyn Fn() -> Answer<QueueNow> + Send + Sync>,
 }
 
+/// The subscription's limits as last reported, and whether automatic
+/// reviews wait now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Subscription {
+    /// The share used, 0 to 1, by window; not one that has reset since.
+    pub windows: Vec<(&'static str, f64)>,
+    /// They wait for the subscription's limit.
+    pub held: bool,
+    /// None are queued: the monthly budget is used up.
+    pub paused: bool,
+}
+
+/// Asks which findings of these reviews people turned down.
+pub type AskDismissed = Arc<dyn Fn(Vec<Uuid>) -> Answer<Vec<Dismissal>> + Send + Sync>;
+pub type AskSubscription = Arc<dyn Fn() -> Answer<Subscription> + Send + Sync>;
+
+/// What else other modules and the server know, handed over by the shell;
+/// each is left out when its module is off.
+#[derive(Clone, Default)]
+pub struct Handed {
+    pub dismissed: Option<AskDismissed>,
+    /// What the server counted since it started.
+    pub counters: Option<Counters>,
+    pub subscription: Option<AskSubscription>,
+}
+
 /// The module's own state.
 pub struct InsightsState {
     pub pool: PgPool,
@@ -132,12 +163,16 @@ pub struct InsightsState {
     pub reviews: Option<Reviews>,
     /// What to read from the git host, and how often; `None`: nothing.
     pub reads: Option<GitHubReads>,
+    pub handed: Handed,
+    /// When the module started, and what was last read for the metrics.
+    pub started: DateTime<Utc>,
+    pub readings: metrics::Readings,
 }
 
 /// The module's state; starts the reading jobs when there are reviews and
 /// a git host (call it inside the runtime).
-pub fn start(pool: PgPool, events: Events, reviews: Option<Reviews>, reads: Option<GitHubReads>) -> Arc<InsightsState> {
-    let state = Arc::new(InsightsState { pool, events, reviews, reads });
+pub fn start(pool: PgPool, events: Events, reviews: Option<Reviews>, reads: Option<GitHubReads>, handed: Handed) -> Arc<InsightsState> {
+    let state = Arc::new(InsightsState { pool, events, reviews, reads, handed, started: Utc::now(), readings: Default::default() });
     jobs::spawn(state.clone());
     state
 }
@@ -152,5 +187,6 @@ pub fn router(state: Arc<InsightsState>) -> Router {
         .route("/insights/findings", get(api::findings))
         .route("/insights/reviews/{id}/findings/{finding}/feedback", put(api::mark).delete(api::unmark))
         .route("/metrics", get(api::metrics))
+        .route("/metrics/prometheus", get(api::prometheus))
         .with_state(state)
 }

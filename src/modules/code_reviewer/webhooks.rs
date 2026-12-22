@@ -16,7 +16,9 @@
 
 use super::signed::{self, Asks, Delivery, Secrets, Signature};
 use super::{api, db, limits, model, notify, poller, ReviewerState};
+use crate::platform::log;
 use crate::server::access::ClientAddress;
+use crate::server::counters::Counters;
 use crate::server::http::{self, ApiError};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request, State};
@@ -164,10 +166,11 @@ impl Webhooks {
 
     /// The same answer for every wrong signature, and one line a minute in
     /// the server's log.
-    fn refuse(&self, from: IpAddr) -> Response {
+    fn refuse(&self, from: IpAddr, counters: &Counters) -> Response {
+        counters.webhook("refused");
         let (n, wait) = lock(&self.refusals).add(from, Instant::now());
         if n == 1 {
-            eprintln!("webhook: refused a delivery from {from}: its signature is missing or not right (more from there within a minute are only counted)");
+            log::info("webhook.refused", "a delivery was refused: its signature is missing or not right (more from there within a minute are only counted)").address(from).write();
         }
         if n > REFUSALS {
             let mut res = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Too many deliveries whose signature is missing or not right.").into_response();
@@ -220,7 +223,7 @@ pub async fn receive(State(state): State<Arc<ReviewerState>>, req: Request) -> R
     };
     let from = sender(from);
     // Before a byte of the body is read.
-    let Some(signature) = Signature::of(req.headers()) else { return hooks.refuse(from) };
+    let Some(signature) = Signature::of(req.headers()) else { return hooks.refuse(from, &state.counters) };
     let headers = req.headers().clone();
     let body = match tokio::time::timeout(BODY_WAIT, Bytes::from_request(req, &())).await {
         Ok(Ok(b)) => b,
@@ -233,11 +236,14 @@ pub async fn receive(State(state): State<Arc<ReviewerState>>, req: Request) -> R
         hooks.setup.secrets.signed(&signature, &body)
     };
     if !right {
-        return hooks.refuse(from);
+        return hooks.refuse(from, &state.counters);
     }
     let delivery = match signed::read(&headers, &body) {
         Ok(d) => d,
-        Err(why) => return ApiError::bad_request(why).into_response(),
+        Err(why) => {
+            state.counters.webhook("unreadable");
+            return ApiError::bad_request(why).into_response();
+        }
     };
     // In a task of its own: GitHub going away stops neither the writing nor
     // the work.
@@ -248,8 +254,8 @@ pub async fn receive(State(state): State<Arc<ReviewerState>>, req: Request) -> R
         let _ = written.send(new.is_ok());
         match new {
             Ok(true) => dealt_with(&work, delivery).await,
-            Ok(false) => {}
-            Err(e) => eprintln!("webhook: writing delivery {} down failed: {e}", delivery.id),
+            Ok(false) => work.counters.webhook("repeated"),
+            Err(e) => log::error("webhook.write_failed", "a delivery could not be written down").id("delivery", delivery.id).reason(e).write(),
         }
     });
     if answer.await.unwrap_or(false) {
@@ -333,10 +339,13 @@ fn says(outcome: &str, detail: Option<&str>) -> String {
 /// The work a new delivery asks for, after it was answered.
 async fn dealt_with(state: &Arc<ReviewerState>, delivery: Delivery) {
     state.events.publish("webhooks.changed", notify::webhooks(first_outcome(delivery.asks)));
+    if delivery.asks != Asks::Look {
+        state.counters.webhook(first_outcome(delivery.asks));
+    }
     remove_old(state).await;
     let (Some(name), Some(number)) = (&delivery.repository, delivery.number) else { return };
     if let Err(e) = sqlx::query("UPDATE repositories SET webhook_at = now() WHERE lower(full_name) = lower($1)").bind(name).execute(&state.pool).await {
-        eprintln!("webhook: noting that {name} has one failed: {e}");
+        log::warn("webhook.note_failed", "noting that a repository has a webhook failed").repository(name).reason(e).write();
     }
     if delivery.asks != Asks::Look {
         return;
@@ -345,7 +354,7 @@ async fn dealt_with(state: &Arc<ReviewerState>, delivery: Delivery) {
         Ok(Some(r)) if r.auto_review => r,
         Ok(r) => return settle(state, None, &[delivery.id], if r.is_some() { Outcome::AutoOff } else { Outcome::NotConnected }).await,
         Err(e) => {
-            eprintln!("webhook: reading {name} failed: {e}");
+            log::error("webhook.look_failed", "a repository's settings could not be read").repository(name).reason(e).write();
             return settle(state, None, &[delivery.id], Outcome::Failed("its settings could not be read".into())).await;
         }
     };
@@ -378,7 +387,7 @@ async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
         Ok(Some(r)) => r,
         Ok(None) => return Outcome::NotConnected,
         Err(e) => {
-            eprintln!("webhook: reading repository {id} failed: {e}");
+            log::error("webhook.look_failed", "a repository's settings could not be read").id("repository_id", id).reason(e).write();
             return Outcome::Failed("its settings could not be read".into());
         }
     };
@@ -396,7 +405,10 @@ async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
     let pull = match asked {
         Ok(Ok(Some(p))) => p,
         Ok(Ok(None)) => return Outcome::NotOpen,
-        Ok(Err(e)) => return Outcome::Failed(format!("{e:#}")),
+        Ok(Err(e)) => {
+            log::warn("webhook.github_failed", "a pull request could not be read").repository(&repository.full_name).pull(number as u64).reason(&e).write();
+            return Outcome::Failed(format!("{e:#}"));
+        }
         Err(e) => return Outcome::Failed(format!("asking GitHub stopped unexpectedly: {e}")),
     };
     let pulls = [pull];
@@ -405,7 +417,7 @@ async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
         Err(why) => return Outcome::Failed(why),
     };
     if let Some(review) = found.queued.first() {
-        eprintln!("webhook: queued #{number} of {}", repository.full_name);
+        log::info("webhook.queued", "a pull request was queued").repository(&repository.full_name).pull(number).review(*review).write();
         state.events.publish("repository.changed", notify::repository(repository.id));
         return Outcome::Queued(*review, found.held.as_ref().map(held_for));
     }
@@ -415,7 +427,7 @@ async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
         match db::auto_queued(&state.pool, id, number).await {
             Ok(true) => return Outcome::InFlight(Some(held_for(hold))),
             Ok(false) => {}
-            Err(e) => eprintln!("webhook: reading the review in flight of #{number} failed: {e}"),
+            Err(e) => log::warn("webhook.read_failed", "the review in flight could not be read").repository(&repository.full_name).pull(number).reason(e).write(),
         }
     }
     outcome
@@ -438,6 +450,7 @@ fn why_not(repository: &db::RepositoryRow, pulls: &[crate::shared::types::PullRe
 
 /// Writes what came of the deliveries one look was for.
 async fn settle(state: &ReviewerState, repository: Option<Uuid>, deliveries: &[Uuid], outcome: Outcome) {
+    deliveries.iter().for_each(|_| state.counters.webhook(outcome.name()));
     let review = if let Outcome::Queued(id, _) = outcome { Some(id) } else { None };
     let written = sqlx::query("UPDATE webhook_deliveries SET outcome = $2, detail = $3, review_id = $4 WHERE id = ANY($1)")
         .bind(deliveries)
@@ -447,11 +460,11 @@ async fn settle(state: &ReviewerState, repository: Option<Uuid>, deliveries: &[U
         .execute(&state.pool)
         .await;
     if let Err(e) = written {
-        eprintln!("webhook: writing what came of a delivery failed: {e}");
+        log::error("webhook.write_failed", "what came of a delivery could not be written").word("result", outcome.name()).reason(e).write();
     }
     if let (Some(id), true) = (repository, outcome.look_again()) {
         if let Err(e) = sqlx::query("UPDATE repositories SET look_wanted_at = clock_timestamp() WHERE id = $1").bind(id).execute(&state.pool).await {
-            eprintln!("webhook: asking for another look failed: {e}");
+            log::error("webhook.write_failed", "asking for another look failed").id("repository_id", id).reason(e).write();
         }
     }
     state.events.publish("webhooks.changed", notify::webhooks(outcome.name()));
@@ -491,7 +504,7 @@ async fn remove_old(state: &ReviewerState) {
         *last = Some(Instant::now());
     }
     if let Err(e) = sqlx::query("DELETE FROM webhook_deliveries WHERE received_at < now() - make_interval(days => $1)").bind(KEPT_DAYS).execute(&state.pool).await {
-        eprintln!("webhook: removing old deliveries failed: {e}");
+        log::warn("webhook.sweep_failed", "removing old deliveries failed").reason(e).write();
     }
 }
 
@@ -500,11 +513,11 @@ async fn remove_old(state: &ReviewerState) {
 pub async fn left_over(state: &ReviewerState) -> sqlx::Result<()> {
     let n = sqlx::query("UPDATE webhook_deliveries SET outcome = 'left_to_poll' WHERE outcome = 'waiting'").execute(&state.pool).await?.rows_affected();
     if n > 0 {
-        eprintln!("Webhooks: {n} delivery(ies) were not looked at before the server stopped; the first poll does");
+        log::info("webhook.left_over", "deliveries were not looked at before the server stopped; the first poll does").count("deliveries", n).write();
     }
     match (state.webhooks.setup.secrets.any(), state.webhooks.setup.secrets.two()) {
-        (true, two) => eprintln!("Webhooks: on at {PATH}{}", if two { ", with the secret before too" } else { "" }),
-        _ => eprintln!("Webhooks: off (REVIEWER_WEBHOOK_SECRET is not set); new pull requests are found by polling"),
+        (true, two) => log::info("webhook.on", "webhooks are on").word("route", PATH).word("secrets", if two { "two" } else { "one" }).write(),
+        _ => log::info("webhook.off", "webhooks are off (REVIEWER_WEBHOOK_SECRET is not set); new pull requests are found by polling").write(),
     }
     Ok(())
 }
@@ -521,7 +534,7 @@ pub async fn left_out(state: &ReviewerState) -> HashSet<Uuid> {
         return HashSet::new();
     }
     left_out_of(&state.pool).await.map(HashSet::from_iter).unwrap_or_else(|e| {
-        eprintln!("automatic review: reading which repositories have a webhook failed, so all are looked at: {e}");
+        log::warn("poll.read_failed", "which repositories have a webhook could not be read, so all are looked at").reason(&e).write();
         HashSet::new()
     })
 }
@@ -559,7 +572,7 @@ impl Look {
     pub async fn ended(self, state: &ReviewerState, clean: bool) {
         let at = self.began.filter(|_| clean);
         if let Err(e) = sqlx::query("UPDATE repositories SET looked_at = $2 WHERE id = $1").bind(self.repository).bind(at).execute(&state.pool).await {
-            eprintln!("automatic review: noting the look failed: {e}");
+            log::warn("poll.write_failed", "noting a look failed").id("repository_id", self.repository).reason(e).write();
         }
     }
 }

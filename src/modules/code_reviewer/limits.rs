@@ -8,12 +8,13 @@
 
 use super::model::Trigger;
 use super::{db, notify, ReviewerState};
+use crate::platform::log::{self, Reason};
 use crate::platform::limits::{applies_to, known, merge, LimitStatus, LimitsSink, Reading};
 use crate::platform::provider::Provider;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -179,13 +180,13 @@ impl Now {
 /// What is known now. What cannot be read holds nothing, is logged once
 /// and is said (`problem`).
 pub async fn now(state: &ReviewerState) -> Now {
-    let look = |what: &'static str, error: Option<String>| {
+    let look = |what: &'static str, error: Option<log::Why>| {
         if state.limits_outages.starts(what, error.is_some()) {
-            eprintln!("the subscription's limits: {what} could not be read, so automatic reviews are not held for them: {}", error.unwrap_or_default());
+            log::warn("limits.read_failed", "the subscription's limits could not be read, so automatic reviews are not held for them").word("what", what).reason(error.unwrap_or_default()).write();
         }
     };
     let stored = db::job_models(&state.pool).await;
-    look("the models per job", stored.as_ref().err().map(ToString::to_string));
+    look("the models per job", stored.as_ref().err().map(|e| e.why()));
     let (provider, model) = match stored {
         Ok(stored) => match super::job_models::config_from(&state.config, &stored, false) {
             Ok(c) => (Some(c.provider), c.model),
@@ -195,16 +196,37 @@ pub async fn now(state: &ReviewerState) -> Now {
         Err(_) => (None, String::new()),
     };
     let stored = db::limits(&state.pool, Provider::ClaudeCli.name()).await;
-    look("the settings and the last reading", stored.as_ref().err().map(ToString::to_string));
+    look("the settings and the last reading", stored.as_ref().err().map(|e| e.why()));
     let (hold_at, reading, problem) = match stored {
         Ok((hold_at, reading)) => {
-            look("the stored reading", reading.as_ref().err().cloned());
+            look("the stored reading", reading.as_ref().err().map(|e| e.why()));
             let problem = reading.is_err().then_some("The stored reading of the subscription's limits cannot be read, so automatic reviews are not held for a limit until a review brings a new one.");
             (hold_at, reading.ok().flatten(), problem)
         }
         Err(_) => (None, None, Some("The subscription's limits could not be read from the database, so automatic reviews are not held for them now.")),
     };
     Now { provider, model, reading, hold_at, problem, at: Utc::now() }
+}
+
+/// The windows' shares for the metrics, by names fixed here (the most used
+/// of those with none), and whether automatic reviews wait for a limit now.
+pub async fn shares(state: &ReviewerState) -> (Vec<(&'static str, f64)>, bool) {
+    let now = now(state).await;
+    (shares_of(&now), now.hold().is_some())
+}
+
+fn shares_of(now: &Now) -> Vec<(&'static str, f64)> {
+    let mut out: BTreeMap<&'static str, f64> = BTreeMap::new();
+    if now.provider != Some(Provider::ClaudeCli) {
+        return Vec::new();
+    }
+    for (name, w) in now.reading.iter().flat_map(|r| &r.windows) {
+        let Some(used) = w.used.filter(|_| !w.resets_at.is_some_and(|t| t <= now.at)) else { continue };
+        let window = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"].into_iter().find(|k| k == name).unwrap_or("other");
+        let most = out.entry(window).or_insert(used);
+        *most = most.max(used);
+    }
+    out.into_iter().collect()
 }
 
 /// Where a run's readings go: stored and published before the call that
@@ -223,12 +245,12 @@ pub fn sink(state: &Arc<ReviewerState>, model: &str, refused: Arc<AtomicBool>) -
         match runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), write).await }) {
             Ok(Ok(replaced)) => {
                 if let Some(why) = replaced {
-                    eprintln!("the subscription's limits: the stored reading could not be read ({why}); a new one took its place");
+                    log::warn("limits.replaced", "the stored reading of the subscription's limits could not be read; a new one took its place").reason(why).write();
                 }
                 state.events.publish("limits.changed", notify::limits(Provider::ClaudeCli.name()));
             }
-            Ok(Err(e)) => eprintln!("storing the subscription's limits failed: {e}"),
-            Err(_) => eprintln!("storing the subscription's limits took too long"),
+            Ok(Err(e)) => log::error("limits.write_failed", "storing the subscription's limits failed").reason(e).write(),
+            Err(_) => log::error("limits.write_failed", "storing the subscription's limits took too long").write(),
         }
     }))
 }
@@ -242,8 +264,8 @@ pub async fn watch(state: Arc<ReviewerState>) {
         let next = now(&state).await.by_the_clock();
         if next != last {
             match (&last.0, &next.0) {
-                (None, Some(h)) => eprintln!("automatic reviews wait until {}: {}", h.until.format("%Y-%m-%d %H:%M UTC"), h.why),
-                (Some(_), None) => eprintln!("automatic reviews: the wait for the subscription's limit is over"),
+                (None, Some(h)) => log::info("limits.held", "automatic reviews wait for the subscription's limit").until(h.until).write(),
+                (Some(_), None) => log::info("limits.over", "the wait for the subscription's limit is over").write(),
                 _ => {}
             }
             state.events.publish("limits.changed", notify::limits(Provider::ClaudeCli.name()));
@@ -273,6 +295,15 @@ mod tests {
         json!({"status": "allowed", "rateLimitType": "five_hour", "resetsAt": T + 100, "unifiedWindows": {
             "five_hour": {"utilization": five, "resetsAt": T + 100, "status": "allowed"},
             "seven_day": {"utilization": seven, "resetsAt": T + 9000, "status": "allowed"}}})
+    }
+
+    #[test]
+    fn the_metrics_name_only_windows_known_here_and_leave_out_what_has_reset() {
+        assert_eq!(shares_of(&known_as(windows(0.24, 0.34), None, T)), [("five_hour", 0.24), ("seven_day", 0.34)]);
+        assert_eq!(shares_of(&known_as(windows(0.24, 0.34), None, T + 100)), [("seven_day", 0.34)]);
+        let odd = json!({"unifiedWindows": {"monthly": {"utilization": 0.5}, "yearly": {"utilization": 0.7}, "five_hour": {}}});
+        assert_eq!(shares_of(&known_as(odd, None, T)), [("other", 0.7)]);
+        assert!(shares_of(&Now { provider: Some(Provider::Api), ..known_as(windows(0.2, 0.3), None, T) }).is_empty());
     }
 
     #[test]

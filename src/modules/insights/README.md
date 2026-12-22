@@ -19,13 +19,14 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 | `GET /insights/findings?days=30` | Each finding of the period by ids: `{review_id, finding_id, finished_at, repository, pull_number, severity, tool, verdict, chance, mark, reactions, outcome, first}`, for calibrating on real pull requests later. No model text. |
 | `PUT /insights/reviews/{id}/findings/{finding}/feedback` | `{mark: "useful" \| "wrong"}`: marks a finding of a finished review (the mark replaces an earlier one); 404 when the review or the finding is not there, 400 for another mark. |
 | `DELETE /insights/reviews/{id}/findings/{finding}/feedback` | Takes the mark back: 204 whether or not there was one. |
+| `GET /metrics/prometheus` | The same figures as `GET /metrics`, in Prometheus's text format. |
 | `GET /metrics` | The queue now (`queued`, `running`, `limit`, `oldest_wait_secs`), reviews done, failed and incomplete in the last hour and day with their requests and provider errors, and GitHub's rate limit as its last answer told it. Works in API-only mode. |
 
 **Events.** A mark set or taken back is published as `insights.feedback` `{review_id, finding_id, mark}` (`mark` null when taken back), right after it is written. Reactions whose counts changed: `insights.reactions` `{review_id, findings}`. A reviewed pull request's state changed: `insights.outcomes` `{repository, pull_number, state}`. A follow-up that changes outcomes is announced by its own `review.finished`.
 
 ## Findings held back (decisions 0034 and 0035)
 
-A finding held back (below the repository's minimum severity, or the same kind as one its team dismissed) was not posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, dismissed, below_severity}` counts them apart, each under one reason with the marks on them (`{findings, useful, wrong}`). A `useful` one there means a real problem was hidden. One a person posted by hand counts like any other.
+A finding held back (below the repository's minimum severity, or the same kind as one its team dismissed) was not posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, dismissed, below_severity}` counts them apart, each under one reason with the marks on them (`{findings, useful, wrong}`). A `useful` one there means a real problem was hidden. One a person posted by hand counts like any other. Dismissing a finding that was itself held back changes none of this: it keeps `unknown`.
 
 ## What happened afterwards (decision 0033)
 
@@ -34,9 +35,12 @@ A finding held back (below the repository's minimum severity, or the same kind a
 - `addressed`: a later follow-up found its lines changed and did not find it again. Always worded "its lines were changed afterwards", never "fixed".
 - `still_there`: later follow-ups found it again or its lines unchanged, and the pull request was open when last read.
 - `left_as_is`: merged or closed at the head the last review covered, the finding still there.
+- `dismissed`: a person turned it down ("Don't flag this here"; from the learnings module, through the shell), whatever became of its lines. It is then no other outcome; who, when and the learning's id come with it, and one found again is dismissed in both reviews. Removing the learning brings the earlier outcome back; one only switched off still counts, as the finding was turned down all the same (decision 0044).
 - `unknown`: no later review, a whole review after a force-push that did not find it, a fresh whole review after it, a rejected finding a later follow-up did not follow, a finding held back from posting (its author was not shown it; in a list of findings only, the counts leave it out), closed after commits no review covered, or the state not read.
 
 Worked out each time it is asked (decided by the implementer): a later follow-up changes an earlier answer with nothing stored to correct. Every endpoint works it out from the pull request's whole history (one read for all the pull requests in view), so a finding reads the same in a list as on its own. A finding a follow-up found again has the first one's outcome (`first`) and is counted once.
+
+**How each rate treats a dismissed finding.** It is in `known`, the denominator of every outcome's share, and never in `addressed`: dismissing can lower the acted-on rate, never raise it, and it raises the cost per addressed finding only by taking one out of `addressed`. It is not a mark: the shares useful and wrong do not move. A finding both dismissed and marked wrong is one in `outcomes.dismissed` and one in `feedback.wrong`; `outcomes.dismissed_marked_wrong` says how many, so "turned down either way" is `dismissed + wrong - dismissed_marked_wrong`. `held_back` counts later findings of the same kind that were not posted, not this one.
 
 **Reading GitHub** (`jobs.rs`), with the shell's git host (the code reviewer's GitHub and token), at most once a minute checking whether each job is due (its last run is in `github_reads`):
 
@@ -61,18 +65,22 @@ Reactions are marks of their own (source `github`), never merged into the page's
 
 Outcomes are not stored. Nothing about a review is copied here: the records are read from the code reviewer's rows each time (`code_reviewer::finished_since`, at most 10,000 at once, the newest kept, `truncated` said).
 
+## Metrics (`metrics.rs`, decision 0044)
+
+`GET /metrics` and `GET /metrics/prometheus` are two writings of one `Figures`. Counted since the start (`server/counters`, in memory, `_total`): reviews by outcome and duration, model requests, tokens and cost, findings, webhook deliveries, polls. Read (gauges): the queue (at most every 5 s), the last day's reviews (every minute), the subscription's windows and what holds automatic reviews, GitHub's rate limit as last seen. However many scrape at once, one reads and the others wait for it; a failed reading is kept 5 s too. The tests read the text back with a strict parser; `promtool check metrics` had no complaint on a real scrape.
+
 ## With other modules
 
-It imports none. It declares in `mod.rs` the plain functions it wants (`Reviews`: the reviews finished since a time, one finished review, the finished reviews of given pull requests, the queue now); the shell builds them on the code reviewer's `finished_since`, `finished_one`, `finished_of_pulls` and `queue_now` when both are on, and hands it the git host to read (`GitHubReads`). With the code reviewer off it still answers, with no reviews (`reviews_available: false`, `queue: null`).
+It imports none. It declares in `mod.rs` the plain functions it wants (`Reviews`: the reviews finished since a time, one finished review, the finished reviews of given pull requests, the queue now); the shell builds them on the code reviewer's `finished_since`, `finished_one`, `finished_of_pulls` and `queue_now` when both are on, and hands it the git host to read (`GitHubReads`) and `Handed`: the findings people dismissed, the counters, the subscription's limits, each absent when its module is off (a dismissed finding then has the outcome it had). With the code reviewer off it still answers, with no reviews (`reviews_available: false`, `queue: null`).
 
 In the page it offers the code reviewer's finding cards their mark buttons, outcome badges and reactions through the registry (`provide("insights.feedback", feedbackFor)`); the review page shows them only when the hook is there.
 
 ## Page (`ui/web/`)
 
 - `index.js`: registers the Insights page (`/insights`) and provides `insights.feedback`.
-- `dashboard.js`: the period, the totals, what happened afterwards (in total and per second-look verdict), the two per-day bar charts (inline SVG, with a table view), the breakdown table (outcomes, reactions and cost per addressed finding in every group); follows `review.finished`, `review.failed`, `insights.feedback`, `insights.reactions`, `insights.outcomes` and `live.resync`, and asks every 30 s only while the live connection is down.
+- `dashboard.js`: the period, the totals, what happened afterwards (in total and per second-look verdict), the two per-day bar charts (inline SVG, with a table view), the breakdown table (outcomes, reactions and cost per addressed finding in every group); follows `review.finished`, `review.failed`, `insights.feedback`, `insights.reactions`, `insights.outcomes` and `live.resync`, (and `learnings.changed`), and asks every 30 s only while the live connection is down.
 - `feedback.js`: the Useful and Wrong buttons on a finding; pressing the pressed one takes the mark back; marks given elsewhere arrive as events. Beside them, apart: the outcome badge (its tooltip, on hover or focus, says how it is known) and the reactions read from GitHub.
 
 ## Not built yet
 
-A finding dismissed, structured logs, and Prometheus-format metrics. Calibrating the decision model on real pull requests (the data is at `GET /insights/findings`).
+Calibrating the decision model on real pull requests (the data is at `GET /insights/findings`).

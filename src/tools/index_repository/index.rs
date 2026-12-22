@@ -1,5 +1,6 @@
 use super::mask::lang_of;
 use super::parse::parse;
+use crate::platform::log;
 use crate::shared::sources::{wanted, SourceFiles};
 use crate::shared::symbols::{Index, Symbol, SymbolCache};
 use anyhow::{Context, Result};
@@ -120,7 +121,7 @@ pub fn index(files: &dyn SourceFiles, cache: &dyn SymbolCache, budget: Budget) -
     if failed > 0 {
         idx.left_out += failed;
         let why = first_failure.unwrap_or_default();
-        eprintln!("  {failed} source files could not be read for the index: {why}");
+        log::warn("context.files_unread", "source files could not be read for the index").count("files", failed as u64).say(|| format!("  {failed} source files could not be read for the index: {why}"));
         idx.notes.push(format!("{failed} source files could not be read ({why})"));
     }
     if !to_put.is_empty() {

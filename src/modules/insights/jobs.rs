@@ -19,6 +19,7 @@
 use super::outcomes::{pull_key, PullKey};
 use super::{db, InsightsState};
 use crate::pipeline::record::ReviewRecord;
+use crate::platform::log;
 use crate::shared::github::{last_rate_limit, GitHost, RateLimit};
 use crate::shared::types::{CommentReactions, PullStatus};
 use chrono::{DateTime, Duration, Utc};
@@ -107,7 +108,7 @@ pub fn spawn(state: Arc<InsightsState>) {
         loop {
             for (job, mins) in [("pull_states", reads.states_mins), ("reactions", reads.reactions_mins)] {
                 if let Err(e) = maybe_run(&state, &reads, job, mins).await {
-                    eprintln!("insights: reading {job} failed: {e:#}");
+                    log::error("insights.read_failed", "reading from GitHub failed").word("job", job).reason(e).write();
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -121,7 +122,7 @@ async fn maybe_run(state: &InsightsState, reads: &GitHubReads, job: &str, mins: 
         return Ok(());
     }
     if rate_low(last_rate_limit().as_ref(), now) {
-        eprintln!("insights: {job} not read now: GitHub's rate limit is low");
+        log::warn("insights.rate_low", "not read now: GitHub's rate limit is low").one_of("job", job, &["pull_states", "reactions"]).write();
         return Ok(());
     }
     db::set_ran(&state.pool, job, now).await?;
@@ -176,14 +177,14 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
     let Some(reviews) = &state.reviews else { return Ok(()) };
     let (records, more) = (reviews.finished_since)(Utc::now() - Duration::days(STATE_DAYS)).await?;
     if more {
-        eprintln!("insights: more reviews finished in the last {STATE_DAYS} days than are read at once; the pull requests of the oldest are not read now");
+        log::warn("insights.too_many", "more reviews finished than are read at once; the pull requests of the oldest are not read now").count("days", STATE_DAYS).write();
     }
     let pulls = reviewed_pulls(&records);
     let keys: Vec<PullKey> = pulls.values().flat_map(|(repo, ns)| ns.iter().map(|n| pull_key(repo, *n))).collect();
     let stored: HashMap<PullKey, PullStatus> = db::pull_states(&state.pool, &keys).await?.into_iter().map(|s| (pull_key(&s.repository, s.number), s.state)).collect();
     'repos: for (repo, numbers) in pulls.into_values() {
         if rate_low(last_rate_limit().as_ref(), Utc::now()) {
-            eprintln!("insights: stopped reading pull request states: GitHub's rate limit is low");
+            log::warn("insights.rate_low", "stopped reading pull request states: GitHub's rate limit is low").write();
             break;
         }
         let host = reads.host.clone();
@@ -191,7 +192,7 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
         let open = match blocking(move || host.open_pulls(&name)).await {
             Ok(list) => list.into_iter().map(|p| (p.number, p.head_sha)).collect::<HashMap<u64, String>>(),
             Err(e) => {
-                eprintln!("insights: the open pull requests of {repo} could not be read: {e:#}");
+                log::warn("insights.read_failed", "the open pull requests could not be read").repository(&repo).reason(e).write();
                 continue;
             }
         };
@@ -201,7 +202,7 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
                 StateStep::Skip => continue,
                 StateStep::Read => {
                     if rate_low(last_rate_limit().as_ref(), Utc::now()) {
-                        eprintln!("insights: stopped reading pull request states: GitHub's rate limit is low");
+                        log::warn("insights.rate_low", "stopped reading pull request states: GitHub's rate limit is low").write();
                         break 'repos;
                     }
                     let host = reads.host.clone();
@@ -209,7 +210,7 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
                     match blocking(move || host.pull_state(&name, n)).await {
                         Ok(s) => (s.state, Some(s.head_sha), s.closed_at),
                         Err(e) => {
-                            eprintln!("insights: the state of pull request #{n} of {repo} could not be read: {e:#}");
+                            log::warn("insights.read_failed", "a pull request's state could not be read").repository(&repo).pull(n).reason(e).write();
                             continue;
                         }
                     }
@@ -221,7 +222,7 @@ pub async fn read_pull_states(state: &InsightsState, reads: &GitHubReads) -> any
             match db::set_pull_state(&state.pool, &repo, n, now_state, head.as_deref(), closed_at).await {
                 Ok(true) => state.events.publish("insights.outcomes", json!({"repository": repo, "pull_number": n, "state": now_state})),
                 Ok(false) => {}
-                Err(e) => eprintln!("insights: the state of pull request #{n} of {repo} could not be stored: {e}"),
+                Err(e) => log::error("insights.write_failed", "a pull request's state could not be stored").repository(&repo).pull(n).reason(e).write(),
             }
         }
     }
@@ -237,7 +238,7 @@ pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyho
     let since = Utc::now() - Duration::days(reads.reactions_days);
     let (records, more) = (reviews.finished_since)(since).await?;
     if more {
-        eprintln!("insights: more reviews finished in the last {} days than are read at once; the reactions on the oldest are not read now", reads.reactions_days);
+        log::warn("insights.too_many", "more reviews finished than are read at once; the reactions on the oldest are not read now").count("days", reads.reactions_days).write();
     }
     for r in records.iter().filter(|r| r.status == "done" && r.posted_at.is_some_and(|t| t >= since)) {
         let (Some(posted), Some(repo), Some(number)) = (&r.posted, &r.repository, r.pull_number) else { continue };
@@ -246,7 +247,7 @@ pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyho
             continue;
         }
         if rate_low(last_rate_limit().as_ref(), Utc::now()) {
-            eprintln!("insights: stopped reading reactions: GitHub's rate limit is low");
+            log::warn("insights.rate_low", "stopped reading reactions: GitHub's rate limit is low").write();
             break;
         }
         let host = reads.host.clone();
@@ -254,7 +255,7 @@ pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyho
         let listed = match blocking(move || host.review_comments(&name, number, host_id)).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("insights: the comments of review {} could not be read: {e:#}", r.id);
+                log::warn("insights.read_failed", "a posted review's comments could not be read").review(r.id).reason(e).write();
                 continue;
             }
         };
@@ -263,7 +264,7 @@ pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyho
             match db::set_reaction(&state.pool, r.id, &finding, up, down).await {
                 Ok(true) => changed += 1,
                 Ok(false) => {}
-                Err(e) => eprintln!("insights: the reactions on {finding} of review {} could not be stored: {e}", r.id),
+                Err(e) => log::error("insights.write_failed", "a finding's reactions could not be stored").review(r.id).reason(e).write(),
             }
         }
         if changed > 0 {
@@ -426,7 +427,7 @@ mod tests {
             let reads = GitHubReads { host: host.clone(), reactions_mins: 0, reactions_days: 14, states_mins: 1 };
             let events = crate::server::events::Events::new();
             let mut heard = events.subscribe();
-            let state = InsightsState { pool: pool.clone(), events, reviews: Some(reviews), reads: Some(reads.clone()) };
+            let state = InsightsState { pool: pool.clone(), events, reviews: Some(reviews), reads: Some(reads.clone()), handed: Default::default(), started: Utc::now(), readings: Default::default() };
             // Both open: stored, one event each; no single read.
             read_pull_states(&state, &reads).await.unwrap();
             assert_eq!(drain(&mut heard).await, [(7, "open".to_string()), (8, "open".to_string())]);
