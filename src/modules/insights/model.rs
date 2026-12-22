@@ -333,7 +333,7 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
             None => g.verdicts.unchecked += 1,
         }
         let key = (r.id, f.id.clone());
-        // Held back: never posted, so it is no false alarm anyone saw, and
+        // Held back and not posted by hand since: never posted, so it is no false alarm anyone saw, and
         // its marks judge what held it back. Counted apart.
         if f.held_back {
             g.held_back.findings += 1;
@@ -697,6 +697,31 @@ mod tests {
         assert_eq!((g.findings, g.verdicts.confirmed), (3, 3));
         assert_eq!(g.held_back, HeldBackCounts { findings: 2, dismissed: HeldFor { findings: 1, useful: 0, wrong: 1 }, below_severity: HeldFor { findings: 1, useful: 1, wrong: 0 } });
         assert_eq!(g.feedback, MarkCounts { useful: 1, wrong: 0, marked: 1 });
+    }
+
+    #[test]
+    fn one_held_back_and_posted_by_hand_counts_as_posted() {
+        use super::super::outcomes::{outcomes, pull_key, PullState};
+        // As stored: both held back, a person posted f-1.
+        let f = |id: &str| serde_json::json!({"id": id, "file": "a.ts", "line": 1, "severity": "minor", "title": "t", "comment": "c", "suggestion": null, "source": "review-changes", "check": null, "owasp": null, "cwe": null});
+        let held = |id: &str, by_hand: bool| serde_json::json!({"finding_id": id, "reason": {"kind": "dismissed", "learning": "l"}, "posted_by_hand": by_hand});
+        let review: crate::shared::types::Review = serde_json::from_value(serde_json::json!({
+            "status": "complete", "scope": "x", "files_reviewed": ["a.ts"], "findings": [f("f-1"), f("f-2")], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": ["general"], "notice": null},
+            "learnings": {"known": 1, "matches": [{"finding_id": "f-1", "learning": "l"}, {"finding_id": "f-2", "learning": "l"}]},
+            "held_back": [held("f-1", true), held("f-2", false)],
+        }))
+        .unwrap();
+        let at = t("2026-12-21T10:00:00Z");
+        let row = crate::pipeline::record::Row { id: Uuid::from_u128(1), status: "done".into(), created_at: at, started_at: Some(at), finished_at: Some(at), source: "pull".into(), repository: Some("o/a".into()), pull_number: Some(3), trigger: "manual".into(), cost_usd: None, follows: None, head_sha: Some("h1".into()), posted_at: Some(at), posted_url: None };
+        let records = vec![crate::pipeline::record::record(row, Some(&review), None, None)];
+        let states = [(pull_key("o/a", 3), PullState { repository: "o/a".into(), number: 3, state: crate::shared::types::PullStatus::Merged, head_sha: Some("h1".into()), closed_at: Some(at), checked_at: at })].into_iter().collect();
+        let feedback = ["f-1", "f-2"].map(|id| marked(1, id, Mark::Useful));
+        let reacted = ["f-1", "f-2"].map(|id| Reaction { review_id: Uuid::from_u128(1), finding_id: id.into(), up: 1, down: 0, read_at: at });
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &reacted, outcomes: &outcomes(&records, &states) }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let g = &d.totals;
+        assert_eq!((g.feedback.clone(), g.reactions.useful, g.outcomes.left_as_is), (MarkCounts { useful: 1, wrong: 0, marked: 1 }, 1, 1));
+        assert_eq!(g.held_back, HeldBackCounts { findings: 1, dismissed: HeldFor { findings: 1, useful: 1, wrong: 0 }, below_severity: HeldFor { findings: 0, useful: 0, wrong: 0 } });
     }
 
     #[test]

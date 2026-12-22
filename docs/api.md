@@ -126,7 +126,7 @@ One review:
    "matches": [{"finding_id": "f-3", "learning": "<id>", "chance": 0.96, "compared": 1}]}
   ```
 
-  A match is in `review.held_back` with the reason `dismissed`; one that is not there is critical: labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `compared`: how many learnings the finding was compared with, a question each; `learning` is the one with the highest chance. `failed` findings could not be compared, and `error` says why; they are not held back as dismissed.
+  A match is in `review.held_back` with the reason `dismissed`; one that is not there is critical: labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `compared`: how many learnings the model answered about, a question each; `learning` is the one with the highest chance. `failed` findings could not be compared, and `error` says why; they are not held back as dismissed.
 
 Errors: 404 for an id that is not a review.
 
@@ -140,7 +140,7 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 ### `GET /api/reviews/{id}/report`
 
-For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and lists the findings held back from posting apart, each labelled with why.
+For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and lists the findings held back from posting apart, each labelled with why; the counts per OWASP category include them, and the heading says so, as in the posted summary.
 
 (When the decision model checked, the report says under the guidelines which model and which lines labelled the findings, and where the lines came from.)
 
@@ -502,10 +502,10 @@ Each finding of the reviews finished in the period, newest review first, by ids 
 ```json
 {"days": 30, "reviews_available": true, "truncated": false,
  "findings": [{"review_id": "...", "finding_id": "f-1", "finished_at": "...", "repository": "ann/shop", "pull_number": 7, "severity": "major", "tool": "review-changes",
-               "verdict": "confirmed", "chance": 0.97, "held_back": false, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
+               "verdict": "confirmed", "chance": 0.97, "held_back": false, "posted_by_hand": false, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
 ```
 
-`chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
+`held_back` and `posted_by_hand` mean what they do in the list of reviews, but are always there. `chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
 
 ### `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
 
@@ -669,7 +669,7 @@ A `Learning`:
 ```
 
 - `title`, `comment` are a model's words and `reason` a person's: show them only as text.
-- `scope`: empty is the whole repository; one path pattern, read as `ignore_paths` of the review rules is (`*.test.ts` in any folder, `src/legacy/**`) and refused with the same sentences, except that a folder's path (`src/legacy`) is also everything under it and one that ends with `/` is stored with `**` added.
+- `scope`: empty is the whole repository; one path pattern, read as `ignore_paths` of the review rules is (`*.test.ts` in any folder, `src/legacy/**`) and refused with the same sentences, except that a folder's path (`src/legacy`) is also everything under it and one that ends with `/` is stored with `**` added; at most 197 characters without that ending.
 - `held_back`: findings held back because of it (posted by hand since or not); `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off, and in the answer to a change when they could not be read (the change is made).
 - `review_id`, `finding_id`, `severity`, `tool` are `null` for one added by hand. `repositories`: the connected ones (`repositories_known: false` when the code reviewer is off).
 

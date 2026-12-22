@@ -485,6 +485,20 @@ pub fn by_owasp<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Vec<(Str
         .collect()
 }
 
+/// The count per category of a review's security findings, one held back
+/// from posting counted like any other and the heading saying so: the same
+/// in the report, the posted summary and the page (`review.js`). `None`
+/// without any.
+pub fn owasp_counts(posted: &[&Finding], held: &[&Finding]) -> Option<(String, String)> {
+    let counts = by_owasp(posted.iter().chain(held).copied());
+    if counts.is_empty() {
+        return None;
+    }
+    let included = if by_owasp(held.iter().copied()).is_empty() { "" } else { ", those held back included" };
+    let list = counts.iter().map(|(id, name, n)| format!("- {id} {name}: {n}\n")).collect();
+    Some((format!("Security findings by OWASP category{included}"), list))
+}
+
 impl Finding {
     /// Whether the second look thinks it is wrong (a likely false
     /// positive). It is kept either way.
@@ -918,11 +932,20 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Review {
+    /// Whether this finding was held back as the same kind as one dismissed
+    /// before, posted by hand since or not.
+    pub fn dismissed(&self, finding_id: &str) -> bool {
+        self.held_back.iter().any(|h| h.finding_id == finding_id && matches!(h.reason, HeldBack::Dismissed { .. }))
+    }
+
     /// What its learnings did beside holding back, in one line
     /// (`LearningsApplied::line`): the matches not held back are labelled.
+    /// Those are critical ones: a finding that is never posted (rejected,
+    /// already reported) or always (a secret, a known vulnerability) is
+    /// never compared, and any other match is dismissed (`hold_back`).
     pub fn learnings_line(&self) -> Option<String> {
         let l = self.learnings.as_ref()?;
-        l.line(l.matches.iter().filter(|m| !self.held_back.iter().any(|h| h.finding_id == m.finding_id)).count())
+        l.line(l.matches.iter().filter(|m| !self.dismissed(&m.finding_id)).count())
     }
 
     /// The review in one sentence: how it ended and what it found. Only a

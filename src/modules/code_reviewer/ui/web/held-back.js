@@ -23,9 +23,11 @@ export function heldBack(review, f) {
   return Boolean(held && !held.posted_by_hand);
 }
 
-// Held back as the same kind as one dismissed before, posted by hand or not.
+// Held back as the same kind as one dismissed before, posted by hand or not:
+// the reason stored, as the server reads it (`Review::dismissed`).
 export function dismissed(review, f) {
-  return Boolean(matchOf(review, f) && heldOf(review, f.id));
+  const held = heldOf(review, f.id);
+  return Boolean(held && held.reason.kind === "dismissed");
 }
 
 function plural(n, one, many) {
@@ -36,7 +38,7 @@ function plural(n, one, many) {
 export function learningsLine(review) {
   const l = review.learnings;
   if (!l) return null;
-  const labelled = l.matches.filter((m) => !heldOf(review, m.finding_id)).length;
+  const labelled = l.matches.filter((m) => !dismissed(review, { id: m.finding_id })).length;
   const failed = l.failed || 0;
   const said = [];
   if (labelled) said.push(`${plural(labelled, "finding is", "findings are")} the same kind as one dismissed before and reported all the same: a critical finding is never held back.`);
@@ -66,7 +68,7 @@ export function labelHeld(card, f, reasons) {
 export function learningLabel(card, f, review, linked) {
   const m = matchOf(review, f);
   if (!m) return card;
-  const held = heldOf(review, f.id);
+  const held = dismissed(review, f);
   const header = card.querySelector("header");
   if (header && !held) header.append(h("span", { class: "badge label-dismissed" }, "Dismissed before in this repository"));
   const how = typeof m.chance === "number" ? `${Math.floor(m.chance * 100 + 1e-6)}% the same kind · decision model` : "the same title";

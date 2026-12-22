@@ -160,8 +160,9 @@ function guidelinesSource(g) {
 
 function done(r, marks, dismiss) {
   const review = r.review;
-  const held = review.findings.filter((f) => heldBack(review, f) && !rejected(f));
-  const kept = review.findings.filter((f) => !rejected(f) && !heldBack(review, f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
+  const listed = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
+  const held = listed.filter((f) => heldBack(review, f));
+  const kept = listed.filter((f) => !heldBack(review, f));
   const doubtful = review.findings.filter(rejected);
   const g = review.guidelines;
   const source = guidelinesSource(g);
@@ -187,9 +188,10 @@ function done(r, marks, dismiss) {
   if (card) out.push(card);
   // One turned down already is not offered again.
   const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, follow), f, r.held_back), f, review, Boolean(dismiss));
-  const security = byOwasp(kept);
+  // One held back is counted too, and said to be (shared::types::owasp_counts).
+  const security = byOwasp(listed);
   if (security.length) {
-    out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),
+    out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category" + (held.some(owaspOf) ? ", those held back included" : "")),
       h("ul", {}, security.map(([id, n]) => h("li", {}, `${id} ${OWASP[id]}: ${n}`)))));
   }
   if (kept.length) out.push(h("section", {}, h("h2", {}, `Findings (${kept.length})`), kept.map(findingOf)));

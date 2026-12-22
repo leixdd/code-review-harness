@@ -223,6 +223,16 @@ mod tests {
                     assert_eq!(status, want, "{body} {e}");
                     assert!(e["error"].as_str().unwrap().contains(says), "{e}");
                 }
+                // Another site can send a form's content type without the
+                // browser asking first: refused, and nothing is stored.
+                for kind in ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", ""] {
+                    let mut req = axum::http::Request::post("/learnings");
+                    if !kind.is_empty() {
+                        req = req.header("content-type", kind);
+                    }
+                    let res = app.clone().oneshot(req.body(axum::body::Body::from(json!({"repository": repo, "title": "From elsewhere"}).to_string())).unwrap()).await.unwrap();
+                    assert_eq!(res.status().as_u16(), 400, "{kind}");
+                }
                 // By hand, in the repository's own spelling.
                 let (status, hand) = add(json!({"repository": repo.to_lowercase(), "title": "Missing docs", "cwe": "cwe-1059", "owasp": "A05"})).await;
                 assert_eq!((status, hand["repository"].as_str(), hand["cwe"].as_str(), hand["owasp"].as_str(), hand["review_id"].clone()), (201, Some(repo.as_str()), Some("CWE-1059"), Some("A05:2025"), Value::Null));

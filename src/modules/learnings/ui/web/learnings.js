@@ -4,7 +4,7 @@
 // remove it, or add one by hand. /learnings/{id} shows one. Every text is a
 // model's or a person's: only ever set as text. Follows
 // "learnings.changed", "review.finished" and "live.resync", but never
-// redraws while something is being edited.
+// redraws while something is being edited: it reads again once that ends.
 
 import { get, post, put, del } from "../../shell/api.js";
 import { clear, h } from "../../shell/dom.js";
@@ -37,20 +37,40 @@ export function drawLearnings(main, path) {
   return drawOne(main, one);
 }
 
-// Runs `load` now and when something changed; `busy()` puts it off.
-function follow(load, busy) {
-  let stale = false;
-  const heard = () => {
-    stale = busy();
-    if (!stale) load();
-  };
+// Reads `path` now and when something changed, and draws the newest answer
+// (`draw(data)`, or `failed(error)`). While `busy()` nothing is drawn, also
+// when the edit began with the answer on its way: `freed()`, called when the
+// edit ends, reads again.
+function follow(path, draw, failed, busy) {
+  let asked = 0;
+  let missed = false;
+  let stopped = false;
+  async function heard() {
+    if (stopped) return;
+    missed = busy();
+    if (missed) return;
+    const mine = ++asked;
+    let show;
+    try {
+      const data = await get(path);
+      show = () => draw(data);
+    } catch (e) {
+      show = () => failed(e);
+    }
+    if (stopped || mine !== asked) return;
+    missed = busy();
+    if (!missed) show();
+  }
   const kinds = ["learnings.changed", "review.finished", "live.resync"];
   kinds.forEach((k) => on(k, heard));
-  load();
+  heard();
   return {
     heard,
-    freed: () => stale && heard(),
-    stop: () => kinds.forEach((k) => off(k, heard)),
+    freed: () => missed && heard(),
+    stop() {
+      stopped = true;
+      kinds.forEach((k) => off(k, heard));
+    },
   };
 }
 
@@ -63,14 +83,14 @@ function used(l) {
   return [parts.join(", "), "; last in ", reviewLink(l.last_review_id, "a review"), ` of ${when(l.last_applied_at)}.`];
 }
 
-// One learning's card. `ctx`: {changed(), editing(bool), removed?()}. After a
+// One learning's card. `ctx`: {changed(), editing(card, bool), removed?()}. After a
 // change it redraws itself, since the list waits while another card is open.
 function card(l, ctx) {
   const box = h("article", { class: "card lrn-card" + (l.enabled ? "" : " lrn-off") });
   const error = h("p", { class: "error", role: "alert" });
   let open = false;
   function editing(is) {
-    if (is !== open) ctx.editing(open = is);
+    if (is !== open) ctx.editing(box, open = is);
   }
   // `fn` answers the learning as it is now, or null when it was removed.
   async function act(button, fn) {
@@ -162,35 +182,23 @@ function card(l, ctx) {
 function drawOne(main, id) {
   const body = h("div", { "aria-live": "polite" }, h("p", { class: "muted" }, "Loading…"));
   main.append(h("p", {}, h("a", { href: "/learnings" }, "← Learnings")), h("h1", {}, "Learning"), body);
-  let stopped = false;
   let editing = false;
-  let gone = false;
-  async function load() {
-    if (gone) return;
-    const usable = () => !stopped && !editing && !gone;
-    try {
-      const l = await get(`/learnings/${encodeURIComponent(id)}`);
-      if (usable()) clear(body).append(card(l, ctx));
-    } catch (e) {
-      if (usable()) clear(body).append(h("p", { class: "error", role: "alert" }, e.message, " It may have been removed."));
-    }
-  }
   const ctx = {
-    changed: () => load(),
-    editing(is) {
+    changed: () => feed.heard(),
+    editing(_, is) {
       editing = is;
       if (!is) feed.freed();
     },
     removed() {
-      gone = true;
+      feed.stop();
       clear(body).append(h("p", {}, "Removed. This kind of finding is flagged again from the next review on."));
     },
   };
-  const feed = follow(load, () => editing);
-  return () => {
-    stopped = true;
-    feed.stop();
-  };
+  const feed = follow(`/learnings/${encodeURIComponent(id)}`,
+    (l) => clear(body).append(card(l, ctx)),
+    (e) => clear(body).append(h("p", { class: "error", role: "alert" }, e.message, " It may have been removed.")),
+    () => editing);
+  return feed.stop;
 }
 
 function drawAll(main) {
@@ -206,53 +214,49 @@ function drawAll(main) {
     list,
     adding);
 
-  let stopped = false;
-  let asked = 0;
-  let open = 0; // cards being edited
+  const open = new Set(); // cards being edited
   let chosen = new URLSearchParams(location.search).get("repository") || "";
-  const add = addForm(() => load());
+  const add = addForm(() => feed.heard());
   adding.append(add.node);
 
   select.addEventListener("change", () => {
+    if (open.size && !window.confirm("Show other learnings? What you are editing here is not saved.")) {
+      select.value = chosen;
+      return;
+    }
     chosen = select.value;
     history.replaceState(history.state, "", chosen ? `/learnings?repository=${encodeURIComponent(chosen)}` : "/learnings");
-    open = 0;
-    load();
+    open.clear();
+    feed.heard();
   });
 
   const ctx = {
     changed: () => feed.heard(),
-    editing(is) {
-      open = Math.max(0, open + (is ? 1 : -1));
-      if (!open) feed.freed();
+    // Of a card no longer shown, "ended" changes nothing for the others.
+    editing(box, is) {
+      if (is) open.add(box);
+      else open.delete(box);
+      if (!open.size) feed.freed();
     },
   };
 
-  async function load() {
-    const mine = ++asked;
-    try {
-      const data = await get("/learnings");
-      if (stopped || mine !== asked) return;
-      const same = (a, b) => a.toLowerCase() === b.toLowerCase();
-      const names = data.repositories.slice();
-      for (const l of data.learnings) if (!names.some((n) => same(n, l.repository))) names.push(l.repository);
-      names.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
-      const of = (n) => data.learnings.filter((l) => same(l.repository, n));
-      clear(select).append(h("option", { value: "" }, `All repositories (${data.learnings.length})`), ...names.map((n) => h("option", { value: n }, `${n} (${of(n).length})`)));
-      chosen = names.find((n) => same(n, chosen)) || "";
-      select.value = chosen;
-      const shown = chosen ? of(chosen) : data.learnings;
-      clear(list).append(...(shown.length ? shown.map((l) => card(l, ctx)) : [h("p", { class: "muted" }, "Nothing dismissed yet: every finding is posted as usual.")]));
-      add.repositories(data.repositories, data.repositories_known, chosen);
-    } catch (e) {
-      if (!stopped && mine === asked) clear(list).append(h("p", { class: "error", role: "alert" }, e.message));
-    }
+  function draw(data) {
+    const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+    const names = data.repositories.slice();
+    for (const l of data.learnings) if (!names.some((n) => same(n, l.repository))) names.push(l.repository);
+    names.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    const of = (n) => data.learnings.filter((l) => same(l.repository, n));
+    clear(select).append(h("option", { value: "" }, `All repositories (${data.learnings.length})`), ...names.map((n) => h("option", { value: n }, `${n} (${of(n).length})`)));
+    chosen = names.find((n) => same(n, chosen)) || "";
+    select.value = chosen;
+    const shown = chosen ? of(chosen) : data.learnings;
+    clear(list).append(...(shown.length ? shown.map((l) => card(l, ctx)) : [h("p", { class: "muted" }, "Nothing dismissed yet: every finding is posted as usual.")]));
+    add.repositories(data.repositories, data.repositories_known, chosen);
   }
-  const feed = follow(load, () => open > 0);
-  return () => {
-    stopped = true;
-    feed.stop();
-  };
+  const feed = follow("/learnings", draw,
+    (e) => clear(list).append(h("p", { class: "error", role: "alert" }, e.message)),
+    () => open.size > 0);
+  return feed.stop;
 }
 
 // A learning typed by hand. Its fields stay as typed when the list redraws.

@@ -132,9 +132,9 @@ fn ask(model: &dyn Classifier, prompts: &Prompts, f: &Finding, l: &Learning, usa
     Err(last)
 }
 
-/// The learning a finding matched, with its chance; or why it could not be
-/// compared.
-type Closest<'a> = Result<Option<(&'a Learning, f64)>, String>;
+/// The learning a finding matched, with its chance and how many learnings
+/// the model answered about; or why it could not be compared.
+type Closest<'a> = Result<Option<(&'a Learning, f64, usize)>, String>;
 
 /// One question per learning, the closest first: the learning with the
 /// highest chance at or above `line`, `None` when no question reached it.
@@ -143,15 +143,20 @@ type Closest<'a> = Result<Option<(&'a Learning, f64)>, String>;
 /// then, unless an earlier learning matched.
 fn best<'a>(model: &dyn Classifier, prompts: &Prompts, f: &Finding, near: &[&'a Learning], line: f64, usage: &mut ClassifierUsage) -> Closest<'a> {
     let mut best: Option<(&Learning, f64)> = None;
+    let mut answered = 0;
     for &l in near {
         match ask(model, prompts, f, l, usage) {
-            Ok(p) if p >= line && best.is_none_or(|(_, b)| p > b) => best = Some((l, p)),
-            Ok(_) => {}
+            Ok(p) => {
+                answered += 1;
+                if p >= line && best.is_none_or(|(_, b)| p > b) {
+                    best = Some((l, p));
+                }
+            }
             Err(why) if best.is_none() => return Err(why),
             Err(_) => break,
         }
     }
-    Ok(best)
+    Ok(best.map(|(l, p)| (l, p, answered)))
 }
 
 /// A title's words in order, case and punctuation aside.
@@ -210,10 +215,10 @@ pub fn compare_all(with: Option<&dyn Classifier>, prompts: &Prompts, findings: &
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (Err("the comparing stopped unexpectedly".into()), ClassifierUsage::default()))).collect()
         });
-        for ((f, near), (answer, used)) in group.iter().zip(answers) {
+        for ((f, _), (answer, used)) in group.iter().zip(answers) {
             usage.add(&used);
             match answer {
-                Ok(Some((l, p))) => out.matches.push(matched(f, l, Some(p), near.len())),
+                Ok(Some((l, p, answered))) => out.matches.push(matched(f, l, Some(p), answered)),
                 Ok(None) => {}
                 Err(why) => {
                     out.failed += 1;
@@ -378,6 +383,8 @@ mod tests {
         assert_eq!((a.matches.len(), a.failed, usage.calls, usage.failed_calls), (0, 1, 1, 2));
         let (a, _, _) = compare(Some(&judge), &fs, &ls("alpha"));
         assert_eq!((matched(&a), a.failed), (vec![("f-1", "l-1")], 0));
+        // Compared with the one it was answered about, not all three.
+        assert_eq!(a.matches[0].compared, 1);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity};
+use crate::shared::types::{owasp_counts, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity};
 use crate::shared::learnings::LearningsApplied;
 use serde::{Deserialize, Serialize};
 
@@ -377,10 +377,11 @@ fn footer(body: &mut String) {
 /// A follow-up with nothing new to post: the summary alone (how it ended,
 /// the follow-up's counts, and what could not be reviewed, so an
 /// incomplete review never reads as clean), no line comments.
-fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment>) -> Draft {
+fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment>, security: &str) -> Draft {
     if !held_back.is_empty() {
         body.push_str(&format!("\n{}\n", held_back_line(&held_back)));
     }
+    body.push_str(security);
     let missed: Vec<_> = review.skipped.iter().filter(|s| !s.by_design).collect();
     if !missed.is_empty() {
         body.push_str("\n### Not reviewed\n\n");
@@ -413,7 +414,9 @@ pub fn draft(review: &Review) -> Draft {
     // Never one that is not posted anyway: it would be said twice.
     let mut held: Vec<(&Finding, &HeldBack)> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f)).filter_map(|f| Some((f, review.held(&f.id)?))).collect();
     held.sort_by_key(|(f, _)| f.severity);
-    let held_back: Vec<HeldComment> = held.into_iter().map(|(f, reason)| HeldComment { comment: on_line(f), severity: f.severity, reason: reason.clone(), why: reason.why() }).collect();
+    let held_back: Vec<HeldComment> = held.iter().map(|&(f, reason)| HeldComment { comment: on_line(f), severity: f.severity, reason: reason.clone(), why: reason.why() }).collect();
+    // With those held back, so the count stays true when a person posts one.
+    let security = owasp_counts(&kept, &held.iter().map(|(f, _)| *f).collect::<Vec<_>>()).map(|(heading, counts)| format!("\n{heading}:\n\n{counts}")).unwrap_or_default();
     let (inline, over) = kept.split_at(kept.len().min(MAX_INLINE));
 
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
@@ -427,7 +430,7 @@ pub fn draft(review: &Review) -> Draft {
         // The summary alone only when nothing at all is new: a new finding
         // the check thinks is wrong is still listed, as in any review.
         if kept.is_empty() && !review.findings.iter().any(|f| f.rejected() && !reported_before(f)) {
-            return short_follow_up(review, body, held_back);
+            return short_follow_up(review, body, held_back, &security);
         }
     }
     let g = &review.guidelines;
@@ -461,13 +464,7 @@ pub fn draft(review: &Review) -> Draft {
     if !held_back.is_empty() {
         body.push_str(&format!("\n{}\n", held_back_line(&held_back)));
     }
-    let security = by_owasp(kept.iter().copied());
-    if !security.is_empty() {
-        body.push_str("\nSecurity findings by OWASP category:\n\n");
-        for (id, name, n) in security {
-            body.push_str(&format!("- {id} {name}: {n}\n"));
-        }
-    }
+    body.push_str(&security);
     if !over.is_empty() {
         body.push_str(&format!("\n### More findings\n\nOnly {MAX_INLINE} are posted on lines; these are the rest.\n"));
         for f in over {
@@ -795,6 +792,41 @@ mod tests {
         let d = draft(&review(vec![forged]));
         assert!(!d.comments[0].body.contains("everyone") && !d.comments[0].body.contains("CWE") && !d.body.contains("OWASP"), "{}", d.comments[0].body);
         assert!(!draft(&review(vec![finding("f-3", Severity::Minor, None)])).body.contains("OWASP"));
+    }
+
+    #[test]
+    fn a_security_finding_held_back_is_counted_and_said_to_be() {
+        let tagged = |id: &str, severity| Finding { owasp: Some("A05:2025".into()), ..finding(id, severity, None) };
+        let mut r = review(vec![tagged("f-1", Severity::Major), tagged("f-2", Severity::Minor)]);
+        held(&mut r, Severity::Major);
+        let d = draft(&r);
+        assert!(d.body.contains("\nSecurity findings by OWASP category, those held back included:\n\n- A05:2025 Injection: 2\n") && d.comments.len() == 1, "{}", d.body);
+        // Nothing else to post: still said.
+        r = review(vec![tagged("f-2", Severity::Minor)]);
+        held(&mut r, Severity::Major);
+        assert!(draft(&r).body.contains("those held back included:\n\n- A05:2025 Injection: 1\n"));
+        // Also in a follow-up's short form.
+        r.follow_up = Some(follow_up(&[]));
+        assert!(draft(&r).body.contains("those held back included:\n\n- A05:2025 Injection: 1\n") && !draft(&r).body.contains("Guidelines:"));
+        r.follow_up = None;
+        // Once posted by hand it is a finding like any other.
+        r.held_back[0].posted_by_hand = true;
+        assert!(draft(&r).body.contains("by OWASP category:\n\n- A05:2025 Injection: 1\n"));
+    }
+
+    #[test]
+    fn whatever_the_rules_a_match_is_held_back_as_dismissed_unless_critical() {
+        use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        for severity in Severity::ALL {
+            for minimum in Severity::ALL {
+                let mut r = review(vec![finding("f-1", severity, None)]);
+                r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-1".into(), learning: "l".into(), chance: Some(0.9), compared: 1 }], ..Default::default() });
+                held(&mut r, minimum);
+                // What the page, the learnings' counts and the insights rely on.
+                let dismissed = severity != Severity::Critical;
+                assert_eq!((r.dismissed("f-1"), r.held_back.len(), r.learnings_line().is_none()), (dismissed, usize::from(dismissed), dismissed));
+            }
+        }
     }
 
     fn held(r: &mut Review, minimum: Severity) {

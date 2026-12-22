@@ -91,16 +91,35 @@ fn measure_the_line_on_the_decision_model() {
         }
         assert!(!got.is_empty(), "the first pair got no answer: stopped, so nothing more is paid for");
     }
-    println!("\nclass       pairs  lowest  median  highest");
+    print!("{}", table(&got.iter().map(|(p, c)| (p.class.as_str(), p.same, *c)).collect::<Vec<_>>(), same_at(&prompts)));
+}
+
+/// What was measured, `(class, same, chance)` per answered pair: the
+/// chances of each class, and what each line would match.
+fn table(got: &[(&str, bool, f64)], now: f64) -> String {
+    let mut out = "\nclass       pairs  lowest  median  highest\n".to_string();
     for class in CLASSES {
-        let mut c: Vec<f64> = got.iter().filter(|(p, _)| p.class == class).map(|(_, c)| *c).collect();
+        let mut c: Vec<f64> = got.iter().filter(|(k, _, _)| *k == class).map(|(_, _, c)| *c).collect();
         c.sort_by(f64::total_cmp);
-        println!("{class:<11} {:>5}  {:.4}  {:.4}  {:.4}", c.len(), c[0], c[c.len() / 2], c[c.len() - 1]);
+        out += &match c[..] {
+            [] => format!("{class:<11} {:>5}  no answers\n", 0),
+            [low, .., high] => format!("{class:<11} {:>5}  {low:.4}  {:.4}  {high:.4}\n", c.len(), c[c.len() / 2]),
+            [one] => format!("{class:<11} {:>5}  {one:.4}  {one:.4}  {one:.4}\n", 1),
+        };
     }
-    println!("\nline   true matches  missed  false matches (the line now: {:.0}%)", same_at(&prompts) * 100.0);
+    out += &format!("\nline   true matches  missed  false matches (the line now: {:.0}%)\n", now * 100.0);
     for line in [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 0.97, 0.99] {
-        let count = |same: bool| got.iter().filter(|(p, c)| p.same == same && *c >= line).count();
-        let all = got.iter().filter(|(p, _)| p.same).count();
-        println!("{:>3.0}%   {:>12}  {:>6}  {:>13}", line * 100.0, count(true), all - count(true), count(false));
+        let count = |same: bool| got.iter().filter(|(_, s, c)| *s == same && *c >= line).count();
+        let all = got.iter().filter(|(_, s, _)| *s).count();
+        out += &format!("{:>3.0}%   {:>12}  {:>6}  {:>13}\n", line * 100.0, count(true), all - count(true), count(false));
     }
+    out
+}
+
+#[test]
+fn what_was_paid_for_is_shown_also_when_a_class_got_no_answer() {
+    let t = table(&[("same_kind", true, 0.9), ("same_kind", true, 0.7), ("same_kind", true, 0.8), ("unrelated", false, 0.1)], 0.85);
+    assert!(t.contains("same_kind       3  0.7000  0.8000  0.9000\n") && t.contains("unrelated       1  0.1000") && t.contains("injection       0  no answers\n"), "{t}");
+    assert!(t.contains(" 85%              1       2              0\n"), "{t}");
+    assert!(table(&[], 0.85).contains(" 99%              0       0              0\n"));
 }

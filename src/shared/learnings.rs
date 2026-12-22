@@ -4,7 +4,7 @@
 //! (`LearningsApplied`). Plain data; the comparing is `match_learnings`'
 //! job, keeping them is the learnings module's (decision 0035).
 
-use super::globs::{Globs, Kind};
+use super::globs::{Globs, Kind, MAX_CHARS};
 use serde::{Deserialize, Serialize};
 
 /// The longest reason a person may give, in characters.
@@ -129,12 +129,19 @@ fn patterns(scope: &str) -> [String; 2] {
     [scope.to_string(), format!("{}/**", scope.trim_end_matches("/**"))]
 }
 
+/// The longest scope: with `/**` after it, still a pattern `globs` takes.
+const MAX_SCOPE_CHARS: usize = MAX_CHARS - "/**".len();
+
 /// A scope as a person wrote it, checked: one path pattern (`globs`; a
 /// folder's path is also everything under it). Empty: the whole
 /// repository. Each error is a sentence.
 pub fn check_scope(raw: &str) -> Result<String, String> {
     let s = raw.trim();
     let s = s.strip_suffix('/').filter(|f| !f.is_empty()).map_or(s.to_string(), |folder| format!("{folder}/**"));
+    // Its folder pattern has to fit too: a longer one would match nothing.
+    if s.trim_end_matches("/**").chars().count() > MAX_SCOPE_CHARS {
+        return Err(format!("The path is longer than {MAX_SCOPE_CHARS} characters."));
+    }
     if !s.is_empty() {
         Globs::checked(&patterns(&s), Kind::Path, "path")?;
     }
@@ -184,7 +191,13 @@ mod tests {
             assert_eq!(said.is_err(), bad != "x/**/", "{bad}: {said:?}");
         }
         assert_eq!(check_scope("a//b").unwrap_err(), "The path \"a//b\" has an empty part between slashes.");
-        assert!(check_scope(&"x".repeat(201)).unwrap_err().contains("longer than 200 characters"));
+        // The limit is on what the person wrote, and the longest one works.
+        let longest = "x".repeat(197);
+        for ending in ["", "/", "/**"] {
+            let scope = check_scope(&format!("{longest}{ending}")).unwrap();
+            assert!(in_scope(&scope, &format!("{longest}/a.rs")), "{ending}");
+            assert_eq!(check_scope(&format!("x{longest}{ending}")).unwrap_err(), "The path is longer than 197 characters.");
+        }
     }
 
     #[test]

@@ -185,6 +185,7 @@ fn finding_rows(records: &[ReviewRecord], k: &Known) -> Vec<Value> {
                 "verdict": f.verdict,
                 "chance": f.probability,
                 "held_back": f.held_back,
+                "posted_by_hand": f.posted_by_hand,
                 "mark": marks.get(&key),
                 "reactions": reacted.get(&key).map(|(up, down)| json!({"up": up, "down": down})),
                 "outcome": o.map(|o| o.outcome),

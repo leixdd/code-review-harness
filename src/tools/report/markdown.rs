@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, Review, Severity};
+use crate::shared::types::{owasp_counts, security_tag, Finding, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
     f.rejected()
@@ -94,6 +94,9 @@ pub fn markdown(review: &Review) -> String {
     let (mut held, mut kept): (Vec<&Finding>, Vec<&Finding>) = review.findings.iter().filter(|f| !rejected(f)).partition(|f| review.held(&f.id).is_some());
     kept.sort_by_key(|f| f.severity);
     held.sort_by_key(|f| f.severity);
+    if let Some((heading, counts)) = owasp_counts(&kept, &held) {
+        out.push_str(&format!("\n## {heading}\n\n{counts}"));
+    }
     if !kept.is_empty() {
         let counts: Vec<String> = Severity::ALL
             .into_iter()
@@ -102,13 +105,6 @@ pub fn markdown(review: &Review) -> String {
                 (n > 0).then(|| format!("{n} {}", s.name()))
             })
             .collect();
-        let security = by_owasp(kept.iter().copied());
-        if !security.is_empty() {
-            out.push_str("\n## Security findings by OWASP category\n\n");
-            for (id, name, n) in security {
-                out.push_str(&format!("- {id} {name}: {n}\n"));
-            }
-        }
         out.push_str(&format!("\n## Findings ({})\n\n", counts.join(", ")));
         out.push_str(&kept.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
     }
@@ -302,5 +298,8 @@ mod tests {
         assert!(md.contains("\nReview rules: automatic reviews only into main; drafts not reviewed automatically; paths ignored: &lt;b>/**; findings below major not posted.\n"), "{md}");
         assert!(md.contains("### MINOR `a.ts:3` title f-2\n\n_held back from posting: below this repository's minimum severity to post, major_\n\n"), "{md}");
         assert!(md.contains("### MAJOR `a.ts:3` title f-1\n\nwhy"));
+        // A security finding held back is counted, as in the posted summary.
+        r.findings[1].owasp = Some("A05:2025".into());
+        assert!(markdown(&r).contains("\n## Security findings by OWASP category, those held back included\n\n- A05:2025 Injection: 1\n"));
     }
 }
