@@ -85,6 +85,11 @@ pub trait GitHost: Sync {
 pub struct HostError {
     pub status: u16,
     pub message: String,
+    /// It refused for asking too much (a 429, or GitHub's 403 for a rate
+    /// limit), not for what was asked.
+    pub rate_limited: bool,
+    /// How many seconds it said to wait before asking again.
+    pub retry_after: Option<u64>,
 }
 
 impl std::fmt::Display for HostError {
@@ -327,11 +332,11 @@ fn status_body(s: &CommitStatus) -> Value {
 fn status_refused(h: HostError, sha: &str, full_name: &str) -> HostError {
     const NEEDS: &str = "the token needs to write commit statuses (a fine-grained token: \"Commit statuses: Read and write\"; a classic one: repo or repo:status; a GitHub Actions token: statuses: write)";
     let message = match h.status {
-        403 if !h.message.contains("rate limit") => format!("GitHub refused to set a commit status on {full_name} (403): {NEEDS}."),
+        403 if !h.rate_limited => format!("GitHub refused to set a commit status on {full_name} (403): {NEEDS}."),
         404 => format!("GitHub would not set a status on commit {} of {full_name} (404): {NEEDS}, or the commit is not there.", short_sha(sha)),
-        _ => h.message,
+        _ => return h,
     };
-    HostError { status: h.status, message }
+    HostError { message, ..h }
 }
 
 /// Each `/`-separated part of a path, percent-encoded where needed.
@@ -422,12 +427,16 @@ impl GitHubApi {
         }
         let status = resp.status().as_u16();
         let remaining = resp.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
         let reset = resp.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
         let text = resp.text().unwrap_or_default();
         let said: String = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().map(str::to_owned)).unwrap_or_default().chars().take(300).collect();
+        let rate_limited = status == 429 || (status == 403 && (remaining.as_deref() == Some("0") || said.to_ascii_lowercase().contains("rate limit")));
+        // Without Retry-After, a used-up limit says when it starts again.
+        let retry_after = retry_after.or_else(|| reset.filter(|_| rate_limited && remaining.as_deref() == Some("0")).map(|r| (r - chrono::Utc::now().timestamp()).max(0) as u64));
         let message = match status {
             401 => "GitHub refused the token (401): it may be wrong or expired; check REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, or log in again with `gh auth login`.".to_string(),
-            403 | 429 if remaining.as_deref() == Some("0") || status == 429 || said.to_ascii_lowercase().contains("rate limit") => {
+            _ if rate_limited => {
                 let when = reset.and_then(|r| chrono::DateTime::from_timestamp(r, 0)).map(|t| format!(" after {}", t.format("%H:%M UTC"))).unwrap_or_default();
                 format!("GitHub's rate limit was reached ({status}); try again{when}.")
             }
@@ -437,7 +446,7 @@ impl GitHubApi {
             422 => format!("GitHub would not accept this for {what} (422): {said}"),
             _ => format!("GitHub answered {status} for {what}. {said}"),
         };
-        Err(HostError { status, message: message.trim().to_string() }.into())
+        Err(HostError { status, message: message.trim().to_string(), rate_limited, retry_after }.into())
     }
 
     fn json(&self, path: &str, what: &str) -> Result<Value> {
@@ -736,7 +745,7 @@ mod tests {
         assert_eq!((b["state"].as_str(), b["context"].as_str(), b["description"].as_str().unwrap().len()), (Some("failure"), Some("reviewer"), 140));
         assert!(b.get("target_url").is_none());
         assert_eq!(status_body(&s(Some("https://github.com/a/b/pull/1#r".into())))["target_url"], "https://github.com/a/b/pull/1#r");
-        let refused = |status, message: &str| status_refused(HostError { status, message: message.into() }, &"a".repeat(40), "a/b").message;
+        let refused = |status, message: &str| status_refused(HostError { status, message: message.into(), rate_limited: message.contains("rate limit"), retry_after: None }, &"a".repeat(40), "a/b").message;
         assert!(refused(403, "GitHub refused access to x (403)").contains("Commit statuses: Read and write"));
         assert!(refused(404, "GitHub has no x").contains("or the commit is not there"));
         assert_eq!(refused(403, "GitHub's rate limit was reached (403); try again."), "GitHub's rate limit was reached (403); try again.");

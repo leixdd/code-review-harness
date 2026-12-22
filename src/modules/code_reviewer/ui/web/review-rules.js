@@ -9,7 +9,7 @@ import { field } from "./parts.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
-const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at });
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null });
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));

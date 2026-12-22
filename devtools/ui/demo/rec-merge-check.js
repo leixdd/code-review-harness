@@ -53,7 +53,11 @@ const CURSOR = () => {
     // Read by its id just before anything changes: these are put back.
     repo = await api("GET", `/repositories/${first.id}`);
     if (!repo.rules) throw new Error("The server gives no review rules: nothing could be put back.");
-    if (givenReview) review = await api("GET", `/reviews/${givenReview}`);
+    if (givenReview) {
+      review = await api("GET", `/reviews/${givenReview}`);
+      if (review.repository_id !== repo.id) throw new Error("That review is not of this repository.");
+      if (!review.check || !review.check.can_pass) throw new Error("That review has no failing check that can be passed.");
+    }
     else {
       for (const r of (await api("GET", "/reviews")).reviews.filter((r) => r.repository_id === repo.id)) {
         const whole = await api("GET", `/reviews/${r.id}`);

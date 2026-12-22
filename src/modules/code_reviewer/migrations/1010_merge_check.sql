@@ -27,8 +27,14 @@ CREATE TABLE merge_checks (
     -- A person passed it by hand, and why.
     passed_at   timestamptz,
     pass_reason text,
+    -- Who: the name of the signed-in person, once there is sign-in (B-11).
+    passed_by   text,
+    -- A later review of the same pull request has this commit's check, so
+    -- this one is no longer to be sent.
+    superseded  boolean NOT NULL DEFAULT false,
     PRIMARY KEY (review_id, sha),
-    CHECK ((passed_at IS NULL) = (pass_reason IS NULL))
+    CHECK ((passed_at IS NULL) = (pass_reason IS NULL)),
+    CHECK (passed_by IS NULL OR passed_at IS NOT NULL)
 );
 
 CREATE INDEX merge_checks_commit ON merge_checks (repo, sha);

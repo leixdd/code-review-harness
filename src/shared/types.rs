@@ -694,7 +694,8 @@ pub struct Since {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StillOpen {
     pub review_id: String,
-    /// As it was judged earlier, at the head reviewed now.
+    /// As it was judged earlier, at the head reviewed now; of the two
+    /// severities the graver.
     pub finding: Finding,
     /// It was held back from posting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

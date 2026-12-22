@@ -82,7 +82,7 @@ mod tests {
         fn post_review(&self, _: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
             self.posted.lock().unwrap().push(review.clone());
             if self.refuse_lines && !review.comments.is_empty() {
-                return Err(HostError { status: 422, message: "Line could not be resolved".into() }.into());
+                return Err(HostError { status: 422, message: "Line could not be resolved".into(), rate_limited: false, retry_after: None }.into());
             }
             Ok(PostedReview { html_url: format!("https://github.com/a/b/pull/{number}#pullrequestreview-1") })
         }

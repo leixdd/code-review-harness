@@ -94,7 +94,8 @@ fn still_open(findings: &[Finding], since: &Since, reported: &Matched, changes: 
     let less = |now: &Finding, before: &Finding| now.rejected() || now.severity > before.severity;
     let again = |e: &EarlierFinding, now: &Finding, unposted| StillOpen {
         review_id: e.review_id.clone(),
-        finding: Finding { file: now.file.clone(), line: now.line, ..e.finding.clone() },
+        // The most serious severity is the smallest: the graver stands.
+        finding: Finding { file: now.file.clone(), line: now.line, severity: now.severity.min(e.finding.severity), ..e.finding.clone() },
         unposted,
         same_as: Some(now.id.clone()),
     };
@@ -266,6 +267,16 @@ mod tests {
         let got: Vec<(&str, u32, bool, Option<&str>)> = u.still_open.iter().map(|o| (o.finding.id.as_str(), o.finding.line, o.unposted, o.same_as.as_deref())).collect();
         assert_eq!(got, [("f-1", 41, false, Some("n-1")), ("f-2", 61, false, Some("n-2")), ("f-4", 91, true, None)]);
         assert!(u.still_open.iter().all(|o| o.finding.severity == Severity::Critical));
+        // Doubted but graded graver than before: the graver severity stands
+        // (and not doubted, it is this review's own finding).
+        for (verdict, open) in [(Verdict::Rejected, 1), (Verdict::Confirmed, 0)] {
+            let mut lower = since.clone();
+            lower.earlier[0].finding.severity = Severity::Major;
+            let f = [now("n-1", 41, "SQL injection in the search query", Severity::Critical, verdict)];
+            let u = pending(&lower, None).finish(&f);
+            let same: Vec<Severity> = u.still_open.iter().filter(|o| o.same_as.is_some()).map(|o| o.finding.severity).collect();
+            assert_eq!(same, vec![Severity::Critical; open]);
+        }
         // The one never posted whose line changed is gone, and said.
         assert_eq!((u.unposted_changed.as_slice(), u.earlier_incomplete), ([Severity::Critical].as_slice(), true));
         // It is never said to be reported before.

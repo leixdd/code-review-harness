@@ -220,7 +220,7 @@ mod tests {
             want.sort();
             assert_eq!(tied.iter().map(|r| r.id).collect::<Vec<_>>(), want);
             // The index is there for the query.
-            let plan: Vec<String> = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = 'reviews_finished_pull'").fetch_all(&pool).await.unwrap();
+            let plan: Vec<String> = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = 'reviews_finished_pull' AND schemaname = current_schema()").fetch_all(&pool).await.unwrap();
             assert_eq!(plan.len(), 1);
             let (queued, running, limit, _) = queue_now(&pool).await.unwrap();
             assert!(queued >= 0 && running >= 0 && (1..=16).contains(&limit));

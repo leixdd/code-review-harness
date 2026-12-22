@@ -722,16 +722,18 @@ pub fn to_follow_up<'a>(pulls: &'a [PullRequest], history: &[PullHistory]) -> Ve
 /// told of those, so they are not "already reported"; one a person posted
 /// by hand is) (one found again keeps the review and id it was first
 /// reported under), and the earlier ones it carried. One found again on
-/// unchanged lines but judged less seriously keeps its earlier judgement
-/// (`StillOpen`), so the merge check does not lose it over two follow-ups.
+/// unchanged lines but doubted or judged less seriously stays standing
+/// (`StillOpen`) at the graver severity of the two, so the merge check does not lose it over two follow-ups.
 pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
         .findings
         .iter()
         .filter(|f| reported(review, f))
         .map(|f| {
-            let graver = still_open_as(review, f);
-            let f = &Finding { severity: graver.map_or(f.severity, |o| o.finding.severity), check: graver.map_or(&f.check, |o| &o.finding.check).clone(), ..f.clone() };
+            // The graver severity of the two, whichever judged it so; the
+            // check is the earlier one, which did not reject it.
+            let before = still_open_as(review, f).min_by_key(|o| o.finding.severity);
+            let f = &Finding { severity: before.map_or(f.severity, |o| o.finding.severity.min(f.severity)), check: before.map_or(&f.check, |o| &o.finding.check).clone(), ..f.clone() };
             let first = review.follow_up.as_ref().and_then(|u| u.already_reported.iter().find(|s| s.finding_id == f.id));
             match first {
                 Some(s) => EarlierFinding { review_id: s.review_id.clone(), finding: Finding { id: s.earlier_id.clone(), ..f.clone() } },
@@ -745,15 +747,15 @@ pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     out
 }
 
-/// The earlier judgement of a finding found again, when it still stands.
-fn still_open_as<'a>(review: &'a Review, f: &Finding) -> Option<&'a StillOpen> {
-    review.follow_up.as_ref()?.still_open.iter().find(|o| o.same_as.as_deref() == Some(f.id.as_str()))
+/// The earlier judgements of a finding found again that still stand.
+fn still_open_as<'a>(review: &'a Review, f: &'a Finding) -> impl Iterator<Item = &'a StillOpen> {
+    review.follow_up.iter().flat_map(|u| &u.still_open).filter(|o| o.same_as.as_deref() == Some(f.id.as_str()))
 }
 
 /// Whether the author was told of this finding: posted, or reported by an
 /// earlier review whose judgement still stands.
 fn reported(review: &Review, f: &Finding) -> bool {
-    still_open_as(review, f).is_some_and(|o| !o.unposted) || (!f.rejected() && review.held(&f.id).is_none())
+    still_open_as(review, f).any(|o| !o.unposted) || (!f.rejected() && review.held(&f.id).is_none())
 }
 
 /// The findings the author was never told of that a follow-up keeps for the
@@ -763,7 +765,7 @@ pub fn unposted_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
         .findings
         .iter()
-        .filter(|f| !f.rejected() && review.held(&f.id).is_some_and(|h| h.counts_for_check()) && still_open_as(review, f).is_none())
+        .filter(|f| !f.rejected() && review.held(&f.id).is_some_and(|h| h.counts_for_check()) && still_open_as(review, f).next().is_none())
         .map(|f| EarlierFinding { review_id: id.to_string(), finding: f.clone() })
         .collect();
     let told = |o: &StillOpen| review.findings.iter().any(|f| o.same_as.as_deref() == Some(f.id.as_str()) && reported(review, f));
@@ -1560,6 +1562,10 @@ mod tests {
         let with = |o: StillOpen, earlier_incomplete| Review { follow_up: Some(FollowUp { still_open: vec![o], already_reported: Vec::new(), carried: Vec::new(), earlier_incomplete, ..review.follow_up.clone().unwrap() }), ..review.clone() };
         let told = earlier_findings(id, &with(open("f-2", false), true));
         assert_eq!(told.iter().map(|e| (e.finding.id.as_str(), e.finding.severity, e.finding.rejected())).collect::<Vec<_>>(), [("f-1", Severity::Major, false), ("f-2", Severity::Critical, false), ("f-3", Severity::Major, false)]);
+        // The other way round, an earlier lower severity never replaces a graver one.
+        let mut lower = open("f-2", false);
+        lower.finding.severity = Severity::Minor;
+        assert_eq!(earlier_findings(id, &with(lower, false))[1].finding.severity, Severity::Major);
         assert!(kept(&with(open("f-2", false), false)).is_empty() && left_unreviewed(&with(open("f-2", false), true)));
         assert_eq!(kept(&with(open("f-2", true), false)), ["f-9"]);
         // Never told before, posted by this review: told now, once.

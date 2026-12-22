@@ -280,7 +280,7 @@ One repository. 404 when there is none.
 
 With `rules.fail_check_at` set (decision 0037), the server sets a commit status named `reviewer` on the head of each pull request it reviews: `pending` when the review is queued; then, on the head it covered, `success` (complete, nothing at or above the line), `failure` (something is) or `error` (the review failed, was incomplete, or followed an incomplete one without reviewing the whole again). Its link is the posted review, when there is one.
 
-- **Counted:** findings the second look did not reject, also those held back from posting; secrets and known vulnerabilities always. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines counts at its earlier severity.
+- **Counted:** findings the second look did not reject, also those held back from posting; secrets and known vulnerabilities always. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines still counts when it is now doubted or graded lower, at the graver of the two severities.
 - `check` on `GET /api/reviews/{id}`, null when there is none (the check off, no pull request) and always null in the list:
 
   ```json
@@ -292,7 +292,7 @@ With `rules.fail_check_at` set (decision 0037), the server sets a commit status 
 
   `set_at`: when GitHub took it; `send_error`: why it did not (a token that may not write statuses, say). `shown_for`: another pull request with the same commit whose worse check GitHub shows instead. `passed`: `{"at", "reason"}` when a person passed it. `later_review`: a later review of the same commit decides it now. `earlier`: the counted findings of earlier reviews. For a review that ended before the check was switched on: only `state` (null), `context`, `fail_at` and `sha`; it can be set with the request below.
 - `check` on a pull request's newest review in `GET /api/repositories/{id}/pulls`: `{state, description, send_error, shown_for, passed}` or null.
-- Failing to set it never fails a review. A refusal is not tried again by itself; no answer or a 5xx is, twice more within 35 seconds.
+- Failing to set it never fails a review. No answer, a 5xx or a rate limit (a 429, or GitHub's 403 for one) is tried twice more, after the seconds `Retry-After` names (or until the limit starts again), else after 5 and then 30; a wait over 120 seconds is not waited for. Any other refusal is not tried again by itself. What stopped it is `send_error`.
 - `follow_up` may have, for this: `still_open` (`{review_id, finding, unposted?, same_as?}`: earlier findings that still stand though the other lists do not show them so), `unposted_changed` (severities of held-back earlier findings whose lines changed) and `earlier_incomplete`; each absent when empty.
 
 #### `POST /api/reviews/{id}/check`
@@ -301,7 +301,7 @@ Works the check out again at the repository's `fail_check_at` now and sends it, 
 
 #### `POST /api/reviews/{id}/check/pass`
 
-`{"reason": "a false alarm: the query is parameterised"}`: a person passes the failing check. The status becomes `success`, "Passed by hand. It was: …"; the reason (required, at most 300 characters) is kept in `check.passed` and not sent to GitHub. For this review's commit only: new commits, or another review of the same one, are judged anew. Answers the review. Errors: 404; 400 for no reason or a long one; 409 when nothing is failing, while the review runs, or when a later review is of the same commit.
+`{"reason": "a false alarm: the query is parameterised"}`: a person passes the failing check. The status becomes `success`, "Passed by hand. It was: …"; the reason (required, at most 300 characters) is kept in `check.passed` and not sent to GitHub. For this review's commit only: new commits, or another review of the same one, are judged anew. Each pass is written to the server's log (time, review, pull request; not the reason). Answers the review. Errors: 404; 400 for no reason or a long one; 409 when nothing is failing, while the review runs, or when a later review is of the same commit.
 
 ### `PUT /api/repositories/{id}`
 

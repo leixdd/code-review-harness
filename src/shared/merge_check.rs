@@ -121,9 +121,17 @@ fn findings(n: usize) -> String {
     format!("{n} {}", if n == 1 { "finding" } else { "findings" })
 }
 
+/// Within GitHub's limit, its end cut when it is longer.
+fn cut(s: &str) -> String {
+    if s.chars().count() <= MAX_DESCRIPTION {
+        return s.to_string();
+    }
+    s.chars().take(MAX_DESCRIPTION - 1).chain(['\u{2026}']).collect()
+}
+
 /// `first` with each of `more` that still fits GitHub's limit.
 fn fitted(first: String, more: &[String]) -> String {
-    let mut out: String = first.chars().take(MAX_DESCRIPTION).collect();
+    let mut out = cut(&first);
     for m in more.iter().filter(|m| !m.is_empty()) {
         if out.chars().count() + m.chars().count() <= MAX_DESCRIPTION {
             out.push_str(m);
@@ -183,9 +191,16 @@ pub fn superseded(covered: &str) -> Outcome {
     Outcome { state: CheckState::Error, description: format!("Not reviewed: a newer commit was reviewed instead ({})", super::types::short_sha(covered)) }
 }
 
-/// The check a person passed by hand; what it was before is kept in it.
+/// The check a person passed by hand; what it was before is kept in it, as
+/// much as fits.
 pub fn passed(before: &Outcome) -> Outcome {
-    Outcome { state: CheckState::Success, description: fitted("Passed by hand".into(), &[format!(". It was: {}", before.description)]) }
+    Outcome { state: CheckState::Success, description: cut(&format!("Passed by hand. It was: {}", before.description)) }
+}
+
+/// A description that says whose it is, on a commit several pull requests
+/// have.
+pub fn of_pull(number: i32, description: &str) -> String {
+    cut(&format!("#{number}: {description}"))
 }
 
 /// Of the outcomes of the pull requests that share one commit (a status is
@@ -342,6 +357,15 @@ mod tests {
         assert!(o.description.starts_with("12000 findings at or above critical (12000 from earlier commits"), "{}", o.description);
         assert!(o.description.chars().count() <= MAX_DESCRIPTION && passed(&o).description.chars().count() <= MAX_DESCRIPTION);
         assert_eq!(passed(&Outcome { state: CheckState::Failure, description: "2 findings at or above major".into() }).description, "Passed by hand. It was: 2 findings at or above major");
+        // A description as long as may be: passed, and named, it still says so.
+        let long = Outcome { state: CheckState::Error, description: "e".repeat(MAX_DESCRIPTION) };
+        let p = passed(&long).description;
+        assert!(p.starts_with("Passed by hand. It was: eee") && p.ends_with('\u{2026}') && p.chars().count() == MAX_DESCRIPTION, "{p}");
+        for description in [&p, &long.description] {
+            let d = of_pull(i32::MAX, description);
+            assert!(d.starts_with(&format!("#2147483647: {}", &description[..14])) && d.chars().count() == MAX_DESCRIPTION, "{d}");
+        }
+        assert_eq!(of_pull(7, "No findings at or above major"), "#7: No findings at or above major");
         use CheckState::*;
         assert_eq!((standing(&[Success, Failure, Error]), standing(&[Success, Pending]), standing(&[Success]), standing(&[])), (Some(1), Some(1), Some(0), None));
     }

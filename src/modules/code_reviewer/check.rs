@@ -9,13 +9,14 @@
 //! by one task at a time, always as the rows say at that moment, so an
 //! older answer never lands over a newer one. A status belongs to a commit:
 //! when several pull requests have the same one, the worst of their checks
-//! is sent. GitHub not answering is tried three times; a refusal once; then
+//! is sent. No answer, its own trouble (5xx) and a rate limit are tried
+//! three times, as it asks (`next_try`); any other refusal once; then
 //! the reason is kept and shown, and a person can set it again.
 
 use super::model::{self, NewPass, ReviewJson};
 use super::{api, db, notify, ReviewerState};
 use crate::server::http::{ApiError, ApiJson};
-use crate::shared::github::{host_status, GitHost};
+use crate::shared::github::{GitHost, HostError};
 use crate::shared::merge_check::{self, CheckState, CommitStatus, Outcome, CONTEXT};
 use crate::shared::types::Severity;
 use axum::extract::{Path, State};
@@ -29,8 +30,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Seconds before the second and the third try of one that got no answer.
+/// Seconds before the second and the third try, unless GitHub says how long.
 const WAITS: [u64; 2] = [5, 30];
+
+/// The longest GitHub may ask to wait: when it says longer, that is the
+/// reason kept, and no task waits for it.
+const MAX_WAIT: u64 = 120;
+
+/// How many commits a start tells GitHub of at a time.
+const AT_ONCE: usize = 8;
 
 /// A commit of a repository: `(owner/name, sha)`.
 type Commit = (String, String);
@@ -225,40 +233,64 @@ async fn judge(pool: &PgPool, id: Uuid, line: Option<Severity>, force: bool) -> 
     Ok(commits)
 }
 
+/// How long to wait before a failed one is tried again; `None`: it is not.
+/// `usual`: the wait when GitHub names none (`None`: that was the last try).
+fn next_try(e: &anyhow::Error, usual: Option<u64>) -> Option<Duration> {
+    let usual = usual?;
+    let secs = match e.downcast_ref::<HostError>() {
+        None => usual,
+        Some(h) if h.rate_limited || h.status >= 500 => h.retry_after.map_or(usual, |s| s.max(1)),
+        Some(_) => return None,
+    };
+    (secs <= MAX_WAIT).then(|| Duration::from_secs(secs))
+}
+
 /// Tells GitHub what a commit's check says, up to `tries` times when it
 /// does not answer.
 async fn tell(state: Arc<ReviewerState>, commit: Commit, tries: usize) {
-    for n in 1..=tries {
-        match tell_once(&state, &commit, n == tries).await {
-            Ok(true) => return,
-            Ok(false) => tokio::time::sleep(Duration::from_secs(WAITS[(n - 1).min(WAITS.len() - 1)])).await,
+    for left in (0..tries).rev() {
+        // The wait after this try; none after the last.
+        let wait = if left == 0 { None } else { WAITS.get(tries - 1 - left).copied() };
+        match tell_once(&state, &commit, wait).await {
+            Ok(None) => return,
+            Ok(Some(wait)) => tokio::time::sleep(wait).await,
             Err(e) => return eprintln!("the merge check of {} in {}: the database failed: {e}", commit.1, commit.0),
         }
     }
 }
 
-/// One try. False when GitHub did not answer and it is worth another; on
-/// the `last`, that is kept as the reason, as a refusal always is.
-async fn tell_once(state: &Arc<ReviewerState>, commit: &Commit, last: bool) -> sqlx::Result<bool> {
+/// One try. Answers how long to wait when it is worth another (`next_try`,
+/// `usual` being the wait when GitHub names none); else the reason it was
+/// refused is kept.
+async fn tell_once(state: &Arc<ReviewerState>, commit: &Commit, usual: Option<u64>) -> sqlx::Result<Option<Duration>> {
     let _one_at_a_time = state.check_locks.of(commit).lock().await;
+    // Those a later review of the same pull request replaced are done with.
+    sqlx::query(
+        "UPDATE merge_checks o SET superseded = true FROM reviews v
+         WHERE o.repo = $1 AND o.sha = $2 AND v.id = o.review_id AND NOT o.superseded AND EXISTS
+             (SELECT 1 FROM merge_checks c JOIN reviews w ON w.id = c.review_id WHERE c.repo = o.repo AND c.sha = o.sha AND c.pr_number = o.pr_number AND w.created_at > v.created_at)",
+    )
+    .bind(&commit.0)
+    .bind(&commit.1)
+    .execute(&state.pool)
+    .await?;
     loop {
         let rows = rows_on(&state.pool, commit).await?;
         if !rows.iter().any(CheckRow::to_tell) {
-            return Ok(true);
+            return Ok(None);
         }
-        let Some(k) = merge_check::standing(&rows.iter().map(CheckRow::state).collect::<Vec<_>>()) else { return Ok(true) };
+        let Some(k) = merge_check::standing(&rows.iter().map(CheckRow::state).collect::<Vec<_>>()) else { return Ok(None) };
         let shown = &rows[k];
-        let description = if rows.len() > 1 { format!("#{}: {}", shown.pr_number, shown.description) } else { shown.description.clone() };
+        let description = if rows.len() > 1 { merge_check::of_pull(shown.pr_number, &shown.description) } else { shown.description.clone() };
         let status = CommitStatus { state: shown.state(), context: CONTEXT.into(), description, target_url: shown.target_url.clone() };
         let (host, c) = (state.config.github(), commit.clone());
         let sent = tokio::task::spawn_blocking(move || host.set_status(&c.0, &c.1, &status)).await;
         let error = match sent {
             Ok(Ok(())) => None,
             Ok(Err(e)) => {
-                // No answer, or the host's own trouble; anything else is a refusal.
-                let again = host_status(&e).map_or(state.config.github_token.is_some(), |s| s >= 500 || s == 429);
-                if again && !last {
-                    return Ok(false);
+                // With no token, waiting changes nothing.
+                if let Some(wait) = next_try(&e, usual.filter(|_| state.config.github_token.is_some())) {
+                    return Ok(Some(wait));
                 }
                 Some(format!("{e:#}"))
             }
@@ -306,12 +338,19 @@ pub async fn sweep(state: Arc<ReviewerState>) {
             eprintln!("review {id}: working out its merge check failed: {e}");
         }
     }
-    let unsent: sqlx::Result<Vec<Commit>> = sqlx::query_as("SELECT DISTINCT repo, sha FROM merge_checks WHERE set_at IS NULL AND send_error IS NULL").fetch_all(&state.pool).await;
+    let unsent: sqlx::Result<Vec<Commit>> = sqlx::query_as("SELECT DISTINCT repo, sha FROM merge_checks WHERE set_at IS NULL AND send_error IS NULL AND NOT superseded").fetch_all(&state.pool).await;
     match unsent {
         Ok(commits) => {
+            // A few at a time, so one that waits holds up no other and a
+            // long list is no burst at GitHub.
+            let mut sending = tokio::task::JoinSet::new();
             for commit in commits {
-                tell(state.clone(), commit, 1 + WAITS.len()).await;
+                if sending.len() >= AT_ONCE {
+                    sending.join_next().await;
+                }
+                sending.spawn(tell(state.clone(), commit, 1 + WAITS.len()));
             }
+            while sending.join_next().await.is_some() {}
         }
         Err(e) => eprintln!("reading the merge checks not sent failed: {e}"),
     }
@@ -432,21 +471,29 @@ pub async fn set_again(State(state): State<Arc<ReviewerState>>, Path(id): Path<S
     answer(&state, row.id, commits).await
 }
 
+/// Marks a failing check passed; false when it is not failing, or passed
+/// already.
+async fn mark_passed(pool: &PgPool, review: Uuid, sha: &str, reason: &str) -> sqlx::Result<bool> {
+    sqlx::query("UPDATE merge_checks SET passed_at = now(), pass_reason = $3 WHERE review_id = $1 AND sha = $2 AND passed_at IS NULL AND state IN ('failure', 'error')")
+        .bind(review)
+        .bind(sha)
+        .bind(reason)
+        .execute(pool)
+        .await
+        .map(|r| r.rows_affected() == 1)
+}
+
 /// `POST /api/reviews/{id}/check/pass`: `{reason}`. A person passes the
 /// failing check of this commit; a new commit is judged as usual.
 pub async fn pass(State(state): State<Arc<ReviewerState>>, Path(id): Path<String>, ApiJson(new): ApiJson<NewPass>) -> Result<Json<ReviewJson>, ApiError> {
     let reason = model::check_pass(&new).map_err(ApiError::bad_request)?;
     let row = to_settle(&state, &id).await?;
-    let passed = sqlx::query("UPDATE merge_checks SET passed_at = now(), pass_reason = $3 WHERE review_id = $1 AND sha = $2 AND passed_at IS NULL AND state IN ('failure', 'error')")
-        .bind(row.id)
-        .bind(&row.head_sha)
-        .bind(&reason)
-        .execute(&state.pool)
-        .await?
-        .rows_affected();
-    if passed == 0 {
+    if !mark_passed(&state.pool, row.id, row.head_sha.as_deref().unwrap_or_default(), &reason).await? {
         return Err(conflict("There is no failing check on this review to pass."));
     }
+    // Not the reason: it may name what is wrong. Who is `passed_by`, once
+    // there is sign-in.
+    eprintln!("{} merge check passed by hand: review {}, pull request #{} of {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), row.id, row.pr_number.unwrap_or_default(), row.request.0.pull_repo.as_deref().unwrap_or_default());
     let commits = judge(&state.pool, row.id, None, false).await?;
     answer(&state, row.id, commits).await
 }
@@ -455,18 +502,255 @@ pub async fn pass(State(state): State<Arc<ReviewerState>>, Path(id): Path<String
 mod tests {
     use super::*;
 
+    #[test]
+    fn github_says_how_long_to_wait_within_a_bound_and_a_refusal_is_not_tried_again() {
+        let answered = |status, rate_limited, retry_after| next_try(&HostError { status, message: String::new(), rate_limited, retry_after }.into(), Some(5)).map(|d| d.as_secs());
+        assert_eq!((answered(429, true, None), answered(500, false, None), answered(503, false, Some(20))), (Some(5), Some(5), Some(20)));
+        // GitHub's 403 for a rate limit too; asked to wait 0 seconds, 1.
+        assert_eq!((answered(403, true, Some(60)), answered(429, true, Some(0)), answered(429, true, Some(MAX_WAIT))), (Some(60), Some(1), Some(MAX_WAIT)));
+        assert_eq!((answered(429, true, Some(MAX_WAIT + 1)), answered(403, false, None), answered(404, false, None), answered(422, false, Some(1))), (None, None, None, None));
+        assert_eq!(next_try(&anyhow::anyhow!("not reached"), Some(30)).map(|d| d.as_secs()), Some(30));
+        assert_eq!(next_try(&anyhow::anyhow!("not reached"), None), None);
+    }
+
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+
+    /// Answers to give first: a status, and Retry-After.
+    type First = VecDeque<(u16, Option<u64>)>;
+
+    /// A stand-in for GitHub: what was set on each commit, and what it
+    /// answers first (a status, with Retry-After), then 201.
+    #[derive(Default)]
+    struct Hub {
+        set: Mutex<Vec<(String, serde_json::Value)>>,
+        first: Mutex<HashMap<String, First>>,
+        slow_ms: std::sync::atomic::AtomicU64,
+        /// Being answered now, and the most there were at once.
+        busy: Mutex<(usize, usize)>,
+    }
+
+    impl Hub {
+        fn on(&self, sha: &str) -> Vec<serde_json::Value> {
+            self.set.lock().unwrap().iter().filter(|(s, _)| s == sha).map(|(_, v)| v.clone()).collect()
+        }
+    }
+
+    async fn serve(hub: Arc<Hub>) -> String {
+        use axum::routing::{get, post};
+        let status = {
+            let hub = hub.clone();
+            move |Path((_, _, sha)): Path<(String, String, String)>, Json(body): Json<serde_json::Value>| async move {
+                {
+                    let mut b = hub.busy.lock().unwrap();
+                    b.0 += 1;
+                    b.1 = b.1.max(b.0);
+                }
+                tokio::time::sleep(Duration::from_millis(hub.slow_ms.load(std::sync::atomic::Ordering::Relaxed))).await;
+                hub.busy.lock().unwrap().0 -= 1;
+                hub.set.lock().unwrap().push((sha.clone(), body));
+                let (code, wait) = hub.first.lock().unwrap().get_mut(&sha).and_then(VecDeque::pop_front).unwrap_or((201, None));
+                let headers: Vec<(&str, String)> = wait.map(|s| ("retry-after", s.to_string())).into_iter().collect();
+                (StatusCode::from_u16(code).unwrap(), axum::response::AppendHeaders(headers), "{}")
+            }
+        };
+        let pull = |n: u64| json!({"number": n, "title": "t", "user": {"login": "ann"}, "draft": false, "html_url": "https://github.com/o/r/pull/1", "head": {"sha": "a".repeat(40), "ref": "f"},
+            "base": {"ref": "main"}, "created_at": "2026-12-22T00:00:00Z", "updated_at": "2026-12-22T00:00:00Z"});
+        let app = axum::Router::new()
+            .route("/repos/{o}/{r}/statuses/{sha}", post(status))
+            .route("/repos/{o}/{r}/pulls", get(move || async move { Json(json!([pull(1)])) }))
+            .route("/repos/{o}/{r}/pulls/{n}", get(move |Path((_, _, n)): Path<(String, String, u64)>| async move { Json(pull(n)) }))
+            .route("/repos/{o}/{r}/pulls/{n}/reviews", post(|| async { Json(json!({"html_url": "https://github.com/o/r/pull/1#pullrequestreview-1"})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// The module on tables of its own (a schema in the scratch database,
+    /// so no other test's rows are seen), with no worker and no poller.
+    async fn module(url: &str, schema: &str, hub: Arc<Hub>) -> Arc<ReviewerState> {
+        use crate::pipeline::{ClassifierConfig, Config, ContextSetting};
+        use crate::platform::provider::{CliSettings, Provider};
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let pool = PgPool::connect_with(options.options([("search_path", schema)])).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&pool).await.unwrap();
+        sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect()).run(&pool).await.unwrap();
+        let nowhere = "http://127.0.0.1:9";
+        let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, rules: None, jobs: Default::default() };
+        let dir = std::env::temp_dir();
+        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), check_locks: Default::default() })
+    }
+
+    /// Runs `body` as its own task, so the schema goes away also when an
+    /// assertion in it fails.
+    fn with_module<F: std::future::Future<Output = ()> + Send + 'static>(body: impl FnOnce(Arc<ReviewerState>, Arc<Hub>) -> F) {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let schema = format!("check_{}", Uuid::new_v4().simple());
+            let hub = Arc::new(Hub::default());
+            let state = module(&url, &schema, hub.clone()).await;
+            let pool = state.pool.clone();
+            let ran = tokio::spawn(body(state, hub)).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&pool).await.unwrap();
+            ran.unwrap();
+        });
+    }
+
+    async fn call(state: &Arc<ReviewerState>, method: &str, path: String, body: serde_json::Value) -> (u16, serde_json::Value) {
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        let res = super::super::router(state.clone()).oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Until `sha`'s newest status is `state`; the test fails after 10 s.
+    async fn until(hub: &Hub, sha: &str, state: &str) -> serde_json::Value {
+        for _ in 0..200 {
+            if let Some(v) = hub.on(sha).pop().filter(|v| v["state"] == state) {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never {state}: {:?}", hub.on(sha));
+    }
+
+    /// A review as a worker leaves it.
+    async fn finished(pool: &PgPool, id: &str) {
+        let result = json!({"status": "complete", "scope": "s", "files_reviewed": ["a.rs"], "dropped": 0, "checked": true, "skipped": [],
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "c", "suggestion": null, "source": "review-changes"}]});
+        sqlx::query("UPDATE reviews SET status = 'done', finished_at = now(), result = $2 WHERE id = $1").bind(Uuid::parse_str(id).unwrap()).bind(result).execute(pool).await.unwrap();
+    }
+
+    #[test]
+    fn the_routes_open_show_pass_and_settle_the_check_and_what_worked_is_answered_as_worked() {
+        with_module(|state, hub| async move {
+            let head = "a".repeat(40);
+            let repo = Uuid::new_v4();
+            db::insert_repository(&state.pool, repo, "o/r").await.unwrap().unwrap();
+            assert_eq!(call(&state, "PUT", format!("/repositories/{repo}"), json!({"auto_post": false, "rules": {"fail_check_at": "major"}})).await.0, 200);
+            let ask = || call(&state, "POST", format!("/repositories/{repo}/pulls/1/reviews"), json!({"full": true}));
+            // Queued: the answer has the check, and GitHub is told.
+            let (code, v) = ask().await;
+            assert_eq!((code, v["check"]["state"].as_str()), (201, Some("pending")), "{v}");
+            let id = v["id"].as_str().unwrap().to_string();
+            until(&hub, &head, "pending").await;
+            // Waiting, it cannot be passed.
+            assert_eq!(call(&state, "POST", format!("/reviews/{id}/check/pass"), json!({"reason": "r"})).await.0, 409);
+            finished(&state.pool, &id).await;
+            ended(&state, id.parse().unwrap()).await;
+            assert!(until(&hub, &head, "failure").await.get("target_url").is_none());
+            // Posted by hand: answered with the check, which links to it.
+            let (code, v) = call(&state, "POST", format!("/reviews/{id}/post"), json!({})).await;
+            assert_eq!((code, v["check"]["state"].as_str(), v["check"]["description"].as_str()), (200, Some("failure"), Some("1 finding at or above major")), "{v}");
+            for _ in 0..100 {
+                if hub.on(&head).last().unwrap().get("target_url").is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(hub.on(&head).last().unwrap()["target_url"], v["posted_url"]);
+            let (_, list) = call(&state, "GET", format!("/repositories/{repo}/pulls"), json!({})).await;
+            assert_eq!(list["pulls"][0]["review"]["check"]["state"], "failure", "{list}");
+            // Passed: no reason, then once, then not again.
+            let pass = |reason: &'static str| call(&state, "POST", format!("/reviews/{id}/check/pass"), json!({"reason": reason}));
+            assert_eq!(pass(" ").await.0, 400);
+            let (code, v) = pass("a false alarm").await;
+            assert_eq!((code, v["check"]["state"].as_str(), v["check"]["passed"]["reason"].as_str()), (200, Some("success"), Some("a false alarm")));
+            assert_eq!(pass("again").await.0, 409);
+            let by: Option<String> = sqlx::query_scalar("SELECT passed_by FROM merge_checks").fetch_one(&state.pool).await.unwrap();
+            assert_eq!(by, None);
+            let (_, one) = call(&state, "GET", format!("/reviews/{id}"), json!({})).await;
+            assert_eq!(one["check"]["description"], "Passed by hand. It was: 1 finding at or above major");
+            assert!(!hub.on(&head).iter().any(|s| s.to_string().contains("false alarm")));
+            // Another, queued when its repository goes: the answer does not
+            // wait for a slow GitHub, and the check is settled.
+            let (_, v) = ask().await;
+            let queued = v["id"].as_str().unwrap().to_string();
+            until(&hub, &head, "pending").await;
+            hub.slow_ms.store(1500, std::sync::atomic::Ordering::Relaxed);
+            let at = std::time::Instant::now();
+            assert_eq!(call(&state, "DELETE", format!("/repositories/{repo}"), json!({})).await.0, 204);
+            assert!(at.elapsed() < Duration::from_millis(1000));
+            until(&hub, &head, "error").await;
+            hub.slow_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(call(&state, "GET", format!("/reviews/{queued}"), json!({})).await.1["check"]["state"], "error");
+            // The check cannot be read: a post that went through is still a success.
+            let third = Uuid::new_v4();
+            let request = sqlx::types::Json(model::StoredRequest { pull_repo: Some("o/r".into()), pull_number: Some(3), ..Default::default() });
+            sqlx::query("INSERT INTO reviews (id, request, pr_number, head_sha) VALUES ($1, $2, 3, $3)").bind(third).bind(request).bind("d".repeat(40)).execute(&state.pool).await.unwrap();
+            finished(&state.pool, &third.to_string()).await;
+            sqlx::query("ALTER TABLE merge_checks RENAME TO gone").execute(&state.pool).await.unwrap();
+            let (code, v) = call(&state, "POST", format!("/reviews/{third}/post"), json!({})).await;
+            assert!(code == 200 && v["posted_url"].is_string() && v["check"].is_null(), "{code} {v}");
+        });
+    }
+
+    #[test]
+    fn a_rate_limit_is_waited_out_within_the_bound_and_a_start_sends_what_is_left_a_few_at_a_time() {
+        with_module(|state, hub| async move {
+            let sha = |n: u32| format!("{n:040x}");
+            let new = |number: i32, sha: String| {
+                let pool = state.pool.clone();
+                async move {
+                    let id = Uuid::new_v4();
+                    let request = sqlx::types::Json(model::StoredRequest { pull_repo: Some("o/r".into()), pull_number: Some(number as u64), ..Default::default() });
+                    sqlx::query("INSERT INTO reviews (id, request, pr_number, head_sha) VALUES ($1, $2, $3, $4)").bind(id).bind(request).bind(number).bind(&sha).execute(&pool).await.unwrap();
+                    want(&pool, id, &("o/r".into(), sha), number, Severity::Major, &merge_check::waiting(), None, false).await.unwrap();
+                    id
+                }
+            };
+            let row = |id: Uuid| {
+                let pool = state.pool.clone();
+                async move { rows_of(&pool, id).await.unwrap().remove(0) }
+            };
+            // GitHub's own wait, not ours of 5 seconds.
+            let (soon, late, refused) = (new(1, sha(1)).await, new(2, sha(2)).await, new(3, sha(3)).await);
+            hub.first.lock().unwrap().extend([(sha(1), [(429, Some(1))].into()), (sha(2), [(429, Some(3600))].into()), (sha(3), [(403, None)].into())]);
+            let at = std::time::Instant::now();
+            for n in 1..=3 {
+                tell(state.clone(), ("o/r".into(), sha(n)), 3).await;
+            }
+            assert!((1000..4000).contains(&at.elapsed().as_millis()), "{:?}", at.elapsed());
+            assert_eq!([1, 2, 3].map(|n| hub.on(&sha(n)).len()), [2, 1, 1]);
+            assert!(row(soon).await.set_at.is_some());
+            let told_later = row(late).await;
+            assert!(told_later.set_at.is_none() && told_later.send_error.unwrap().contains("rate limit"));
+            assert!(row(refused).await.send_error.unwrap().contains("Commit statuses"));
+            // A start: twenty left unsent, and one whose commit a later
+            // review of the same pull request decides.
+            let old = new(40, sha(40)).await;
+            new(40, sha(40)).await;
+            for n in 10..30 {
+                new(n, sha(n as u32)).await;
+            }
+            hub.slow_ms.store(100, std::sync::atomic::Ordering::Relaxed);
+            *hub.busy.lock().unwrap() = (0, 0);
+            sweep(state.clone()).await;
+            let most = hub.busy.lock().unwrap().1;
+            assert!((2..=AT_ONCE).contains(&most), "{most} at once");
+            assert!((10..30).chain([40]).all(|n| hub.on(&sha(n)).len() == 1));
+            // The replaced one is cleared: a next start finds nothing.
+            assert!(row(old).await.set_at.is_none());
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM merge_checks WHERE set_at IS NULL AND send_error IS NULL AND NOT superseded").fetch_one(&state.pool).await.unwrap();
+            assert_eq!(left, 0);
+            let sent = hub.set.lock().unwrap().len();
+            sweep(state.clone()).await;
+            assert_eq!(hub.set.lock().unwrap().len(), sent);
+        });
+    }
+
     /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
     /// one: what is written for a review as it is queued, ends and is
     /// passed, and which row decides a commit.
     #[test]
     fn a_reviews_check_is_opened_judged_settled_and_passed_for_its_commit_only() {
-        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let pool = PgPool::connect(&url).await.unwrap();
-            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
-            migrator.set_ignore_missing(true);
-            migrator.run(&pool).await.unwrap();
+        with_module(|state, _| async move {
+            let pool = state.pool.clone();
             let repo = format!("test/{}", Uuid::new_v4());
             let (x, y) = ("a".repeat(40), "b".repeat(40));
             let new_review = |number: i32, head: String| {
@@ -527,7 +811,9 @@ mod tests {
             let k = merge_check::standing(&on.iter().map(CheckRow::state).collect::<Vec<_>>()).unwrap();
             assert_eq!((on.len(), on[k].pr_number), (2, 1));
             // Passed: stays so when judged again (its review posted), for that review.
-            sqlx::query("UPDATE merge_checks SET passed_at = now(), pass_reason = 'r' WHERE review_id = $1 AND sha = $2").bind(one).bind(&y).execute(&pool).await.unwrap();
+            // Not the head it did not cover, one waiting or green, nor twice.
+            assert!(!mark_passed(&pool, two, &y, "r").await.unwrap() && !mark_passed(&pool, one, &"c".repeat(40), "r").await.unwrap());
+            assert!(mark_passed(&pool, one, &y, "r").await.unwrap() && !mark_passed(&pool, one, &y, "s").await.unwrap());
             judge(&pool, one, None, false).await.unwrap();
             judge(&pool, one, None, false).await.unwrap();
             let p = said(one, y.clone()).await;
@@ -542,7 +828,6 @@ mod tests {
             assert!(later_review(&pool, &row).await.unwrap());
             let shown = super::json(&pool, &row).await.unwrap().unwrap();
             assert_eq!((shown["can_pass"].as_bool(), shown["passed"]["reason"].as_str()), (Some(false), Some("r")));
-            sqlx::query("DELETE FROM reviews WHERE id = ANY($1)").bind(vec![off, one, two, three]).execute(&pool).await.unwrap();
         });
     }
 }

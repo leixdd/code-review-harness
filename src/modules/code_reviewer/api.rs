@@ -118,6 +118,18 @@ pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<
     Ok(Json(review))
 }
 
+/// The same after something that worked: reading the check failing is
+/// logged, and does not turn the answer into a failure.
+async fn done(state: &ReviewerState, row: db::ReviewRow) -> ReviewJson {
+    let check = check::json(&state.pool, &row).await.unwrap_or_else(|e| {
+        eprintln!("review {}: reading its merge check failed: {e}", row.id);
+        None
+    });
+    let mut review = ReviewJson::from_row(row, true);
+    review.check = check;
+    review
+}
+
 /// One review alone: with its findings and its merge check.
 pub(super) async fn whole(state: &ReviewerState, row: db::ReviewRow) -> Result<ReviewJson, ApiError> {
     let check = check::json(&state.pool, &row).await?;
@@ -291,8 +303,15 @@ pub async fn remove_repository(State(state): AppState, Path(id): Path<String>) -
     state.events.publish("repository.changed", notify::repository(row.id));
     for id in &failed {
         state.events.publish("review.failed", notify::failed(*id));
-        check::ended(&state, *id).await;
     }
+    // Their checks are settled off this request; what a stop in between
+    // leaves is settled at the next start.
+    let later = state.clone();
+    tokio::spawn(async move {
+        for id in failed {
+            check::ended(&later, id).await;
+        }
+    });
     notify::queue_changed(&state.pool, &state.events).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -369,7 +388,7 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), review.follows).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
-    Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
+    Ok((StatusCode::CREATED, Json(done(&state, review).await)))
 }
 
 /// `GET /api/repositories/{id}/pulls/{number}/reviews`: every review of
@@ -451,9 +470,9 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
     let review_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("review"))?;
     let work_state = state.clone();
     let work_id = id.clone();
-    post_once(&state.posting, review_id, async move {
+    let kept = post_once(&state.posting, review_id, async move {
         let state = work_state;
-        let row = find(&state, &work_id).await?;
+        let mut row = find(&state, &work_id).await?;
         let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
         let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
         let ticked = model::mark_ticked(&review, &draft);
@@ -487,11 +506,26 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         // the review as it now is otherwise.
         match (changed, attempt) {
             (true, Err(sentence)) => Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence)),
-            _ => Ok(()),
+            (true, Ok(url)) => {
+                row.posted_at = Some(chrono::Utc::now());
+                row.posted_url = Some(url);
+                row.post_error = None;
+                Ok(Some(row))
+            }
+            (false, _) => Ok(None),
         }
     })
     .await?;
-    Ok(Json(whole(&state, find(&state, &id).await?).await?))
+    // It is posted: that is the answer, also when reading it again fails.
+    let row = match (find(&state, &id).await, kept) {
+        (Ok(row), _) => row,
+        (Err(_), Some(row)) => {
+            eprintln!("review {id}: it was posted, but reading it again failed");
+            row
+        }
+        (Err(e), None) => return Err(e),
+    };
+    Ok(Json(done(&state, row).await))
 }
 
 /// The event for a post attempt once its write is known: `review.posted`
