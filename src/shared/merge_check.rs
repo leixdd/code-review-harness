@@ -185,17 +185,28 @@ pub fn outcome(review: &Review, line: Severity, posted: bool) -> Outcome {
     }
     let of_which = if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) };
     let not_posted = if posted { String::new() } else { "; the review is not posted".into() };
+    let unchecked = match review.cut.as_ref().map_or(0, |cut| cut.unchecked) {
+        0 => String::new(),
+        n => format!("; {} not checked a second time (the ceiling)", findings(n as usize)),
+    };
     if review.status == Status::Incomplete {
         let so_far = if c.total() > 0 { format!("; {} {at} so far", findings(c.total())) } else { String::new() };
         // The ceiling's own line: ours, with no path in it.
-        let why = match review.cut.as_ref().filter(|cut| !cut.left_out.is_empty()) {
-            Some(cut) => cut.line().trim_end_matches('.').to_string(),
-            None => "The review is incomplete: part of the change was not reviewed".into(),
+        let (why, other) = match review.cut.as_ref().filter(|cut| !cut.left_out.is_empty()) {
+            Some(cut) => {
+                // Not the ceiling's doing: a request that failed, a source of
+                // known vulnerabilities that gave no answer.
+                let files: std::collections::BTreeSet<&str> = review.skipped.iter().filter(|s| !s.by_design).map(|s| s.file.as_str()).collect();
+                let other = if files.is_empty() { String::new() } else { format!("; {} not reviewed for another reason", files.len()) };
+                (cut.line().trim_end_matches('.').to_string(), other)
+            }
+            // Every file fitted: the ceiling is not why it is incomplete.
+            None => ("The review is incomplete: part of the change was not reviewed".into(), String::new()),
         };
-        return Outcome { state: CheckState::Error, description: fitted(why, &[so_far, not_posted]) };
+        return Outcome { state: CheckState::Error, description: fitted(why, &[other, so_far, unchecked, not_posted]) };
     }
     if c.total() > 0 {
-        return Outcome { state: CheckState::Failure, description: fitted(format!("{} {at}", findings(c.total())), &[of_which, turned_down, gone, not_posted]) };
+        return Outcome { state: CheckState::Failure, description: fitted(format!("{} {at}", findings(c.total())), &[of_which, unchecked, turned_down, gone, not_posted]) };
     }
     if review.follow_up.as_ref().is_some_and(|u| u.earlier_incomplete) {
         return Outcome { state: CheckState::Error, description: fitted("Part of an earlier change was never reviewed: review the whole pull request again".into(), &[not_posted]) };
@@ -207,7 +218,7 @@ pub fn outcome(review: &Review, line: Severity, posted: bool) -> Outcome {
     }
     let first = if review.status == Status::NothingToReview { format!("Nothing in this change to review; no findings {at}") } else { format!("No findings {at}") };
     let dropped = if review.dropped > 0 { format!("; {} dropped (on no line of the diff)", review.dropped) } else { String::new() };
-    Outcome { state: CheckState::Success, description: fitted(first, &[turned_down, gone, dropped]) }
+    Outcome { state: CheckState::Success, description: fitted(first, &[unchecked, turned_down, gone, dropped]) }
 }
 
 /// The check while a review is queued or runs.
@@ -353,6 +364,19 @@ mod tests {
         r.cut = serde_json::from_value(json!({"limit": {"usd": 0.5}, "used": 0.4, "files": 2, "reviewed": 1, "taken": [], "left_out": left, "unchecked": 0})).unwrap();
         let (state, said) = say(&r, Severity::Major);
         assert!(state == CheckState::Error && said.contains("Reviewed 1 of 2 files"), "{said}");
+        // Files left out for another reason are not put down to the ceiling.
+        r.skipped = serde_json::from_value(json!([{"file": "c.rs", "reason": "failed", "by_design": false}, {"file": "x.lock", "reason": "a lock file", "by_design": true}])).unwrap();
+        assert_eq!(say(&r, Severity::Major).1, "Reviewed 1 of 2 files: the ceiling of $0.50 was reached; 1 not reviewed for another reason");
+        // Incomplete for that reason only, while the ceiling kept some checks back: each said as it is.
+        let mut only = r.clone();
+        only.findings = review("complete", vec![finding("f-1", "minor", "review-changes", None)]).findings;
+        only.cut.as_mut().unwrap().left_out.clear();
+        only.cut.as_mut().unwrap().unchecked = 1;
+        assert_eq!(say(&only, Severity::Major).1, "The review is incomplete: part of the change was not reviewed; 1 finding not checked a second time (the ceiling)");
+        // Every file reviewed, some checks not made: the findings decide, and it is said.
+        (only.status, only.skipped) = (Status::Complete, Vec::new());
+        assert_eq!(say(&only, Severity::Minor), (CheckState::Failure, "1 finding at or above minor; 1 finding not checked a second time (the ceiling)".into()));
+        assert_eq!(say(&only, Severity::Major), (CheckState::Success, "No findings at or above major; 1 finding not checked a second time (the ceiling)".into()));
         // A complete follow-up of the commits since does not change that.
         let mut r = review("complete", vec![]);
         r.follow_up = follow_up(json!({"not_reviewed": left}));

@@ -6,6 +6,7 @@
 import { post, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { needs } from "../../shell/session.js";
+import { fixed as fixedIn, shown, typed } from "./ceiling-value.js";
 
 // Files shown before the rest is folded.
 const SHOWN = 20;
@@ -96,21 +97,21 @@ export function ceilingForm(saved) {
     input: h("input", { id: f.id, type: "number", min: "0", step: f.step, inputmode: "decimal", disabled: true, "aria-describedby": f.id + "-help" }),
     note: h("p", { class: "help", id: f.id + "-help" }, f.help),
   }));
-  const fixed = (f) => Boolean(server) && server.from[f.key] === "env";
-  const text = (f) => {
-    const v = fixed(f) ? server.in_force[f.key] : server.saved[f.key];
-    return v === null || v === undefined ? "" : String(v);
-  };
-  const edited = () => server !== null && fields.some((f) => !fixed(f) && f.input.value !== text(f));
+  const fixed = (f) => Boolean(server) && fixedIn(server, f.key);
+  const text = (f) => shown(server, f.key);
+  const changed = (f) => !fixed(f) && (f.input.validity.badInput || f.input.value !== text(f));
+  const edited = () => server !== null && fields.some(changed);
 
-  function show(next) {
-    const keep = edited();
+  // What is typed and not saved stays, unless it was `just` saved; a value
+  // the environment sets is always the one in force.
+  function show(next, just = false) {
+    const keep = !just && edited();
     server = next;
     clear(line).append(server.line);
     for (const f of fields) {
       f.input.disabled = fixed(f);
       f.input.placeholder = String(server.default[f.key]);
-      if (!keep) f.input.value = text(f);
+      if (!keep || fixed(f)) f.input.value = text(f);
       clear(f.note).append(f.help + (fixed(f)
         ? ` Set in the server's environment (${f.env}), so it cannot be changed here.`
         : ` Empty takes the default (${server.default[f.key].toLocaleString("en")}); 0 is no ceiling.`));
@@ -123,15 +124,19 @@ export function ceilingForm(saved) {
     clear(error);
     clear(status);
     const change = {};
-    for (const f of fields) if (!fixed(f) && f.input.value !== text(f)) change[f.key] = f.input.value.trim() === "" ? null : Number(f.input.value);
+    try {
+      for (const f of fields) if (changed(f)) change[f.key] = typed(f.input, f.label);
+    } catch (err) {
+      error.append(err.message);
+      return;
+    }
     if (!Object.keys(change).length) {
       status.append("Nothing to save.");
       return;
     }
     try {
       const s = await put("/settings", change);
-      for (const f of fields) f.input.value = s.ceiling.saved[f.key] ?? "";
-      show(s.ceiling);
+      show(s.ceiling, true);
       saved(s);
       status.append("Saved.");
     } catch (err) {
@@ -139,7 +144,7 @@ export function ceilingForm(saved) {
     }
   }
 
-  const el = h("form", { class: "card ceiling-form", onsubmit: submit, "aria-label": "Ceiling per review" },
+  const el = h("form", { class: "card ceiling-form", novalidate: true, onsubmit: submit, "aria-label": "Ceiling per review" },
     h("h2", {}, "Ceiling per review"),
     h("p", { class: "help" }, "The most one review may use, every model call counted. The files that fit are chosen before the first request, the riskiest first; the others are listed as not reviewed, and the review never reads as clean. A repository can have its own under its review rules."),
     line,

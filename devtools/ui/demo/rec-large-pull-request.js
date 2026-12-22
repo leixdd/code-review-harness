@@ -113,7 +113,7 @@ const CURSOR = () => {
       if (rest === "rest") {
         mark("the rest");
         await click(card.locator("button", { hasText: "Review the rest" }));
-        await p.waitForFunction((was) => !location.pathname.endsWith(was), review.id);
+        await p.waitForFunction((was) => location.pathname.split("/").pop() !== String(was), review.id);
         await p.waitForSelector("h1 .status-done, h1 .status-failed", { timeout: 600000 });
         await pause(4500);
       }

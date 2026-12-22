@@ -350,7 +350,7 @@ mod tests {
         use crate::shared::ceiling::{Cut, Limit, RankedFile};
         let left_out: Vec<RankedFile> = (0..25).map(|i| RankedFile { file: format!("docs/n{i:02}.md"), why: "documentation".into() }).collect();
         let taken = vec![RankedFile { file: "src/auth.rs".into(), why: "authentication".into() }];
-        let r = Review { cut: Some(Cut { limit: Limit::Usd(0.5), used: 0.41, files: 26, reviewed: 1, taken, left_out, unchecked: 0 }), ..review(Status::Incomplete, vec![], 0) };
+        let r = Review { cut: Some(Cut { limit: Limit::Usd(0.5), used: 0.41, estimated: 0, files: 26, reviewed: 1, taken, left_out, unchecked: 0 }), ..review(Status::Incomplete, vec![], 0) };
         let text = markdown(&r);
         assert!(text.contains("Reviewed 1 of 26 files: the ceiling of $0.50 was reached.") && text.contains("- `docs/n24.md`: left out by the ceiling (documentation)"), "{text}");
         assert!(text.contains("- `src/auth.rs`: authentication"), "{text}");

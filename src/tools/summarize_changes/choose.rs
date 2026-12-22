@@ -12,8 +12,12 @@ use crate::shared::globs::Globs;
 use crate::shared::sources::skip_reason;
 use crate::shared::types::{neutralise_tag, DiffFile, FileStatus, Hunk, LineKind};
 
-/// The most characters of diff in the one request: a review batch's size.
-pub const BUDGET_CHARS: usize = 24_000;
+/// The most characters of diff in the one request, about 25,000 tokens.
+pub const BUDGET_CHARS: usize = 100_000;
+
+/// What a file may take while others wait, when an even share would be
+/// less: so about as many files are seen as a summary has lines (30).
+const FILE_SHARE: usize = 3_300;
 
 /// Files named in the request's list; the rest are only counted.
 const MAX_LISTED: usize = 200;
@@ -82,9 +86,9 @@ fn start_of(f: &DiffFile, room: usize) -> Option<(DiffFile, bool)> {
 }
 
 /// Chooses what one summary is shown of `files` (already redacted) within
-/// `budget` characters. No file takes more than a third of it while others
-/// wait (a half of two); what is left over goes to the files cut short, in
-/// order.
+/// `budget` characters. While others wait no file takes more than an even
+/// share of it, or `FILE_SHARE` where that is more (a third at most); what
+/// is left over goes to the files cut short, in order.
 pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
     let mut out = Shown::default();
     // (the file, why its contents are not shown)
@@ -112,7 +116,7 @@ pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
 
     // What is shown of each file, and whether it was cut short. Only files
     // that are also named can be shown.
-    let share = budget / read.len().clamp(1, 3);
+    let share = (budget / read.len().max(1)).max(FILE_SHARE.min(budget / read.len().clamp(1, 3)));
     let mut left = budget;
     let mut parts: Vec<Option<(DiffFile, bool)>> = Vec::new();
     for f in read.iter().take(MAX_LISTED) {

@@ -5,7 +5,8 @@
 //! wrong. A call that does not fit is refused before it is sent. Without a
 //! ceiling none of this is in the run's way.
 
-use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision, GivenUp, Part, Stop, Thinking};
+use crate::platform::provider::{spent, Ask, ChatModel, ChatReply, Classifier, Decision, GivenUp, Part, Spent, Stop, Thinking};
+use crate::platform::usage::TokenUsage;
 use crate::shared::ceiling::Limit;
 use crate::shared::types::{DiffFile, Finding, Hunk};
 use crate::tools::estimate::{decision_check_input_tokens, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, REVIEW_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS};
@@ -19,6 +20,12 @@ use std::sync::Mutex;
 /// 2,650 on 23 single requests of the evaluation set's stored run on Claude
 /// Code (decision 0041). The most of them: room is kept rather than missed.
 pub(super) const LOGIN_CALL_TOKENS: f64 = 2_650.0;
+
+/// The part of a ceiling the summary of the change may use, and the diff it
+/// is shown however low the ceiling is (what it was shown of any change
+/// before it had more room).
+const SUMMARY_SHARE: f64 = 0.2;
+const LEAST_SUMMARY_CHARS: usize = 24_000;
 
 /// What a token of a job counts, in the ceiling's own unit, and the input
 /// tokens every call of it has beside what we send.
@@ -43,6 +50,11 @@ impl Rate {
     /// A call that sends `input` tokens and gets `output` back.
     fn call(&self, input: f64, output: f64) -> f64 {
         (input + self.extra) * self.input + output * self.output
+    }
+
+    /// What the provider counted for a call: what it adds is in it already.
+    fn counted(&self, input: f64, output: f64) -> f64 {
+        Rate { extra: 0.0, ..*self }.call(input, output)
     }
 }
 
@@ -76,6 +88,19 @@ impl Rates {
     /// One review request of `chars` characters.
     fn one_review(&self, chars: usize) -> f64 {
         self.review.call(chars as f64 / CHARS_PER_TOKEN, REVIEW_OUTPUT_TOKENS)
+    }
+
+    /// The characters of diff the summary may be shown when its request of
+    /// `chars` characters, `shown` of them diff, would use more than its
+    /// part of the ceiling; `None`: it fits. Never less than a review
+    /// batch's size, so that a low ceiling still gets a summary of use.
+    pub(super) fn summary_room(&self, limit: Limit, chars: usize, shown: usize) -> Option<usize> {
+        let (most, now) = (limit.amount() * SUMMARY_SHARE, self.one_summary(chars));
+        if now <= most || self.summary.input <= 0.0 {
+            return None;
+        }
+        let over = ((now - most) / self.summary.input * CHARS_PER_TOKEN).ceil() as usize;
+        Some(shown.saturating_sub(over).max(LEAST_SUMMARY_CHARS))
     }
 
     /// The summary's one request.
@@ -174,8 +199,11 @@ struct State {
     used: f64,
     /// What the calls under way are expected to use.
     held: f64,
-    /// Kept for the second look of what was found so far.
+    /// Kept for the second look of what was found so far, and of what the
+    /// batches under way are expected to find.
     room: f64,
+    /// Ended calls counted by their estimate: what they used is not known.
+    estimated: u32,
     /// Calls for the second look refused.
     checks_refused: u32,
 }
@@ -204,10 +232,9 @@ impl Budget {
         self.state().checks_refused
     }
 
-    /// Keeps room for the second look of what a request on `batch` found.
-    pub(super) fn found(&self, findings: &[Finding], batch: &[DiffFile]) {
-        let hunk = |f: &Finding| batch.iter().filter(|b| b.path == f.file).find_map(|b| b.hunk_at(f.line)).map_or(0, hunk_chars);
-        self.state().room += findings.iter().map(|f| self.rates.one_check(hunk(f))).sum::<f64>();
+    /// The calls whose part of `used` is an estimate.
+    pub(super) fn estimated(&self) -> u32 {
+        self.state().estimated
     }
 
     /// The review's own requests are over: the room kept is for the checks.
@@ -215,25 +242,29 @@ impl Budget {
         self.state().room = 0.0;
     }
 
-    /// Holds what a call is expected to use, or refuses it. A review
-    /// request also needs room for the checks of what was found so far and,
-    /// at their least, of what it is expected to find.
-    fn ask(&self, job: Job, call: f64) -> Result<Held<'_>> {
+    /// Holds what a call is expected to use, or refuses it. The checks may
+    /// use the room kept for them, no other call may. `kept`: the room the
+    /// batch this call is for keeps for its checks (`Batch`), taken in the
+    /// same step as the call's own.
+    fn ask(&self, job: Job, call: f64, kept: Option<&Mutex<Option<f64>>>) -> Result<Held<'_>> {
         let mut s = self.state();
-        let (held, room) = match job {
-            Job::Review => (call + FINDINGS_PER_BATCH * self.rates.one_check(0), s.room),
-            _ => (call, 0.0),
-        };
+        let mut kept = kept.map(|k| k.lock().unwrap_or_else(|e| e.into_inner())).filter(|k| k.is_none());
+        let more = if kept.is_some() { FINDINGS_PER_BATCH * self.rates.one_check(0) } else { 0.0 };
+        let room = if matches!(job, Job::Check | Job::Decision) { 0.0 } else { s.room + more };
         // A hair of tolerance: the plan's own sum must fit what it planned.
-        let fits = s.used + s.held + room + held <= self.limit.amount() * (1.0 + 1e-9);
+        let fits = s.used + s.held + room + call <= self.limit.amount() * (1.0 + 1e-9);
         if !fits || s.used >= self.limit.amount() {
             if matches!(job, Job::Check | Job::Decision) {
                 s.checks_refused += 1;
             }
             return Err(Error::from(GivenUp { started: false }).context(AtCeiling(self.limit)));
         }
-        s.held += held;
-        Ok(Held { budget: self, held })
+        s.held += call;
+        s.room += more;
+        if let Some(k) = &mut kept {
+            **k = Some(more);
+        }
+        Ok(Held { budget: self, held: call })
     }
 }
 
@@ -244,8 +275,23 @@ struct Held<'b> {
 }
 
 impl Held<'_> {
-    fn used(self, amount: f64) {
-        self.budget.state().used += amount;
+    /// The call ended: what it used takes the place of what it held.
+    /// `None`: not known, so it counts as was expected.
+    fn used(mut self, amount: Option<f64>) {
+        let held = std::mem::take(&mut self.held);
+        let mut s = self.budget.state();
+        s.held -= held;
+        s.used += amount.unwrap_or(held);
+        s.estimated += u32::from(amount.is_none());
+    }
+
+    /// It ended with no reply.
+    fn failed(self, e: &Error, count: impl FnOnce(TokenUsage) -> f64) {
+        match spent(e) {
+            Spent::Nothing => {}
+            Spent::Tokens(u) => self.used(Some(count(u))),
+            Spent::Unknown => self.used(None),
+        }
     }
 }
 
@@ -255,11 +301,46 @@ impl Drop for Held<'_> {
     }
 }
 
+/// The review requests of one batch (its first, and any asked again). From
+/// the first on, room is kept for the second looks it is expected to need,
+/// until `found` puts what was found in its place, in one step, or the
+/// batch ends without an answer: no other request can take it in between.
+pub(super) struct Batch<'a> {
+    chat: MeteredChat<'a>,
+}
+
+impl<'a> Batch<'a> {
+    pub(super) fn model(&self) -> &(dyn ChatModel + 'a) {
+        &self.chat
+    }
+
+    /// Keeps room for the second look of what this batch's request found.
+    pub(super) fn found(self, findings: &[Finding], batch: &[DiffFile]) {
+        let hunk = |f: &Finding| batch.iter().filter(|b| b.path == f.file).find_map(|b| b.hunk_at(f.line)).map_or(0, hunk_chars);
+        let real: f64 = findings.iter().map(|f| self.chat.budget.rates.one_check(hunk(f))).sum();
+        let kept = self.take_kept();
+        self.chat.budget.state().room += real - kept;
+    }
+
+    fn take_kept(&self) -> f64 {
+        self.chat.kept.as_ref().and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or(0.0)
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        let kept = self.take_kept();
+        self.chat.budget.state().room -= kept;
+    }
+}
+
 /// A chat model whose every call asks the running total first.
 struct MeteredChat<'a> {
     model: &'a dyn ChatModel,
     budget: &'a Budget,
     job: Job,
+    /// A batch's own: the room it keeps for its checks, once it does.
+    kept: Option<Mutex<Option<f64>>>,
 }
 
 impl MeteredChat<'_> {
@@ -271,15 +352,18 @@ impl MeteredChat<'_> {
             _ => (r.review, REVIEW_OUTPUT_TOKENS),
         };
         let input = (system.len() + user.len()) as f64 / CHARS_PER_TOKEN;
-        let held = self.budget.ask(self.job, rate.call(input, output))?;
-        // A call with no reply counts nothing, as in the review's cost.
-        let reply = call()?;
-        held.used(match reply.usage {
-            // What the provider counted, its own additions included.
-            Some(u) => Rate { extra: 0.0, ..rate }.call(u.prompt_tokens as f64, u.completion_tokens as f64),
-            None => rate.call(input, output),
-        });
-        Ok(reply)
+        let held = self.budget.ask(self.job, rate.call(input, output), self.kept.as_ref())?;
+        let count = |u: TokenUsage| rate.counted(u.prompt_tokens as f64, u.completion_tokens as f64);
+        match call() {
+            Ok(reply) => {
+                held.used(reply.usage.map(count));
+                Ok(reply)
+            }
+            Err(e) => {
+                held.failed(&e, count);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -311,15 +395,25 @@ impl Classifier for MeteredClassifier<'_> {
         let chars: usize = content.iter().map(|Part::Text(t)| t.len()).sum::<usize>() + question.len();
         let rate = self.budget.rates.decision;
         let expected = rate.call(chars as f64 / CHARS_PER_TOKEN, 0.0);
-        let held = self.budget.ask(Job::Decision, expected)?;
-        let d = self.model.decide(content, question, ask, thinking)?;
-        held.used(d.prompt_tokens.map_or(expected, |n| rate.call(n as f64, 0.0)));
-        Ok(d)
+        let held = self.budget.ask(Job::Decision, expected, None)?;
+        match self.model.decide(content, question, ask, thinking) {
+            Ok(d) => {
+                held.used(d.prompt_tokens.map(|n| rate.counted(n as f64, 0.0)));
+                Ok(d)
+            }
+            Err(e) => {
+                held.failed(&e, |u| rate.counted(u.prompt_tokens as f64, 0.0));
+                Err(e)
+            }
+        }
     }
 }
 
 /// A run's models, each call through the one running total.
 pub(super) struct Metered<'a> {
+    pub(super) budget: &'a Budget,
+    /// The review's model itself, for `batch`.
+    model: &'a dyn ChatModel,
     review: MeteredChat<'a>,
     check: MeteredChat<'a>,
     summary: MeteredChat<'a>,
@@ -330,13 +424,20 @@ impl<'a> Metered<'a> {
     /// The review's chat model, and the check's and the summary's own ones
     /// (`None`: the review's); the decision model, if one is asked.
     pub(super) fn new(budget: &'a Budget, review: &'a dyn ChatModel, check: Option<&'a dyn ChatModel>, summary: Option<&'a dyn ChatModel>, classifier: Option<&'a dyn Classifier>) -> Metered<'a> {
-        let chat = |model, job| MeteredChat { model, budget, job };
+        let chat = |model, job| MeteredChat { model, budget, job, kept: None };
         Metered {
+            budget,
+            model: review,
             review: chat(review, Job::Review),
             check: chat(check.unwrap_or(review), Job::Check),
             summary: chat(summary.unwrap_or(review), Job::Summary),
             classifier: classifier.map(|model| MeteredClassifier { model, budget }),
         }
+    }
+
+    /// The review's model for one batch.
+    pub(super) fn batch(&self) -> Batch<'a> {
+        Batch { chat: MeteredChat { model: self.model, budget: self.budget, job: Job::Review, kept: Some(Mutex::default()) } }
     }
 
     pub(super) fn review(&self) -> &dyn ChatModel {
@@ -359,7 +460,6 @@ impl<'a> Metered<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::usage::TokenUsage;
     use crate::shared::types::{DiffLine, FileStatus, LineKind, Severity};
 
     fn file(path: &str) -> DiffFile {
@@ -450,24 +550,145 @@ mod tests {
         assert_eq!(budget.used().round(), 10.0);
     }
 
+    /// What is held for calls under way, and the room kept for checks.
+    fn held(budget: &Budget) -> (f64, f64) {
+        let state = budget.state();
+        (state.held, state.room)
+    }
+
+    fn one_finding() -> Finding {
+        Finding { id: String::new(), file: "a".into(), line: 1, severity: Severity::Major, title: String::new(), comment: String::new(), suggestion: None, source: String::new(), check: None, owasp: None, cwe: None }
+    }
+
     #[test]
     fn calls_under_way_and_the_checks_of_what_was_found_are_kept_room_for() {
         let rates = Rates { checks: true, ..plain() };
         let check = rates.one_check(0);
-        let limit = tokens((100.0 + (FINDINGS_PER_BATCH + 2.0) * check).ceil() as u64);
-        let budget = Budget::new(limit, rates);
-        // Two under way at once do not both fit; ended, its room is free again.
-        let held = budget.ask(Job::Review, 100.0).unwrap();
-        assert!(budget.ask(Job::Review, 100.0).is_err());
-        drop(held);
-        // Two findings leave room for their checks and one request more; three do not.
-        let one = Finding { id: String::new(), file: "a".into(), line: 1, severity: Severity::Major, title: String::new(), comment: String::new(), suggestion: None, source: String::new(), check: None, owasp: None, cwe: None };
-        budget.found(&[one.clone(), one.clone()], &[file("a")]);
-        drop(budget.ask(Job::Review, 100.0).unwrap());
-        budget.found(&[one], &[file("a")]);
-        assert!(budget.ask(Job::Review, 100.0).is_err() && budget.checks_refused() == 0);
-        // The checks themselves may use that room.
-        budget.checking();
-        assert!(budget.ask(Job::Check, check).is_ok());
+        let user = "x".repeat(chars(&[100])[0]);
+        let model = Says(Some(100));
+        // One request with the checks it may need, and two checks more.
+        let budget = Budget::new(tokens((200.0 + (FINDINGS_PER_BATCH + 2.0) * check).ceil() as u64), rates);
+        let m = Metered::new(&budget, &model, None, None, None);
+        let asks = |b: &Batch| b.model().complete_json("", &user);
+        // Two under way at once do not both fit; ended with no answer, its room is free again.
+        let first = m.batch();
+        assert!(asks(&first).is_ok() && asks(&m.batch()).is_err());
+        // Answered, but what it found is not known yet: its room stays kept,
+        // so no other request slips in between.
+        assert_eq!(held(&budget), (0.0, FINDINGS_PER_BATCH * check));
+        first.found(&[one_finding(), one_finding()], &[file("a")]);
+        assert_eq!(budget.state().room, 2.0 * check);
+        assert_eq!((budget.checks_refused(), budget.used()), (0, 100.0));
+        // Room is kept once for a batch, however often it asks.
+        let budget = Budget::new(tokens(100_000), rates);
+        let m = Metered::new(&budget, &model, None, None, None);
+        let batch = m.batch();
+        assert!(asks(&batch).is_ok() && asks(&batch).is_ok());
+        assert_eq!(budget.state().room, FINDINGS_PER_BATCH * check);
+        drop(batch);
+        assert_eq!((held(&budget).1, budget.used()), (0.0, 200.0));
+    }
+
+    #[test]
+    fn requests_at_once_never_take_each_others_room() {
+        let rates = Rates { checks: true, ..plain() };
+        let check = rates.one_check(0);
+        let user = "x".repeat(chars(&[100])[0]);
+        // Exactly three requests with their checks.
+        let limit = 3.0 * (100.0 + FINDINGS_PER_BATCH * check);
+        for _ in 0..50 {
+            let budget = Budget::new(tokens(limit.ceil() as u64), rates);
+            let model = Says(Some(100));
+            let m = Metered::new(&budget, &model, None, None, None);
+            let answered: usize = std::thread::scope(|s| {
+                let run = || {
+                    let b = m.batch();
+                    let ok = b.model().complete_json("", &user).is_ok();
+                    if ok {
+                        b.found(&vec![one_finding(); FINDINGS_PER_BATCH as usize], &[file("a")]);
+                    }
+                    usize::from(ok)
+                };
+                let all: Vec<_> = (0..8).map(|_| s.spawn(run)).collect();
+                all.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(answered, 3);
+            // Every finding's check still fits.
+            budget.checking();
+            for _ in 0..12 {
+                assert!(budget.ask(Job::Check, check, None).map(|h| h.used(Some(check))).is_ok());
+            }
+            assert_eq!(budget.checks_refused(), 0);
+        }
+    }
+
+    /// Fails with what it is given.
+    struct Fails(fn() -> Error);
+    impl ChatModel for Fails {
+        fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+            Err((self.0)())
+        }
+    }
+
+    #[test]
+    fn a_call_that_was_sent_and_failed_counts_and_one_never_sent_does_not() {
+        let user = "x".repeat(chars(&[300])[0]);
+        let used = |e: fn() -> Error| {
+            let budget = Budget::new(tokens(1000), plain());
+            let model = Fails(e);
+            let m = Metered::new(&budget, &model, None, None, None);
+            assert!(m.review().complete_json("", &user).is_err());
+            (held(&budget).0, budget.used().round(), budget.estimated())
+        };
+        // Not known what it used: as was expected of it.
+        assert_eq!(used(|| anyhow::anyhow!("the connection broke")), (0.0, 300.0, 1));
+        assert_eq!(used(|| GivenUp { started: true }.into()), (0.0, 300.0, 1));
+        assert_eq!(used(|| GivenUp { started: false }.into()), (0.0, 0.0, 0));
+        // So failures alone reach the ceiling: no fourth call of 300 under 1,000.
+        let budget = Budget::new(tokens(1000), plain());
+        let model = Fails(|| anyhow::anyhow!("500"));
+        let m = Metered::new(&budget, &model, None, None, None);
+        let refusals: Vec<bool> = (0..4).map(|_| refused(&m.review().complete_json("", &user).unwrap_err())).collect();
+        assert_eq!(refusals, [false, false, false, true]);
+    }
+
+    struct Decided(Result<Option<u64>, ()>);
+    impl Classifier for Decided {
+        fn decide(&self, _: &[Part], _: &str, _: &Ask, _: Option<Thinking>) -> Result<Decision> {
+            let prompt_tokens = self.0.map_err(|()| anyhow::anyhow!("broken off"))?;
+            Ok(Decision { probabilities: Ok(vec![0.1, 0.9]), prompt_tokens, completion_tokens: None, thought: false, reasoning: None })
+        }
+    }
+
+    #[test]
+    fn what_a_provider_counted_is_not_added_to_again() {
+        // A login adds its own instructions to every call: they are expected,
+        // and are in the figure it reports.
+        let login = Rate::tokens(true);
+        let rates = Rates { review: login, check: login, summary: login, decision: login, ..plain() };
+        let part = [Part::Text("x".repeat(chars(&[10])[0]))];
+        let decided = |d| {
+            let budget = Budget::new(tokens(100_000), rates);
+            let (chat, model) = (Says(Some(5_000)), Decided(d));
+            let m = Metered::new(&budget, &chat, None, None, Some(&model));
+            let _ = m.classifier().unwrap().decide(&part, "", &Ask::YesNo, None);
+            (budget.used().round(), budget.estimated())
+        };
+        assert_eq!(decided(Ok(Some(700))), (700.0, 0));
+        assert_eq!(decided(Ok(None)), (10.0 + LOGIN_CALL_TOKENS, 1));
+        assert_eq!(decided(Err(())), (10.0 + LOGIN_CALL_TOKENS, 1));
+        let budget = Budget::new(tokens(100_000), rates);
+        let model = Says(Some(5_000));
+        Metered::new(&budget, &model, None, None, None).review().complete_json("", "x").unwrap();
+        assert_eq!((budget.used(), budget.estimated()), (5_000.0, 0));
+    }
+
+    #[test]
+    fn the_summary_takes_its_part_of_a_low_ceiling_and_all_it_wants_of_a_high_one() {
+        let (rates, request) = (plain(), 104_000);
+        assert_eq!(rates.summary_room(tokens(1_000_000), request, 100_000), None);
+        // 26,000 tokens of 100,000: down to a fifth, 20,000.
+        assert_eq!(rates.summary_room(tokens(100_000), request, 100_000), Some(76_000));
+        assert_eq!(rates.summary_room(tokens(1_000), request, 100_000), Some(LEAST_SUMMARY_CHARS));
     }
 }

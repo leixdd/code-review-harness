@@ -235,6 +235,62 @@ impl std::fmt::Display for GivenUp {
 
 impl std::error::Error for GivenUp {}
 
+/// What a call that gave no reply used, as far as that is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spent {
+    /// It was never sent, or was refused before anything ran.
+    Nothing,
+    /// The answer that said it failed also said this.
+    Tokens(TokenUsage),
+    /// It was sent, and may be charged for: only an estimate is left.
+    Unknown,
+}
+
+/// A failed call's message, with what it used when that is known.
+#[derive(Debug)]
+struct CallFailed {
+    message: String,
+    spent: Spent,
+}
+
+impl std::fmt::Display for CallFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CallFailed {}
+
+fn failed(spent: Spent, message: String) -> anyhow::Error {
+    CallFailed { message, spent }.into()
+}
+
+/// What a call that ended with this error used.
+pub fn spent(e: &anyhow::Error) -> Spent {
+    if let Some(f) = e.downcast_ref::<CallFailed>() {
+        return f.spent;
+    }
+    if let Some(g) = e.downcast_ref::<GivenUp>() {
+        return if g.started { Spent::Unknown } else { Spent::Nothing };
+    }
+    // No connection was made, so nothing was sent.
+    if e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_builder()) {
+        return Spent::Nothing;
+    }
+    Spent::Unknown
+}
+
+/// An API refuses a request outright with a 4xx status: nothing ran. Not
+/// 408, a request it gave up on; nor a server's own failure, which may
+/// come after the model has answered.
+fn spent_at(status: reqwest::StatusCode) -> Spent {
+    if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
+        Spent::Nothing
+    } else {
+        Spent::Unknown
+    }
+}
+
 /// How often a call looks whether it is to be given up.
 const STOP_EVERY: Duration = Duration::from_millis(20);
 
@@ -297,7 +353,7 @@ impl OpenAiCompatChat {
         // No key, no request: nothing is ever sent without the key chosen
         // for this place (`JobSettings::key_for`).
         if self.api_key.trim().is_empty() {
-            bail!("no key for {}: nothing was sent", place_of(&self.base_url));
+            return Err(failed(Spent::Nothing, format!("no key for {}: nothing was sent", place_of(&self.base_url))));
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut body = json!({
@@ -338,9 +394,9 @@ impl OpenAiCompatChat {
         if !status.is_success() {
             // Some models allow fewer output tokens than the limit asked for.
             if status.as_u16() == 400 && text.contains("max_tokens") {
-                bail!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens());
+                return Err(failed(Spent::Nothing, format!("chat request failed ({status}): this model does not allow {} output tokens; set REVIEWER_MAX_OUTPUT_TOKENS to what it allows. It said: {text}", max_output_tokens())));
             }
-            bail!("chat request failed ({status}): {text}");
+            return Err(failed(spent_at(status), format!("chat request failed ({status}): {text}")));
         }
         read_chat_reply(&text)
     }
@@ -764,6 +820,8 @@ pub struct ProgramOutput {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProgramFailure {
     NotFound,
+    /// It never ran.
+    NotStarted(String),
     /// With what it had written until it was stopped.
     TimedOut(String),
     /// It was no longer wanted (`ProgramRun::stop`) and was stopped; with
@@ -818,7 +876,7 @@ impl RunProgram for SystemPrograms {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ProgramFailure::NotFound),
-            Err(e) => return Err(ProgramFailure::Other(format!("could not start it: {e}"))),
+            Err(e) => return Err(ProgramFailure::NotStarted(format!("could not start it: {e}"))),
         };
         if let Some(mut stdin) = child.stdin.take() {
             let text = run.stdin.to_string();
@@ -1062,11 +1120,11 @@ impl CliChat {
         }
     }
 
-    fn failed(&self, code: Option<i32>, detail: &str) -> anyhow::Error {
+    fn failed(&self, code: Option<i32>, detail: &str, used: Option<TokenUsage>) -> anyhow::Error {
         let detail: String = detail.trim().chars().take(STDERR_KEPT).collect();
         let how = code.map(|c| format!("exit code {c}")).unwrap_or_else(|| "stopped by a signal".into());
         let detail = if detail.is_empty() { "no error output; is it logged in on the server's machine?".to_string() } else { detail };
-        anyhow!("`{}` failed ({how}): {detail}", self.program)
+        failed(used.map_or(Spent::Unknown, Spent::Tokens), format!("`{}` failed ({how}): {detail}", self.program))
     }
 
     /// The reply in what the program wrote.
@@ -1089,7 +1147,7 @@ impl CliChat {
             .or_else(|| out.stdout.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok().filter(is_result)));
         let Some(v) = parsed else {
             if out.code != Some(0) {
-                return Err(self.failed(out.code, &out.stderr));
+                return Err(self.failed(out.code, &out.stderr, None));
             }
             // Events with no result among them are named, not quoted.
             let text = out.stdout.trim();
@@ -1097,20 +1155,20 @@ impl CliChat {
             let shown: String = if events { "its output ended without one".into() } else { text.chars().take(STDERR_KEPT).collect() };
             bail!("`{}` sent no JSON result: {shown}", self.program);
         };
-        let subtype = v["subtype"].as_str().unwrap_or("");
-        if v["is_error"].as_bool() == Some(true) || subtype.starts_with("error") {
-            let message = v["result"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(if subtype.is_empty() { out.stderr.as_str() } else { subtype });
-            return Err(self.failed(out.code, message));
-        }
-        if out.code != Some(0) {
-            return Err(self.failed(out.code, &out.stderr));
-        }
         let u = &v["usage"];
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
         let usage = (u["input_tokens"].is_u64() || u["output_tokens"].is_u64()).then(|| TokenUsage {
             prompt_tokens: n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"),
             completion_tokens: n("output_tokens"),
         });
+        let subtype = v["subtype"].as_str().unwrap_or("");
+        if v["is_error"].as_bool() == Some(true) || subtype.starts_with("error") {
+            let message = v["result"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(if subtype.is_empty() { out.stderr.as_str() } else { subtype });
+            return Err(self.failed(out.code, message, usage));
+        }
+        if out.code != Some(0) {
+            return Err(self.failed(out.code, &out.stderr, usage));
+        }
         let cost_usd = v["total_cost_usd"].as_f64().or_else(|| v["cost_usd"].as_f64());
         let content = v["result"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         Ok(ChatReply { content, usage, cost_usd })
@@ -1150,10 +1208,10 @@ impl CliChat {
             }
         }
         if let Some(message) = error {
-            return Err(self.failed(out.code, &message));
+            return Err(self.failed(out.code, &message, usage));
         }
         if out.code != Some(0) {
-            return Err(self.failed(out.code, &out.stderr));
+            return Err(self.failed(out.code, &out.stderr, usage));
         }
         let content = Some(text.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
         Ok(ChatReply { content, usage, cost_usd: cost })
@@ -1181,13 +1239,18 @@ impl CliChat {
         }
         let out = match ran {
             Ok(out) => out,
-            Err(ProgramFailure::NotFound) => bail!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program),
+            Err(ProgramFailure::NotFound) => return Err(failed(Spent::Nothing, format!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program))),
+            Err(ProgramFailure::NotStarted(e)) => return Err(failed(Spent::Nothing, format!("`{}` could not be run: {e}", self.program))),
             Err(ProgramFailure::TimedOut(_)) => bail!("`{}` gave no answer within {} s and was stopped", self.program, self.timeout.as_secs()),
             Err(ProgramFailure::GivenUp(_)) => return Err(GivenUp { started: true }.into()),
             Err(ProgramFailure::OutputIncomplete(e)) => bail!("`{}` ended, but its output could not be read completely, so its reply is not used: {e}", self.program),
             Err(ProgramFailure::Other(e)) => bail!("`{}` could not be run: {e}", self.program),
         };
-        self.read(&out)
+        self.read(&out).map_err(|e| {
+            // Refused for the subscription's limit: no model ran.
+            let refused = self.flavour == CliFlavour::ClaudeCode && spent(&e) == Spent::Unknown && limits::read_events(&out.stdout, chrono::Utc::now()).is_some_and(|r| r.refused());
+            if refused { failed(Spent::Nothing, format!("{e:#}")) } else { e }
+        })
     }
 }
 
@@ -1414,7 +1477,7 @@ fn short(text: &str) -> String {
 impl Classifier for NovitaClassifier {
     fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
         if self.api_key.trim().is_empty() {
-            bail!("no key for the decision endpoint at {}: nothing was sent", place_of(&self.url));
+            return Err(failed(Spent::Nothing, format!("no key for the decision endpoint at {}: nothing was sent", place_of(&self.url))));
         }
         let body = decide_body(&self.model, content, question, ask, thinking)?;
         let timeout = if thinking.is_some() { 180 } else { 60 };
@@ -1428,7 +1491,7 @@ impl Classifier for NovitaClassifier {
         let status = resp.status();
         let text = resp.text()?;
         if !status.is_success() {
-            bail!("decision request failed ({status}): {}", short(&text));
+            return Err(failed(spent_at(status), format!("decision request failed ({status}): {}", short(&text))));
         }
         Ok(read_decision(&text, &ask.options()))
     }
@@ -2184,5 +2247,30 @@ mod tests {
         assert!(format!("{e:#}").contains("calling the decision endpoint"), "{e:#}");
         // Thinking about a score is refused before anything is sent.
         assert!(classifier_at(format!("http://{closed}/decide")).decide(&[], "Q?", &Ask::Score, Some(Thinking { below: 0.7 })).is_err());
+    }
+
+    #[test]
+    fn what_a_failed_call_used_is_known_where_it_can_be() {
+        let chat = |url: String| OpenAiCompatChat { base_url: url.trim_end_matches("/v3/autotrust/v1/decide").into(), api_key: "k".into(), model: "m".into(), effort: Some("none".into()) };
+        // Refused outright, failed after it was sent, never connected, no key.
+        for (status, used) in [("401 Unauthorized", Spent::Nothing), ("429 Too Many Requests", Spent::Nothing), ("408 Request Timeout", Spent::Unknown), ("500 Internal Server Error", Spent::Unknown)] {
+            let (url, seen) = serve_once(status, "{}");
+            assert_eq!(spent(&chat(url).complete_json("s", "u").unwrap_err()), used, "{status}");
+            seen.join().unwrap();
+            let (url, seen) = serve_once(status, "{}");
+            assert_eq!(spent(&classifier_at(url).decide(&[Part::Text("a".into())], "Q?", &Ask::YesNo, None).unwrap_err()), used, "{status}");
+            seen.join().unwrap();
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(spent(&chat(format!("http://{closed}")).complete_json("s", "u").unwrap_err()), Spent::Nothing);
+        assert_eq!(spent(&OpenAiCompatChat { api_key: String::new(), ..chat(String::new()) }.complete_json("s", "u").unwrap_err()), Spent::Nothing);
+        // An agent: what its failed answer says; a refusal for a limit; no program; a time-out.
+        let cli = |answer| spent(&recording(CliFlavour::ClaudeCode, None, answer).0.complete_json("s", "u").unwrap_err());
+        let said = |usage: &str, before: &str| ok(&format!(r#"{before}{{"type":"result","is_error":true,"result":"no"{usage}}}"#));
+        let limit = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\"}}\n";
+        assert_eq!(cli(said(r#","usage":{"input_tokens":2,"cache_read_input_tokens":700,"output_tokens":9}"#, "")), Spent::Tokens(TokenUsage { prompt_tokens: 702, completion_tokens: 9 }));
+        assert_eq!((cli(said("", "")), cli(said("", limit))), (Spent::Unknown, Spent::Nothing));
+        assert_eq!((cli(Err(ProgramFailure::NotFound)), cli(Err(ProgramFailure::TimedOut(String::new())))), (Spent::Nothing, Spent::Unknown));
+        assert_eq!(cli(Err(ProgramFailure::NotStarted("could not start it".into()))), Spent::Nothing);
     }
 }

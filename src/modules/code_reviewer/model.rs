@@ -1003,8 +1003,10 @@ pub fn rest_from(latest: Option<(Uuid, Option<String>)>, of: Uuid, head: &str) -
     match latest {
         Some((id, _)) if id != of => Err("A newer review of this pull request finished: review the rest from that one, which lists what is still not reviewed.".into()),
         Some((id, Some(covered))) if commit_id(&covered) && covered == head => Ok((id, covered)),
-        Some((_, Some(_))) => Err("The pull request has new commits since this review. Review those first (Review again); the files left out stay listed there, with their own button.".into()),
-        _ => Err("This review does not say which commit it covered, so its rest cannot be reviewed.".into()),
+        // Stored as something else: nothing is known of new commits.
+        Some((_, covered)) if !covered.as_deref().is_some_and(commit_id) => Err("This review does not say which commit it covered, so its rest cannot be reviewed.".into()),
+        Some(_) => Err("The pull request has new commits since this review. Review those first (Review again); the files left out stay listed there, with their own button.".into()),
+        None => Err("This review does not say which commit it covered, so its rest cannot be reviewed.".into()),
     }
 }
 
@@ -1835,7 +1837,11 @@ mod tests {
         assert_eq!(rest_from(Some((id, Some(a.clone()))), id, &a), Ok((id, a.clone())));
         assert!(rest_from(Some((Uuid::from_u128(8), Some(a.clone()))), id, &a).unwrap_err().contains("newer review"));
         assert!(rest_from(Some((id, Some(a.clone()))), id, &b).unwrap_err().contains("new commits"));
-        assert!(rest_from(Some((id, None)), id, &b).is_err() && rest_from(None, id, &b).is_err());
+        // Not known, or stored as something that is no commit id: no word of new commits.
+        for unknown in [None, Some("main".to_string()), Some(a[..7].to_string())] {
+            assert!(rest_from(Some((id, unknown)), id, &b).unwrap_err().contains("does not say which commit"));
+        }
+        assert!(rest_from(None, id, &b).unwrap_err().contains("does not say which commit"));
 
         let mut row = done_row(Some(&a));
         assert!(check_rest(&row).unwrap_err().starts_with("Only the rest of a pull request's"));
@@ -1853,7 +1859,7 @@ mod tests {
         let ok = change(json!({"max_cost": 0.5, "max_input_tokens": null})).unwrap();
         assert_eq!((ok.max_cost, ok.max_input_tokens), (Some(Some(0.5)), Some(None)));
         assert_eq!(change(json!({"max_cost": 0})).unwrap().max_cost, Some(Some(0.0)));
-        for bad in [json!({"max_cost": -1}), json!({"max_cost": 10001}), json!({"max_input_tokens": 10}), json!({"max_input_tokens": 1500.5}), json!({"max_input_tokens": -5})] {
+        for bad in [json!({"max_cost": -1}), json!({"max_cost": 10001}), json!({"max_input_tokens": 10}), json!({"max_input_tokens": 1500.5}), json!({"max_input_tokens": -5}), json!({"max_input_tokens": 0.5}), json!({"max_input_tokens": 1e18}), json!({"max_input_tokens": 1_000_000_001})] {
             assert!(change(bad.clone()).unwrap_err().contains("ceiling"), "{bad}");
         }
         let env = Ceiling { max_cost: Some(2.0), max_input_tokens: None };

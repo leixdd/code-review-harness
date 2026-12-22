@@ -92,27 +92,18 @@ fn is_test(path: &str, name: &str, words: &[String]) -> bool {
     folder || stem_says || words.first().is_some_and(|w| w == "test")
 }
 
-/// How risky a change of this file is by plain rules, and the reasons, the
-/// weightiest first.
-fn judge(file: &DiffFile, facts: &Facts) -> (u32, String) {
-    let path = file.path.to_lowercase();
+/// What a file's path says of its risk: points with their reasons.
+fn by_path(given: &str) -> Vec<(u32, String)> {
+    let path = given.to_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path);
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    let words = words(&file.path);
+    let words = words(given);
     let test = is_test(&path, name, &words);
-    let docs = DOCS.contains(&ext) || path.starts_with("docs/");
+    let (code, config) = (CODE.contains(&ext), CONFIG.contains(&ext) || name.starts_with(".env"));
+    // Code and configuration under docs/ run like any other.
+    let docs = DOCS.contains(&ext) || (path.starts_with("docs/") && !code && !config);
     let mut said: Vec<(u32, String)> = Vec::new();
     let mut say = |points: u32, why: &str| said.push((points, why.to_string()));
-
-    if facts.secrets.contains(&file.path) {
-        say(SECRET, "something that looks like a secret was found in it");
-    }
-    if facts.vulnerable.contains(&file.path) {
-        say(VULNERABLE, "it adds a package with a known vulnerability");
-    }
-    if facts.earlier.contains(&file.path) {
-        say(EARLIER, "an earlier review had findings in it");
-    }
     // What a test or a text is about does not make it risky.
     if is_delivery(&path, name) {
         say(DELIVERY, "CI, deployment or permissions");
@@ -126,18 +117,49 @@ fn judge(file: &DiffFile, facts: &Facts) -> (u32, String) {
     match () {
         _ if test => say(10, "a test"),
         _ if docs => say(0, "documentation"),
-        _ if CODE.contains(&ext) => say(30, "code"),
-        _ if CONFIG.contains(&ext) || name.starts_with(".env") => say(25, "configuration"),
+        _ if code => say(30, "code"),
+        _ if config => say(25, "configuration"),
         _ => say(15, "another kind of file"),
+    }
+    said
+}
+
+fn points(said: &[(u32, String)]) -> u32 {
+    said.iter().map(|(p, _)| p).sum()
+}
+
+/// How risky a change of this file is by plain rules, and the reasons, the
+/// weightiest first. A renamed file is judged by its path before and after,
+/// the riskier one counting: moving a file does not make it harmless.
+fn judge(file: &DiffFile, facts: &Facts) -> (u32, String) {
+    let old = file.old_path.as_deref().filter(|p| *p != file.path);
+    let known = |of: &BTreeSet<String>| of.contains(&file.path) || old.is_some_and(|p| of.contains(p));
+    let mut said: Vec<(u32, String)> = Vec::new();
+    if known(&facts.secrets) {
+        said.push((SECRET, "something that looks like a secret was found in it".into()));
+    }
+    if known(&facts.vulnerable) {
+        said.push((VULNERABLE, "it adds a package with a known vulnerability".into()));
+    }
+    if known(&facts.earlier) {
+        said.push((EARLIER, "an earlier review had findings in it".into()));
+    }
+    let now = by_path(&file.path);
+    match old.map(by_path).filter(|before| points(before) > points(&now)) {
+        Some(before) => {
+            said.extend(before);
+            said.push((0, "judged by its path before it was renamed".into()));
+        }
+        None => said.extend(now),
     }
     let changed = file.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind != LineKind::Context).count();
     if let Some((_, points)) = LARGE.iter().find(|(lines, _)| changed >= *lines) {
-        say(*points, &format!("{changed} changed lines"));
+        said.push((*points, format!("{changed} changed lines")));
     }
     if file.status == FileStatus::Added {
-        say(2, "a new file");
+        said.push((2, "a new file".into()));
     }
-    let points = said.iter().map(|(p, _)| p).sum();
+    let points = points(&said);
     // A stable sort: equals stay in the order of the rules above.
     said.sort_by_key(|(points, _)| std::cmp::Reverse(*points));
     (points, said.into_iter().map(|(_, w)| w).collect::<Vec<_>>().join(", "))
@@ -157,7 +179,13 @@ pub fn rank(files: Vec<DiffFile>, facts: &Facts) -> (Vec<DiffFile>, Vec<RankedFi
         })
         .collect();
     judged.sort_by_key(|(points, ..)| std::cmp::Reverse(*points));
-    judged.into_iter().map(|(_, why, f)| (f.clone(), RankedFile { file: f.path, why })).unzip()
+    judged
+        .into_iter()
+        .map(|(_, why, f)| {
+            let file = f.path.clone();
+            (f, RankedFile { file, why })
+        })
+        .unzip()
 }
 
 #[cfg(test)]
@@ -207,8 +235,27 @@ mod tests {
         assert_eq!(why("src/billing/invoice_query.py"), "payment, SQL or a migration, code");
         assert_eq!(why("src/auth.test.ts"), "a test");
         assert_eq!(why("docs/payments.md"), "documentation");
+        // Under docs/ only what is no code and no configuration is documentation.
+        assert_eq!(why("docs/auth/middleware.ts"), "authentication or access, code");
+        assert_eq!(why("docs/site.yml"), "configuration");
+        assert_eq!(why("docs/logo.svg"), "documentation");
         assert_eq!(why("Dockerfile"), "CI, deployment or permissions, another kind of file");
         assert_eq!(why("src/latest.rs"), "code", "`test` inside a word is no test");
+    }
+
+    #[test]
+    fn a_renamed_file_is_judged_by_the_riskier_of_its_two_paths() {
+        let moved = |from: &str, to: &str| DiffFile { old_path: Some(from.into()), status: FileStatus::Renamed, ..file(to, 1) };
+        let of = |f: &DiffFile, facts: &Facts| judge(f, facts);
+        let none = Facts::default();
+        let out = of(&moved("src/auth/session.rs", "src/util/s.rs"), &none);
+        assert_eq!(out, (80, "authentication or access, code, judged by its path before it was renamed".into()));
+        // The other way round, and to a test's name: the riskier still counts.
+        assert_eq!(of(&moved("src/util/s.rs", "src/auth/session.rs"), &none), (80, "authentication or access, code".into()));
+        assert_eq!(of(&moved("src/auth/session.rs", "docs/session.md"), &none).0, 80);
+        // What was found under the old name is about this file.
+        let facts = Facts { earlier: ["src/util/a.rs".to_string()].into(), ..Facts::default() };
+        assert_eq!(of(&moved("src/util/a.rs", "src/util/b.rs"), &facts), (130, "an earlier review had findings in it, code".into()));
     }
 
     #[test]

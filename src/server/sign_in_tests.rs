@@ -457,6 +457,25 @@ async fn the_summary_and_its_model_are_an_admins_and_are_logged() {
     assert_eq!(log, [entry("ann/summed", "rules: summary"), entry("settings", "models of summary")]);
 }
 
+/// The ceilings (B-06) change only when they are given: saving any other
+/// setting leaves them as they are.
+#[tokio::test]
+async fn saving_another_setting_never_touches_the_saved_ceilings() {
+    let Some(s) = Server::with_everyone("si_ceiling").await else { return };
+    let cookie = s.sign_in("ada").await;
+    let c = [("cookie", cookie.as_str())];
+    let saved = json!({"max_cost": 0.5, "max_input_tokens": 0});
+    assert_eq!(s.call("PUT", "/api/settings", &c, Some(saved.clone())).await.status, 200);
+    for other in [json!({"max_concurrent_reviews": 2}), json!({"vulnerability_sources": ["osv"]}), json!({"job_models": {"summary": null}}), json!({"hold_auto_at_percent": 80})] {
+        let a = s.call("PUT", "/api/settings", &c, Some(other.clone())).await;
+        assert_eq!((a.status, &a.body["ceiling"]["saved"]), (200, &saved), "{other}");
+    }
+    // One given, the other kept; null goes back to the default.
+    let a = s.call("PUT", "/api/settings", &c, Some(json!({"max_cost": null}))).await;
+    assert_eq!(a.body["ceiling"]["saved"], json!({"max_cost": null, "max_input_tokens": 0}));
+    assert_eq!(s.call("GET", "/api/settings", &c, None).await.body["ceiling"]["saved"], json!({"max_cost": null, "max_input_tokens": 0}));
+}
+
 #[tokio::test]
 async fn an_unknown_name_and_a_wrong_password_get_the_same_answer() {
     let Some(s) = Server::with_everyone("si_same").await else { return };

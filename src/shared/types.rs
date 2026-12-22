@@ -663,11 +663,11 @@ impl ReviewRules {
         if self.summary {
             parts.push("a summary of the change added".to_string());
         }
-        for (own, said) in [(self.max_cost, self.max_cost.map(|c| Limit::Usd(c).to_string())), (self.max_input_tokens.map(|t| t as f64), self.max_input_tokens.map(|t| Limit::InputTokens(t).to_string()))] {
-            match (own, said) {
-                (Some(0.0), Some(said)) => parts.push(format!("no ceiling in {}", if said.starts_with('$') { "US dollars" } else { "input tokens" })),
-                (Some(_), Some(said)) => parts.push(format!("a ceiling of {said} per review")),
-                _ => {}
+        for (own, unit) in [(self.max_cost.map(Limit::Usd), "US dollars"), (self.max_input_tokens.map(Limit::InputTokens), "input tokens")] {
+            match own {
+                Some(l) if l.amount() == 0.0 => parts.push(format!("no ceiling in {unit}")),
+                Some(l) => parts.push(format!("a ceiling of {l} per review")),
+                None => {}
             }
         }
         Some(format!("Review rules: {}.", parts.join("; ")))

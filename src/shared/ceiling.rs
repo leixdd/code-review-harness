@@ -170,6 +170,10 @@ pub struct Cut {
     pub limit: Limit,
     /// What its calls used, in the ceiling's own unit.
     pub used: f64,
+    /// How many of those calls gave no figure (they failed or were given up
+    /// after they were sent) and count as was expected of them.
+    #[serde(default)]
+    pub estimated: u32,
     /// The files there were to review (those skipped on purpose are not
     /// counted), and how many of them were reviewed whole.
     pub files: u32,
@@ -198,7 +202,11 @@ impl Cut {
     pub fn detail(&self) -> String {
         let checks = if self.unchecked > 0 && !self.left_out.is_empty() { format!(" {} not checked a second time for the same reason.", plural(self.unchecked as usize, "finding was", "findings were")) } else { String::new() };
         let why = if self.used > self.limit.amount() { "more than was estimated: requests under way when the ceiling was reached were finished, and no new one started" } else { "what fits is worked out before the first request, so less may be used than the ceiling" };
-        format!("It used {}; {why}. The riskiest files came first.{checks}", self.limit.said(self.used))
+        let (about, guessed) = match self.estimated {
+            0 => ("", String::new()),
+            n => ("about ", format!(" ({} by estimate: what {} used was not reported)", plural(n as usize, "call", "calls"), if n == 1 { "it" } else { "they" })),
+        };
+        format!("It used {about}{}{guessed}; {why}. The riskiest files came first.{checks}", self.limit.said(self.used))
     }
 }
 
@@ -239,10 +247,12 @@ mod tests {
     #[test]
     fn a_cut_review_says_how_much_was_reviewed_and_why() {
         let f = |i: usize| RankedFile { file: format!("f{i}.rs"), why: "code".into() };
-        let mut cut = Cut { limit: Limit::Usd(0.5), used: 0.4312, files: 120, reviewed: 40, taken: vec![], left_out: (0..80).map(f).collect(), unchecked: 2 };
+        let mut cut = Cut { limit: Limit::Usd(0.5), used: 0.4312, estimated: 0, files: 120, reviewed: 40, taken: vec![], left_out: (0..80).map(f).collect(), unchecked: 2 };
         assert_eq!(cut.line(), "Reviewed 40 of 120 files: the ceiling of $0.50 was reached.");
         assert_eq!(named(&cut.left_out), "f0.rs, f1.rs, f2.rs, f3.rs, f4.rs and 75 more");
         assert!(cut.detail().starts_with("It used $0.4312;") && cut.detail().contains("2 findings were not checked a second time"), "{}", cut.detail());
+        cut.estimated = 2;
+        assert!(cut.detail().starts_with("It used about $0.4312 (2 calls by estimate: what they used was not reported);"), "{}", cut.detail());
         cut.left_out.clear();
         assert_eq!(cut.line(), "2 findings were not checked a second time: the ceiling of $0.50 was reached.");
         assert_eq!(Limit::InputTokens(1_234_567).to_string(), "1,234,567 input tokens");

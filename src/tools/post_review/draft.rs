@@ -993,7 +993,7 @@ mod tests {
         use crate::shared::ceiling::{Cut, Limit, RankedFile};
         let left_out: Vec<RankedFile> = (0..25).map(|i| RankedFile { file: format!("docs/n{i:02}.md"), why: "documentation".into() }).collect();
         let taken = vec![RankedFile { file: "src/auth.rs".into(), why: "authentication".into() }];
-        let mut r = Review { status: Status::Incomplete, cut: Some(Cut { limit: Limit::Usd(0.5), used: 0.41, files: 26, reviewed: 1, taken, left_out, unchecked: 2 }), ..review(vec![]) };
+        let mut r = Review { status: Status::Incomplete, cut: Some(Cut { limit: Limit::Usd(0.5), used: 0.41, estimated: 0, files: 26, reviewed: 1, taken, left_out, unchecked: 2 }), ..review(vec![]) };
         let body = draft(&r).body;
         assert!(body.contains("Reviewed 1 of 26 files: the ceiling of $0.50 was reached.") && body.contains("not a clean result"), "{body}");
         assert!(body.contains("Not reviewed: `docs/n00.md`, `docs/n01.md`, `docs/n02.md`, `docs/n03.md`, `docs/n04.md` and 20 more."), "{body}");

@@ -277,6 +277,31 @@ mod tests {
         assert_eq!(u.carried.iter().map(|c| c.finding.id.as_str()).collect::<Vec<_>>(), ["f-4"]);
     }
 
+    #[test]
+    fn files_a_ceiling_left_out_stay_listed_until_reviewed_renamed_or_deleted() {
+        use crate::shared::ceiling::RankedFile;
+        use crate::shared::types::{DiffFile, FileStatus, Rest};
+        use crate::tools::fetch_pull_request::Covered;
+        let left = |f: &str| RankedFile { file: f.into(), why: "code".into() };
+        let change = |old: Option<&str>, new: &str, status| DiffFile { path: new.into(), old_path: old.map(str::to_owned), status, binary: false, hunks: vec![] };
+        let files = vec![change(Some("b.rs"), "moved/b.rs", FileStatus::Renamed), change(None, "c.rs", FileStatus::Deleted), change(None, "d.rs", FileStatus::Modified)];
+        let since = Since { head: HEAD1.into(), left_out: ["a.rs", "b.rs", "c.rs", "d.rs"].map(left).to_vec(), ..Since::default() };
+        let of = |since: &Since, whole: Option<&str>| super::Pending { since: since.clone(), head: HEAD2.into(), whole: whole.map(str::to_owned), files: files.clone() }.finish(&[]);
+        // Untouched, renamed, deleted, and changed again (only its new lines were seen).
+        let names: Vec<String> = of(&since, None).not_reviewed.into_iter().map(|f| f.file).collect();
+        assert_eq!(names, ["a.rs", "moved/b.rs", "d.rs"]);
+        // The whole pull request reviewed: its own ceiling says what is left.
+        assert!(of(&since, Some("its history was rewritten")).not_reviewed.is_empty());
+        // The rest, at the same head: those files are what it reviews.
+        let rest = Since { rest: Some(Rest { files: vec!["a.rs".into()], before: 3 }), earlier: vec![earlier("f-1", "x.rs", 1, "t")], ..since };
+        let mut p = super::Pending::new(Some(&rest), &Covered::Whole, HEAD1).unwrap();
+        p.keep(&files);
+        assert!(p.files.is_empty() && p.whole.is_none() && p.rest() == Some(["a.rs".to_string()].as_slice()));
+        assert_eq!(p.found_in().collect::<Vec<_>>(), ["x.rs"]);
+        let done = p.finish(&[]);
+        assert!(done.not_reviewed.is_empty() && done.carried.len() == 1 && done.rest.is_some());
+    }
+
     /// The merge check on a follow-up: what the earlier review knew is kept
     /// unless its lines changed (a follow-up looks at the new commits only).
     #[test]

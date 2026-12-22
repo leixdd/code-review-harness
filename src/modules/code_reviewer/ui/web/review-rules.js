@@ -7,6 +7,7 @@ import { put } from "../../shell/api.js";
 import { needs } from "../../shell/session.js";
 import { h } from "../../shell/dom.js";
 import { field } from "./parts.js";
+import { typed } from "./ceiling-value.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
@@ -69,7 +70,14 @@ export function rulesCard(id, first, saved) {
   const limit = (name, step) => h("input", { id: name, type: "number", min: "0", step, inputmode: "decimal", placeholder: "the server's", "aria-describedby": name + "-help" });
   const cost_limit = limit("rules-max-cost", "any");
   const token_limit = limit("rules-max-input-tokens", "1");
-  const number = (input) => (input.value.trim() === "" ? null : Number(input.value));
+  // What is no number differs from anything saved, and is refused on saving.
+  const number = (input) => {
+    try {
+      return typed(input, "");
+    } catch {
+      return "no number";
+    }
+  };
   // Never disabled: that would take the keyboard focus away.
   const save = h("button", { type: "submit", class: "primary" }, "Save rules");
   const undo = h("button", { type: "button", class: "secondary", hidden: true }, "Undo changes");
@@ -138,6 +146,13 @@ export function rulesCard(id, first, saved) {
       status.textContent = "Nothing to save.";
       return;
     }
+    try {
+      typed(cost_limit, "Ceiling per review, in US dollars");
+      typed(token_limit, "Ceiling per review, in input tokens");
+    } catch (err) {
+      error.textContent = err.message;
+      return;
+    }
     saving = true;
     error.textContent = "";
     changed();
@@ -172,7 +187,7 @@ export function rulesCard(id, first, saved) {
     help ? h("p", { class: "help", id: input.id + "-help" }, help) : null);
   const text = (control, label, help) => h("div", { class: "field" }, h("label", { for: control.id }, label), control, h("p", { class: "help", id: control.id + "-help" }, help));
 
-  const form = h("form", { class: "card rules-card", onsubmit: submit, "aria-label": "Review rules" },
+  const form = h("form", { class: "card rules-card", novalidate: true, onsubmit: submit, "aria-label": "Review rules" },
     h("h2", {}, "Review rules"),
     needs("admin", h("fieldset", { class: "plain" },
       h("legend", { class: "rules-legend" }, "Automatic reviews"),

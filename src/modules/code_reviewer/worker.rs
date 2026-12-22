@@ -10,7 +10,7 @@ use super::model::Progress;
 use super::{check, db, limits, model, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use crate::platform::provider::Provider;
-use crate::shared::types::Since;
+use crate::shared::types::{Review, Since};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,15 +60,20 @@ async fn since_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Option<S
     let found = found.ok_or_else(|| unreadable.clone())?;
     model::check_followed(row, &found).map_err(str::to_string)?;
     let review = found.result.ok_or(unreadable)?;
-    let review = &review.0;
-    Ok(Some(Since {
+    Ok(Some(since_review(earlier, head, &review.0, row.rest)))
+}
+
+/// What a follow-up of `review`, or (`rest`) the review of the files it
+/// left out, starts from.
+fn since_review(id: uuid::Uuid, head: &str, review: &Review, rest: bool) -> Since {
+    Since {
         head: head.to_string(),
-        earlier: model::earlier_findings(earlier, review),
-        unposted: model::unposted_findings(earlier, review),
-        incomplete: if row.rest { model::left_before(review) } else { model::left_unreviewed(review) },
+        earlier: model::earlier_findings(id, review),
+        unposted: model::unposted_findings(id, review),
+        incomplete: if rest { model::left_before(review) } else { model::left_unreviewed(review) },
         left_out: review.not_yet_reviewed().into_iter().cloned().collect(),
-        rest: row.rest.then(|| model::rest_of(review)),
-    }))
+        rest: rest.then(|| model::rest_of(review)),
+    }
 }
 
 /// The pipeline's request for a stored one, read when the review starts.
@@ -311,6 +316,9 @@ fn after_refusal<E>(result: &Result<Ran, E>, until_known: bool) -> AfterRefusal 
 /// running it again, and nothing the costs would not show. A review that got part of the way is kept as it is, incomplete.
 fn nothing_done<E>(result: &Result<Ran, E>) -> bool {
     let (reviewed, usage) = match result {
+        // Its ceiling left every file out, and no request was refused: after
+        // the reset it would end the same way.
+        Ok(Ok(done)) if done.review.cut.as_ref().is_some_and(|c| !c.left_out.is_empty()) && !pipeline::requests_failed(&done.review) => return false,
         Ok(Ok(done)) => (!done.review.files_reviewed.is_empty(), &done.usage),
         Ok(Err(failure)) => (false, &*failure.usage),
         Err(_) => return false,
@@ -330,7 +338,7 @@ fn refused_for_good(ran: Ran) -> Ran {
 
 /// Posts a finished review as drafted, off the async runtime. The posted
 /// review's address, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<String, String> {
+async fn post_now(state: &ReviewerState, review: &Review, pull: &pipeline::PullInfo) -> Result<String, String> {
     let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
     match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
         Ok(Ok(posted)) => {
@@ -392,6 +400,46 @@ mod tests {
         assert_eq!((summary("login", 0), summary("login", 1), summary("api", 0), summary("api", 1)), (true, true, false, false));
         // A run that stopped unexpectedly is reported, never run again.
         assert!(!nothing_done(&Err::<Ran, _>("panicked")));
+    }
+
+    fn cut(files: &[&str], skipped: serde_json::Value) -> Result<Ran, ()> {
+        let mut run = ended(files, 0);
+        let review = &mut run.as_mut().unwrap().as_mut().unwrap().review;
+        review.cut = serde_json::from_value(json!({"limit": {"input_tokens": 5000}, "used": 0.0, "files": 2, "reviewed": files.len(), "left_out": [{"file": "b.md", "why": "documentation"}]})).unwrap();
+        review.skipped = serde_json::from_value(skipped).unwrap();
+        run
+    }
+
+    /// Its ceiling and the subscription's limit are two things: only a
+    /// review whose requests the limit refused waits for the reset.
+    #[test]
+    fn a_review_cut_by_its_ceiling_is_not_put_back_and_one_the_limit_refused_is() {
+        // Nothing fitted (and a summary was refused): the same after the reset.
+        for run in [cut(&[], json!([])), cut(&["a.js"], json!([]))] {
+            assert_eq!((after_refusal(&run, true), after_refusal(&run, false)), (AfterRefusal::Keep, AfterRefusal::Keep));
+        }
+        // What fitted was sent and refused: nothing is lost by waiting.
+        let refused = cut(&[], json!([{"file": "a.js", "reason": "the review request got no usable answer (limit)", "by_design": false}]));
+        assert_eq!(after_refusal(&refused, true), AfterRefusal::Wait);
+    }
+
+    #[test]
+    fn a_follow_up_and_the_rest_start_from_what_the_ceiling_left_out() {
+        let Ok(Ok(done)) = cut(&["a.js"], json!([])) else { unreachable!() };
+        let mut review = done.review;
+        (review.status, review.findings) = (crate::shared::types::Status::Incomplete, Vec::new());
+        let id = uuid::Uuid::from_u128(3);
+        let names = |s: &Since| s.left_out.iter().map(|f| f.file.clone()).collect::<Vec<_>>();
+        let (next, rest) = (since_review(id, "h", &review, false), since_review(id, "h", &review, true));
+        // The file left out is known by name: nothing else is unreviewed.
+        assert_eq!((names(&next), next.incomplete, next.rest.is_none()), (vec!["b.md".to_string()], false, true));
+        let r = rest.rest.as_ref().unwrap();
+        assert_eq!((names(&rest), rest.incomplete, r.files.clone(), r.before), (vec!["b.md".to_string()], false, vec!["b.md".to_string()], 1));
+        // A request that failed as well: a follow-up of the commits since does
+        // not cover it, the rest does.
+        review.skipped = serde_json::from_value(json!([{"file": "c.js", "reason": "failed", "by_design": false}])).unwrap();
+        let (next, rest) = (since_review(id, "h", &review, false), since_review(id, "h", &review, true));
+        assert_eq!((next.incomplete, rest.incomplete, rest.rest.unwrap().files), (true, false, vec!["b.md".to_string(), "c.js".to_string()]));
     }
 
     #[test]

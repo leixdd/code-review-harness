@@ -41,6 +41,16 @@ impl Input {
         Input { shown: summarize_changes::choose(files, ignore, BUDGET_CHARS), since: since.map(str::to_owned) }
     }
 
+    /// The characters of diff in it.
+    pub(crate) fn shown_chars(&self) -> usize {
+        self.shown.diff.len()
+    }
+
+    /// Chooses again, within `budget` characters.
+    pub(crate) fn shrink(&mut self, files: &[DiffFile], ignore: &Globs, budget: usize) {
+        self.shown = summarize_changes::choose(files, ignore, budget.min(BUDGET_CHARS));
+    }
+
     /// Why no model is asked at all, if none is.
     fn nothing_to_ask(&self) -> Option<String> {
         if let Some(why) = self.shown.nothing {
