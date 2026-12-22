@@ -44,6 +44,7 @@ const CURSOR = () => {
   const click = async (loc) => {
     await loc.scrollIntoViewIfNeeded();
     const b = await loc.boundingBox();
+    if (!b) throw new Error(`not visible: ${loc}`);
     await p.mouse.move(b.x + Math.min(b.width / 2, 60), b.y + b.height / 2, { steps: 15 });
     await pause(350);
     await loc.click();
@@ -60,7 +61,12 @@ const CURSOR = () => {
     throw e;
   }
   const restore = async () => {
-    for (const id of await made()) if (!before.includes(id)) await api("DELETE", `/learnings/${id}`);
+    // Each on its own, all of those that stay said together.
+    const left = [];
+    for (const id of await made()) {
+      if (!before.includes(id)) await api("DELETE", `/learnings/${id}`).catch((e) => left.push(e.message));
+    }
+    if (left.length) throw new Error(left.join("; "));
   };
 
   try {
@@ -77,6 +83,7 @@ const CURSOR = () => {
     await link.waitFor();
     await pause(2000);
     const id = (await made()).find((x) => !before.includes(x));
+    if (!id) throw new Error(`no new learning appeared for review ${review}`);
 
     mark("the learning");
     await click(p.locator(`.lrn-dismiss a[href="/learnings/${id}"]`));
@@ -120,12 +127,13 @@ const CURSOR = () => {
     await pause(1800);
     mark(errors.length ? `console errors: ${errors.join(" | ")}` : "no console errors");
   } finally {
-    try {
-      await restore();
-    } finally {
-      await ctx.close();
-      await browser.close();
-    }
+    // Said, not thrown: it would hide what made the recording fail.
+    await restore().catch((e) => {
+      console.error(`Could not remove what the recording added: ${e.message}`);
+      process.exitCode = 1;
+    });
+    await ctx.close();
+    await browser.close();
   }
   if (errors.length) process.exit(1);
 })();

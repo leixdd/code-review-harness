@@ -56,19 +56,38 @@ pub async fn one(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Row>> {
     sqlx::query_as(concat!("SELECT ", columns!(), " FROM learnings WHERE id = $1")).bind(id).fetch_optional(pool).await
 }
 
-pub async fn count(pool: &PgPool, repository: &str) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT count(*) FROM learnings WHERE lower(repository) = lower($1)").bind(repository).fetch_one(pool).await
+/// What became of a new learning.
+pub enum Added {
+    Made(Box<Row>),
+    /// That finding was turned down already.
+    Already,
+    /// The repository has `MAX_PER_REPOSITORY`.
+    Full,
 }
 
-/// `None`: that finding was turned down already.
-pub async fn add(pool: &PgPool, n: &New) -> sqlx::Result<Option<Row>> {
+/// Adds one, unless the repository is full. Adding to one repository is one
+/// at a time (a lock on its name for the transaction), so the limit holds
+/// for requests that arrive together.
+pub async fn add(pool: &PgPool, n: &New) -> sqlx::Result<Added> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('learnings:' || lower($1), 0))").bind(&n.repository).execute(&mut *tx).await?;
+    if let Some((review, finding)) = &n.from {
+        let there: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM learnings WHERE review_id = $1 AND finding_id = $2)").bind(review).bind(finding).fetch_one(&mut *tx).await?;
+        if there {
+            return Ok(Added::Already);
+        }
+    }
+    let has: i64 = sqlx::query_scalar("SELECT count(*) FROM learnings WHERE lower(repository) = lower($1)").bind(&n.repository).fetch_one(&mut *tx).await?;
+    if has >= MAX_PER_REPOSITORY {
+        return Ok(Added::Full);
+    }
     let sql = concat!(
         "INSERT INTO learnings (id, repository, title, comment, file, severity, tool, owasp, cwe, reason, scope, review_id, finding_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (review_id, finding_id) DO NOTHING RETURNING ",
         columns!()
     );
-    sqlx::query_as(sql)
+    let row: Option<Row> = sqlx::query_as(sql)
         .bind(Uuid::new_v4())
         .bind(&n.repository)
         .bind(&n.title)
@@ -82,8 +101,10 @@ pub async fn add(pool: &PgPool, n: &New) -> sqlx::Result<Option<Row>> {
         .bind(&n.scope)
         .bind(n.from.as_ref().map(|f| f.0))
         .bind(n.from.as_ref().map(|f| &f.1))
-        .fetch_optional(pool)
-        .await
+        .fetch_optional(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(row.map_or(Added::Already, |r| Added::Made(Box::new(r))))
 }
 
 /// Changes what is given; `None`: no such learning.

@@ -1,7 +1,8 @@
 //! The learnings module's handlers. Each checks the request, reads or
 //! writes the module's table, and answers what `model` builds. A change,
 //! once written, is published as `learnings.changed` `{id, repository,
-//! change}` (never a text).
+//! change}` and said in the server's log with the time (never a text, and
+//! not yet by whom: there is no sign-in, B-11).
 
 use super::model::{self, Change, New, NewLearning, View};
 use super::{db, Applied, LearningsState, Reviews};
@@ -22,6 +23,7 @@ fn learning_id(raw: &str) -> Result<Uuid, ApiError> {
 }
 
 fn changed(state: &LearningsState, id: Uuid, repository: &str, change: &str) {
+    eprintln!("{} learning {id} of {repository}: {change}", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
     state.events.publish("learnings.changed", json!({"id": id, "repository": repository, "change": change}));
 }
 
@@ -40,6 +42,13 @@ async fn applied(state: &LearningsState, mut repositories: Vec<String>) -> Resul
         Some(r) => (r.applied)(repositories).await.map(Some).map_err(|e| ApiError::internal("reading what the learnings held back", format!("{e:#}"))),
         None => Ok(None),
     }
+}
+
+/// The answer to a change that is written: never an error, which would read
+/// as a change that was not made. Without the counts when they cannot be read.
+async fn written(state: &LearningsState, row: db::Row) -> Json<View> {
+    let did = applied(state, vec![row.repository.to_lowercase()]).await.unwrap_or_default();
+    Json(model::view(row, did.as_deref()))
 }
 
 async fn viewed(state: &LearningsState, row: db::Row) -> Result<Json<View>, ApiError> {
@@ -114,14 +123,13 @@ pub async fn add(State(state): AppState, ApiJson(n): ApiJson<NewLearning>) -> Re
         (None, None) => by_hand(&state, &n).await?,
         _ => return Err(ApiError::bad_request("Give both review_id and finding_id.")),
     };
-    if db::count(&state.pool, &new.repository).await? >= db::MAX_PER_REPOSITORY {
-        return Err(ApiError::new(StatusCode::CONFLICT, format!("{} has {} learnings, the most a repository may have: remove some that no longer hold anything back.", new.repository, db::MAX_PER_REPOSITORY)));
-    }
-    let Some(row) = db::add(&state.pool, &new).await? else {
-        return Err(ApiError::new(StatusCode::CONFLICT, "This finding was dismissed for the repository already: change it on the Learnings page."));
+    let row = match db::add(&state.pool, &new).await? {
+        db::Added::Made(row) => *row,
+        db::Added::Already => return Err(ApiError::new(StatusCode::CONFLICT, "This finding was dismissed for the repository already: change it on the Learnings page.")),
+        db::Added::Full => return Err(ApiError::new(StatusCode::CONFLICT, format!("{} has {} learnings, the most a repository may have: remove some that no longer hold anything back.", new.repository, db::MAX_PER_REPOSITORY))),
     };
     changed(&state, row.id, &row.repository, "added");
-    Ok((StatusCode::CREATED, viewed(&state, row).await?))
+    Ok((StatusCode::CREATED, written(&state, row).await))
 }
 
 /// `PUT /api/learnings/{id}` `{reason?, scope?, enabled?}`: what is not
@@ -135,7 +143,7 @@ pub async fn change(State(state): AppState, Path(id): Path<String>, ApiJson(c): 
     let scope = c.scope.as_deref().map(crate::shared::learnings::check_scope).transpose().map_err(ApiError::bad_request)?;
     let row = db::change(&state.pool, id, reason.as_deref(), scope.as_deref(), c.enabled).await?.ok_or_else(|| ApiError::not_found("learning"))?;
     changed(&state, id, &row.repository, "updated");
-    viewed(&state, row).await
+    Ok(written(&state, row).await)
 }
 
 /// `DELETE /api/learnings/{id}`: 204. The reviews it was applied in keep

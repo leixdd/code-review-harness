@@ -31,7 +31,8 @@ export function postPanel(id, done, cancel) {
     const note = h("div", { class: "note", role: "alert" });
     const held = draft.held_back || [];
     const rows = draft.comments.concat(held).map((c, i) => {
-      if (c.why) return heldRow(c, i);
+      // By where it came from, never by what it says.
+      if (i >= draft.comments.length) return heldRow(c, i);
       const textId = `post-${id}-comment-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body });
       const out = h("input", { id: textId + "-out", type: "checkbox", "aria-label": `Leave out the comment on ${c.path}:${c.line} (${c.finding_id})` });
@@ -45,7 +46,7 @@ export function postPanel(id, done, cancel) {
         card.classList.toggle("left-out", out.checked);
         counted();
       });
-      return { c, text, card, posted: () => !out.checked };
+      return { c, held: false, text, card, posted: () => !out.checked };
     });
     // One held back (dismissed before in this repository): posted only when ticked.
     function heldRow(c, i) {
@@ -62,7 +63,7 @@ export function postPanel(id, done, cancel) {
         card.classList.toggle("left-out", !tick.checked);
         counted();
       });
-      return { c, text, card, posted: () => tick.checked };
+      return { c, held: true, text, card, posted: () => tick.checked };
     }
     function counted() {
       const n = rows.filter((r) => r.posted()).length;
@@ -97,10 +98,10 @@ export function postPanel(id, done, cancel) {
         ? h("p", { class: "muted" }, `${draft.listed_in_body.length} more finding${draft.listed_in_body.length === 1 ? " is" : "s are"} in the summary: only ${draft.comments.length} go on lines.`)
         : null,
       draft.comments.length ? h("h3", {}, "Comments on lines") : null,
-      rows.filter((r) => !r.c.why).map((r) => r.card),
+      rows.filter((r) => !r.held).map((r) => r.card),
       held.length ? h("h3", {}, "Held back") : null,
       held.length ? h("p", { class: "muted" }, "These are not posted unless you tick them. The summary's count follows what you tick.") : null,
-      rows.filter((r) => r.c.why).map((r) => r.card),
+      rows.filter((r) => r.held).map((r) => r.card),
       count,
       h("div", { class: "actions" }, send, h("button", { type: "button", class: "secondary", onclick: cancel }, "Cancel")),
       note));

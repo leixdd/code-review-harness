@@ -125,7 +125,7 @@ Only stages 3 and 4, and the comparison with learnings, call a model, and only a
 
 ### Learning from dismissals
 
-On a finding of a pull request's review, **Don't flag this here** stores a *learning* for that repository, with a reason and the paths it applies to if you like. Later reviews of the repository compare each new finding with them (one yes/no question to the decision model, only when one is alike) and hold the same kind back: it stays in the review, labelled and linked, is not posted, and the summary says how many were held back. A critical finding, a secret and a known vulnerability are never held back. The Learnings page lists them with how often each was applied; edit, switch off or remove one there. **There is no sign-in: anyone who can reach the server can silence findings this way** (decision 0035).
+On a finding of a pull request's review, **Don't flag this here** stores a *learning* for that repository, with a reason and the paths it applies to if you like. Later reviews of the repository compare each new finding with them (a yes/no question to the decision model for each one that is alike, at most five) and hold the same kind back: it stays in the review, labelled and linked, is not posted, and the summary says how many were held back. A critical finding, a secret and a known vulnerability are never held back. The Learnings page lists them with how often each was applied; edit, switch off or remove one there. **There is no sign-in: anyone who can reach the server can silence findings this way** (decision 0035).
 
 ## Context beyond the diff
 

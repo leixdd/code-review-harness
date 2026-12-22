@@ -123,10 +123,10 @@ One review:
 
   ```json
   {"known": 3, "by": "decision", "failed": 0,
-   "matches": [{"finding_id": "f-3", "learning": "<id>", "chance": 0.96, "shown": 1, "held_back": true}]}
+   "matches": [{"finding_id": "f-3", "learning": "<id>", "chance": 0.96, "compared": 1, "held_back": true}]}
   ```
 
-  `held_back: true`: in the review, not posted; `false`: a critical finding, labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `shown`: how many learnings the question showed; `learning` is the closest. `failed` findings could not be compared, and `error` says why; nothing is held back for them.
+  `held_back: true`: in the review, not posted; `false`: a critical finding, labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `compared`: how many learnings the finding was compared with, a question each; `learning` is the one with the highest chance. `posted_by_hand: true` (else left out): a person ticked it when posting, so it counts as reported from then on. `failed` findings could not be compared, and `error` says why; nothing is held back for them.
 
 Errors: 404 for an id that is not a review.
 
@@ -626,7 +626,7 @@ What the reviewer will be told: the first request of a review, built by the run'
 
 What a repository's team turned down (decision 0035). On by default (migration 5001).
 
-> **Anyone who can reach these routes can silence findings.** There is no sign-in (B-11): a learning holds a kind of finding back in every later review of its repository, and nothing records who added it. A critical finding, a secret and a known vulnerability are never held back.
+> **Anyone who can reach these routes can silence findings.** There is no sign-in (B-11): a learning holds a kind of finding back in every later review of its repository, and who added it is not known (each change is said in the server's log with its time). A critical finding, a secret and a known vulnerability are never held back.
 
 ### `GET /api/learnings?repository=ann/shop&review_id=...`
 
@@ -648,8 +648,8 @@ A `Learning`:
 ```
 
 - `title`, `comment` are a model's words and `reason` a person's: show them only as text.
-- `scope`: empty is the whole repository; a folder or file (`src/legacy/`), or a pattern (`**/*.test.ts`).
-- `held_back`: findings held back because of it; `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off.
+- `scope`: empty is the whole repository; a folder or file (`src/legacy/`), or a pattern (`**/*.test.ts`; one that ends with `/` is everything under it).
+- `held_back`: findings held back because of it; `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off, and in the answer to a change when they could not be read (the change is made).
 - `review_id`, `finding_id`, `severity`, `tool` are `null` for one added by hand. `repositories`: the connected ones (`repositories_known: false` when the code reviewer is off).
 
 ### `POST /api/learnings`

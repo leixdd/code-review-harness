@@ -293,6 +293,18 @@ fn some(s: &str) -> Option<String> {
     Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// The draft's line comments, and those of held-back findings a person
+/// ticked when posting (they may be over the draft's limit). One still held
+/// back was never posted, so it is never among them.
+fn with_ticked(mut comments: Vec<super::DraftComment>, review: &Review) -> Vec<super::DraftComment> {
+    for m in review.learnings.iter().flat_map(|l| &l.matches).filter(|m| m.posted_by_hand) {
+        if let Some(f) = review.findings.iter().find(|f| f.id == m.finding_id && !comments.iter().any(|c| c.finding_id == f.id)) {
+            comments.push(super::DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: String::new() });
+        }
+    }
+    comments
+}
+
 /// The record of one review from what was stored with it.
 pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts: Option<&PromptsUsed>) -> ReviewRecord {
     let mut requests = Requests::default();
@@ -372,11 +384,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
     let posted = match (row.posted_at, review) {
         (Some(_), Some(r)) if row.source == "pull" => Some(PostedComments {
             host_review_id: row.posted_url.as_deref().and_then(host_review_id),
-            comments: {
-                // One held back that a person ticked is among them too.
-                let d = super::draft(r);
-                d.comments.into_iter().chain(d.held_back.into_iter().map(|h| h.comment)).map(|c| (c.finding_id, c.path, c.line)).collect()
-            },
+            comments: with_ticked(super::draft(r).comments, r).into_iter().map(|c| (c.finding_id, c.path, c.line)).collect(),
         }),
         _ => None,
     };
@@ -458,6 +466,20 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_held_back_finding_is_recorded_as_posted_only_when_a_person_ticked_it() {
+        let posted = |by_hand: bool| {
+            let mut r = review();
+            r.learnings = serde_json::from_value(json!({"known": 1, "matches": [{"finding_id": "f-1", "learning": "l", "held_back": true, "posted_by_hand": by_hand}]})).unwrap();
+            let mut row = row("done");
+            row.posted_at = row.finished_at;
+            let rec = record(row, Some(&r), None, None);
+            (rec.posted.unwrap().comments.into_iter().map(|c| c.0).collect::<Vec<_>>(), rec.findings[0].held_back)
+        };
+        assert_eq!(posted(false), (vec!["f-3".to_string()], true));
+        assert_eq!(posted(true), (vec!["f-3".to_string(), "f-1".into()], false));
     }
 
     #[test]

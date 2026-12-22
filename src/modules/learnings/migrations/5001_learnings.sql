@@ -15,6 +15,7 @@ CREATE TABLE learnings (
     severity   text CHECK (severity IN ('critical', 'major', 'minor', 'trivial', 'info')),
     -- The tool that made the finding; NULL for one typed by hand.
     tool       text CHECK (char_length(tool) <= 60),
+    -- With its edition, as every tag is stored (types::owasp_id adds it).
     owasp      text CHECK (owasp ~ '^A[0-9]{2}:[0-9]{4}$'),
     cwe        text CHECK (cwe ~ '^CWE-[0-9]{1,5}$'),
     reason     text NOT NULL DEFAULT '' CHECK (char_length(reason) <= 500),
@@ -24,6 +25,8 @@ CREATE TABLE learnings (
     -- The finding it was made from; NULL for one typed by hand.
     review_id  uuid,
     finding_id text CHECK (finding_id ~ '^f-[0-9]{1,6}$'),
+    -- Who made it. Nothing fills it yet: there is no sign-in (B-11).
+    made_by    text CHECK (char_length(made_by) <= 200),
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     CHECK ((review_id IS NULL) = (finding_id IS NULL))

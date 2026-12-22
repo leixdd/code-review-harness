@@ -14,7 +14,7 @@ function matchOf(review, f) {
 
 export function heldBack(review, f) {
   const m = matchOf(review, f);
-  return Boolean(m && m.held_back);
+  return Boolean(m && m.held_back && !m.posted_by_hand);
 }
 
 function plural(n, one, many) {
@@ -25,12 +25,14 @@ function plural(n, one, many) {
 export function learningsLine(review) {
   const l = review.learnings;
   if (!l) return null;
-  const held = l.matches.filter((m) => m.held_back).length;
-  const labelled = l.matches.length - held;
+  const held = l.matches.filter((m) => m.held_back && !m.posted_by_hand).length;
+  const labelled = l.matches.filter((m) => !m.held_back).length;
+  const byHand = l.matches.filter((m) => m.posted_by_hand).length;
   const failed = l.failed || 0;
   const said = [];
   if (held) said.push(`${plural(held, "finding was", "findings were")} held back: the same kind was dismissed before in this repository.`);
   if (labelled) said.push(`${plural(labelled, "finding is", "findings are")} the same kind as one dismissed before and reported all the same: a critical finding is never held back.`);
+  if (byHand) said.push(`${plural(byHand, "finding was", "findings were")} the same kind as one dismissed before and posted by hand.`);
   if (l.by === "same_title") said.push("Without a decision model, only findings with the same title as a dismissed one were compared.");
   if (l.error) {
     said.push(failed
@@ -46,10 +48,10 @@ export function dismissedLabel(card, f, review, linked) {
   if (!m) return card;
   const header = card.querySelector("header");
   if (header) header.append(h("span", { class: "badge label-dismissed" }, "Dismissed before in this repository"));
-  const how = typeof m.chance === "number" ? `${Math.floor(m.chance * 100)}% the same kind · decision model` : "the same title";
+  const how = typeof m.chance === "number" ? `${Math.floor(m.chance * 100 + 1e-6)}% the same kind · decision model` : "the same title";
   const what = linked && UUID.test(m.learning) ? h("a", { href: `/learnings/${m.learning}` }, "the learning") : "a learning";
   card.append(h("p", { class: "muted small" }, `${how}, as `, what,
-    m.shown > 1 ? ` (the closest of ${m.shown} compared)` : "",
-    m.held_back ? "; not posted by itself." : "; posted all the same, because a critical finding is never held back."));
+    m.compared > 1 ? ` (the closest of ${m.compared} compared)` : "",
+    m.posted_by_hand ? "; posted by hand." : m.held_back ? "; not posted by itself." : "; posted all the same, because a critical finding is never held back."));
   return card;
 }

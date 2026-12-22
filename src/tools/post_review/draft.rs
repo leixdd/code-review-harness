@@ -263,7 +263,7 @@ fn fenced(text: &str) -> String {
 /// like something dismissed before and posted all the same (critical).
 fn comment(f: &Finding, review: &Review) -> String {
     let mut out = format!("**{}**: {}\n\n", f.severity.name().to_uppercase(), title(&f.title));
-    if let Some(m) = review.learnings.as_ref().and_then(|l| l.of(&f.id)).filter(|m| !m.held_back) {
+    if let Some(m) = review.learnings.as_ref().and_then(|l| l.of(&f.id)).filter(|_| f.severity == Severity::Critical) {
         out.push_str(&format!("_{}; a critical finding is always posted._\n\n", m.label()));
     }
     // The ids are validated and the names are ours.
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn a_finding_held_back_is_counted_and_offered_but_not_posted_and_a_critical_one_is_posted_with_its_label() {
         use crate::shared::learnings::{LearningMatch, LearningsApplied};
-        let m = |id: &str, held_back| LearningMatch { finding_id: id.into(), learning: "l-9".into(), chance: Some(0.93), shown: 1, held_back };
+        let m = |id: &str, held_back| LearningMatch { finding_id: id.into(), learning: "l-9".into(), chance: Some(0.93), compared: 1, held_back, posted_by_hand: false };
         let mut r = review(vec![finding("f-1", Severity::Major, None), finding("f-2", Severity::Critical, None), finding("f-3", Severity::Minor, None)]);
         r.learnings = Some(LearningsApplied { known: 1, matches: vec![m("f-1", true), m("f-2", false)], ..Default::default() });
         let d = draft(&r);

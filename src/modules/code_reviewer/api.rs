@@ -446,6 +446,7 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         let row = find(&state, &work_id).await?;
         let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
         let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
+        let ticked = model::mark_ticked(&review, &draft);
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
         let attempt = match sent {
@@ -461,7 +462,7 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         // Written while the guard is still held: the review is free to be
         // posted again only once this is stored.
         let changed = match &attempt {
-            Ok(url) => db::set_posted(&state.pool, row.id, url).await,
+            Ok(url) => db::set_posted(&state.pool, row.id, url, ticked.as_ref()).await,
             Err(sentence) => db::set_post_error(&state.pool, row.id, sentence).await,
         }?;
         match post_event(row.id, attempt.as_deref().map_err(|_| ()), changed) {

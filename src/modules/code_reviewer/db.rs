@@ -4,6 +4,7 @@
 use super::model::{CheckedJobs, Progress, QueuedPull, StoredRequest};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
+use crate::shared::learnings::LearningsApplied;
 use crate::shared::types::{CalibrationPoint, PointLabel, Review};
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
@@ -343,11 +344,17 @@ pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, pro
 }
 
 /// A review posted after it finished. Only one not yet posted is changed;
-/// false when it had been.
-pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str) -> sqlx::Result<bool> {
-    Ok(sqlx::query("UPDATE reviews SET posted_at = now(), posted_url = $2, post_error = NULL WHERE id = $1 AND posted_at IS NULL")
+/// false when it had been. `learnings`: what the review records of them with
+/// the findings a person ticked marked, when any was; written with it.
+pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str, learnings: Option<&LearningsApplied>) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE reviews SET posted_at = now(), posted_url = $2, post_error = NULL,
+                result = CASE WHEN $3::jsonb IS NULL THEN result ELSE jsonb_set(result, '{learnings}', $3::jsonb) END
+         WHERE id = $1 AND posted_at IS NULL",
+    )
         .bind(id)
         .bind(url)
+        .bind(learnings.map(Json))
         .execute(pool)
         .await?
         .rows_affected()

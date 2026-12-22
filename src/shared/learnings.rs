@@ -39,7 +39,7 @@ pub trait Store: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComparedBy {
-    /// The decision model, one yes/no question per finding.
+    /// The decision model, one yes/no question per finding and learning.
     #[default]
     Decision,
     /// No decision model: only a finding with the same title and tags.
@@ -56,13 +56,17 @@ pub struct LearningMatch {
     /// `None` when compared by title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chance: Option<f64>,
-    /// How many learnings the question showed: over 1, `learning` is the
-    /// closest of them by words and tags.
+    /// How many learnings the finding was compared with, a question each;
+    /// `learning` is the one with the highest chance.
     #[serde(default)]
-    pub shown: u32,
+    pub compared: u32,
     /// False for a finding that is never held back (a critical one): it is
     /// labelled and posted.
     pub held_back: bool,
+    /// Held back, but a person ticked it when posting by hand, so the pull
+    /// request has it: from then on it counts as reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub posted_by_hand: bool,
 }
 
 /// What a review did with its repository's learnings.
@@ -92,8 +96,9 @@ pub fn held_sentence(held: usize) -> Option<String> {
 }
 
 impl LearningsApplied {
+    /// How many are held back now (one posted by hand is not).
     pub fn held(&self) -> usize {
-        self.matches.iter().filter(|m| m.held_back).count()
+        self.matches.iter().filter(|m| m.is_held()).count()
     }
 
     pub fn of(&self, finding_id: &str) -> Option<&LearningMatch> {
@@ -104,10 +109,14 @@ impl LearningsApplied {
     /// changed nothing and the comparing worked.
     pub fn line(&self) -> Option<String> {
         let mut said = Vec::new();
-        let (held, labelled) = (self.held(), self.matches.len() - self.held());
-        said.extend(held_sentence(held));
+        let labelled = self.matches.iter().filter(|m| !m.held_back).count();
+        said.extend(held_sentence(self.held()));
         if labelled > 0 {
             said.push(format!("{} the same kind as one dismissed before and reported all the same: a critical finding is never held back.", plural(labelled, "finding is", "findings are")));
+        }
+        let by_hand = self.matches.iter().filter(|m| m.posted_by_hand).count();
+        if by_hand > 0 {
+            said.push(format!("{} the same kind as one dismissed before and posted by hand.", plural(by_hand, "finding was", "findings were")));
         }
         if self.by == ComparedBy::SameTitle {
             said.push("Without a decision model, only findings with the same title as a dismissed one were compared.".into());
@@ -123,10 +132,15 @@ impl LearningsApplied {
 }
 
 impl LearningMatch {
+    /// Whether the finding is held back: not posted, unless by hand.
+    pub fn is_held(&self) -> bool {
+        self.held_back && !self.posted_by_hand
+    }
+
     /// The label a report or a comment carries.
     pub fn label(&self) -> String {
         match self.chance {
-            Some(p) => format!("Dismissed before in this repository ({}% the same kind)", (p * 100.0).floor()),
+            Some(p) => format!("Dismissed before in this repository ({}% the same kind)", (p * 100.0 + 1e-6).floor()),
             None => "Dismissed before in this repository (the same title)".into(),
         }
     }
@@ -153,13 +167,14 @@ pub fn check_scope(raw: &str) -> Result<String, String> {
 /// Whether `path` is in `scope`: always when it is empty; with `*` or `?`
 /// it is a glob over the whole path (`?` one character and `*` any number,
 /// neither a `/`; `**` any number, `/` included; `**/` also nothing);
+/// one that ends with `/` is everything under the folders it matches;
 /// else the path itself or a folder it is under.
 pub fn in_scope(scope: &str, path: &str) -> bool {
     if scope.is_empty() {
         return true;
     }
     if scope.contains(['*', '?']) {
-        return glob(scope, path);
+        return if scope.ends_with('/') { glob(&format!("{scope}**"), path) } else { glob(scope, path) };
     }
     let folder = scope.trim_end_matches('/');
     path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/') || rest.is_empty() && !scope.ends_with('/'))
@@ -229,6 +244,9 @@ mod tests {
             ("src/*/x.rs", "src/a/x.rs", true),
             ("src/*/x.rs", "src/a/b/x.rs", false),
             ("a**b", "a/x/b", true),
+            ("src/*/", "src/a/deep/x.rs", true),
+            ("src/*/", "src/x.rs", false),
+            ("**/gen/", "app/gen/x.rs", true),
         ] {
             assert_eq!(in_scope(scope, path), want, "{scope} {path}");
         }
@@ -248,10 +266,16 @@ mod tests {
 
     #[test]
     fn the_line_says_what_was_held_back_and_what_failed() {
-        let m = |id: &str, held_back| LearningMatch { finding_id: id.into(), learning: "l".into(), chance: Some(0.999), shown: 1, held_back };
+        let m = |id: &str, held_back| LearningMatch { finding_id: id.into(), learning: "l".into(), chance: Some(0.999), compared: 1, held_back, posted_by_hand: false };
         let mut a = LearningsApplied { known: 2, matches: vec![m("f-1", true), m("f-2", false)], ..Default::default() };
         assert_eq!(a.line().unwrap(), "1 finding was held back: the same kind was dismissed before in this repository. 1 finding is the same kind as one dismissed before and reported all the same: a critical finding is never held back.");
         assert_eq!(a.matches[0].label(), "Dismissed before in this repository (99% the same kind)");
+        // Not one percent too few for a chance binary cannot hold.
+        a.matches[0].chance = Some(0.57);
+        assert!(a.matches[0].label().contains("(57% "));
+        a.matches[0].posted_by_hand = true;
+        assert_eq!(a.held(), 0);
+        assert!(a.line().unwrap().contains("1 finding was the same kind as one dismissed before and posted by hand.") && !a.line().unwrap().contains("held back:"));
         a.matches.clear();
         assert_eq!(a.line(), None);
         a.by = ComparedBy::SameTitle;

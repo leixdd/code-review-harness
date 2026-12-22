@@ -180,6 +180,7 @@ mod tests {
                     }),
                     applied: Arc::new(|_| Box::pin(async { Ok(vec![]) })),
                 };
+                let failing = Reviews { applied: Arc::new(|_| Box::pin(async { anyhow::bail!("no counts") })), ..reviews.clone() };
                 let app = router(start(pool.clone(), events, Some(reviews)));
                 let call = |method: &'static str, path: String, body: Option<Value>| {
                     let app = app.clone();
@@ -252,6 +253,28 @@ mod tests {
                 // Removed; a second time it is a 404.
                 assert_eq!(call("DELETE", path.clone(), None).await.0, 204);
                 assert_eq!((call("DELETE", path.clone(), None).await.0, call("GET", path, None).await.0, call("GET", "/learnings/x".into(), None).await.0), (404, 404, 404));
+                // A change that is written is answered as written, also when
+                // the counts cannot be read; reading says it failed.
+                let uncounted = router(start(pool.clone(), Events::new(), Some(failing)));
+                let ask = |method: &str, path: &str, body: Value| uncounted.clone().oneshot(axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap());
+                let res = ask("POST", "/learnings", json!({"repository": repo, "title": "Another"})).await.unwrap();
+                assert_eq!(res.status().as_u16(), 201);
+                let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap()).unwrap();
+                assert!(v["held_back"].is_null());
+                let path = format!("/learnings/{}", v["id"].as_str().unwrap());
+                assert_eq!(ask("PUT", &path, json!({"enabled": false})).await.unwrap().status().as_u16(), 200);
+                assert_eq!(ask("GET", &path, json!({})).await.unwrap().status().as_u16(), 500);
+                // The limit holds for requests that arrive together.
+                sqlx::query("INSERT INTO learnings (id, repository, title) SELECT gen_random_uuid(), $1, 't' FROM generate_series(1, $2 - (SELECT count(*) FROM learnings WHERE repository = $1))").bind(&repo).bind(db::MAX_PER_REPOSITORY - 1).execute(&pool).await.unwrap();
+                let mut together = tokio::task::JoinSet::new();
+                for _ in 0..8 {
+                    let app = app.clone();
+                    let body = json!({"repository": repo, "title": "One too many"}).to_string();
+                    together.spawn(async move { app.oneshot(axum::http::Request::post("/learnings").header("content-type", "application/json").body(axum::body::Body::from(body)).unwrap()).await.unwrap().status().as_u16() });
+                }
+                let mut statuses = together.join_all().await;
+                statuses.sort();
+                assert_eq!(statuses, [201, 409, 409, 409, 409, 409, 409, 409]);
                 // Without the code reviewer: listed and edited, nothing new made.
                 let blind = router(start(pool.clone(), Events::new(), None));
                 for body in [json!({"repository": repo, "title": "x"}), json!({"review_id": pull, "finding_id": "f-1"})] {

@@ -74,6 +74,7 @@ export function dismissFor(reviewId) {
         error.textContent = "";
         try {
           const l = await post("/learnings", { review_id: reviewId, finding_id: f.id, ...fields.read() });
+          asked += 1; // a list asked for before this one was made does not have it
           made.set(f.id, l);
           paint();
           box.querySelector("a").focus();

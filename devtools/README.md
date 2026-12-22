@@ -12,6 +12,7 @@ These three scripts are the marketing harness's, used unchanged.
 | Folder | What |
 |---|---|
 | `eval/` | The evaluation set: `cases/` (one folder per change with known answers: `change.diff`, `expect.json`, `notes.md`), `baselines/` (the summaries of runs to compare against) and how to run, read and extend it ([eval/README.md](eval/README.md)). Run with `reviewer --eval devtools/eval/cases`. |
+| `eval/learnings/` | Labelled pairs of a dismissed finding and a new one, and how to run them through the real decision model to measure `match_learnings`' question and line. |
 
 | Script | What |
 |---|---|

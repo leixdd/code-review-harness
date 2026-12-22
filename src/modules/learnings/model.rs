@@ -208,6 +208,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_findings_tags_are_stored_as_the_table_takes_them() {
+        let f = |owasp: &str| Finding { id: "f-1".into(), file: "a.ts".into(), line: 1, severity: crate::shared::types::Severity::Major, title: "T".into(), comment: "c".into(), suggestion: None, source: REVIEWER.into(), check: None, owasp: Some(owasp.into()), cwe: Some("CWE-89".into()) };
+        let new = |owasp: &str| from_finding(Uuid::nil(), Found { repository: Some("a/b".into()), finding: None }, f(owasp), &NewLearning::default()).unwrap();
+        // The edition is added, or the tag is left out: never a value the table refuses.
+        assert_eq!((new("A05").owasp.as_deref(), new("A05:2025").owasp.as_deref(), new("A05:2017").owasp), (Some("A05:2025"), Some("A05:2025"), None));
+    }
+
+    #[test]
     fn a_change_and_a_hand_typed_one_are_checked() {
         assert!(repository_ok("ann/shop.js") && !repository_ok("ann") && !repository_ok("ann/..") && !repository_ok("a/b/c") && !repository_ok("a b/c"));
         assert_eq!(reason("  x \n"), Ok("x".into()));

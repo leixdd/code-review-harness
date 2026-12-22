@@ -822,9 +822,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Review {
-    /// Why a finding of this review is held back, if it is.
+    /// Why a finding of this review is held back, if it is; `None` too
+    /// once a person posted it by hand.
     pub fn held(&self, finding_id: &str) -> Option<HeldBack> {
-        self.learnings.as_ref()?.of(finding_id).filter(|m| m.held_back).map(|m| HeldBack::Dismissed { learning: m.learning.clone() })
+        self.learnings.as_ref()?.of(finding_id).filter(|m| m.is_held()).map(|m| HeldBack::Dismissed { learning: m.learning.clone() })
     }
 
     /// The review in one sentence: how it ended and what it found. Only a

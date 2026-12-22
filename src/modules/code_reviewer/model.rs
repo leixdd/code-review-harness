@@ -8,7 +8,7 @@ use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
-use crate::shared::learnings::held_sentence;
+use crate::shared::learnings::{held_sentence, LearningsApplied};
 use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, PointLabel, PullRequest, Review};
 use crate::tools::calibrate_checks;
 use crate::tools::score_review::EvalReport;
@@ -573,7 +573,7 @@ pub fn to_follow_up<'a>(pulls: &'a [PullRequest], history: &[PullHistory]) -> Ve
 /// The earlier findings a follow-up of `review` (finished, id `id`)
 /// compares against, at the head it covered: its findings the check did
 /// not reject and that were not held back (those were not posted, so they
-/// are not "already reported"; one found again keeps the review and id it
+/// are not "already reported"; one a person posted by hand was; one found again keeps the review and id it
 /// was first reported under), and the earlier ones it carried.
 pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
@@ -847,7 +847,8 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             c.body = e.body.clone();
             kept.push(c);
         }
-        // In the draft's order (most serious first).
+        // In the draft's order: its own comments, most serious first, then
+        // those held back that a person ticked, most serious first.
         kept.sort_by_key(|c| draft.comments.iter().chain(draft.held_back.iter().map(|h| &h.comment)).position(|d| d.finding_id == c.finding_id));
         // A person ticked some of those held back: they are not any more,
         // and the drafted sentence that counts them (when it is still
@@ -864,6 +865,17 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
         draft.comments = kept;
     }
     Ok(draft)
+}
+
+/// What the review records of its learnings once `sent` is posted: the
+/// held-back findings a person ticked (one of its comments) marked as
+/// posted by hand, so they count as reported from now on. `None`: nothing
+/// changes.
+pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<LearningsApplied> {
+    let ticked = |m: &crate::shared::learnings::LearningMatch| m.is_held() && sent.comments.iter().any(|c| c.finding_id == m.finding_id);
+    let mut applied = review.learnings.clone().filter(|l| l.matches.iter().any(ticked))?;
+    applied.matches.iter_mut().filter(|m| ticked(m)).for_each(|m| m.posted_by_hand = true);
+    Some(applied)
 }
 
 /// The lines a review started now uses: the server's flag or environment
@@ -1329,11 +1341,19 @@ mod tests {
                 earlier: 2,
                 carried: vec![carried.clone()],
             }),
-            learnings: Some(LearningsApplied { matches: vec![LearningMatch { finding_id: "f-5".into(), learning: "l".into(), chance: None, shown: 1, held_back: true }], ..Default::default() }),
+            learnings: Some(LearningsApplied { matches: vec![LearningMatch { finding_id: "f-5".into(), learning: "l".into(), chance: None, compared: 1, held_back: true, posted_by_hand: false }], ..Default::default() }),
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();
         assert_eq!(got, [(id.to_string(), "f-1".to_string()), ("first".into(), "f-9".into()), ("first".into(), "f-4".into())]);
+        // Posted without it nothing changes; ticked and posted, the author
+        // has seen it, so a follow-up does not report it as new.
+        let mut sent = draft();
+        assert_eq!(mark_ticked(&review, &sent), None);
+        sent.comments[0].finding_id = "f-5".into();
+        let posted = Review { learnings: mark_ticked(&review, &sent), ..review };
+        assert!(earlier_findings(id, &posted).iter().any(|e| e.finding.id == "f-5"));
+        assert_eq!(mark_ticked(&posted, &sent), None);
     }
 
     #[test]

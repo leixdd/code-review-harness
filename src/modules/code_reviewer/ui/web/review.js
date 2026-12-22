@@ -160,7 +160,7 @@ function guidelinesSource(g) {
 
 function done(r, marks, dismiss) {
   const review = r.review;
-  const held = review.findings.filter((f) => heldBack(review, f));
+  const held = review.findings.filter((f) => heldBack(review, f) && !rejected(f));
   const kept = review.findings.filter((f) => !rejected(f) && !heldBack(review, f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
   const doubtful = review.findings.filter(rejected);
   const g = review.guidelines;

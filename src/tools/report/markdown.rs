@@ -84,8 +84,9 @@ pub fn markdown(review: &Review) -> String {
         out.push_str(&format!("\n{}\n", plain(&line)));
     }
 
-    let (held, mut kept): (Vec<&Finding>, Vec<&Finding>) = review.findings.iter().filter(|f| !rejected(f)).partition(|f| review.held(&f.id).is_some());
+    let (mut held, mut kept): (Vec<&Finding>, Vec<&Finding>) = review.findings.iter().filter(|f| !rejected(f)).partition(|f| review.held(&f.id).is_some());
     kept.sort_by_key(|f| f.severity);
+    held.sort_by_key(|f| f.severity);
     if !kept.is_empty() {
         let counts: Vec<String> = Severity::ALL
             .into_iter()
@@ -269,7 +270,7 @@ mod tests {
     fn what_was_held_back_is_listed_apart_with_its_label() {
         use crate::shared::learnings::{LearningMatch, LearningsApplied};
         let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Major, Verdict::Confirmed)], 0);
-        r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-2".into(), learning: "l-9".into(), chance: Some(0.9), shown: 1, held_back: true }], ..Default::default() });
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-2".into(), learning: "l-9".into(), chance: Some(0.9), compared: 1, held_back: true, posted_by_hand: false }], ..Default::default() });
         let md = markdown(&r);
         let (posted, held) = md.split_once("\n## Held back\n").expect("a section of its own");
         assert!(posted.contains("1 finding was held back") && posted.contains("f-1 ·") && !posted.contains("f-2 ·"), "{md}");

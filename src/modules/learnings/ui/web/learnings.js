@@ -27,7 +27,14 @@ function reviewLink(id, text) {
 
 export function drawLearnings(main, path) {
   const id = path.replace(/^\/learnings\/?/, "").split("/")[0];
-  return id ? drawOne(main, decodeURIComponent(id)) : drawAll(main);
+  if (!id) return drawAll(main);
+  let one = id;
+  try {
+    one = decodeURIComponent(id);
+  } catch {
+    // Not an address of ours: the server answers that there is no such learning.
+  }
+  return drawOne(main, one);
 }
 
 // Runs `load` now and when something changed; `busy()` puts it off.
@@ -41,6 +48,7 @@ function follow(load, busy) {
   kinds.forEach((k) => on(k, heard));
   load();
   return {
+    heard,
     freed: () => stale && heard(),
     stop: () => kinds.forEach((k) => off(k, heard)),
   };
@@ -55,15 +63,30 @@ function used(l) {
   return [parts.join(", "), "; last in ", reviewLink(l.last_review_id, "a review"), ` of ${when(l.last_applied_at)}.`];
 }
 
-// One learning's card. `ctx`: {changed(), editing(bool)}.
+// One learning's card. `ctx`: {changed(), editing(bool), removed?()}. After a
+// change it redraws itself, since the list waits while another card is open.
 function card(l, ctx) {
   const box = h("article", { class: "card lrn-card" + (l.enabled ? "" : " lrn-off") });
   const error = h("p", { class: "error", role: "alert" });
+  let open = false;
+  function editing(is) {
+    if (is !== open) ctx.editing(open = is);
+  }
+  // `fn` answers the learning as it is now, or null when it was removed.
   async function act(button, fn) {
     button.disabled = true;
     error.textContent = "";
     try {
-      await fn();
+      const now = await fn();
+      if (now) {
+        l = now;
+        show();
+      } else if (ctx.removed) {
+        ctx.removed();
+      } else {
+        box.remove();
+      }
+      editing(false);
       ctx.changed();
     } catch (e) {
       error.textContent = e.message;
@@ -79,6 +102,7 @@ function card(l, ctx) {
     edit.addEventListener("click", form);
     const remove = h("button", { type: "button", class: "secondary" }, "Remove");
     remove.addEventListener("click", () => ask(remove));
+    box.classList.toggle("lrn-off", !l.enabled);
     const tags = [l.owasp, l.cwe].filter(Boolean);
     clear(box).append(h("div", {},
       h("header", { class: "lrn-head" },
@@ -101,35 +125,31 @@ function card(l, ctx) {
     const yes = h("button", { type: "button", class: "primary" }, "Remove it");
     yes.addEventListener("click", () => act(yes, async () => {
       await del(api);
-      ctx.editing(false);
-      if (ctx.removed) ctx.removed();
+      return null;
     }));
     const no = h("button", { type: "button", class: "secondary" }, "Keep it");
     no.addEventListener("click", () => {
-      ctx.editing(false);
+      editing(false);
       show();
     });
-    ctx.editing(true);
+    editing(true);
     button.parentElement.replaceWith(h("div", {}, h("p", { role: "alert" }, "Remove this learning? This kind of finding is flagged again from the next review on."), h("div", { class: "actions" }, yes, no)));
     yes.focus();
   }
 
   function form() {
-    ctx.editing(true);
+    editing(true);
     const fields = reasonAndScope(`lrn-${l.id}`, l);
     const save = h("button", { type: "submit", class: "primary" }, "Save");
     const cancel = h("button", { type: "button", class: "secondary" }, "Cancel");
     cancel.addEventListener("click", () => {
-      ctx.editing(false);
+      editing(false);
       show();
     });
     const node = h("form", { "aria-label": `Edit the learning ${l.title}` }, h("h3", {}, l.title), fields.node, error, h("div", { class: "actions" }, save, cancel));
     node.addEventListener("submit", (e) => {
       e.preventDefault();
-      act(save, async () => {
-        await put(api, fields.read());
-        ctx.editing(false);
-      });
+      act(save, () => put(api, fields.read()));
     });
     clear(box).append(node);
     fields.focus();
@@ -147,11 +167,12 @@ function drawOne(main, id) {
   let gone = false;
   async function load() {
     if (gone) return;
+    const usable = () => !stopped && !editing && !gone;
     try {
       const l = await get(`/learnings/${encodeURIComponent(id)}`);
-      if (!stopped && !editing) clear(body).append(card(l, ctx));
+      if (usable()) clear(body).append(card(l, ctx));
     } catch (e) {
-      if (!stopped && !editing) clear(body).append(h("p", { class: "error", role: "alert" }, e.message, " It may have been removed."));
+      if (usable()) clear(body).append(h("p", { class: "error", role: "alert" }, e.message, " It may have been removed."));
     }
   }
   const ctx = {
@@ -200,7 +221,7 @@ function drawAll(main) {
   });
 
   const ctx = {
-    changed: () => !open && load(),
+    changed: () => feed.heard(),
     editing(is) {
       open = Math.max(0, open + (is ? 1 : -1));
       if (!open) feed.freed();
