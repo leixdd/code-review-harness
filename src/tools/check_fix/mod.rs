@@ -9,10 +9,11 @@
 //! `FixDropped`. It calls no model and executes nothing; a fix it drops
 //! costs the finding nothing.
 
+mod address;
 mod check;
 mod paths;
 
-pub use check::{check, check_text, unfit_files, MAX_FIX_CHARS, MAX_FIX_LINES};
+pub use check::{check, check_text, MAX_FIX_CHARS, MAX_FIX_LINES};
 
 use crate::shared::types::Material;
 

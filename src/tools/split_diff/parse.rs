@@ -1,4 +1,5 @@
 use crate::shared::types::{DiffFile, DiffLine, FileStatus, Hunk, LineKind};
+use std::collections::BTreeSet;
 
 /// A path as git writes it after `--- ` or `+++ `: the `a/` or `b/` prefix
 /// and any quotes removed; `/dev/null` is no path.
@@ -30,15 +31,29 @@ fn hunk_header(line: &str) -> Option<(u32, u32, u32, u32, String)> {
 /// header's line counts decide what is content, so a removed line that
 /// starts with `-- ` is never taken for a file header.
 pub fn parse(diff: &str) -> Vec<DiffFile> {
+    parse_whole(diff).0
+}
+
+/// `parse`, and the paths of the files whose new side is not simply lines
+/// of text each ended by a line break: a carriage return in a line
+/// (Windows line endings, which `parse` takes off), a symbolic link (its one
+/// line is a target) or a submodule (a commit). Read in the same pass, so
+/// a line of a file's content is never taken for a header here either.
+pub fn parse_whole(diff: &str) -> (Vec<DiffFile>, BTreeSet<String>) {
     let mut files: Vec<DiffFile> = Vec::new();
+    // By place in `files`: the path may still change after the mode is read.
+    let mut not_plain: BTreeSet<usize> = BTreeSet::new();
     let (mut old_left, mut new_left, mut old_no, mut new_no) = (0u32, 0u32, 0u32, 0u32);
-    for line in diff.lines() {
+    for raw in diff.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.starts_with("diff --git ") {
             // A new file always ends a hunk, whatever its header counted.
             old_left = 0;
             new_left = 0;
         }
         if old_left > 0 || new_left > 0 {
+            let at = files.len();
             let Some(hunk) = files.last_mut().and_then(|f| f.hunks.last_mut()) else { continue };
             let (kind, text) = match line.chars().next() {
                 Some('+') => (LineKind::Added, &line[1..]),
@@ -63,6 +78,9 @@ pub fn parse(diff: &str) -> Vec<DiffFile> {
                 new = Some(new_no);
                 new_no += 1;
                 new_left = new_left.saturating_sub(1);
+                if raw.contains('\r') {
+                    not_plain.insert(at - 1);
+                }
             }
             hunk.lines.push(DiffLine { kind, old, new, text: text.to_string() });
             continue;
@@ -77,7 +95,11 @@ pub fn parse(diff: &str) -> Vec<DiffFile> {
             // A plain `diff -u` with no `diff --git` line.
             files.push(DiffFile { path: String::new(), old_path: None, status: FileStatus::Modified, binary: false, hunks: Vec::new() });
         }
+        let at = files.len();
         let Some(file) = files.last_mut() else { continue };
+        if ["index ", "new file mode ", "new mode "].iter().any(|m| line.starts_with(m)) && [" 120000", " 160000"].iter().any(|m| line.ends_with(m)) {
+            not_plain.insert(at - 1);
+        }
         if let Some(h) = line.starts_with("@@ -").then(|| hunk_header(line)).flatten() {
             (old_no, old_left, new_no, new_left) = (h.0, h.1, h.2, h.3);
             file.hunks.push(Hunk { old_start: h.0, new_start: h.2, header: h.4, lines: Vec::new() });
@@ -105,8 +127,9 @@ pub fn parse(diff: &str) -> Vec<DiffFile> {
             }
         }
     }
+    let not_plain = not_plain.into_iter().map(|n| files[n].path.clone()).collect();
     files.retain(|f| !f.path.is_empty());
-    files
+    (files, not_plain)
 }
 
 #[cfg(test)]
@@ -177,6 +200,26 @@ new file mode 100644
         assert_eq!(files[2].old_path.as_deref(), Some("old name.txt"));
         assert_eq!(files[4].hunks[0].lines[0].new, Some(1));
         assert!(a.render().contains("+    11 | added one"));
+    }
+
+    /// Lines of content that start with "++ ", "-- ", "@@ " or a mode are
+    /// content: the carriage return after them is their own file's.
+    #[test]
+    fn files_that_are_not_plain_lines_are_named_and_content_is_never_a_header() {
+        let diff = "diff --git a/w.ts b/w.ts\n--- a/w.ts\n+++ b/w.ts\n@@ -1,3 +1,5 @@\n--- a/other.ts\n+++ b/other.ts\n+++ counter;\n new mode 120000\n@@ -9 +9 @@\n";
+        // The hunk's counts say five new lines: the last above ends it early.
+        let (files, _) = parse_whole(diff);
+        assert_eq!((files.len(), files[0].path.as_str()), (1, "w.ts"));
+        let texts: Vec<&str> = files[0].hunks[0].lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["-- a/other.ts", "++ b/other.ts", "++ counter;", "new mode 120000"]);
+
+        let diff = "diff --git a/w.ts b/w.ts\n--- a/w.ts\n+++ b/w.ts\n@@ -1,2 +1,3 @@\n--- a/other.ts\n+++ b/other.ts\n+++ n;\n end\r\ndiff --git a/l b/l\nnew file mode 120000\nindex 0000000..1\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc/passwd\n\\ No newline at end of file\ndiff --git a/sub b/sub\nindex 1..2 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit 1\n+Subproject commit 2\ndiff --git a/was.ts b/was.ts\nindex 1..2 100644\n--- a/was.ts\n+++ b/was.ts\n@@ -1 +1 @@\n-a\r\n+b\n";
+        let (files, not_plain) = parse_whole(diff);
+        assert_eq!(not_plain.into_iter().collect::<Vec<_>>(), ["l", "sub", "w.ts"]);
+        assert_eq!(files, parse(diff));
+        assert_eq!(files[0].hunks[0].lines[3].text, "end");
+        // Without the carriage return none of w.ts is unusual.
+        assert!(!parse_whole(&diff.replace("end\r", "end")).1.contains("w.ts"));
     }
 
     #[test]

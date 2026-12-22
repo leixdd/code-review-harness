@@ -6,6 +6,7 @@ use crate::platform::provider::{complete_parsed, json_object, ChatModel, Classif
 use crate::platform::usage::{ChatUsage, ClassifierUsage};
 use crate::shared::exact_fix::ExactFix;
 use crate::shared::types::{neutralise_tag, render_hunks, Check, CheckedBy, DiffFile, Finding, Hunk, Verdict};
+use crate::shared::unseen::cleared;
 use anyhow::{bail, Result};
 
 /// Which model takes the second look, as the pipeline chose it.
@@ -83,7 +84,7 @@ fn fix_block(prompts: &Prompts, fix: &ExactFix) -> String {
 
 /// `context.md` and `fix.md` filled, each only when there is something for it.
 pub(super) fn blocks(prompts: &Prompts, beside: Beside) -> Vec<String> {
-    context_block(prompts, beside.context).into_iter().chain(beside.fix.map(|f| fix_block(prompts, f))).collect()
+    context_block(prompts, beside.context).into_iter().chain(beside.fix.filter(|f| !(f.before.is_empty() && f.after.is_empty())).map(|f| fix_block(prompts, f))).collect()
 }
 
 /// `context.md` filled with a finding's context, when it has some.
@@ -119,7 +120,7 @@ fn parse(reply: &str) -> Result<Check> {
         other => bail!("the reply's verdict is {other:?}, not one of the three"),
     };
     let confidence = v["confidence"].as_f64().filter(|c| (0.0..=1.0).contains(c));
-    let reason: String = v["reason"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(1_000).collect();
+    let reason: String = cleared(v["reason"].as_str().unwrap_or("")).trim().chars().filter(|c| !c.is_control()).take(1_000).collect();
     Ok(Check { verdict, confidence, reason, probability: None, by: CheckedBy::Chat })
 }
 

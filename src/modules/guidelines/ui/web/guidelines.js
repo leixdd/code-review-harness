@@ -124,6 +124,7 @@ function previewCard() {
         h("p", {}, `Instructions ${p.instructions}. Guidelines: ${sourceOf(g)}.`),
         g.texts.length ? h("p", { class: "muted small" }, "Guideline texts: " + g.texts.map((t) => `${t.name} ${t.fingerprint}`).join(", ") + ".") : null,
         p.note ? h("p", { class: "notice" }, p.note) : null,
+        h("p", { class: "muted small gl-fixes" }, p.one_click_fixes ? "One-click fixes are asked for" + (p.repository ? ", as this repository's rules say." : ", as in a review that is not of a connected repository.") : "One-click fixes are not asked for: this repository's rules have them off."),
         h("p", { class: "help" }, "The first request of a review, exactly as sent, except that the diff's block is empty here: a review puts each part of the change in it. No model was called."),
         h("details", {}, h("summary", {}, "System message"), h("pre", { class: "gl-pre" }, p.system)),
         h("h3", {}, "User message"),

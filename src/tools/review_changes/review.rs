@@ -4,6 +4,7 @@ use crate::platform::provider::{complete_parsed, json_object, ChatModel};
 use crate::platform::usage::ChatUsage;
 use crate::shared::exact_fix::{lines_named, ProposedFix};
 use crate::shared::types::{cwe_id, neutralise_tag, owasp_id, DiffFile, Finding, Severity, OWASP_EDITION};
+use crate::shared::unseen::cleared;
 use anyhow::{bail, Result};
 
 /// The `source` of this tool's findings.
@@ -67,7 +68,7 @@ pub fn request_with_context(prompts: &Prompts, batch: &[DiffFile], guidelines: &
 pub const CUT_MARKER: &str = " […cut: the reviewer wrote more]";
 
 fn clean(v: &serde_json::Value) -> String {
-    v.as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect()
+    cleared(v.as_str().unwrap_or("")).trim().to_string()
 }
 
 /// At most `max` characters of `s`, then the marker when it was cut.
@@ -128,7 +129,7 @@ fn parse(reply: &str, batch: &[DiffFile], first_id: usize) -> Result<Reviewed> {
         if let Some(fix) = exact_fix(&item["exact_fix"]) {
             // Whatever becomes of it, the fix is also there in words.
             if let (None, Some(f)) = (&suggestion, &fix) {
-                let code = cut(f.replacement.trim_end().chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect(), 4_000);
+                let code = cut(cleared(&f.replacement).trim_end().to_string(), 4_000);
                 suggestion = Some(if code.is_empty() { format!("Delete {}.", lines_named(f.first, f.last)) } else { code });
             }
             out.fixes.push((out.findings.len(), fix));
@@ -241,11 +242,13 @@ mod tests {
             item(serde_json::json!({"first_line": 12, "last_line": 13, "replacement": ""}), None),
             item(serde_json::json!({"first_line": 12, "last_line": 12, "replacement": "b\u{202e}"}), Some("Use b.")),
             item(serde_json::json!("a();"), Some("Use a.")),
+            item(serde_json::json!({"first_line": 12, "last_line": 12, "replacement": "a(\u{202e}b\u{3000}c\u{200b});"}), None),
+            item(serde_json::Value::Null, Some("Use \u{2066}a\u{3000}b.")),
         ]});
         let r = parse(&reply.to_string(), &batch(), 1).unwrap();
         let fix = |first, last, text: &str| Some(ProposedFix { first, last, replacement: text.into() });
-        assert_eq!(r.fixes, [(1, fix(12, 13, "  a();\n")), (2, fix(12, 13, "")), (3, fix(12, 12, "b\u{202e}")), (4, None)]);
-        assert_eq!(r.findings.iter().map(|f| f.suggestion.as_deref()).collect::<Vec<_>>(), [None, Some("  a();"), Some("Delete lines 12 to 13."), Some("Use b."), Some("Use a.")]);
+        assert_eq!(r.fixes, [(1, fix(12, 13, "  a();\n")), (2, fix(12, 13, "")), (3, fix(12, 12, "b\u{202e}")), (4, None), (5, fix(12, 12, "a(\u{202e}b\u{3000}c\u{200b});"))]);
+        assert_eq!(r.findings.iter().map(|f| f.suggestion.as_deref()).collect::<Vec<_>>(), [None, Some("  a();"), Some("Delete lines 12 to 13."), Some("Use b."), Some("Use a."), Some("a(b c);"), Some("Use a b.")]);
     }
 
     #[test]

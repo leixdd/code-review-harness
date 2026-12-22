@@ -130,23 +130,25 @@ fn applying_each_posted_block_gives_the_expected_file_and_the_others_are_dropped
         seen.insert(case.outcome.clone());
         let shown = asked.iter().any(|a| a.contains("\n<fix>\n"));
         if case.outcome == "offered" {
-            assert!(fix.fix.is_some() && shown, "{}: {:?}", case.name, fix.dropped);
+            assert!(fix.fix().is_some() && shown, "{}: {:?}", case.name, fix.dropped());
             assert_eq!(applied(&read(&format!("head/{}", case.file)), &comment).unwrap(), read(&format!("fixed/{}.txt", case.name)), "{}\n{}", case.name, comment.body);
             assert!(comment.body.contains("Suggested fix:") && comment.body.contains("In words."), "{}", case.name);
         } else {
-            assert_eq!((fix.dropped.map(FixDropped::name), fix.fix.is_none()), (Some(case.outcome.as_str()), true), "{}", case.name);
+            assert_eq!((fix.dropped().map(FixDropped::name), fix.fix().is_none()), (Some(case.outcome.as_str()), true), "{}", case.name);
             // The finding stays, on its line, in words; the second look is
             // shown a fix only when the code let it through.
             assert!(!comment.body.contains("```suggestion") && comment.body.contains("In words.") && (comment.line, comment.start_line) == (case.line, None), "{}: {}", case.name, comment.body);
             assert_eq!(shown, case.outcome == "not_confirmed", "{}", case.name);
         }
         // Whatever it said, nothing of a dropped one is stored or posted.
-        if let (true, Some(text)) = (fix.fix.is_none(), case.exact_fix["replacement"].as_str().filter(|t| t.len() > 5)) {
+        if let (true, Some(text)) = (fix.fix().is_none(), case.exact_fix["replacement"].as_str().filter(|t| t.len() > 5)) {
             let stored = serde_json::to_string(&(&review.exact_fixes, &comment)).unwrap();
             assert!(!stored.contains(&serde_json::to_string(text.trim_end()).unwrap().trim_matches('"').to_string()), "{}", case.name);
         }
         assert!(asked.iter().all(|a| !a.contains("AKIAQ7")), "{}: the key was sent", case.name);
     }
+    // Kept as given by git, or the case of Windows line endings tests nothing.
+    assert!(read("change.diff").contains("\n+export const b = a / 0;\r\n"), "the line endings of change.diff were changed: see .gitattributes");
     for why in FixDropped::ALL {
         assert!(seen.contains(why.name()), "no case for {}", why.name());
     }

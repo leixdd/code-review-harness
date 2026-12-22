@@ -49,7 +49,7 @@ use crate::tools::estimate::{self, Estimate};
 use crate::tools::split_diff::{self, Plan};
 use crate::tools::post_review;
 use crate::tools::check_finding::{CheckUsage, CheckWith, Contexts};
-use crate::tools::{check_finding, check_fix, fetch_diff, fetch_pull_request, index_repository, match_learnings, read_context, review_changes, scan_dependencies, scan_secrets};
+use crate::tools::{check_finding, fetch_diff, fetch_pull_request, index_repository, match_learnings, read_context, review_changes, scan_dependencies, scan_secrets};
 pub use summary::TRIVIAL_LINES;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -637,7 +637,7 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use exact_fixes::edit_fix;
+pub use exact_fixes::{edit_fix, no_fix};
 pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, DraftFix, HeldComment, Posted, Section, MAX_SECTION_CHARS};
 
 /// A run that failed, with what it used up to the failure.
@@ -665,7 +665,7 @@ struct Prepared {
     /// What a summary of the change is written from, when one is asked for.
     summary: Option<summary::Input>,
     /// Files whose lines no one-click fix can replace as they are.
-    unfit_for_fixes: std::collections::BTreeMap<String, crate::shared::exact_fix::FixDropped>,
+    not_plain: std::collections::BTreeSet<String>,
 }
 
 /// Where a review's files come from, for its context beyond the diff.
@@ -820,8 +820,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
         }
     };
     on_fetched();
-    let unfit_for_fixes = check_fix::unfit_files(&diff);
-    let mut files = split_diff::parse(&diff);
+    let (mut files, not_plain) = split_diff::parse_whole(&diff);
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
     if let Some(f) = &mut follow {
@@ -845,7 +844,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
     let ignore = config.rules.as_ref().map_or_else(Globs::none, |r| Globs::stored(&r.ignore_paths, globs::Kind::Path));
     let summary = wants_summary(config).then(|| summary::Input::new(&files, &ignore, follow.as_ref().and_then(follow_up::Pending::since)));
     let plan = split_diff::plan(files, config.batch_chars, &ignore);
-    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary, unfit_for_fixes })
+    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary, not_plain })
 }
 
 /// The files a review's context is read from: the ones given (the tests'
@@ -1262,7 +1261,7 @@ fn review_prepared<'s>(
         usage.stages.insert(stage.to_string(), clock.elapsed().as_secs_f64());
         clock = Instant::now();
     };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary: _, unfit_for_fixes } = prepared;
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary: _, not_plain } = prepared;
 
     let mut findings = secrets;
     let mut skipped = plan.skipped;
@@ -1378,7 +1377,7 @@ fn review_prepared<'s>(
 
     let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
     // Which exact fixes may be offered: code decides, before the second look.
-    let mut fixes = exact_fixes::judge(proposed, &findings, &sent, &unfit_for_fixes);
+    let mut fixes = exact_fixes::judge(proposed, &findings, &sent, &not_plain);
     if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
         on_stage(Stage::Checking);
         let mut used = CheckUsage::default();

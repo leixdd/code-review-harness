@@ -28,6 +28,7 @@ shared/learnings 1     # what a team turned down: Learning, its scope, the Store
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
 shared/globs 1         # name patterns for branches and paths: Globs
 shared/change_summary 1  # a short summary of a change as a review keeps it, and its words
+shared/unseen 1        # the characters a reader does not see: one list, taken out of prose, refused in a fix
 shared/exact_fix 1      # an exact fix: its lines, what became of it, why one is not offered
 shared/merge_check 1   # what a commit status says of a review: which findings count, the state, the words
 

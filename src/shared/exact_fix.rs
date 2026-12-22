@@ -26,105 +26,100 @@ pub struct ExactFix {
     pub after: Vec<String>,
 }
 
-/// Why a proposed fix is not offered as a one-click block. The finding and
-/// its fix in words stay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FixDropped {
-    Unreadable,
-    NotInOneHunk,
-    NotOnTheFinding,
-    TooLong,
-    NoChange,
-    Redacted,
-    Secret,
-    HiddenCharacters,
-    ProtectedFile,
-    PackageFile,
-    GeneratedFile,
-    LineEndings,
-    NotCode,
-    NewAddress,
-    NotConfirmed,
+/// The reasons in one table, so that the enum, the list of all, the stored
+/// name and the words cannot disagree.
+macro_rules! reasons {
+    ($($variant:ident = $name:literal: $why:literal,)*) => {
+        /// Why a proposed fix is not offered as a one-click block. The
+        /// finding and its fix in words stay.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum FixDropped {
+            $(#[serde(rename = $name)] $variant,)*
+        }
+
+        impl FixDropped {
+            pub const ALL: &'static [FixDropped] = &[$(FixDropped::$variant,)*];
+
+            /// Its name as stored and counted.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(FixDropped::$variant => $name,)*
+                }
+            }
+
+            /// The reason, as it reads after "No one-click fix: ".
+            pub fn why(self) -> &'static str {
+                match self {
+                    $(FixDropped::$variant => $why,)*
+                }
+            }
+        }
+    };
 }
 
-impl FixDropped {
-    pub const ALL: [FixDropped; 15] = [
-        FixDropped::Unreadable,
-        FixDropped::NotInOneHunk,
-        FixDropped::NotOnTheFinding,
-        FixDropped::TooLong,
-        FixDropped::NoChange,
-        FixDropped::Redacted,
-        FixDropped::Secret,
-        FixDropped::HiddenCharacters,
-        FixDropped::ProtectedFile,
-        FixDropped::PackageFile,
-        FixDropped::GeneratedFile,
-        FixDropped::LineEndings,
-        FixDropped::NotCode,
-        FixDropped::NewAddress,
-        FixDropped::NotConfirmed,
-    ];
-
-    /// Its name as stored and counted.
-    pub fn name(self) -> &'static str {
-        match self {
-            FixDropped::Unreadable => "unreadable",
-            FixDropped::NotInOneHunk => "not_in_one_hunk",
-            FixDropped::NotOnTheFinding => "not_on_the_finding",
-            FixDropped::TooLong => "too_long",
-            FixDropped::NoChange => "no_change",
-            FixDropped::Redacted => "redacted",
-            FixDropped::Secret => "secret",
-            FixDropped::HiddenCharacters => "hidden_characters",
-            FixDropped::ProtectedFile => "protected_file",
-            FixDropped::PackageFile => "package_file",
-            FixDropped::GeneratedFile => "generated_file",
-            FixDropped::LineEndings => "line_endings",
-            FixDropped::NotCode => "not_code",
-            FixDropped::NewAddress => "new_address",
-            FixDropped::NotConfirmed => "not_confirmed",
-        }
-    }
-
-    /// The reason, as it reads after "No one-click fix: ".
-    pub fn why(self) -> &'static str {
-        match self {
-            FixDropped::Unreadable => "its lines or its text could not be read",
-            FixDropped::NotInOneHunk => "it replaces lines that are not all in one part of the diff",
-            FixDropped::NotOnTheFinding => "it does not cover the line of the finding",
-            FixDropped::TooLong => "it is too long to read at a glance",
-            FixDropped::NoChange => "it is what the lines say already",
-            FixDropped::Redacted => "a value was taken out of these lines as a secret, and it would write over it",
-            FixDropped::Secret => "it holds what looks like a secret",
-            FixDropped::HiddenCharacters => "it holds characters that cannot be seen",
-            FixDropped::ProtectedFile => "this file decides what runs or who may do what, so a fix there is only described",
-            FixDropped::PackageFile => "this file names packages to install, so a fix there is only described",
-            FixDropped::GeneratedFile => "the file is generated",
-            FixDropped::LineEndings => "the file is a link or has Windows line endings, which a block could change",
-            FixDropped::NotCode => "it stands for code instead of being it (a placeholder, a comment, the diff's own marks)",
-            FixDropped::NewAddress => "it brings in a web address or a download that the lines do not have",
-            FixDropped::NotConfirmed => "the second look did not confirm the finding",
-        }
-    }
+reasons! {
+    Unreadable = "unreadable": "its lines or its text could not be read",
+    NotInOneHunk = "not_in_one_hunk": "it replaces lines that are not all in one part of the diff",
+    NotOnTheFinding = "not_on_the_finding": "it does not cover the line of the finding",
+    TooLong = "too_long": "it is too long to read at a glance",
+    NoChange = "no_change": "it is what the lines say already",
+    Redacted = "redacted": "a value was taken out of these lines as a secret, and it would write over it",
+    Secret = "secret": "it holds what looks like a secret",
+    HiddenCharacters = "hidden_characters": "it holds characters that cannot be seen",
+    ProtectedFile = "protected_file": "this file decides what runs or who may do what, so a fix there is only described",
+    PackageFile = "package_file": "this file names packages to install, so a fix there is only described",
+    GeneratedFile = "generated_file": "the file is generated",
+    LineEndings = "line_endings": "the file is a link or has Windows line endings, which a block could change",
+    NotCode = "not_code": "it stands for code instead of being it (a placeholder, a comment, the diff's own marks)",
+    NewAddress = "new_address": "it brings in a web address or a download that the lines do not have",
+    NotConfirmed = "not_confirmed": "the second look did not confirm the finding",
 }
 
-/// What became of the exact fix proposed with one finding: `fix`, or why
-/// there is none. A dropped one's text is not kept.
+/// What became of the exact fix proposed with one finding: it is offered,
+/// or why it is not, never both and never neither. A dropped one's text is
+/// not kept. Stored as `fix` or `dropped`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Stored", into = "Stored")]
 pub struct FindingFix {
     pub finding_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fix: Option<ExactFix>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dropped: Option<FixDropped>,
+    pub outcome: Result<ExactFix, FixDropped>,
 }
 
 impl FindingFix {
-    pub fn drop_for(&mut self, why: FixDropped) {
-        self.fix = None;
-        self.dropped = Some(why);
+    pub fn fix(&self) -> Option<&ExactFix> {
+        self.outcome.as_ref().ok()
+    }
+
+    pub fn dropped(&self) -> Option<FixDropped> {
+        self.outcome.as_ref().err().copied()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    finding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fix: Option<ExactFix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<FixDropped>,
+}
+
+impl From<Stored> for FindingFix {
+    /// Of a record that says both, the reason not to offer it holds.
+    fn from(s: Stored) -> FindingFix {
+        let outcome = match (s.fix, s.dropped) {
+            (_, Some(why)) => Err(why),
+            (Some(fix), None) => Ok(fix),
+            (None, None) => Err(FixDropped::Unreadable),
+        };
+        FindingFix { finding_id: s.finding_id, outcome }
+    }
+}
+
+impl From<FindingFix> for Stored {
+    fn from(f: FindingFix) -> Stored {
+        let dropped = f.dropped();
+        Stored { finding_id: f.finding_id, fix: f.outcome.ok(), dropped }
     }
 }
 
@@ -161,9 +156,9 @@ pub fn line(fixes: &[FindingFix]) -> Option<String> {
     if fixes.is_empty() {
         return None;
     }
-    let kept = fixes.iter().filter(|f| f.fix.is_some()).count();
+    let kept = fixes.iter().filter(|f| f.fix().is_some()).count();
     let mut why: std::collections::BTreeMap<FixDropped, usize> = Default::default();
-    for d in fixes.iter().filter_map(|f| f.dropped) {
+    for d in fixes.iter().filter_map(FindingFix::dropped) {
         *why.entry(d).or_default() += 1;
     }
     let mut out = format!("One-click fixes: {} proposed, {kept} offered", fixes.len());
@@ -190,10 +185,20 @@ mod tests {
     #[test]
     fn the_line_counts_each_reason_and_the_stored_names_are_the_ones_counted() {
         assert_eq!(line(&[]), None);
-        let kept = FindingFix { finding_id: "f-1".into(), fix: Some(ExactFix { first: 1, last: 1, before: vec!["a".into()], after: vec![] }), dropped: None };
-        let mut gone = kept.clone();
-        gone.drop_for(FixDropped::TooLong);
-        assert_eq!(line(&[kept, gone.clone(), gone.clone()]).unwrap(), "One-click fixes: 3 proposed, 1 offered; not offered: 2 because it is too long to read at a glance.");
-        assert_eq!(serde_json::to_value(&gone).unwrap(), serde_json::json!({"finding_id": "f-1", "dropped": FixDropped::TooLong.name()}));
+        let fix = ExactFix { first: 1, last: 1, before: vec!["a".into()], after: vec![] };
+        let kept = FindingFix { finding_id: "f-1".into(), outcome: Ok(fix.clone()) };
+        let gone = FindingFix { finding_id: "f-1".into(), outcome: Err(FixDropped::TooLong) };
+        assert_eq!(line(&[kept.clone(), gone.clone(), gone.clone()]).unwrap(), "One-click fixes: 3 proposed, 1 offered; not offered: 2 because it is too long to read at a glance.");
+        assert_eq!(serde_json::to_value(&gone).unwrap(), serde_json::json!({"finding_id": "f-1", "dropped": "too_long"}));
+        assert_eq!(serde_json::to_value(&kept).unwrap(), serde_json::json!({"finding_id": "f-1", "fix": fix}));
+        for d in FixDropped::ALL {
+            assert_eq!(serde_json::to_value(d).unwrap(), d.name());
+            let one = FindingFix { finding_id: "f-1".into(), outcome: Err(*d) };
+            assert_eq!(serde_json::from_value::<FindingFix>(serde_json::to_value(&one).unwrap()).unwrap(), one);
+        }
+        // A record that says both, or neither, is not offered.
+        let read = |v: serde_json::Value| serde_json::from_value::<FindingFix>(v).unwrap().outcome;
+        assert_eq!(read(serde_json::json!({"finding_id": "f-1", "fix": fix, "dropped": "secret"})), Err(FixDropped::Secret));
+        assert_eq!(read(serde_json::json!({"finding_id": "f-1"})), Err(FixDropped::Unreadable));
     }
 }

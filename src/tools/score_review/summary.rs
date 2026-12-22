@@ -169,8 +169,8 @@ pub fn totals(cases: &[CaseResult]) -> Totals {
         t.secrets_sent += u32::from(c.secret_sent);
         t.checks.add(&s.checks);
         t.fixes_proposed += c.exact_fixes.len() as u32;
-        t.fixes_kept += c.exact_fixes.iter().filter(|x| x.fix.is_some()).count() as u32;
-        for d in c.exact_fixes.iter().filter_map(|x| x.dropped) {
+        t.fixes_kept += c.exact_fixes.iter().filter(|x| x.fix().is_some()).count() as u32;
+        for d in c.exact_fixes.iter().filter_map(FindingFix::dropped) {
             *t.fixes_dropped.entry(d.name().to_string()).or_default() += 1;
         }
         match s.status {
@@ -443,9 +443,8 @@ mod tests {
         assert_eq!(lines.len(), 12);
         // Exact fixes are counted apart and change no other number.
         let mut with_fixes = report.cases.clone();
-        let dropped = |d| FindingFix { finding_id: "f-1".into(), fix: None, dropped: Some(d) };
-        with_fixes[0].exact_fixes = vec![dropped(FixDropped::TooLong), dropped(FixDropped::NotConfirmed), dropped(FixDropped::TooLong), FindingFix { fix: Some(ExactFix { first: 1, last: 1, before: vec![], after: vec![] }), ..dropped(FixDropped::Secret) }];
-        with_fixes[0].exact_fixes[3].dropped = None;
+        let dropped = |d| FindingFix { finding_id: "f-1".into(), outcome: Err(d) };
+        with_fixes[0].exact_fixes = vec![dropped(FixDropped::TooLong), dropped(FixDropped::NotConfirmed), dropped(FixDropped::TooLong), FindingFix { finding_id: "f-1".into(), outcome: Ok(ExactFix { first: 1, last: 1, before: vec![], after: vec![] }) }];
         let t = totals(&with_fixes);
         assert_eq!(fixes(&t), "4 proposed, 1 offered with one click, 3 dropped (not confirmed 1, too long 2)");
         assert_eq!(Totals { fixes_proposed: 0, fixes_kept: 0, fixes_dropped: BTreeMap::new(), ..t }, report.totals);

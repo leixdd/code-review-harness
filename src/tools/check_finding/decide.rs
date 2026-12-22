@@ -9,6 +9,7 @@ use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, Part, Thinking};
 use crate::platform::usage::ClassifierUsage;
 use crate::shared::types::{render_hunks, Check, CheckedBy, DiffFile, Finding, Verdict};
+use crate::shared::unseen::cleared;
 
 /// How many times a decision is asked before the check is `not_checked`.
 pub const DECISION_ATTEMPTS: u32 = 2;
@@ -104,7 +105,7 @@ pub fn numeric_reason(p: f64, s: &DecisionSettings) -> String {
 /// The model's reasoning as a reason: one line, control characters gone,
 /// at most `REASON_CHARS` (the end kept).
 fn reasoning_reason(text: &str) -> Option<String> {
-    let one_line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let one_line: String = cleared(text).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words: Vec<&str> = one_line.split_whitespace().collect();
     let joined = words.join(" ");
     if joined.is_empty() {

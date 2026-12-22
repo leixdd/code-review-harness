@@ -403,12 +403,19 @@ fn suggested(f: &Finding) -> Option<String> {
 /// The block offered with a finding: its exact fix, and only when the
 /// second look confirmed the finding. `prose` is the finding's own fix in
 /// words when that says no more than the block, which then stands in its
-/// place.
+/// place, or the block's own text when the finding has none: a block given
+/// up, by GitHub or by a person, is always there in words.
 fn draft_fix(f: &Finding, fix: &ExactFix) -> DraftFix {
     let text = text_of(&fix.after);
     let bare = |s: &str| s.split_whitespace().collect::<String>();
-    let same = f.suggestion.as_deref().is_none_or(|s| bare(s) == bare(&text) || (fix.after.is_empty() && s == format!("Delete {}.", lines_named(fix.first, fix.last))));
-    let prose = if same { suggested(f).unwrap_or_default() } else { String::new() };
+    let lines = lines_named(fix.first, fix.last);
+    let prose = match (f.suggestion.as_deref().filter(|s| !s.trim().is_empty()), suggested(f)) {
+        (Some(s), Some(words)) if bare(s) == bare(&text) || (fix.after.is_empty() && s == format!("Delete {lines}.")) => words,
+        (_, Some(_)) => String::new(),
+        _ if fix.after.is_empty() => format!("Suggested fix: delete {lines}."),
+        _ if text.trim().is_empty() => format!("Suggested fix: leave {lines} empty."),
+        _ => format!("Suggested fix for {lines}:\n\n{}", fenced(&text)),
+    };
     DraftFix { first: fix.first, last: fix.last, before: fix.before.clone(), text, prose }
 }
 
@@ -489,7 +496,7 @@ pub fn draft(review: &Review) -> Draft {
     kept.sort_by_key(|f| f.severity);
     let on_line = |f: &Finding| {
         let confirmed = f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Confirmed);
-        let fix = review.exact_fix(&f.id).and_then(|x| x.fix.as_ref()).filter(|_| confirmed).map(|x| draft_fix(f, x));
+        let fix = review.exact_fix(&f.id).and_then(|x| x.fix()).filter(|_| confirmed).map(|x| draft_fix(f, x));
         let in_words = fix.as_ref().is_none_or(|x| x.prose.is_empty());
         DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f, review, in_words), fix }
     };
@@ -1026,7 +1033,7 @@ mod tests {
         let nasty = l(&["  const s = `a ```` b`; // @ann #12", "```", "[x](https://evil.test) <img src=x>", ""]);
         let with = |f: Finding, after: &[String]| {
             let mut r = review(vec![f.clone()]);
-            r.exact_fixes = vec![FindingFix { finding_id: f.id.clone(), fix: Some(ExactFix { first: 3, last: 4, before: l(&["a", "b"]), after: after.to_vec() }), dropped: None }];
+            r.exact_fixes = vec![FindingFix { finding_id: f.id.clone(), outcome: Ok(ExactFix { first: 3, last: 4, before: l(&["a", "b"]), after: after.to_vec() }) }];
             draft(&r).comments.remove(0)
         };
         let f = Finding { suggestion: Some(text_of(&nasty)), ..finding("f-1", Severity::Major, Some(Verdict::Confirmed)) };
@@ -1038,6 +1045,13 @@ mod tests {
         assert!(sent.ends_with(&format!("One-click fix for lines 3 to 4. Read it before you commit it:\n\n`````suggestion\n{}\n`````", nasty.join("\n"))), "{sent}");
         // In words it is what it was before there were blocks.
         assert!(c.in_prose().fix.is_none() && c.in_prose().body.ends_with(&suggested(&f).unwrap()), "{}", c.in_prose().body);
+        // A finding without words of its own: the block's text is the words.
+        for none in [None, Some("  ".to_string())] {
+            for (after, says) in [(l(&["one();"]), "Suggested fix for lines 3 to 4:\n\n```\none();\n```"), (l(&[]), "Suggested fix: delete lines 3 to 4."), (l(&[""]), "Suggested fix: leave lines 3 to 4 empty.")] {
+                let c = with(Finding { suggestion: none.clone(), ..f.clone() }, &after);
+                assert!(!c.body.contains("Suggested fix") && c.in_prose().body.ends_with(says), "{}", c.in_prose().body);
+            }
+        }
         // Words that say more than the block stay beside it.
         let c = with(Finding { suggestion: Some("Escape it, here and in the export.".into()), ..f.clone() }, &nasty);
         assert!(c.body.contains("here and in the export") && c.fix.as_ref().unwrap().prose.is_empty() && c.in_prose().body == c.body);

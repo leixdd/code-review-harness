@@ -25,8 +25,9 @@ fn plain(text: &str) -> String {
 /// What became of a finding's exact fix: the lines before and after in a
 /// fence they cannot end, or why it is not offered.
 fn exact_fix(x: &FindingFix) -> String {
-    let Some(fix) = &x.fix else {
-        return x.dropped.map(|d| format!("\nNo one-click fix: {}.\n", d.why())).unwrap_or_default();
+    let fix = match &x.outcome {
+        Ok(fix) => fix,
+        Err(why) => return format!("\nNo one-click fix: {}.\n", why.why()),
     };
     let marked = |mark: char, lines: &[String]| lines.iter().map(|l| format!("{mark}{l}\n")).collect::<String>();
     let text = marked('-', &fix.before) + &marked('+', &fix.after);
@@ -361,8 +362,8 @@ mod tests {
         let mut r = review(Status::Complete, vec![f("f-1"), f("f-2")], 0);
         assert!(!markdown(&r).contains("fix"));
         r.exact_fixes = vec![
-            FindingFix { finding_id: "f-1".into(), fix: Some(ExactFix { first: 3, last: 4, before: vec!["a".into(), "```".into()], after: vec!["b".into()] }), dropped: None },
-            FindingFix { finding_id: "f-2".into(), fix: None, dropped: Some(FixDropped::Secret) },
+            FindingFix { finding_id: "f-1".into(), outcome: Ok(ExactFix { first: 3, last: 4, before: vec!["a".into(), "```".into()], after: vec!["b".into()] }) },
+            FindingFix { finding_id: "f-2".into(), outcome: Err(FixDropped::Secret) },
         ];
         let md = markdown(&r);
         assert!(md.contains("\nExact fix for lines 3 to 4:\n\n````diff\n-a\n-```\n+b\n````\n") && md.contains("\nNo one-click fix: it holds what looks like a secret.\n"), "{md}");

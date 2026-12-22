@@ -3,7 +3,7 @@
 //! repository's files come from (`sources`) and its names and definitions
 //! (`symbols`), name patterns (`globs`), what a team turned down
 //! (`learnings`), comparing short texts by their words (`words`), an exact
-//! fix (`exact_fix`), and what a merge check says of a review
+//! fix (`exact_fix`), the characters a reader does not see (`unseen`), and what a merge check says of a review
 //! (`merge_check`).
 
 pub mod change_summary;
@@ -16,5 +16,6 @@ pub mod merge_check;
 pub mod sources;
 pub mod symbols;
 pub mod types;
+pub mod unseen;
 pub mod vulns;
 pub mod words;

@@ -3,7 +3,7 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{edit_fix, with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
+use crate::pipeline::{edit_fix, no_fix, with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
@@ -199,6 +199,9 @@ pub struct ReviewJson {
     pub posted_url: Option<String>,
     /// Why posting failed, as a sentence.
     pub post_error: Option<String>,
+    /// What GitHub would not take of the posted review and how it was
+    /// posted instead, as a sentence.
+    pub post_note: Option<String>,
     /// For a queued review shown alone: how many were queued before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_ahead: Option<i64>,
@@ -361,6 +364,7 @@ impl ReviewJson {
             posted_at: row.posted_at,
             posted_url: row.posted_url,
             post_error: row.post_error,
+            post_note: row.post_note,
             queued_ahead: None,
             waiting: None,
             limit_warning: None,
@@ -378,7 +382,7 @@ impl ReviewJson {
             rules: review.as_ref().and_then(|r| r.rules.as_ref()).and_then(ReviewRules::line),
             change_summary: review.iter().filter(|_| full).find_map(|r| r.change_summary.as_ref().map(ChangeSummaryJson::of)),
             held_back: review.iter().filter(|_| full).flat_map(|r| &r.held_back).map(|h| HeldJson { finding_id: h.finding_id.clone(), why: h.reason.why(), posted_by_hand: h.posted_by_hand }).collect(),
-            exact_fixes: review.iter().filter(|_| full).flat_map(|r| &r.exact_fixes).map(|x| FixJson { finding_id: x.finding_id.clone(), fix: x.fix.clone(), not_offered: x.dropped.map(|d| d.why()) }).collect(),
+            exact_fixes: review.iter().filter(|_| full).flat_map(|r| &r.exact_fixes).map(|x| FixJson { finding_id: x.finding_id.clone(), fix: x.fix().cloned(), not_offered: x.dropped().map(|d| d.why()) }).collect(),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -1224,7 +1228,10 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             let mut c = c.clone();
             c.body = e.body.clone();
             match &e.fix {
-                None | Some(EditedFix::OneClick { text: None }) => {}
+                None => {}
+                // As drafted: only where one was drafted.
+                Some(EditedFix::OneClick { text: None }) if c.fix.is_some() => {}
+                Some(EditedFix::OneClick { text: None }) => return Err(no_fix(&c)),
                 Some(EditedFix::OneClick { text: Some(text) }) => c.fix = Some(edit_fix(&c, text)?),
                 Some(EditedFix::Prose) => c = c.in_prose(),
                 Some(EditedFix::LeaveOut) => c.fix = None,
@@ -1661,6 +1668,7 @@ mod tests {
             posted_at: None,
             posted_url: None,
             post_error: None,
+            post_note: None,
             follows: None,
             since_sha: None,
         }
@@ -2221,6 +2229,24 @@ mod tests {
         assert!(apply_edit(draft(), Some(PostEdit { change_summary: Some(None), ..PostEdit::default() })).is_ok());
     }
 
+    /// The page writes out, in the lines there now, exactly what is refused.
+    #[test]
+    fn the_pages_list_of_characters_not_seen_is_the_shared_one() {
+        let js = include_str!("ui/web/exact-fix.js");
+        let list = js.split("const HIDDEN = /[").nth(1).and_then(|s| s.split("/gu;").next()).unwrap().replace("]|[", "");
+        let mut chars = list.trim_end_matches(']').split("\\u").skip(1).collect::<Vec<_>>().into_iter().peekable();
+        let mut shown = std::collections::BTreeSet::new();
+        while let Some(one) = chars.next() {
+            let (hex, range) = (one.trim_matches(['{', '}', '-']), one.ends_with('-'));
+            let from = u32::from_str_radix(hex, 16).unwrap();
+            let to = if range { u32::from_str_radix(chars.next().unwrap().trim_matches(['{', '}']), 16).unwrap() } else { from };
+            shown.extend(from..=to);
+        }
+        // A line break and a tab are not written out: the page has lines.
+        let ours = (0..=0x10FFFF).filter(|n| *n != 0x0A && char::from_u32(*n).is_some_and(crate::shared::unseen::unseen)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ours.symmetric_difference(&shown).map(|n| format!("{n:X}")).collect::<Vec<_>>(), Vec::<String>::new());
+    }
+
     #[test]
     fn a_one_click_block_is_posted_as_drafted_edited_in_words_or_left_out() {
         use crate::pipeline::DraftFix;
@@ -2238,6 +2264,11 @@ mod tests {
         for drafted in [serde_json::Value::Null, serde_json::json!({"as": "one_click"})] {
             let c = edit(drafted).unwrap();
             assert_eq!((c.body.as_str(), c.fix), ("Mine", Some(fix.clone())));
+        }
+        // Never one where none was drafted, with a text or without.
+        for fix in [serde_json::json!({"as": "one_click", "text": "x"}), serde_json::json!({"as": "one_click"})] {
+            let edit = serde_json::from_value(serde_json::json!({"comments": [{"finding_id": "f-1", "body": "Mine", "fix": fix}]})).unwrap();
+            assert_eq!(apply_edit(draft(), Some(edit)).unwrap_err(), "f-1 has no one-click fix to edit.");
         }
         // Its text only: the lines are the draft's.
         assert_eq!(edit(serde_json::json!({"as": "one_click", "text": "c\n"})).unwrap().fix, Some(DraftFix { text: "c".into(), ..fix.clone() }));

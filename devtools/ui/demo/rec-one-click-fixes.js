@@ -89,7 +89,9 @@ const CURSOR = () => {
     await click(box);
     await pause(1800);
     await click(p.locator("button", { hasText: "Save rules" }));
-    await p.waitForFunction(() => ["Saved.", "Nothing to save."].includes(document.querySelector(".rules-status").textContent));
+    await p.waitForFunction(() => !["", "Saving…"].includes(document.querySelector(".rules-status").textContent));
+    const saved = await p.locator(".rules-status").textContent();
+    if (!["Saved.", "Nothing to save."].includes(saved)) throw new Error("The rules were not saved: " + saved);
     await pause(1800);
 
     if (review) {

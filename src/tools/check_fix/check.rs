@@ -1,7 +1,8 @@
+use super::address::brings_in;
 use super::paths::refused;
 use crate::shared::exact_fix::{lines_of, ExactFix, FixDropped, ProposedFix};
 use crate::shared::types::DiffFile;
-use std::collections::BTreeMap;
+use crate::shared::unseen::unseen;
 
 /// The most lines a fix may replace, and may put in their place: what a
 /// person reads whole before pressing the button.
@@ -13,10 +14,11 @@ const REDACTED: &str = "[REDACTED]";
 
 /// Whether the fix `p` proposed for the finding on `line` of `path` may be
 /// offered. The lines it replaces are taken from `files` (the diff as
-/// reviewed, redacted), never from the proposal. `unfit`: what
-/// `unfit_files` says of the file.
-pub fn check(p: &ProposedFix, path: &str, line: u32, files: &[DiffFile], unfit: Option<FixDropped>, has_secret: &dyn Fn(&[String]) -> bool) -> Result<ExactFix, FixDropped> {
-    if let Some(why) = refused(path).or(unfit) {
+/// reviewed, redacted), never from the proposal. `plain`: the
+/// file is lines of text ended by a line break (no Windows line endings,
+/// which a block would not put back, no symbolic link, no submodule).
+pub fn check(p: &ProposedFix, path: &str, line: u32, files: &[DiffFile], plain: bool, has_secret: &dyn Fn(&[String]) -> bool) -> Result<ExactFix, FixDropped> {
+    if let Some(why) = refused(path).or((!plain).then_some(FixDropped::LineEndings)) {
         return Err(why);
     }
     if p.first == 0 || p.last < p.first {
@@ -57,7 +59,7 @@ pub fn check_text(path: &str, before: &[String], after: &[String], has_secret: &
     if after.len() > MAX_FIX_LINES || after.iter().map(|l| l.chars().count() + 1).sum::<usize>() > MAX_FIX_CHARS {
         return Err(FixDropped::TooLong);
     }
-    if after.iter().flat_map(|l| l.chars()).any(hidden) {
+    if after.iter().flat_map(|l| l.chars()).any(unseen) {
         return Err(FixDropped::HiddenCharacters);
     }
     if has_secret(after) {
@@ -69,21 +71,10 @@ pub fn check_text(path: &str, before: &[String], after: &[String], has_secret: &
     if not_code(path, before, after) {
         return Err(FixDropped::NotCode);
     }
-    if new_address(before, after) {
+    if brings_in(path, before, after) {
         return Err(FixDropped::NewAddress);
     }
     Ok(())
-}
-
-/// A character a reader does not see, or that shows the text in another
-/// order than it is in: controls (a tab is fine), format and bidirectional
-/// marks, fillers, variation selectors, tags, and spaces that are not the
-/// space.
-fn hidden(c: char) -> bool {
-    (c.is_control() && c != '\t')
-        || matches!(c as u32,
-            0xA0 | 0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x1680 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x2000..=0x200F | 0x2028..=0x202F | 0x205F..=0x206F
-            | 0x2800 | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
 /// The marks tools put in the files they write.
@@ -133,46 +124,6 @@ fn not_code(path: &str, before: &[String], after: &[String]) -> bool {
     is[0].trim_start().starts_with("```") || (is.iter().all(|l| comment(l)) && was.iter().any(|l| !comment(l)))
 }
 
-/// Whether the new lines name a web address whose host the old ones do
-/// not, or a download command: a small fix hardly ever needs one, and a
-/// planted one often does.
-fn new_address(before: &[String], after: &[String]) -> bool {
-    let hosts = |lines: &[String]| -> Vec<String> {
-        let text = lines.join("\n").to_lowercase();
-        let host = |rest: &str| rest.chars().take_while(|c| !c.is_whitespace() && !"/\"'`()<>,;\\?#".contains(*c)).collect::<String>();
-        let schemes = text.match_indices("://").map(|(i, m)| host(&text[i + m.len()..]));
-        let bare = text.match_indices("www.").map(|(i, _)| host(&text[i..]));
-        schemes.chain(bare).collect()
-    };
-    let downloads = |lines: &[String]| lines.iter().flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '-')).any(|w| ["curl", "wget", "invoke-webrequest"].contains(&w.to_lowercase().as_str()));
-    let had = hosts(before);
-    (downloads(after) && !downloads(before)) || hosts(after).iter().any(|h| !had.contains(h))
-}
-
-/// The files of a raw diff whose lines are not simply text ended by a line
-/// break, with why: Windows line endings, which reading the diff takes off
-/// and a block would not put back, and links, whose one line is a target.
-pub fn unfit_files(diff: &str) -> BTreeMap<String, FixDropped> {
-    let mut out = BTreeMap::new();
-    let (mut path, mut link) = (String::new(), false);
-    for line in diff.split('\n') {
-        if line.starts_with("diff --git ") {
-            (path, link) = (String::new(), false);
-        } else if (line.starts_with("new file mode ") || line.starts_with("new mode ") || line.starts_with("index ")) && [" 120000", " 160000"].iter().any(|m| line.trim_end().ends_with(m)) {
-            link = true;
-        } else if let Some(p) = line.strip_prefix("+++ ") {
-            let p = p.split('\t').next().unwrap_or(p).trim().trim_matches('"');
-            path = p.strip_prefix("b/").unwrap_or(p).to_string();
-            if link {
-                out.insert(path.clone(), FixDropped::LineEndings);
-            }
-        } else if line.ends_with('\r') && line.starts_with(['+', ' ']) && !path.is_empty() {
-            out.insert(path.clone(), FixDropped::LineEndings);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,7 +149,7 @@ mod tests {
     }
 
     fn run(first: u32, last: u32, text: &str) -> Result<ExactFix, FixDropped> {
-        check(&ProposedFix { first, last, replacement: text.into() }, "src/a.ts", 11, &files(), None, &secret)
+        check(&ProposedFix { first, last, replacement: text.into() }, "src/a.ts", 11, &files(), true, &secret)
     }
 
     #[test]
@@ -231,6 +182,7 @@ mod tests {
             (11, 11, "  key(\"AKIAxxxx\")", Secret),
             (11, 11, "  if (id === 1) { /* \u{202E} */", HiddenCharacters),
             (11, 11, "  if (id\u{200B} === 1) {", HiddenCharacters),
+            (11, 11, "  if (id\u{3000}=== 1) {", HiddenCharacters),
             (11, 11, "  if (id === 1) {\r\n", HiddenCharacters),
             (11, 11, "  ...", NotCode),
             (11, 11, "  // ... rest of the function", NotCode),
@@ -244,11 +196,11 @@ mod tests {
             assert_eq!(run(first, last, text), Err(why), "{first}-{last} {text:?}");
         }
         let one = ProposedFix { first: 11, last: 11, replacement: "x".into() };
-        assert_eq!(check(&one, "src/a.ts", 11, &files(), Some(LineEndings), &secret), Err(LineEndings));
-        assert_eq!(check(&one, "src/other.ts", 11, &files(), None, &secret), Err(NotInOneHunk));
+        assert_eq!(check(&one, "src/a.ts", 11, &files(), false, &secret), Err(LineEndings));
+        assert_eq!(check(&one, "src/other.ts", 11, &files(), true, &secret), Err(NotInOneHunk));
         let mut f = files();
         f[0].hunks[1].lines[0].text = "// Code generated by x. DO NOT EDIT.".into();
-        assert_eq!(check(&one, "src/a.ts", 11, &f, None, &secret), Err(GeneratedFile));
+        assert_eq!(check(&one, "src/a.ts", 11, &f, true, &secret), Err(GeneratedFile));
         // The largest numbers do not overflow.
         assert_eq!(run(1, u32::MAX, "x"), Err(TooLong));
     }
@@ -261,11 +213,5 @@ mod tests {
         assert_eq!(check_text(".github/workflows/x.yml", &l("a"), &l("b"), &secret), Err(ProtectedFile));
         // In Markdown a heading and a fence are the text itself.
         assert_eq!(check_text("a.md", &l("words"), &l("# Words"), &secret), Ok(()));
-    }
-
-    #[test]
-    fn windows_line_endings_and_links_are_told_from_the_raw_diff() {
-        let diff = "diff --git a/w.ts b/w.ts\n--- a/w.ts\n+++ b/w.ts\n@@ -1 +1 @@\n-a\r\n+b\r\ndiff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+/etc/passwd\ndiff --git a/u.ts b/u.ts\nindex 1..2 100644\n--- a/u.ts\n+++ b/u.ts\n@@ -1 +1 @@\n-a\r\n+b\n";
-        assert_eq!(unfit_files(diff).into_keys().collect::<Vec<_>>(), ["l", "w.ts"]);
     }
 }

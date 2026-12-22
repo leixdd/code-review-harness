@@ -15,10 +15,26 @@ pub struct Posted {
     /// False when the host refused the line comments and they went into
     /// the summary instead.
     pub inline: bool,
-    /// Fixes posted as blocks the author applies with one click.
+    /// Fixes posted as blocks the author applies with one click. (Absent
+    /// in a record written before there were any.)
+    #[serde(default)]
     pub one_click: u32,
     /// The host refused the review with them, so each fix is in words only.
+    #[serde(default)]
     pub one_click_refused: bool,
+}
+
+impl Posted {
+    /// What the host would not take and how it was posted instead, in a
+    /// sentence; `None` when it took the review as drafted.
+    pub fn note(&self) -> Option<&'static str> {
+        match (self.inline, self.one_click_refused) {
+            (true, false) => None,
+            (true, true) => Some("GitHub would not take the one-click fixes, so every fix was posted in words."),
+            (false, false) => Some("GitHub would not take the comments on their lines, so they were posted in the summary."),
+            (false, true) => Some("GitHub would not take the one-click fixes or the comments on their lines, so everything was posted in the summary, the fixes in words."),
+        }
+    }
 }
 
 fn cut(text: String) -> String {
@@ -123,6 +139,15 @@ mod tests {
         assert_eq!(posted.len(), 1);
         assert_eq!((posted[0].commit_id.as_str(), posted[0].body.as_str()), ("h1", draft().body.as_str()));
         assert_eq!(posted[0].comments, [InlineComment { path: "a.ts".into(), start_line: None, line: 3, body: "**MAJOR**: x".into() }]);
+    }
+
+    #[test]
+    fn a_record_from_before_one_click_fixes_loads_and_what_was_refused_is_said() {
+        let old: Posted = serde_json::from_str(r#"{"html_url": "u", "inline": true}"#).unwrap();
+        assert_eq!(old, Posted { html_url: "u".into(), inline: true, one_click: 0, one_click_refused: false });
+        assert_eq!(old.note(), None);
+        let note = |inline, one_click_refused| Posted { inline, one_click_refused, ..old.clone() }.note().unwrap();
+        assert!(note(true, true).contains("every fix was posted in words") && note(false, false).contains("in the summary") && note(false, true).contains("the fixes in words"));
     }
 
     #[test]

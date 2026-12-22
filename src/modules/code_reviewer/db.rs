@@ -33,6 +33,8 @@ pub struct ReviewRow {
     pub posted_at: Option<DateTime<Utc>>,
     pub posted_url: Option<String>,
     pub post_error: Option<String>,
+    /// What GitHub would not take of the posted review, in a sentence.
+    pub post_note: Option<String>,
     /// The earlier review a follow-up follows, and the head it covered.
     pub follows: Option<Uuid>,
     pub since_sha: Option<String>,
@@ -40,7 +42,7 @@ pub struct ReviewRow {
 
 macro_rules! columns {
     () => {
-        "id, status, stage, progress, request, result, usage, prompts, error, created_at, started_at, finished_at, repository_id, pr_number, head_sha, trigger, post, posted_at, posted_url, post_error, follows, since_sha"
+        "id, status, stage, progress, request, result, usage, prompts, error, created_at, started_at, finished_at, repository_id, pr_number, head_sha, trigger, post, posted_at, posted_url, post_error, post_note, follows, since_sha"
     };
 }
 
@@ -511,6 +513,8 @@ pub async fn set_progress(pool: &PgPool, id: Uuid, progress: &Progress) -> sqlx:
 #[derive(Debug, Default)]
 pub struct Posting<'a> {
     pub url: Option<&'a str>,
+    /// What GitHub would not take of it (`Posted::note`).
+    pub note: Option<&'a str>,
     pub error: Option<&'a str>,
 }
 
@@ -520,7 +524,7 @@ pub struct Posting<'a> {
 pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, prompts: &PromptsUsed, head_sha: Option<&str>, posting: Posting<'_>) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE reviews SET status = 'done', stage = NULL, finished_at = now(), result = $2, usage = $3, prompts = $4,
-             head_sha = COALESCE($5, head_sha), posted_url = $6, posted_at = CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, post_error = $7
+             head_sha = COALESCE($5, head_sha), posted_url = $6, posted_at = CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, post_error = $7, post_note = $8
          WHERE id = $1",
     )
     .bind(id)
@@ -530,6 +534,7 @@ pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, pro
     .bind(head_sha)
     .bind(posting.url)
     .bind(posting.error)
+    .bind(posting.note)
     .execute(pool)
     .await
     .map(|_| ())
@@ -538,15 +543,17 @@ pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, pro
 /// A review posted after it finished. Only one not yet posted is changed;
 /// false when it had been. `held_back`: the review's held-back findings
 /// with those the person ticked marked, when any was, written with it.
-pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str, held_back: Option<&[HeldFinding]>) -> sqlx::Result<bool> {
+/// `note`: what GitHub would not take of it (`Posted::note`).
+pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str, note: Option<&str>, held_back: Option<&[HeldFinding]>) -> sqlx::Result<bool> {
     Ok(sqlx::query(
-        "UPDATE reviews SET posted_at = now(), posted_url = $2, post_error = NULL,
+        "UPDATE reviews SET posted_at = now(), posted_url = $2, post_error = NULL, post_note = $4,
                 result = CASE WHEN $3::jsonb IS NULL THEN result ELSE jsonb_set(result, '{held_back}', $3::jsonb) END
          WHERE id = $1 AND posted_at IS NULL",
     )
         .bind(id)
         .bind(url)
         .bind(held_back.map(Json))
+        .bind(note)
         .execute(pool)
         .await?
         .rows_affected()
@@ -1057,8 +1064,8 @@ mod tests {
             assert!(sqlx::query("UPDATE repositories SET min_severity = 'blocker' WHERE id = $1").bind(id).execute(&pool).await.is_err());
             finish_at(&pool, review.id, &sha('a')).await;
             let held = [HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::BelowSeverity { minimum: Severity::Critical }, posted_by_hand: true }];
-            assert!(set_posted(&pool, review.id, "https://x/1", Some(&held)).await.unwrap());
-            assert!(!set_posted(&pool, review.id, "https://x/2", None).await.unwrap());
+            assert!(set_posted(&pool, review.id, "https://x/1", Some("Said."), Some(&held)).await.unwrap());
+            assert!(!set_posted(&pool, review.id, "https://x/2", None, None).await.unwrap());
             assert_eq!(get(&pool, review.id).await.unwrap().unwrap().result.unwrap().0.held_back, held);
             // Of no connected repository: no rules.
             sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&pool).await.unwrap();

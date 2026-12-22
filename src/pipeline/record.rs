@@ -325,7 +325,7 @@ fn with_ticked(draft: super::Draft, review: &Review) -> Vec<super::DraftComment>
 /// the last line of its one-click block when it was posted with one
 /// (whether it was is not stored).
 fn at_lines(review: &Review, c: super::DraftComment) -> Vec<(String, String, u32)> {
-    let block = review.exact_fix(&c.finding_id).and_then(|x| x.fix.as_ref()).map(|f| f.last).filter(|l| *l != c.line);
+    let block = review.exact_fix(&c.finding_id).and_then(|x| x.fix()).map(|f| f.last).filter(|l| *l != c.line);
     std::iter::once(c.line).chain(block).map(|line| (c.finding_id.clone(), c.path.clone(), line)).collect()
 }
 
