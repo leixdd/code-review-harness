@@ -215,10 +215,11 @@ fn matched(review: &Review, listed: &[ReviewComment]) -> Vec<(i64, String)> {
     let drafted = posted_lines(review);
     let mut out: Vec<(i64, String)> = Vec::new();
     for c in listed.iter().filter(|c| c.in_reply_to.is_none()) {
-        let here: Vec<_> = drafted.iter().filter(|d| d.path == c.path && Some(d.line) == c.line).collect();
+        let here: Vec<_> = drafted.iter().filter(|d| d.path == c.path && (Some(d.line) == c.line || d.fix.as_ref().is_some_and(|f| Some(f.last) == c.line))).collect();
         let found = match here[..] {
             [one] => Some(one),
-            _ => here.iter().find(|d| d.body.trim().replace("\r\n", "\n") == c.body.trim().replace("\r\n", "\n")).copied(),
+            // The words come first, whether or not a one-click block follows.
+            _ => here.iter().filter(|d| !d.body.trim().is_empty() && c.body.trim().replace("\r\n", "\n").starts_with(d.body.trim())).max_by_key(|d| d.body.len()).copied(),
         };
         if let Some(d) = found {
             out.push((c.id, d.finding_id.clone()));
@@ -897,6 +898,18 @@ mod tests {
         assert_eq!(said.iter().map(|s| (s.ours, s.to_answer, s.text.as_str())).collect::<Vec<_>>(), [(true, false, "finding"), (true, false, "before"), (false, true, "why?")]);
         assert!(to_show(&Thread { resolved: true, ..t.clone() }, &row, &[5]).is_err());
         assert!(to_show(&Thread { messages: vec![m(5, "finding")], ..t }, &row, &[5]).is_err());
+    }
+
+    #[test]
+    fn a_posted_comment_is_known_by_its_line_and_two_on_one_line_by_their_words() {
+        let finding = |id: &str, line: u32, title: &str| json!({"id": id, "file": "a.rs", "line": line, "severity": "major", "title": title, "comment": "c", "suggestion": null, "source": "review-changes"});
+        let review: Review = serde_json::from_value(json!({"status": "complete", "scope": "s", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null}, "findings": [finding("f-1", 2, "One"), finding("f-2", 5, "Two"), finding("f-3", 5, "Two of them")]})).unwrap();
+        let body = |id: &str| posted_lines(&review).into_iter().find(|d| d.finding_id == id).unwrap().body;
+        let c = |id: i64, line: u32, body: String| ReviewComment { id, in_reply_to: None, pull: 1, path: "a.rs".into(), line: Some(line), body, author: "ann".into(), author_is_bot: false, association: "OWNER".into(), html_url: String::new(), created_at: Utc::now(), updated_at: Utc::now() };
+        // Edited before posting; with a block after the words; nobody's of ours.
+        let listed = [c(1, 2, "Edited by a person".into()), c(2, 5, format!("{}\r\n\r\nOne-click fix", body("f-3"))), c(3, 5, body("f-2")), c(4, 9, body("f-1"))];
+        assert_eq!(matched(&review, &listed), [(1, "f-1".to_string()), (2, "f-3".into()), (3, "f-2".into())]);
     }
 
     /// GitHub and the model, in one: `o/r` with pull request #1 by ann, whose

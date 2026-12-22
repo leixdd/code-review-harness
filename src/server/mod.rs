@@ -378,7 +378,10 @@ fn auto_gate(costs: Arc<costs::CostsState>) -> code_reviewer::AutoGate {
 fn connected_for_guidelines(pool: sqlx::PgPool) -> guidelines::Connected {
     Arc::new(move || {
         let pool = pool.clone();
-        Box::pin(async move { Ok(code_reviewer::connected_repositories(&pool).await?) })
+        Box::pin(async move {
+            let list = code_reviewer::connected_fixes(&pool).await?;
+            Ok(list.into_iter().map(|(full_name, one_click_fixes)| guidelines::Repository { full_name, one_click_fixes }).collect())
+        })
     })
 }
 

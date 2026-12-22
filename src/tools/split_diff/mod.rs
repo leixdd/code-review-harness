@@ -10,7 +10,7 @@
 mod parse;
 mod plan;
 
-pub use parse::parse;
+pub use parse::{parse, parse_whole};
 pub use plan::{plan, Plan, DEFAULT_BATCH_CHARS};
 
 use crate::shared::types::Material;

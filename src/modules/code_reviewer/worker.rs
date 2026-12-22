@@ -225,8 +225,8 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
                     Ok(Ok(())) => {
                         let posted = post_now(state, id, &done.review, pull).await;
-                        if let Ok(url) = &posted {
-                            (state.automatic)("review.posted", format!("review {id}"), url.clone()).await;
+                        if let Ok(p) = &posted {
+                            (state.automatic)("review.posted", format!("review {id}"), p.html_url.clone()).await;
                         }
                         Some(posted)
                     }
@@ -239,8 +239,8 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 _ => None,
             };
             let posting = match &posted {
-                Some(Ok(url)) => db::Posting { url: Some(url), error: None },
-                Some(Err(e)) => db::Posting { url: None, error: Some(e) },
+                Some(Ok(p)) => db::Posting { url: Some(&p.html_url), note: p.note(), error: None },
+                Some(Err(e)) => db::Posting { error: Some(e), ..db::Posting::default() },
                 None => db::Posting::default(),
             };
             ended.push(("review.finished", notify::finished(id, &stored, &done.review, posting.url)));
@@ -321,8 +321,8 @@ fn refused_for_good(ran: Ran) -> Ran {
 }
 
 /// Posts a finished review as drafted, off the async runtime. The posted
-/// review's address, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<String, String> {
+/// review, or why it could not be posted, as a sentence.
+async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
     let mut draft = pipeline::draft(review);
     // Not those found again on changed lines: they count again from now on.
     let again = |r: &str, f: &str| review.follow_up.iter().flat_map(|u| &u.already_reported).any(|s| s.lines_changed && s.review_id == r && s.earlier_id == f);
@@ -336,10 +336,10 @@ async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared:
     let (config, pull) = (state.config.clone(), pull.clone());
     match tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await {
         Ok(Ok(posted)) => {
-            if !posted.inline {
-                eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+            if let Some(note) = posted.note() {
+                eprintln!("posted {}: {note}", posted.html_url);
             }
-            Ok(posted.html_url)
+            Ok(posted)
         }
         Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
         Err(e) => Err(format!("Posting to the pull request stopped unexpectedly: {e}")),

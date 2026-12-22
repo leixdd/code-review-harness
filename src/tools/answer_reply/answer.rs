@@ -5,6 +5,7 @@ use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed_within, json_object, Ask, ChatModel, Classifier, Part};
 use crate::platform::usage::{ChatUsage, ClassifierUsage};
 use crate::shared::types::{neutralise_tag, Finding};
+use crate::shared::unseen::cleared;
 use anyhow::{bail, Result};
 
 /// The last messages of a thread shown, and the most of each.
@@ -181,7 +182,7 @@ fn parse(reply: &str, asked: &Asked) -> Result<Answered> {
         Some("nothing") => return Ok(Answered { decision: Decision::Nothing, text: String::new(), evidence: None }),
         _ => bail!("the reply has no \"decision\" of answer, withdraw or nothing"),
     };
-    let text: String = v["text"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control() || *c == '\n').collect();
+    let text: String = cleared(v["text"].as_str().unwrap_or("")).trim().to_string();
     if text.is_empty() {
         bail!("the reply has no \"text\"");
     }

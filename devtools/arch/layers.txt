@@ -29,6 +29,8 @@ shared/symbols 1       # a repository's names and definitions: Symbol, Index, Sy
 shared/globs 1         # name patterns for branches and paths: Globs
 shared/change_summary 1  # a short summary of a change as a review keeps it, and its words
 shared/threads 1       # the conversation under a line comment of a pull request
+shared/unseen 1        # the characters a reader does not see: one list, taken out of prose, refused in a fix
+shared/exact_fix 1      # an exact fix: its lines, what became of it, why one is not offered
 shared/merge_check 1   # what a commit status says of a review: which findings count, the state, the words
 
 # 2. Tools (src/tools/<tool>/): one job each.
@@ -40,6 +42,7 @@ tools/scan_secrets 2     # find and redact secrets in added lines
 tools/scan_dependencies 2  # known vulnerabilities in the dependencies a change adds
 tools/review_changes 2   # the chat model reviews a batch
 tools/check_finding 2    # the decision model (or the chat model) checks a finding
+tools/check_fix 2        # whether an exact fix may be offered with one click
 tools/estimate 2         # what a review will cost
 tools/report 2           # a review as Markdown
 tools/list_pull_requests 2  # a repository's pull requests open for review
@@ -74,6 +77,8 @@ pipeline/summary 3   # the summary of the change: what it is given, the one call
 pipeline/reply 3     # a reply to a review comment: what the model is given, the second look, the words posted
 pipeline/reply_cases 3  # tests only: the replies' own cases
 pipeline/summary_cases 3  # tests only: the summary's own cases
+pipeline/exact_fixes 3 # which exact fixes are asked for, kept and may be edited
+pipeline/fix_cases 3  # tests only: the exact fixes' own cases
 pipeline/record 3    # one review's record: counts, times, labels, no model text
 pipeline/jobs 3      # a model choice per job: provider, model, effort, base URL; the keys by where they are sent
 

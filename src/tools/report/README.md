@@ -13,6 +13,7 @@
 ## How it works
 
 - Findings come most serious first; the ones the check rejected are set apart under "Likely false positives".
+- An exact fix is shown as the lines before and after in a `diff` block, or why it is not offered with one click; one line counts them (decision 0042).
 - Everything that was not reviewed is listed with its reason.
 - Only a complete review with no findings reads as clean; an incomplete one says "This is not a clean result."
 - Text from a model or a repository is escaped so no viewer takes it for HTML.

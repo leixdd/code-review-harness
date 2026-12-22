@@ -10,7 +10,7 @@ import { field } from "./parts.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
-const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), answer_replies: Boolean(r.answer_replies) });
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), one_click_fixes: r.one_click_fixes !== false, answer_replies: Boolean(r.answer_replies) });
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));
@@ -59,6 +59,7 @@ export function rulesCard(id, first, saved) {
   const drafts = h("input", { id: "rules-drafts", type: "checkbox" });
   const bots = h("input", { id: "rules-bots", type: "checkbox", "aria-describedby": "rules-bots-help" });
   const summary = h("input", { id: "rules-summary", type: "checkbox", "aria-describedby": "rules-summary-help" });
+  const fixes = h("input", { id: "rules-fixes", type: "checkbox", "aria-describedby": "rules-fixes-help" });
   const replies = h("input", { id: "rules-replies", type: "checkbox", "aria-describedby": "rules-replies-help" });
   const severity = h("select", { id: "rules-severity", "aria-describedby": "rules-severity-help" },
     h("option", { value: "" }, "Post every finding"),
@@ -82,6 +83,7 @@ export function rulesCard(id, first, saved) {
     min_severity: severity.value || null,
     fail_check_at: check_at.value || null,
     summary: summary.checked,
+    one_click_fixes: fixes.checked,
     answer_replies: replies.checked,
   });
   // A check stricter than what is posted fails for findings the author
@@ -110,6 +112,7 @@ export function rulesCard(id, first, saved) {
     drafts.checked = server.skip_drafts;
     bots.checked = server.skip_bots;
     summary.checked = Boolean(server.summary);
+    fixes.checked = server.one_click_fixes !== false;
     replies.checked = Boolean(server.answer_replies);
     severity.value = minimum(server) || "";
     check_at.value = server.fail_check_at || "";
@@ -180,6 +183,7 @@ export function rulesCard(id, first, saved) {
       text(paths, "Paths to ignore", "One per line: dist/** for a folder, *.snap for a file name anywhere. Ignored files are listed as not reviewed; secrets and known vulnerabilities in them are still reported."),
       h("div", { class: "rules-severity" }, field("rules-severity", "Findings to post", severity)),
       h("p", { class: "help", id: "rules-severity-help" }, "Findings below this stay in the review and are held back from the pull request. Secrets and known vulnerabilities are always posted."),
+      check(fixes, "Offer one-click fixes", "A small, exact fix of a confirmed finding is posted as a block the author commits with one click; every other fix stays in words. Never in files that decide what runs, who may approve or what is installed. Read one before you commit it: a model wrote it."),
       check(summary, "Add a summary of the change", "A few sentences on what the pull request does and a line per file, at the top of the review and folded in its post. One more model call per review; it changes no finding. A follow-up summarises only its new commits, and none under 10 changed lines. Its model is chosen on the Settings page.")),
     h("fieldset", { class: "plain" },
       h("legend", { class: "rules-legend" }, "Replies"),

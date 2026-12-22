@@ -11,6 +11,7 @@
 //! findings means the code came back clean.
 
 pub mod evaluate;
+mod exact_fixes;
 mod follow_up;
 pub mod jobs;
 pub mod record;
@@ -18,6 +19,8 @@ pub mod reply;
 #[cfg(test)]
 mod reply_cases;
 mod summary;
+#[cfg(test)]
+mod fix_cases;
 #[cfg(test)]
 mod summary_cases;
 
@@ -637,7 +640,8 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, HeldComment, Posted, Section, MAX_SECTION_CHARS};
+pub use exact_fixes::{edit_fix, no_fix};
+pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, DraftFix, HeldComment, Posted, Section, MAX_SECTION_CHARS};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]
@@ -663,6 +667,8 @@ struct Prepared {
     follow: Option<follow_up::Pending>,
     /// What a summary of the change is written from, when one is asked for.
     summary: Option<summary::Input>,
+    /// Files whose lines no one-click fix can replace as they are.
+    not_plain: std::collections::BTreeSet<String>,
 }
 
 /// Where a review's files come from, for its context beyond the diff.
@@ -759,7 +765,7 @@ fn instructions_fingerprint(used: &PromptsUsed, g: &GuidelinesUsed) -> PromptsUs
 pub fn preview(config: &Config, stacks: &[crate::shared::types::Stack], repository: Option<&str>) -> Result<Preview> {
     let (prompts, stored) = instructions(config, repository)?;
     let (text, used) = guidelines::resolve_with(&prompts, None, None, stored.as_deref(), stacks, repository.is_some());
-    let (system, user) = review_changes::request(&prompts, &[], &text);
+    let (system, user) = review_changes::request_with_context(&prompts, &[], &text, None, exact_fixes::wanted(config.rules.as_ref()));
     let instructions = instructions_fingerprint(&prompts.used, &used).fingerprint;
     Ok(Preview { system, user, guidelines: used, instructions })
 }
@@ -817,7 +823,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
         }
     };
     on_fetched();
-    let mut files = split_diff::parse(&diff);
+    let (mut files, not_plain) = split_diff::parse_whole(&diff);
     // Before anything else sees the diff: what looks like a secret goes.
     let secrets = scan_secrets::scan_and_redact(&mut files, 1);
     if let Some(f) = &mut follow {
@@ -841,7 +847,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
     let ignore = config.rules.as_ref().map_or_else(Globs::none, |r| Globs::stored(&r.ignore_paths, globs::Kind::Path));
     let summary = wants_summary(config).then(|| summary::Input::new(&files, &ignore, follow.as_ref().and_then(follow_up::Pending::since)));
     let plan = split_diff::plan(files, config.batch_chars, &ignore);
-    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary })
+    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary, not_plain })
 }
 
 /// The files a review's context is read from: the ones given (the tests'
@@ -1008,7 +1014,7 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
         .enumerate()
         .map(|(i, b)| {
             let c = context.as_ref().and_then(|c| c.per_batch[i].as_deref());
-            let (system, user) = review_changes::request_with_context(&prompts, b, &p.guidelines, c);
+            let (system, user) = review_changes::request_with_context(&prompts, b, &p.guidelines, c, exact_fixes::wanted(config.rules.as_ref()));
             system.len() + user.len()
         })
         .collect();
@@ -1054,7 +1060,7 @@ pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> R
     let Some(first) = p.plan.batches.first() else { return Ok(format!("No review request would be sent: the diff holds no reviewable changes.\n{summary}")) };
     let context = preview_context(&p, config, host);
     let c = context.as_ref().and_then(|c| c.per_batch[0].as_deref());
-    let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c);
+    let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c, exact_fixes::wanted(config.rules.as_ref()));
     let said = context.map(|c| format!(" {}", c.used.line())).unwrap_or_default();
     let fingerprint = instructions_fingerprint(&prompts.used, &p.guidelines_used).fingerprint;
     Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n{summary}", p.plan.batches.len()))
@@ -1259,7 +1265,7 @@ fn review_prepared<'s>(
         usage.stages.insert(stage.to_string(), clock.elapsed().as_secs_f64());
         clock = Instant::now();
     };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary: _ } = prepared;
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary: _, not_plain } = prepared;
 
     let mut findings = secrets;
     let mut skipped = plan.skipped;
@@ -1323,6 +1329,8 @@ fn review_prepared<'s>(
     on_stage(Stage::Reviewing);
     let total = plan.batches.len();
     let mut dropped = 0;
+    let ask_fixes = exact_fixes::wanted(config.rules.as_ref());
+    let mut proposed = exact_fixes::Proposed::new();
     let mut answered = 0;
     let mut done = 0;
     for (g, group) in plan.batches.chunks(BATCHES_AT_ONCE).enumerate() {
@@ -1336,7 +1344,7 @@ fn review_prepared<'s>(
                     let batch_context = context.as_ref().and_then(|c| c.per_batch.get(n)).and_then(|c| c.as_deref());
                     s.spawn(move || {
                         let mut used = ChatUsage::default();
-                        let r = review_changes::review_with_context(llm, prompts, batch, guidelines, batch_context, 0, &mut used);
+                        let r = review_changes::review_with_context(llm, prompts, batch, guidelines, batch_context, ask_fixes, 0, &mut used);
                         (r, used)
                     })
                 })
@@ -1347,6 +1355,10 @@ fn review_prepared<'s>(
             usage.tool("review-changes").add(&used);
             match result {
                 Ok(reviewed) => {
+                    if ask_fixes {
+                        let from = findings.len();
+                        proposed.extend(reviewed.fixes.into_iter().map(|(n, fix)| (from + n, fix)));
+                    }
                     findings.extend(reviewed.findings);
                     dropped += reviewed.dropped;
                     answered += 1;
@@ -1368,6 +1380,8 @@ fn review_prepared<'s>(
     lap(usage, Stage::Reviewing.name());
 
     let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
+    // Which exact fixes may be offered: code decides, before the second look.
+    let mut fixes = exact_fixes::judge(proposed, &findings, &sent, &not_plain);
     if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
         on_stage(Stage::Checking);
         let mut used = CheckUsage::default();
@@ -1385,7 +1399,7 @@ fn review_prepared<'s>(
             (Some(RunContext { index: Some(index), .. }), Some(files)) => finding_contexts(&findings, &sent, index, files),
             _ => Contexts::new(),
         };
-        check_finding::check_all_with_context(with, prompts, &decision, &mut findings, &sent, review_changes::SOURCE, &contexts, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
+        check_finding::check_all_beside(with, prompts, &decision, &mut findings, &sent, review_changes::SOURCE, &contexts, &exact_fixes::for_the_check(&fixes), &mut used, &|done, total| on_progress(Progress::Check { done, total }));
         match with {
             CheckWith::Decision(_) => {
                 usage.classifier_model = config.classifier.model.clone();
@@ -1396,6 +1410,7 @@ fn review_prepared<'s>(
         }
         lap(usage, Stage::Checking.name());
     }
+    exact_fixes::only_confirmed(&mut fixes, &findings);
 
     // A follow-up: which findings were reported before, which earlier lines changed.
     let follow_up = follow.map(|f| f.finish(&findings));
@@ -1472,6 +1487,7 @@ fn review_prepared<'s>(
         rules: config.rules.clone(),
         held_back,
         change_summary,
+        exact_fixes: fixes,
     };
     Ok((review, pull))
 }
@@ -2414,7 +2430,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         // guidelines `prepare` chooses for a pasted diff of this file.
         let stacks = detect_stack::detect(&["src/pay.ts"], &Manifests::default());
         let (guidelines, _) = guidelines::resolve(&prompts, None, None, &stacks, false);
-        let (_, expected_user) = review_changes::request(&prompts, &files, &guidelines);
+        let (_, expected_user) = review_changes::request_with_context(&prompts, &files, &guidelines, None, true);
         // Context off, with files: no stage, no record, the request as before.
         for (c, files) in [(Config { context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() }, Some(&Repo { fail: false } as &dyn SourceFiles)), (config(), None)] {
             let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };

@@ -11,6 +11,7 @@ use crate::pipeline;
 use crate::platform::prompts::Prompts;
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
+use crate::shared::types::ReviewRules;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -40,11 +41,16 @@ fn file(name: &str) -> Result<DefaultFile, ApiError> {
 }
 
 /// The connected repositories, or `None` when that is not known.
-async fn connected(state: &GuidelinesState) -> Result<Option<Vec<String>>, ApiError> {
+async fn repositories(state: &GuidelinesState) -> Result<Option<Vec<super::Repository>>, ApiError> {
     match &state.connected {
         Some(f) => f().await.map(Some).map_err(|e| ApiError::internal("reading the connected repositories", format!("{e:#}"))),
         None => Ok(None),
     }
+}
+
+/// Their names.
+async fn connected(state: &GuidelinesState) -> Result<Option<Vec<String>>, ApiError> {
+    Ok(repositories(state).await?.map(|l| l.into_iter().map(|r| r.full_name).collect()))
 }
 
 fn is_connected(list: &Option<Vec<String>>, repository: &str) -> Option<bool> {
@@ -204,12 +210,19 @@ pub async fn preview(State(state): AppState, Query(q): Query<HashMap<String, Str
             return Err(ApiError::bad_request(format!("\"{r}\" is not a repository's full name (owner/name).")));
         }
     }
-    let config = state.config.clone();
+    // A repository's request asks for one-click fixes as its rules say; one
+    // that is not connected, and a pasted diff, as a review of it would.
+    let one_click_fixes = match &repository {
+        Some(name) => repositories(&state).await?.and_then(|l| l.into_iter().find(|r| r.full_name.eq_ignore_ascii_case(name))).is_none_or(|r| r.one_click_fixes),
+        None => true,
+    };
+    let mut config = state.config.clone();
+    config.rules = Some(ReviewRules { one_click_fixes, ..ReviewRules::default() });
     let asked = repository.clone();
     let p = tokio::task::spawn_blocking(move || pipeline::preview(&config, &stacks, asked.as_deref()))
         .await
         .map_err(|e| ApiError::internal("building the preview", e))?
         .map_err(|e| ApiError::internal("building the preview", format!("{e:#}")))?;
     let note = repository.as_ref().map(|r| format!("If {r} has its own {} on its base branch, a review of it uses that file instead: the preview does not read the repository.", crate::config::guidelines::REPO_FILE));
-    Ok(Json(json!({"system": p.system, "user": p.user, "guidelines": p.guidelines, "instructions": p.instructions, "repository": repository, "note": note})))
+    Ok(Json(json!({"system": p.system, "user": p.user, "guidelines": p.guidelines, "instructions": p.instructions, "repository": repository, "note": note, "one_click_fixes": one_click_fixes})))
 }
