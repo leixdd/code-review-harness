@@ -24,6 +24,8 @@ export function drawAccounts(main) {
       const d = await get("/accounts");
       if (stopped) return;
       min = d.min_password;
+      password.minLength = min;
+      help.textContent = firstPassword();
       clear(list);
       if (d.notice) list.append(h("p", { class: "notice" }, "No account yet, so nobody signs in. " + d.notice));
       for (const a of d.accounts) list.append(row(a));
@@ -77,6 +79,8 @@ export function drawAccounts(main) {
       error.textContent = "";
       try {
         await del("/accounts/" + a.id);
+        // One's own: the sign-in went with it.
+        if (mine) return location.reload();
         said.textContent = `${a.name} is removed.`;
         load("acc-name");
       } catch (e) {
@@ -103,6 +107,8 @@ export function drawAccounts(main) {
   const name = h("input", { id: "acc-name", name: "new-account", type: "text", required: true, maxlength: "64", autocomplete: "off", autocapitalize: "none", spellcheck: "false" });
   const role = h("select", { id: "acc-role" }, roleOptions("viewer"));
   const password = newPassword("acc-password", min);
+  const firstPassword = () => passwordHelp(min) + " Tell it to them yourself, and ask them to change it.";
+  const help = h("span", {}, firstPassword());
   const addError = h("p", { class: "error", role: "alert" });
   async function add(event) {
     event.preventDefault();
@@ -126,7 +132,7 @@ export function drawAccounts(main) {
       h("div", { class: "fields" },
         field("acc-name", "Name", name, "Letters, digits and . _ - @ +"),
         field("acc-role", "Role", role)),
-      field("acc-password", "First password", password, passwordHelp(min) + " Tell it to them yourself, and ask them to change it."),
+      field("acc-password", "First password", password, help),
       addError,
       h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Add the account"))) : null);
   load();

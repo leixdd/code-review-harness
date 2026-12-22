@@ -467,6 +467,7 @@ pub async fn set_again(State(state): State<Arc<ReviewerState>>, note: Note, Path
     if commits.is_empty() {
         return Err(ApiError::bad_request("The merge check is off for this repository: say at which severity it fails in its review rules first."));
     }
+    note.happened();
     answer(&state, row.id, commits).await
 }
 

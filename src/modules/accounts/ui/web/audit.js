@@ -39,10 +39,16 @@ export function drawAudit(main) {
   const state = h("p", { class: "muted", role: "status" }, "Loading…");
   const more = h("button", { type: "button", class: "secondary", hidden: true, onclick: () => load(true) }, "Older entries");
 
+  // What the list shows: older entries are of the same filter, whatever is
+  // in the fields meanwhile.
+  let shown = new URLSearchParams();
   async function load(older) {
     const mine = ++asked;
-    const q = new URLSearchParams();
-    for (const [k, el] of [["who", who], ["action", action], ["about", about]]) if (el.value.trim()) q.set(k, el.value.trim());
+    if (!older) {
+      shown = new URLSearchParams();
+      for (const [k, el] of [["who", who], ["action", action], ["about", about]]) if (el.value.trim()) shown.set(k, el.value.trim());
+    }
+    const q = new URLSearchParams(shown);
     if (older && next) q.set("before", next);
     try {
       const d = await get("/audit?" + q);
@@ -65,7 +71,7 @@ export function drawAudit(main) {
     }
   }
 
-  const days = h("input", { id: "aud-days", type: "number", min: "1", max: "3650", step: "1", inputmode: "numeric", placeholder: "Keep everything" });
+  const days = h("input", { id: "aud-days", type: "number", min: "30", max: "3650", step: "1", inputmode: "numeric", placeholder: "Keep everything" });
   const kept = h("span", { class: "muted", role: "status" });
   const keptError = h("p", { class: "error", role: "alert" });
   let now = null;
@@ -77,7 +83,7 @@ export function drawAudit(main) {
     try {
       const d = await put("/audit/retention", { keep_days: n });
       now = d.keep_days;
-      kept.textContent = now === null ? "Saved: everything is kept." : `Saved. ${d.removed} older entr${d.removed === 1 ? "y" : "ies"} removed.`;
+      kept.textContent = now === null ? "Saved: everything is kept." : d.removed === null ? "Saved. The older entries could not be removed now; the server tries again every hour." : `Saved. ${d.removed} older entr${d.removed === 1 ? "y" : "ies"} removed.`;
       load();
     } catch (e) {
       keptError.textContent = e.message;
@@ -94,7 +100,7 @@ export function drawAudit(main) {
     h("div", { class: "actions" }, more),
     h("form", { class: "card acc-extra", onsubmit: keep },
       h("h2", {}, "How long entries are kept"),
-      h("div", { class: "field narrow" }, h("label", { for: "aud-days" }, "Days"), days, h("p", { class: "help" }, "Empty: everything is kept.")),
+      h("div", { class: "field narrow" }, h("label", { for: "aud-days" }, "Days"), days, h("p", { class: "help" }, "At least 30. Empty: everything is kept. Entries about this setting are never removed.")),
       keptError,
       h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), kept)));
   action.addEventListener("change", () => load());
@@ -102,7 +108,10 @@ export function drawAudit(main) {
   get("/audit/retention").then((d) => {
     now = d.keep_days;
     if (now !== null) days.value = now;
-  }).catch(() => {});
+  }).catch((e) => {
+    days.placeholder = "Not known";
+    keptError.textContent = "How long entries are kept could not be read: " + e.message;
+  });
   return () => {
     stopped = true;
   };

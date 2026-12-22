@@ -3,7 +3,8 @@
 Everything the reviewer does is behind this API, under `/api`. The web page in `web/` and `src/modules/*/ui/web/` is one front end of it and does nothing the API does not; another (a desktop app, a page served elsewhere) talks to the same routes. Run the server with `REVIEWER_WEB_DIR=none` (or `--web-dir none`) to serve only `/api`.
 
 - Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
-- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is `413 "The request is too large (over 4 MB). Review a smaller change."`
+- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}` for a signed-in caller; for anyone else it is the 401 of every other route. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is a 413 that says the limit: 16 KB for the accounts module's routes (`"The request is too large (over 16 KB)."`), a 4 MB diff for the code reviewer's (`"The request is too large (over 4 MB). Review a smaller change."`), 2 MB for the rest.
+- An address with characters a URL may not hold (a raw `<`, `>`, `"` or space: encode them, `%3C`) is a 400 with an empty body: it is refused before any route is looked at.
 - Every route needs a signed-in person with the role it names, once the server has an account ([Signing in](#signing-in)).
 - GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
 
@@ -11,7 +12,7 @@ Everything the reviewer does is behind this API, under `/api`. The web page in `
 
 The accounts module (decision 0036) and the shell's guard. Accounts are local: a name, a password and a role. The first admin is made on the server's machine, never over HTTP: `reviewer-server account add <name> --role admin` ([deploying.md](deploying.md)).
 
-**While there is no account** the server answers without sign-in, as an admin, and only to its own machine: it refuses to start on an address that is not loopback, and refuses (403) a request whose `Host` is not `localhost`, `127.0.0.1` or `[::1]`, or that a proxy passed on. **From the first account on, sign-in is always needed**, on a running server too.
+**While there is no account** the server answers without sign-in, as an admin, and only to its own machine: it refuses to start on an address that is not loopback, and refuses (403) a request that does not come from a loopback address, whose `Host` is not `localhost`, `127.0.0.1` or `[::1]`, or that has a header a proxy adds (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). A proxy on the same machine that adds none of them cannot be told apart ([deploying.md](deploying.md)). The one exception is `GET /api/health`, answered to anyone. **From the first account on, sign-in is always needed**, on a running server too.
 
 **Two ways to be signed in:**
 
@@ -35,11 +36,13 @@ Each route below says the role it needs. The open ones: `GET /api/health`, `GET 
 | **429** with `Retry-After` | Too many failed sign-ins. |
 | **500** | The accounts could not be read. No data is answered then. |
 
+An open WebSocket is closed (4401) when its sign-in ends, and when that could not be looked at for 60 seconds.
+
 A page of another origin cannot use the cookie; a front end served elsewhere uses a token. Every `/api` answer is `Cache-Control: no-store`.
 
 ### `GET /api/health`
 
-Open. `{"status": "ok"}`: the process answers. It does not look at the database.
+Open. To anyone, whatever the `Host`, the address and the headers, also while there is no account. `{"status": "ok"}`: the process answers, and says nothing else. It does not look at the database.
 
 ### `GET /api/session`
 
@@ -101,7 +104,7 @@ Every account with its role, whether it is enabled, when it last signed in, and 
 
 Role: admin.
 
-`{"name": "rex", "role": "reviewer", "password": "..."}` → 201 the account. A name is 1 to 64 letters, digits and `. _ - @ +`, one person's whatever its case. **409** for a name in use.
+`{"name": "rex", "role": "reviewer", "password": "..."}` → 201 the account. A name is 1 to 64 letters, digits and `. _ - @ +`, one person's whatever its case. A role is `viewer`, `reviewer` or `admin`, written exactly so; anything else is a **400**. **409** for a name in use.
 
 ### `GET /api/accounts/{id}`
 
@@ -145,7 +148,7 @@ Role: admin.
 
 Role: admin.
 
-`{"keep_days": 365}` (1 to 3650, or null). Older entries are deleted from then on. The change is itself in the log.
+`{"keep_days": 365}` (30 to 3650, or null) → `{"keep_days": 365, "removed": 12}`. Older entries are deleted at once and then hourly; `removed` is null when they could not be deleted now (the value is saved). The change is itself in the log, with the old and the new value, and those entries are never deleted: shortening it leaves a trace for good.
 
 ## The shell
 
@@ -693,7 +696,7 @@ Role: viewer.
  "head_sha": "c1aa...", "posted_at": "...",
  "follow_up": {"follows": "5b2e...", "whole": false, "already_reported": [{"finding_id": "f-1", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}],
                "lines_changed": [{"review_id": "5b2e...", "finding_id": "f-2"}], "carried": []},
- "feedback": [{"review_id": "6f1c...", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "source": "page"}],
+ "feedback": [{"review_id": "6f1c...", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "marked_by": "ada", "source": "page"}],
  "reactions": [{"finding_id": "f-1", "up": 2, "down": 1, "read_at": "...", "source": "github"}],
  "outcomes": [{"finding_id": "f-1", "outcome": "still_there", "why": "The follow-up of ... found it again, and the pull request was open when last read (...).", "told_by": "9d0a...", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}]}
 ```
@@ -712,7 +715,7 @@ One finished review's record with its marks, reactions and outcomes (worked out 
 
 Role: viewer.
 
-`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "source": "page"}], "reactions": [{"finding_id", "up", "down", "read_at", "source": "github"}]}`: the marks given in the page on a review's findings (one per finding), and apart, the reactions read on its posted comments.
+`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "marked_by": "ada", "source": "page"}], "reactions": [{"finding_id", "up", "down", "read_at", "source": "github"}]}`: the marks given in the page on a review's findings (one per finding), and apart, the reactions read on its posted comments.
 
 ### `GET /api/insights/reviews/{id}/outcomes`
 
@@ -747,7 +750,7 @@ Each finding of the reviews finished in the period, newest review first, by ids 
 
 Role: reviewer.
 
-`{"mark": "useful"}` or `{"mark": "wrong"}`: a person marks a finding of a finished review; a mark replaces the one given before. Answers the mark as stored (`{review_id, finding_id, mark, marked_at}`) and publishes `insights.feedback`. 400 for another mark; 404 when the review is not there or not finished, or it has no such finding (`f-` and a number).
+`{"mark": "useful"}` or `{"mark": "wrong"}`: a person marks a finding of a finished review; a mark replaces the one given before. Answers the mark as stored (`{review_id, finding_id, mark, marked_at, marked_by}`) and publishes `insights.feedback`. 400 for another mark; 404 when the review is not there or not finished, or it has no such finding (`f-` and a number).
 
 ### `DELETE /api/insights/reviews/{id}/findings/{finding}/feedback`
 
@@ -1002,7 +1005,7 @@ Every frame from the server is one JSON text message:
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued), or a merge check of one was set on GitHub or refused. |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
-| `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
+| `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null, marked_by}` | A person marked a finding, or took the mark back (`null`). `marked_by` is their name, null when not recorded or taken back. |
 | `insights.reactions` | `{review_id, findings}` | The reactions read on a posted review's comments changed (`findings`: how many findings' counts changed, or were read the first time). |
 | `insights.outcomes` | `{repository, pull_number, state: "open" \| "closed" \| "merged"}` | A reviewed pull request's state, as read from GitHub, changed (outcomes worked out from it change). |
 | `costs.budget` | `{month, state: "warning" \| "over", percent_used, warn_at_percent, auto_paused}` | This month crossed the warning threshold or the budget, upward; once per crossing (kept across restarts). A fall (the budget raised) publishes nothing, so a later crossing is published again. Checked after each review finishes or fails, when the budget is saved, at start and every 5 minutes. |

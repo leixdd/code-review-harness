@@ -213,6 +213,7 @@ pub async fn update_settings(State(state): AppState, note: Note, ApiJson(new): A
     };
     let (limit, sources) = db::change_settings(&mut tx, change.max_concurrent_reviews, change.vulnerability_sources.as_deref(), jobs.as_ref()).await?;
     tx.commit().await?;
+    note.happened();
     note.target("settings");
     note.detail(model::settings_changed(&new));
     if change.max_concurrent_reviews.is_some() {
@@ -296,6 +297,7 @@ pub async fn update_repository(State(state): AppState, note: Note, Path(id): Pat
     let rules = model::check_settings(&settings).map_err(ApiError::bad_request)?;
     let row = find_repository(&state, &id).await?;
     db::update_settings(&state.pool, row.id, &settings, rules.as_ref()).await?;
+    note.happened();
     note.target(&row.full_name);
     note.detail(settings.changed());
     state.events.publish("repository.changed", notify::repository(row.id));
@@ -472,7 +474,7 @@ where
 /// two requests can never both pass the check. The post runs in a task the
 /// request cannot cancel (`post_once`).
 pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<ReviewJson>, ApiError> {
-    let body = body.map_err(http::bytes_rejection)?;
+    let body = body.map_err(|e| http::bytes_rejection(e, model::MAX_BODY_BYTES))?;
     let edit: Option<PostEdit> = if body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {

@@ -14,6 +14,7 @@ use super::secrets::sha256;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::net::IpAddr;
+use uuid::Uuid;
 
 /// What an attempt is counted under, and how many failures are free.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +42,14 @@ impl Key {
         };
         Key { text, free: 20 }
     }
-    pub fn device(hash: &[u8]) -> Key {
-        Key { text: format!("device:{hash:x?}"), free: 10 }
+    /// Per account: signing in to one's own from a shared browser must not
+    /// buy more guesses at another's there.
+    pub fn device(hash: &[u8], account: Uuid) -> Key {
+        Key { text: format!("device:{account}:{hash:x?}"), free: 10 }
+    }
+    /// The current password, asked again of who is signed in.
+    pub fn own_password(account: Uuid) -> Key {
+        Key { text: format!("own:{account}"), free: 10 }
     }
     fn hash(&self) -> Vec<u8> {
         sha256(&self.text)
@@ -52,13 +59,13 @@ impl Key {
 /// An attempt counted, before its password is looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attempt {
-    /// It may go on; failing, the next one waits this many seconds (0: not).
-    Go { then_wait_secs: i64 },
+    /// It may go on; failing, the next one waits until then (`None`: not).
+    Go { then_wait_until: Option<DateTime<Utc>> },
     /// It may not, for this many seconds.
     Wait { secs: i64 },
 }
 
-fn secs_until(t: DateTime<Utc>) -> i64 {
+pub fn secs_until(t: DateTime<Utc>) -> i64 {
     ((t - Utc::now()).num_milliseconds() as f64 / 1000.0).ceil().max(1.0) as i64
 }
 
@@ -84,7 +91,7 @@ pub async fn count(pool: &PgPool, key: &Key) -> sqlx::Result<Attempt> {
     .fetch_optional(pool)
     .await?;
     if let Some((next,)) = row {
-        return Ok(Attempt::Go { then_wait_secs: next.map(secs_until).unwrap_or(0) });
+        return Ok(Attempt::Go { then_wait_until: next });
     }
     let until: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as("SELECT blocked_until FROM sign_in_throttle WHERE key = $1").bind(key.hash()).fetch_optional(pool).await?;
     Ok(Attempt::Wait { secs: until.and_then(|u| u.0).map(secs_until).unwrap_or(1) })
@@ -92,14 +99,22 @@ pub async fn count(pool: &PgPool, key: &Key) -> sqlx::Result<Attempt> {
 
 /// Takes one counted attempt back: the password was right. For an address,
 /// whose other failures stay counted: signing in to one's own account must
-/// not buy more guesses at another's.
-pub async fn forgive(pool: &PgPool, key: &Key) -> sqlx::Result<()> {
-    sqlx::query("UPDATE sign_in_throttle SET failures = GREATEST(failures - 1, 0), blocked_until = NULL WHERE key = $1").bind(key.hash()).execute(pool).await.map(|_| ())
+/// not buy more guesses at another's. Only the wait this attempt set
+/// itself (`own`, from `count`) goes: one that a failure set meanwhile stays.
+pub async fn forgive(pool: &PgPool, key: &Key, own: Option<DateTime<Utc>>) -> sqlx::Result<()> {
+    sqlx::query("UPDATE sign_in_throttle SET failures = GREATEST(failures - 1, 0), blocked_until = NULLIF(blocked_until, $2) WHERE key = $1").bind(key.hash()).bind(own).execute(pool).await.map(|_| ())
 }
 
-/// Forgets a key's failures.
-pub async fn clear(pool: &PgPool, key: &Key) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM sign_in_throttle WHERE key = $1").bind(key.hash()).execute(pool).await.map(|_| ())
+/// Forgets a key's failures: the password was right. Not while another
+/// attempt's failure keeps the key waiting: then only this one is taken back.
+pub async fn clear(pool: &PgPool, key: &Key, own: Option<DateTime<Utc>>) -> sqlx::Result<()> {
+    forgive(pool, key, own).await?;
+    sqlx::query("DELETE FROM sign_in_throttle WHERE key = $1 AND (blocked_until IS NULL OR blocked_until <= now())").bind(key.hash()).execute(pool).await.map(|_| ())
+}
+
+/// Forgets a name's failures and its wait: a person on the machine says so.
+pub async fn unlock(pool: &PgPool, name: &str) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM sign_in_throttle WHERE key = $1").bind(Key::name(name).hash()).execute(pool).await.map(|_| ())
 }
 
 pub async fn clear_name(tx: &mut Transaction<'_, Postgres>, name: &str) -> sqlx::Result<()> {
@@ -125,15 +140,49 @@ mod tests {
         assert_ne!(a("192.0.2.7"), a("192.0.2.8"));
     }
 
+    /// What the next attempt waits, in seconds, if this one fails.
+    async fn next_wait(pool: &PgPool, key: &Key) -> i64 {
+        match count(pool, key).await.unwrap() {
+            Attempt::Go { then_wait_until } => then_wait_until.map(secs_until).unwrap_or(0),
+            Attempt::Wait { .. } => panic!("it has to wait"),
+        }
+    }
+
+    /// Against a real database only (`REVIEWER_TEST_DATABASE_URL`).
+    #[tokio::test]
+    async fn a_success_takes_back_its_own_wait_and_no_other() {
+        let Some(pool) = super::super::tests::pool().await else { return };
+        for forgets in [false, true] {
+            let key = Key::name(&format!("t-{}", Uuid::new_v4()));
+            let back = async |own| if forgets { clear(&pool, &key, own).await.unwrap() } else { forgive(&pool, &key, own).await.unwrap() };
+            for _ in 0..3 {
+                next_wait(&pool, &key).await;
+            }
+            // Counted, and while its password is checked a guess fails.
+            let Attempt::Go { then_wait_until: own } = count(&pool, &key).await.unwrap() else { panic!() };
+            assert_eq!(own, None);
+            assert_eq!(next_wait(&pool, &key).await, 30);
+            back(own).await;
+            assert!(matches!(count(&pool, &key).await.unwrap(), Attempt::Wait { .. }), "the guess's wait was wiped");
+            // That wait over, a success that set one itself: it goes.
+            sqlx::query("UPDATE sign_in_throttle SET blocked_until = now() - interval '1 second' WHERE key = $1").bind(key.hash()).execute(&pool).await.unwrap();
+            let Attempt::Go { then_wait_until: own } = count(&pool, &key).await.unwrap() else { panic!() };
+            assert!(own.is_some());
+            back(own).await;
+            assert_eq!(next_wait(&pool, &key).await, if forgets { 0 } else { 30 });
+            sqlx::query("DELETE FROM sign_in_throttle WHERE key = $1").bind(key.hash()).execute(&pool).await.unwrap();
+        }
+    }
+
     /// Against a real database only (`REVIEWER_TEST_DATABASE_URL`).
     #[tokio::test]
     async fn waits_grow_are_not_stretched_by_hammering_and_many_at_once_do_not_slip_by() {
         let Some(pool) = super::super::tests::pool().await else { return };
-        let key = Key::name(&format!("t-{}", uuid::Uuid::new_v4()));
+        let key = Key::name(&format!("t-{}", Uuid::new_v4()));
         for _ in 0..4 {
-            assert_eq!(count(&pool, &key).await.unwrap(), Attempt::Go { then_wait_secs: 0 });
+            assert_eq!(next_wait(&pool, &key).await, 0);
         }
-        assert_eq!(count(&pool, &key).await.unwrap(), Attempt::Go { then_wait_secs: 30 });
+        assert_eq!(next_wait(&pool, &key).await, 30);
         // Refused, and not counted: the wait does not move.
         for _ in 0..20 {
             assert!(matches!(count(&pool, &key).await.unwrap(), Attempt::Wait { secs } if secs <= 30));
@@ -142,9 +191,10 @@ mod tests {
         let pass = |pool: PgPool, h: Vec<u8>| async move { sqlx::query("UPDATE sign_in_throttle SET blocked_until = now() - interval '1 second' WHERE key = $1").bind(h).execute(&pool).await.unwrap() };
         for want in [60, 120, 240, 480, 900, 900] {
             pass(pool.clone(), key.hash()).await;
-            assert_eq!(count(&pool, &key).await.unwrap(), Attempt::Go { then_wait_secs: want });
+            assert_eq!(next_wait(&pool, &key).await, want);
         }
-        clear(&pool, &key).await.unwrap();
+        pass(pool.clone(), key.hash()).await;
+        clear(&pool, &key, None).await.unwrap();
         // Forty at once: only the free ones and the one that starts the wait.
         let mut tries = tokio::task::JoinSet::new();
         for _ in 0..40 {
@@ -153,6 +203,6 @@ mod tests {
         }
         let went = tries.join_all().await.into_iter().filter(|a| matches!(a, Attempt::Go { .. })).count();
         assert_eq!(went, 5);
-        clear(&pool, &key).await.unwrap();
+        sqlx::query("DELETE FROM sign_in_throttle WHERE key = $1").bind(key.hash()).execute(&pool).await.unwrap();
     }
 }

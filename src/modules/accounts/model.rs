@@ -86,12 +86,23 @@ pub fn token_end(days: Option<i64>, now: DateTime<Utc>) -> Result<Option<DateTim
     }
 }
 
-/// `keep_days`: 1 to 3650, or null to keep everything.
+/// Written in the log instead of a name that is no account's: people type
+/// their password in the name field.
+pub const NO_ACCOUNTS_NAME: &str = "a name that is no account's";
+
+/// The least the audit log is kept, so nobody removes what they have just
+/// done.
+pub const MIN_KEEP_DAYS: i64 = 30;
+
+/// The one action the retention never removes.
+pub const RETENTION_CHANGED: &str = "audit.retention_changed";
+
+/// `keep_days`: 30 to 3650, or null to keep everything.
 pub fn check_keep_days(days: Option<i64>) -> Result<Option<i32>, String> {
     match days {
         None => Ok(None),
-        Some(d) if (1..=3650).contains(&d) => Ok(Some(d as i32)),
-        Some(_) => Err("keep_days is from 1 to 3650, or null to keep everything.".into()),
+        Some(d) if (MIN_KEEP_DAYS..=3650).contains(&d) => Ok(Some(d as i32)),
+        Some(_) => Err(format!("keep_days is from {MIN_KEEP_DAYS} to 3650, or null to keep everything.")),
     }
 }
 
@@ -187,6 +198,7 @@ pub const ACTIONS: &[&str] = &[
     "account.changed",
     "account.password_changed",
     "account.removed",
+    "account.unlocked",
     "audit.retention_changed",
     "budget.changed",
     "calibration.labelled",
@@ -247,7 +259,8 @@ mod tests {
         assert_eq!(token_end(Some(30), now).unwrap(), Some(now + Duration::days(30)));
         assert!(token_end(Some(0), now).is_err() && token_end(Some(4000), now).is_err());
         assert_eq!(check_keep_days(Some(90)).unwrap(), Some(90));
-        assert!(check_keep_days(Some(0)).is_err());
+        assert_eq!(check_keep_days(Some(30)).unwrap(), Some(30));
+        assert!(check_keep_days(Some(29)).is_err() && check_keep_days(Some(3651)).is_err());
         assert!(serde_json::from_str::<Retention>("{}").is_err());
         assert_eq!(serde_json::from_str::<Retention>(r#"{"keep_days": null}"#).unwrap().keep_days, None);
     }

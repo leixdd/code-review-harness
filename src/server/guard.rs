@@ -135,13 +135,19 @@ fn is_loopback_host(host: &str) -> bool {
 /// With no account, only requests made on this machine to this machine are
 /// answered. A page of another site can point its own name at 127.0.0.1
 /// (DNS rebinding): then `Host` is that name. A proxy in front would open
-/// the server to whoever reaches the proxy: its headers give it away.
-/// Those headers are only ever a reason to refuse.
-fn local(headers: &HeaderMap, uri: &Uri) -> Result<(), String> {
+/// the server to whoever reaches the proxy, and may itself connect from
+/// this machine and send `Host: 127.0.0.1`: its headers give it away.
+/// Those headers are only ever a reason to refuse. A proxy that adds none
+/// of them cannot be told from a program here (docs/deploying.md).
+fn local(peer: Option<IpAddr>, headers: &HeaderMap, uri: &Uri) -> Result<(), String> {
+    // Not known counts as elsewhere.
+    if !peer.is_some_and(|p| p.to_canonical().is_loopback()) {
+        return Err(format!("This server has no account yet, so it answers only its own machine. {FIRST_ADMIN}"));
+    }
     if !host(headers, uri).is_some_and(|h| is_loopback_host(&h)) {
         return Err(format!("This server has no account yet, so it answers only when it is opened as localhost or 127.0.0.1. {FIRST_ADMIN}"));
     }
-    if ["x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "via"].iter().any(|h| headers.contains_key(*h)) {
+    if headers.keys().map(|h| h.as_str()).any(|h| h.starts_with("x-forwarded") || ["forwarded", "x-real-ip", "via"].contains(&h)) {
         return Err(format!("This request came through a proxy, and this server has no account yet, so it does not answer it. {FIRST_ADMIN}"));
     }
     Ok(())
@@ -209,6 +215,7 @@ async fn checked(guard: Guard, mut req: Request, next: Next) -> Response {
             _ => next.run(req).await,
         };
     }
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
     let (actor, caller) = match &guard.door {
@@ -221,7 +228,7 @@ async fn checked(guard: Guard, mut req: Request, next: Next) -> Response {
                 Err(e) => return ApiError::internal("checking the sign-in", e).into_response(),
             };
             if !needed {
-                if let Err(why) = local(req.headers(), req.uri()) {
+                if let Err(why) = local(peer, req.headers(), req.uri()) {
                     return refused(why);
                 }
             }
@@ -259,7 +266,6 @@ async fn checked(guard: Guard, mut req: Request, next: Next) -> Response {
         }
     }
 
-    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let address = client_address(peer, req.headers(), &guard.front);
     let note = Note::default();
     let told = req.uri().path().trim_start_matches("/api/").to_string();
@@ -341,17 +347,26 @@ mod tests {
 
     #[test]
     fn without_accounts_only_this_machine_by_its_own_name_is_answered() {
+        let here: Option<IpAddr> = Some("127.0.0.1".parse().unwrap());
         for good in ["127.0.0.1:8090", "localhost", "LOCALHOST:8090", "[::1]:8090", "127.8.8.8"] {
-            assert!(local(&headers(&[("host", good)]), &uri()).is_ok(), "{good}");
+            assert!(local(here, &headers(&[("host", good)]), &uri()).is_ok(), "{good}");
         }
         // DNS rebinding, and names that only look like ours.
         for bad in ["evil.example:8090", "localhost.evil.example", "127.0.0.1.evil.example", "192.168.1.4:8090", "0.0.0.0:8090", "[2001:db8::1]:8090", "[::1].evil.example.", ""] {
-            assert!(local(&headers(&[("host", bad)]), &uri()).is_err(), "{bad}");
+            assert!(local(here, &headers(&[("host", bad)]), &uri()).is_err(), "{bad}");
         }
-        assert!(local(&HeaderMap::new(), &uri()).is_err());
-        for h in ["x-forwarded-for", "forwarded", "via"] {
-            assert!(local(&headers(&[("host", "127.0.0.1"), (h, "1")]), &uri()).unwrap_err().contains("proxy"));
+        assert!(local(here, &HeaderMap::new(), &uri()).is_err());
+        // A proxy on this machine that sends the server its inside name, as
+        // nginx does by default: any header of its own gives it away.
+        for h in ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-server", "x-real-ip", "forwarded", "via"] {
+            assert!(local(here, &headers(&[("host", "127.0.0.1:8090"), (h, "1")]), &uri()).unwrap_err().contains("proxy"), "{h}");
         }
+        // The connection itself must come from this machine.
+        let ours = headers(&[("host", "127.0.0.1:8090")]);
+        for (peer, good) in [("127.0.0.1", true), ("::1", true), ("::ffff:127.0.0.1", true), ("192.168.1.9", false), ("::ffff:192.168.1.9", false), ("2001:db8::1", false)] {
+            assert_eq!(local(Some(peer.parse().unwrap()), &ours, &uri()).is_ok(), good, "{peer}");
+        }
+        assert!(local(None, &ours, &uri()).is_err());
     }
 
     #[test]

@@ -78,18 +78,19 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
         None => None,
     };
     let keys = match &known {
-        Some(hash) => vec![Key::device(hash)],
+        Some(hash) => vec![Key::device(hash, account.as_ref().map(|a| a.id).unwrap_or_default())],
         None => vec![Key::address(address), Key::name(&name)],
     };
-    let mut next_wait = 0;
+    // The wait each count set, for this attempt to take back.
+    let mut own = Vec::new();
     for key in &keys {
         match throttle::count(&state.pool, key).await? {
-            Attempt::Go { then_wait_secs } => next_wait = next_wait.max(then_wait_secs),
+            Attempt::Go { then_wait_until } => own.push(then_wait_until),
             Attempt::Wait { secs } => {
                 // No password was looked at: the address is not charged for
                 // a name others keep waiting.
                 if *key != keys[0] {
-                    throttle::forgive(&state.pool, &keys[0]).await?;
+                    throttle::forgive(&state.pool, &keys[0], own[0]).await?;
                 }
                 return Ok(too_many(secs));
             }
@@ -104,16 +105,16 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
     let Some(account) = account.clone().filter(|a| right && !too_long && a.enabled) else {
         // Only a name that is an account's is written: people type their
         // password in the name field.
-        let target = account.map(|a| a.name).unwrap_or_else(|| "a name that is no account's".into());
-        let detail = if next_wait > 0 { format!("the next try has to wait {}", wait_words(next_wait)) } else { String::new() };
+        let target = account.map(|a| a.name).unwrap_or_else(|| model::NO_ACCOUNTS_NAME.into());
+        let detail = own.iter().flatten().max().map(|t| format!("the next try has to wait {}", wait_words(throttle::secs_until(*t)))).unwrap_or_default();
         super::record(&state, NewEntry { target, detail, ..entry("sign_in.failed") }).await;
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, model::NOT_RIGHT));
     };
-    match &known {
-        Some(hash) => throttle::clear(&state.pool, &Key::device(hash)).await?,
-        None => {
-            throttle::forgive(&state.pool, &Key::address(address)).await?;
-            throttle::clear(&state.pool, &Key::name(&name)).await?;
+    for (key, own) in keys.iter().zip(own) {
+        if *key == Key::address(address) {
+            throttle::forgive(&state.pool, key, own).await?;
+        } else {
+            throttle::clear(&state.pool, key, own).await?;
         }
     }
     // Whatever session the browser came with ends; it never becomes this one.
@@ -125,7 +126,15 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
     db::signed_in(&state.pool, account.id).await?;
     let device = match (device, &known) {
         (Some(d), Some(_)) => d,
-        _ => secrets::random().map_err(secret_failed)?,
+        // A new one, never the browser's own word: somebody may have planted
+        // it. Whoever else signs in here stays known under the new one.
+        (old, _) => {
+            let new = secrets::random().map_err(secret_failed)?;
+            if let Some(old) = old {
+                db::device_renewed(&state.pool, &secrets::sha256(&old), &secrets::sha256(&new)).await?;
+            }
+            new
+        }
     };
     db::remember_device(&state.pool, &secrets::sha256(&device), account.id).await?;
     super::record(&state, NewEntry { actor_id: Some(account.id), actor_name: Some(account.name.clone()), target: account.name.clone(), ..entry("sign_in.done") }).await;
@@ -181,16 +190,17 @@ pub async fn own(State(state): AppState, caller: Caller) -> Result<Json<Value>, 
 /// token of the account; a browser that asks gets a new session.
 pub async fn change_password(State(state): AppState, caller: Caller, note: Note, ApiJson(new): ApiJson<NewPassword>) -> Result<Response, ApiError> {
     // A borrowed session must not be a way to guess the password.
-    let key = Key::device(caller.id.as_bytes());
-    if let Attempt::Wait { secs } = throttle::count(&state.pool, &key).await? {
-        return Ok(too_many(secs));
-    }
+    let key = Key::own_password(caller.id);
+    let own = match throttle::count(&state.pool, &key).await? {
+        Attempt::Go { then_wait_until } => then_wait_until,
+        Attempt::Wait { secs } => return Ok(too_many(secs)),
+    };
     let account = db::by_id(&state.pool, caller.id).await?.ok_or_else(|| ApiError::not_found("account"))?;
     let too_long = new.current.text().chars().count() > model::MAX_PASSWORD;
     if too_long || !secrets::verify(&new.current, Some(account.password_hash)).await.map_err(secret_failed)? {
         return Err(ApiError::bad_request("The current password is not right."));
     }
-    throttle::clear(&state.pool, &key).await?;
+    throttle::clear(&state.pool, &key, own).await?;
     model::check_password(&new.new, &caller.name).map_err(ApiError::bad_request)?;
     if new.new.text() == new.current.text() {
         return Err(ApiError::bad_request("The new password is the current one."));
@@ -229,15 +239,20 @@ pub async fn make_token(State(state): AppState, caller: Caller, note: Note, ApiJ
     }
     let name = model::check_token_name(&new.name).map_err(ApiError::bad_request)?;
     let end = model::token_end(new.expires_in_days, Utc::now()).map_err(ApiError::bad_request)?;
-    if db::tokens(&state.pool, caller.id).await?.len() as i64 >= model::MAX_TOKENS {
+    // The account's row is held from the count to the insert, so many at once
+    // cannot all slip under the limit.
+    let mut tx = state.pool.begin().await?;
+    if db::find_now(&mut tx, caller.id).await?.is_none_or(|a| a.epoch != caller.epoch) {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Sign in again: the account was changed meanwhile."));
+    }
+    if db::tokens_now(&mut tx, caller.id).await? >= model::MAX_TOKENS {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("An account has at most {} tokens: revoke one first.", model::MAX_TOKENS)));
     }
     let token = format!("{}{}", secrets::TOKEN_PREFIX, secrets::random().map_err(secret_failed)?);
     let id = Uuid::new_v4();
-    // Not there after it was written: the account's sign-ins ended meanwhile.
-    let Some(made) = db::insert_token(&state.pool, id, &secrets::sha256(&token), &caller, &name, end).await? else {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Sign in again: the account was changed meanwhile."));
-    };
+    let made = db::insert_token(&mut tx, id, &secrets::sha256(&token), &caller, &name, end).await?;
+    tx.commit().await?;
+    note.happened();
     note.target(format!("{name} ({id})"));
     note.detail(end.map(|t| format!("expires {}", t.format("%Y-%m-%d"))).unwrap_or_else(|| "does not expire".into()));
     let mut v = serde_json::to_value(&made).map_err(|e| ApiError::internal("writing the token", e))?;
@@ -293,6 +308,7 @@ pub async fn add(State(state): AppState, note: Note, ApiJson(new): ApiJson<NewAc
         return Err(ApiError::new(StatusCode::CONFLICT, format!("There is already an account called {name}.")));
     }
     tx.commit().await?;
+    note.happened();
     note.target(&name);
     note.detail(role.name());
     Ok((StatusCode::CREATED, Json(find(&state, id).await?)).into_response())
@@ -342,6 +358,7 @@ pub async fn change(State(state): AppState, actor: Actor, note: Note, Path(id): 
     if did.is_empty() {
         note.nothing();
     } else {
+        note.happened();
         note.detail(did.join("; "));
     }
     find(&state, id).await.map(Json)
@@ -387,15 +404,25 @@ pub async fn retention(State(state): AppState) -> Result<Json<Value>, ApiError> 
 }
 
 /// `PUT /api/audit/retention` `{keep_days}`: a number of days, or null to
-/// keep everything. Older entries go at once, then hourly.
+/// keep everything. Older entries go at once, then hourly; `removed` is null
+/// when they could not go now. The entry about this change never goes.
 pub async fn set_retention(State(state): AppState, note: Note, ApiJson(new): ApiJson<Retention>) -> Result<Json<Value>, ApiError> {
     let days = model::check_keep_days(new.keep_days).map_err(ApiError::bad_request)?;
-    db::set_keep_days(&state.pool, days).await?;
-    let removed = db::sweep_audit(&state.pool).await?;
+    let was = db::set_keep_days(&state.pool, days).await?;
+    if was == days {
+        note.nothing();
+    } else {
+        note.happened();
+    }
+    let words = |d: Option<i32>| d.map(|d| format!("{d} days")).unwrap_or_else(|| "everything".into());
+    let changed = format!("kept: {} before, {} now", words(was), words(days));
     note.target("audit log");
-    note.detail(match days {
-        Some(d) => format!("keep {d} days; {removed} older entries removed"),
-        None => "keep everything".into(),
-    });
+    note.detail(&changed);
+    // Saved already, so a failure here is not the answer: the hourly sweep
+    // does it.
+    let removed = db::sweep_audit(&state.pool).await.map_err(|e| eprintln!("accounts: removing audit entries past the new retention failed: {e}")).ok();
+    if let Some(n) = removed.filter(|n| *n > 0) {
+        note.detail(format!("{changed}; {n} older entries removed"));
+    }
     Ok(Json(json!({"keep_days": days, "removed": removed})))
 }

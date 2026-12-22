@@ -42,17 +42,22 @@ async fn send(socket: &mut WebSocket, event: &Event) -> bool {
     socket.send(Message::Text(event.to_json().into())).await.is_ok()
 }
 
+/// One without a sign-in to end with (the guard always gives one) is closed
+/// at once.
+async fn signed_out(mut socket: WebSocket) {
+    let _ = socket.send(Message::Close(Some(CloseFrame { code: SIGNED_OUT, reason: "signed out".into() }))).await;
+}
+
 /// The close code when the sign-in has ended (4000-4999 are an
 /// application's own; 401 is HTTP's "sign in").
 const SIGNED_OUT: u16 = 4401;
 
 async fn session(mut socket: WebSocket, mut sub: super::events::Subscription, until: Option<Until>) {
-    let ended = async move {
-        match until {
-            Some(Until(ended)) => ended().await,
-            None => std::future::pending().await,
-        }
+    let Some(Until(ended)) = until else {
+        eprintln!("live connection refused: the request did not pass the guard");
+        return signed_out(socket).await;
     };
+    let ended = ended();
     tokio::pin!(ended);
     let hello = Event::new("hello", serde_json::json!({ "server_time": chrono::Utc::now() }));
     if !send(&mut socket, &hello).await {
@@ -64,10 +69,7 @@ async fn session(mut socket: WebSocket, mut sub: super::events::Subscription, un
         tokio::select! {
             // First, so nothing more is sent once the sign-in has ended.
             biased;
-            _ = &mut ended => {
-                let _ = socket.send(Message::Close(Some(CloseFrame { code: SIGNED_OUT, reason: "signed out".into() }))).await;
-                return;
-            }
+            _ = &mut ended => return signed_out(socket).await,
             received = sub.next() => {
                 let sent = match received {
                     Received::Event(e) => send(&mut socket, &e).await,
@@ -107,14 +109,52 @@ mod tests {
         }
     }
 
+    type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn connect(app: Router) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, Router::new().nest("/api", app)).await.unwrap() });
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/events")).await.unwrap().0
+    }
+
+    async fn is_signed_out(ws: &mut Client) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("closed in time");
+        assert!(matches!(&frame, Some(Ok(WsMessage::Close(Some(f)))) if u16::from(f.code) == SIGNED_OUT), "{frame:?}");
+        assert!(!matches!(ws.next().await, Some(Ok(_))), "something came after the close");
+    }
+
+    #[tokio::test]
+    async fn when_the_sign_in_ends_it_is_closed_and_hears_nothing_more() {
+        let (events, over) = (Events::new(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (bus, ends) = (events.clone(), over.clone());
+        // The sign-in ends in the same moment as something is published.
+        let until = Until(std::sync::Arc::new(move || {
+            let (bus, ends) = (bus.clone(), ends.clone());
+            Box::pin(async move {
+                ends.notified().await;
+                bus.publish("review.started", serde_json::json!({"id": "after"}));
+            })
+        }));
+        let mut ws = connect(router(events.clone()).layer(Extension(until))).await;
+        assert_eq!(text(&mut ws).await["kind"], "hello");
+        events.publish("review.started", serde_json::json!({"id": "before"}));
+        assert_eq!(text(&mut ws).await["data"]["id"], "before");
+        over.notify_one();
+        is_signed_out(&mut ws).await;
+    }
+
+    #[tokio::test]
+    async fn one_that_did_not_pass_the_guard_is_closed_before_it_hears_anything() {
+        let events = Events::new();
+        is_signed_out(&mut connect(router(events)).await).await;
+    }
+
     #[tokio::test]
     async fn a_client_gets_hello_then_what_is_published() {
         let events = Events::new();
-        let app = Router::new().nest("/api", router(events.clone()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/events")).await.unwrap();
+        let stays = Until(std::sync::Arc::new(|| Box::pin(std::future::pending())));
+        let mut ws = connect(router(events.clone()).layer(Extension(stays))).await;
         let hello = text(&mut ws).await;
         assert_eq!(hello["kind"], "hello");
         assert!(hello["data"]["server_time"].is_string());

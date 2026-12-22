@@ -57,21 +57,27 @@ fn verify_now(password: &str, stored: &str) -> bool {
     PasswordHash::new(stored).is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
 }
 
-async fn off_the_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    let _turn = AT_ONCE.acquire().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())
+/// The turn goes with the work: a request that is cancelled leaves its hash
+/// running, and that one still counts.
+async fn off_the_runtime<T: Send + 'static>(turns: &'static Semaphore, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let turn = turns.acquire().await.map_err(|e| e.to_string())?;
+    let work = move || {
+        let _turn = turn;
+        f()
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())
 }
 
 pub async fn hash(password: &Password) -> Result<String, String> {
     let p = password.clone();
-    off_the_runtime(move || hash_now(p.text())).await?
+    off_the_runtime(&AT_ONCE, move || hash_now(p.text())).await?
 }
 
 /// Whether it is the password of `stored`. With no stored hash (an unknown
 /// name) the same work is done and the answer is no.
 pub async fn verify(password: &Password, stored: Option<String>) -> Result<bool, String> {
     let p = password.clone();
-    off_the_runtime(move || {
+    off_the_runtime(&AT_ONCE, move || {
         let right = verify_now(p.text(), stored.as_deref().unwrap_or(&NOBODY));
         right && stored.is_some()
     })
@@ -109,6 +115,34 @@ mod tests {
         // An unknown name, even with the stand-in's own password.
         assert!(!verify(&Password::new("a password nobody has"), None).await.unwrap());
         assert!(!verify(&p, Some("not a hash".into())).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_keeps_its_turn_until_its_hash_is_done() {
+        use std::time::Duration;
+        static TURNS: Semaphore = Semaphore::const_new(2);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        let mut hashes = Vec::new();
+        for _ in 0..2 {
+            let (wait, (started, begun)) = (wait.clone(), tokio::sync::oneshot::channel());
+            hashes.push(tokio::spawn(off_the_runtime(&TURNS, move || {
+                let _ = started.send(());
+                let _ = wait.lock().unwrap().recv();
+            })));
+            begun.await.unwrap();
+        }
+        for h in hashes {
+            h.abort();
+            assert!(h.await.unwrap_err().is_cancelled());
+        }
+        assert_eq!(TURNS.available_permits(), 0);
+        let next = tokio::spawn(off_the_runtime(&TURNS, || ()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!next.is_finished(), "a third hash ran beside the two");
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), next).await.expect("its turn came").unwrap().unwrap();
     }
 
     /// The same work for an unknown name: the stand-in hash has the

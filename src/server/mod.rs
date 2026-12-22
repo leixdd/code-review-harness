@@ -197,11 +197,12 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 /// No other site may show the page in a frame and have a person's clicks
-/// land on it.
+/// land on it. Beside a policy the answer has already, not instead of it: a
+/// browser keeps to all of them.
 async fn not_in_a_frame(mut res: Response) -> Response {
     let headers = res.headers_mut();
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    headers.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
 }

@@ -28,7 +28,9 @@ Decided by the implementer, not yet reviewed by the owner:
 - **Stored sessions, ended by an epoch.** A signed token cannot be ended at once. An account's `epoch` ends every session and token in one write, also one being made at that moment. 72 hours unused, 30 days in all.
 - **The throttle counts a known browser by itself.** Counting per name alone lets a stranger lock an admin out; not counting per name lets many addresses guess at one. A browser that has signed in before has a cookie of its own with its own count.
 - **How the server is reached is configured, never guessed.** `REVIEWER_PUBLIC_URL` decides `Secure` and the accepted `Origin`; `X-Forwarded-For` is read only with `REVIEWER_BEHIND_PROXY`, and only its last entry.
-- **Without an account the `Host` must be a loopback name**, and a request a proxy passed on is refused: otherwise any web page could reach the server by DNS rebinding, and a forgotten proxy would open it.
+- **Without an account the caller's address and the `Host` must be loopback**, and a request with a header proxies add is refused: otherwise any web page could reach the server by DNS rebinding, and a forgotten proxy would open it. A proxy on the same machine that adds no header (nginx's bare `proxy_pass`) cannot be detected; docs/deploying.md says to make the admin first.
+- **The audit log is kept at least 30 days, and a change of that setting for good.** Otherwise an admin could remove the trace of what they have just done.
+- **An open WebSocket whose sign-in cannot be looked at is closed after 60 seconds.** A short database outage closes nothing; a long one does not leave a signed-out person listening.
 - **`accounts` cannot be switched off.** Leaving it out of `REVIEWER_MODULES` would otherwise open the server.
 - **A viewer sees everything but accounts and the audit log**, diffs and findings of every connected repository included. An estimate needs `reviewer`: it reads a checkout or a pull request for the caller.
 - **A token cannot make tokens**, so a leaked one ends when it is revoked. Changing a password ends the tokens too.

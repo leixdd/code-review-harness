@@ -64,7 +64,7 @@ pub async fn run(pool: &PgPool, command: Command) -> Result<()> {
             println!("{} has a new password; its sessions and tokens have ended.{}", account.name, if account.enabled { "" } else { " The account is still disabled." });
         }
         Command::Unlock { name } => {
-            throttle::clear(pool, &throttle::Key::name(&name)).await?;
+            unlock(pool, &name).await?;
             println!("Failed sign-ins as {} are forgotten.", name.trim());
         }
         Command::List => {
@@ -114,6 +114,15 @@ async fn set_password(pool: &PgPool, account: &db::Account, password: &Password)
     Ok(())
 }
 
+async fn unlock(pool: &PgPool, name: &str) -> Result<()> {
+    // Only an account's name is written, as for a failed sign-in.
+    let account = db::by_name(pool, name.trim()).await?;
+    throttle::unlock(pool, name).await?;
+    let target = account.map(|a| a.name).unwrap_or_else(|| model::NO_ACCOUNTS_NAME.into());
+    super::write(pool, entry("account.unlocked", &target, "its failed sign-ins are forgotten")).await;
+    Ok(())
+}
+
 fn entry(action: &str, target: &str, detail: &str) -> NewEntry {
     NewEntry { how: "command", action: action.into(), target: target.into(), detail: detail.into(), ..NewEntry::default() }
 }
@@ -127,6 +136,30 @@ pub async fn add_for_tests(pool: &PgPool, name: &str, role: Role, password: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Against a real database only (`REVIEWER_TEST_DATABASE_URL`).
+    #[tokio::test]
+    async fn each_command_that_changes_something_is_in_the_audit_log() {
+        let Some(pool) = super::super::pool_in("accounts_command").await else { return };
+        sqlx::query("TRUNCATE accounts, account_sessions, account_tokens, account_devices, sign_in_throttle, audit_log").execute(&pool).await.unwrap();
+        add(&pool, "ada", Role::Admin, &Password::new("made up for tests")).await.unwrap();
+        let ada = db::by_name(&pool, "ada").await.unwrap().unwrap();
+        set_password(&pool, &ada, &Password::new("another made up one")).await.unwrap();
+        for name in ["ADA ", "my password by mistake"] {
+            run(&pool, Command::Unlock { name: name.into() }).await.unwrap();
+        }
+        let log: Vec<(String, Option<String>, String, String, String)> = sqlx::query_as("SELECT how, actor_name, action, target, detail FROM audit_log ORDER BY id").fetch_all(&pool).await.unwrap();
+        let entry = |action: &str, target: &str, detail: &str| ("command".to_string(), None, action.to_string(), target.to_string(), detail.to_string());
+        assert_eq!(
+            log,
+            [
+                entry("account.added", "ada", "admin"),
+                entry("account.changed", "ada", "new password, its sessions and tokens ended"),
+                entry("account.unlocked", "ada", "its failed sign-ins are forgotten"),
+                entry("account.unlocked", "a name that is no account's", "its failed sign-ins are forgotten"),
+            ]
+        );
+    }
 
     #[test]
     fn the_first_account_is_an_admin() {

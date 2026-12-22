@@ -1,6 +1,6 @@
 //! The module's queries: the tables it owns.
 
-use super::model::{AccountJson, AuditJson, TokenJson, DEVICE_DAYS, SESSION_DAYS, SESSION_IDLE_HOURS};
+use super::model::{AccountJson, AuditJson, TokenJson, DEVICE_DAYS, RETENTION_CHANGED, SESSION_DAYS, SESSION_IDLE_HOURS};
 use super::{Caller, Via};
 use crate::server::access::Role;
 use chrono::{DateTime, Utc};
@@ -190,7 +190,13 @@ pub async fn tokens(pool: &PgPool, account: Uuid) -> sqlx::Result<Vec<TokenJson>
     sqlx::query_as(sqlx::AssertSqlSafe(format!("{TOKEN} WHERE t.account_id = $1 ORDER BY t.created_at DESC"))).bind(account).fetch_all(pool).await
 }
 
-pub async fn insert_token(pool: &PgPool, id: Uuid, hash: &[u8], caller: &Caller, name: &str, expires_at: Option<DateTime<Utc>>) -> sqlx::Result<Option<TokenJson>> {
+/// As many as `tokens` lists; with the account's row locked (`find_now`)
+/// none is added meanwhile.
+pub async fn tokens_now(tx: &mut PgConnection, account: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM account_tokens t JOIN accounts a ON a.id = t.account_id AND a.epoch = t.epoch WHERE a.id = $1").bind(account).fetch_one(tx).await
+}
+
+pub async fn insert_token(tx: &mut PgConnection, id: Uuid, hash: &[u8], caller: &Caller, name: &str, expires_at: Option<DateTime<Utc>>) -> sqlx::Result<TokenJson> {
     sqlx::query("INSERT INTO account_tokens (id, hash, account_id, epoch, name, expires_at) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(id)
         .bind(hash)
@@ -198,9 +204,9 @@ pub async fn insert_token(pool: &PgPool, id: Uuid, hash: &[u8], caller: &Caller,
         .bind(caller.epoch)
         .bind(name)
         .bind(expires_at)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("{TOKEN} WHERE t.id = $1"))).bind(id).fetch_optional(pool).await
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{TOKEN} WHERE t.id = $1"))).bind(id).fetch_one(tx).await
 }
 
 /// The name of the token revoked, when it was there and the account's.
@@ -221,7 +227,13 @@ pub async fn device_of(pool: &PgPool, hash: &[u8], account: Uuid) -> sqlx::Resul
 }
 
 pub async fn remember_device(pool: &PgPool, hash: &[u8], account: Uuid) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO account_devices (hash, account_id) VALUES ($1, $2) ON CONFLICT (hash) DO UPDATE SET last_used_at = now()").bind(hash).bind(account).execute(pool).await.map(|_| ())
+    sqlx::query("INSERT INTO account_devices (hash, account_id) VALUES ($1, $2) ON CONFLICT (hash, account_id) DO UPDATE SET last_used_at = now()").bind(hash).bind(account).execute(pool).await.map(|_| ())
+}
+
+/// The browser's cookie changes from `old` to `new`: the accounts it was
+/// known to know it still.
+pub async fn device_renewed(pool: &PgPool, old: &[u8], new: &[u8]) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO account_devices (hash, account_id, last_used_at) SELECT $2, account_id, last_used_at FROM account_devices WHERE hash = $1 ON CONFLICT DO NOTHING").bind(old).bind(new).execute(pool).await.map(|_| ())
 }
 
 // ---------- The audit log ----------
@@ -285,13 +297,20 @@ pub async fn keep_days(pool: &PgPool) -> sqlx::Result<Option<i32>> {
     sqlx::query_scalar("SELECT keep_days FROM audit_settings").fetch_one(pool).await
 }
 
-pub async fn set_keep_days(pool: &PgPool, days: Option<i32>) -> sqlx::Result<()> {
-    sqlx::query("UPDATE audit_settings SET keep_days = $1").bind(days).execute(pool).await.map(|_| ())
+/// The value it replaces.
+pub async fn set_keep_days(pool: &PgPool, days: Option<i32>) -> sqlx::Result<Option<i32>> {
+    let mut tx = pool.begin().await?;
+    let was = sqlx::query_scalar("SELECT keep_days FROM audit_settings FOR UPDATE").fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE audit_settings SET keep_days = $1").bind(days).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(was)
 }
 
-/// Removes the audit entries past the retention, when one is set.
+/// Removes the audit entries past the retention, when one is set. The
+/// changes of the retention itself stay for good: who shortened it, when,
+/// and from what.
 pub async fn sweep_audit(pool: &PgPool) -> sqlx::Result<u64> {
-    Ok(sqlx::query("DELETE FROM audit_log USING audit_settings s WHERE s.keep_days IS NOT NULL AND at < now() - make_interval(days => s.keep_days)").execute(pool).await?.rows_affected())
+    Ok(sqlx::query("DELETE FROM audit_log USING audit_settings s WHERE s.keep_days IS NOT NULL AND at < now() - make_interval(days => s.keep_days) AND action <> $1").bind(RETENTION_CHANGED).execute(pool).await?.rows_affected())
 }
 
 /// Sessions and browsers past their limits. An expired token stays listed

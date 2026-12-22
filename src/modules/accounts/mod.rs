@@ -31,10 +31,10 @@ pub use db::NewEntry;
 pub use model::FIRST_ADMIN;
 
 use crate::server::access::{Log, Role, Route};
-use crate::server::http::ApiError;
+use crate::server::http::{with_body_limit, ApiError};
 use crate::server::module::Module;
 use crate::shared::types::Material;
-use axum::extract::{DefaultBodyLimit, FromRequestParts};
+use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::routing::{delete, get, put};
@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// What the shell needs to switch the module on.
@@ -85,6 +86,9 @@ static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/accounts/migrations");
 /// How often an open WebSocket's sign-in is looked at again, for what this
 /// process did not do itself (the command, an expiry, another client).
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+
+/// How long one stays open while its sign-in cannot be looked at.
+const UNCONFIRMED: Duration = Duration::from_secs(60);
 
 /// The module's own state.
 pub struct AccountsState {
@@ -151,7 +155,7 @@ pub fn start(pool: PgPool, secure: bool) -> Arc<AccountsState> {
 }
 
 pub fn router(state: Arc<AccountsState>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/session", get(api::session).post(api::sign_in).delete(api::sign_out))
         .route("/account", get(api::own))
         .route("/account/password", put(api::change_password))
@@ -161,9 +165,8 @@ pub fn router(state: Arc<AccountsState>) -> Router {
         .route("/accounts", get(api::list).post(api::add))
         .route("/accounts/{id}", get(api::one).put(api::change).delete(api::remove))
         .route("/audit", get(api::audit))
-        .route("/audit/retention", get(api::retention).put(api::set_retention))
-        .layer(DefaultBodyLimit::max(model::MAX_BODY_BYTES))
-        .with_state(state)
+        .route("/audit/retention", get(api::retention).put(api::set_retention));
+    with_body_limit(routes, model::MAX_BODY_BYTES).with_state(state)
 }
 
 /// Whether an account exists, so everyone must sign in. Asked again on
@@ -205,30 +208,51 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 
 /// Waits until the caller's session or token is good no more, or, for a
 /// caller from before there were accounts (`None`), until there is one. At
-/// once for what this process ends, within seconds for the rest.
+/// once for what this process ends, within seconds for the rest. When that
+/// cannot be read it counts as ended after a minute, or as soon as something
+/// of the account's was ended here.
 pub async fn ended(state: &AccountsState, caller: Option<Caller>) {
+    ended_within(state, caller, LOOK_AGAIN, UNCONFIRMED).await;
+}
+
+async fn still_good(state: &AccountsState, caller: Option<&Caller>) -> sqlx::Result<bool> {
+    match caller.map(|c| &c.via) {
+        None => sign_in_needed(state).await.map(|needed| !needed),
+        Some(Via::Session(hash)) => db::session(&state.pool, hash, false).await.map(|c| c.is_some()),
+        Some(Via::Token { hash, .. }) => db::token(&state.pool, hash, false).await.map(|c| c.is_some()),
+    }
+}
+
+async fn ended_within(state: &AccountsState, caller: Option<Caller>, look_again: Duration, unconfirmed: Duration) {
     let mut heard = state.ended.subscribe();
+    // The guard has just looked.
+    let mut close_at = Instant::now() + unconfirmed;
+    // Something of the account's was ended here, probably this.
+    let mut named = false;
     loop {
-        let good = match &caller {
-            None => sign_in_needed(state).await.map(|needed| !needed),
-            Some(c) => match &c.via {
-                Via::Session(hash) => db::session(&state.pool, hash, false).await.map(|c| c.is_some()),
-                Via::Token { hash, .. } => db::token(&state.pool, hash, false).await.map(|c| c.is_some()),
-            },
-        };
-        match good {
-            Ok(false) => return,
-            Ok(true) => {}
-            Err(e) => eprintln!("accounts: whether a sign-in still holds could not be read: {e}"),
+        // A database that does not answer at all is waited for no longer.
+        let patience = if named { close_at.min(Instant::now() + look_again) } else { close_at };
+        match tokio::time::timeout_at(patience, still_good(state, caller.as_ref())).await {
+            Ok(Ok(true)) => (close_at, named) = (Instant::now() + unconfirmed, false),
+            Ok(Ok(false)) => return,
+            Ok(Err(e)) => eprintln!("accounts: whether a sign-in still holds could not be read: {e}"),
+            Err(_) => {}
         }
-        let again = tokio::time::sleep(LOOK_AGAIN);
+        if named || Instant::now() >= close_at {
+            eprintln!("accounts: a live connection is closed: its sign-in could not be confirmed");
+            return;
+        }
+        let again = tokio::time::sleep(look_again);
         tokio::pin!(again);
         loop {
             tokio::select! {
                 _ = &mut again => break,
                 id = heard.recv() => match id {
                     Ok(id) if caller.as_ref().is_some_and(|c| c.id != id) => {}
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        named = true;
+                        break;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
             }
@@ -253,7 +277,7 @@ async fn write(pool: &PgPool, mut entry: NewEntry) {
         text.retain(|c| c != '\0');
     }
     if let Err(e) = db::write(pool, &entry).await {
-        eprintln!("accounts: the audit log entry \"{}\" on \"{}\" could not be written: {e}", entry.action, entry.target);
+        eprintln!("accounts: the audit log entry {:?} on {:?} could not be written: {e}", entry.action, entry.target);
     }
 }
 
@@ -261,8 +285,13 @@ async fn write(pool: &PgPool, mut entry: NewEntry) {
 /// so a test knows which accounts there are.
 #[cfg(test)]
 pub async fn pool_in(schema: &'static str) -> Option<PgPool> {
+    use std::io::Write;
     use std::str::FromStr;
-    let url = std::env::var("REVIEWER_TEST_DATABASE_URL").ok()?;
+    let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else {
+        // Not eprintln!, which the test runner keeps to itself when a test passes.
+        let _ = writeln!(std::io::stderr(), "skipped, REVIEWER_TEST_DATABASE_URL is not set: {}", std::thread::current().name().unwrap_or(schema));
+        return None;
+    };
     let own = sqlx::postgres::PgConnectOptions::from_str(&url).unwrap().options([("search_path", schema)]);
     let pool = PgPool::connect_with(own).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
@@ -284,6 +313,30 @@ mod tests {
     /// `REVIEWER_TEST_DATABASE_URL`.
     pub(super) async fn pool() -> Option<PgPool> {
         pool_in("accounts_unit").await
+    }
+
+    /// While the database does not answer, an open connection is not open
+    /// for good: closed after a bounded time, and at once when something of
+    /// the account's was ended here.
+    #[tokio::test]
+    async fn a_sign_in_that_cannot_be_confirmed_ends() {
+        let nowhere = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(20)).connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let state = state(nowhere, false);
+        let caller = Caller { id: Uuid::from_u128(1), name: "ada".into(), role: Role::Admin, epoch: 1, via: Via::Session(vec![1]) };
+        let (look, limit) = (Duration::from_millis(50), Duration::from_millis(500));
+        for who in [None, Some(caller.clone())] {
+            let from = Instant::now();
+            tokio::time::timeout(Duration::from_secs(5), ended_within(&state, who, look, limit)).await.expect("it ends");
+            assert!(from.elapsed() >= limit, "a short outage closes nothing");
+        }
+        let long = Duration::from_secs(60);
+        let open = ended_within(&state, Some(caller.clone()), look, long);
+        tokio::pin!(open);
+        state.ended.send(Uuid::from_u128(2)).unwrap_or_default();
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut open).await.is_err(), "another's ending closes nothing");
+        state.ended.send(caller.id).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), open).await.expect("closed at once");
+        assert_eq!((LOOK_AGAIN.as_secs(), UNCONFIRMED.as_secs()), (5, 60));
     }
 
     #[test]

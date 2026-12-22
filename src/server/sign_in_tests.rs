@@ -103,13 +103,28 @@ async fn every_registered_route_is_declared_and_every_declared_one_registered() 
     assert_eq!(declared.difference(&routes).collect::<Vec<_>>(), Vec::<&(String, String)>::new(), "declared and not registered");
 }
 
+const REVIEWER_WRITES: [(&str, &str); 8] = [
+    ("POST", "/estimates"),
+    ("POST", "/reviews"),
+    ("POST", "/reviews/{id}/post"),
+    ("POST", "/reviews/{id}/check"),
+    ("POST", "/repositories/{id}/pulls/{number}/reviews"),
+    ("PUT", "/insights/reviews/{id}/findings/{finding}/feedback"),
+    ("DELETE", "/insights/reviews/{id}/findings/{finding}/feedback"),
+    ("POST", "/learnings"),
+];
+
 #[test]
 fn only_signing_in_and_the_health_check_are_open_and_every_write_is_logged_or_says_why() {
     let all: Vec<Route> = declared(&Enabled::parse(DEFAULT_MODULES).unwrap()).collect();
     let open: Vec<_> = all.iter().filter(|r| r.need == Need::Open).map(|r| (r.method, r.path)).collect();
     assert_eq!(open, [("GET", "/health"), ("GET", "/session"), ("POST", "/session")]);
+    // Written out here too, so a role lowered in a module's ROUTES is seen:
+    // what a reviewer may write; every other write is an admin's.
+    let reviewer: BTreeSet<_> = all.iter().filter(|r| r.need == Need::Role(Role::Reviewer) && r.method != "GET").map(|r| (r.method, r.path)).collect();
+    assert_eq!(reviewer, REVIEWER_WRITES.into_iter().collect());
     let mut seen = BTreeSet::new();
-    let mut actions: BTreeSet<&str> = ["sign_in.done", "sign_in.failed"].into();
+    let mut actions: BTreeSet<&str> = ["sign_in.done", "sign_in.failed", "account.unlocked"].into();
     for r in &all {
         assert!(seen.insert((r.method, r.path)), "{} {} is declared twice", r.method, r.path);
         // A viewer only reads, except what is their own.
@@ -225,6 +240,13 @@ async fn nobody_learns_which_routes_exist_and_no_page_shows_the_app_in_a_frame()
     assert_eq!(res.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn an_answers_own_content_policy_stays() {
+    let own = || async { ([("content-security-policy", "default-src 'self'")], "page") };
+    let res = Router::new().route("/", get(own)).layer(middleware::map_response(not_in_a_frame)).oneshot(Request::get("/").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.headers().get_all("content-security-policy").iter().collect::<Vec<_>>(), ["default-src 'self'", "frame-ancestors 'none'"]);
+}
+
 /// A database that cannot be read lets nobody in.
 #[tokio::test]
 async fn when_the_accounts_cannot_be_read_nothing_is_answered() {
@@ -275,6 +297,7 @@ impl Server {
         let mut parts = everything(Door::Accounts(state.clone()));
         parts.costs = Some(costs::start(pool.clone(), events.clone(), None));
         parts.guidelines = Some(guidelines::start(pool.clone(), events, pipeline::tests_config(), None));
+        Arc::get_mut(parts.code_reviewer.as_mut().unwrap()).unwrap().pool = pool.clone();
         parts.accounts = Some(state.clone());
         parts.front = front;
         Some(Server { app: router(parts), accounts: state, pool })
@@ -290,6 +313,11 @@ impl Server {
 
     async fn call(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Answer {
         self.call_from("198.51.100.1", method, path, headers, body).await
+    }
+
+    /// From the server's own machine.
+    async fn here(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Answer {
+        self.call_from("127.0.0.1", method, path, headers, body).await
     }
 
     async fn call_from(&self, ip: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Answer {
@@ -495,6 +523,15 @@ async fn a_session_id_is_new_at_sign_in_hashed_in_the_table_and_its_cookie_is_cl
     for c in a.headers.get_all("set-cookie") {
         assert!(c.to_str().unwrap().starts_with("__Host-") && c.to_str().unwrap().ends_with("; Secure"), "{c:?}");
     }
+    // Read back under that name, and taken away as it was set.
+    let session = a.session();
+    assert!(session.starts_with("__Host-reviewer_session="));
+    let origin = ("origin", "https://reviews.example.com");
+    assert_eq!(t.call("GET", "/api/account", &[("cookie", &session)], None).await.status, 200);
+    assert_eq!(t.call("GET", "/api/account", &[("cookie", session.trim_start_matches("__Host-"))], None).await.status, 401);
+    let out = t.call("DELETE", "/api/session", &[("cookie", &session), origin], None).await;
+    let gone = out.headers["set-cookie"].to_str().unwrap();
+    assert!(gone.starts_with("__Host-reviewer_session=;") && gone.contains("Max-Age=0") && gone.ends_with("; Secure"), "{gone}");
     // The proxy's word for the address counts, as configured; the caller's own does not.
     let (address,): (String,) = sqlx::query_as("SELECT address FROM audit_log WHERE action = 'sign_in.done'").fetch_one(&t.pool).await.unwrap();
     assert_eq!(address, "203.0.113.7");
@@ -570,6 +607,138 @@ async fn tokens_are_shown_once_end_and_cannot_make_more() {
     assert!(!format!("{:?}", s.audit().await).contains(&token[4..]));
 }
 
+/// Behind a proxy of ours only what it added itself, last, is the caller's
+/// address: whatever a caller writes before it dodges nothing and is not in
+/// the audit log.
+#[tokio::test]
+async fn a_forged_forwarded_address_neither_dodges_the_throttle_nor_enters_the_log() {
+    let Some(s) = Server::new("si_forged", Front { public_url: None, behind_proxy: true }).await else { return };
+    accounts::command::add_for_tests(&s.pool, "ada", Role::Admin, PASSWORD).await;
+    let attempt = async |headers: &[(&str, &str)], name: &str, password: &str| s.call_from("127.0.0.1", "POST", "/api/session", headers, Some(json!({"name": name, "password": password}))).await.status;
+    let mut waits = 0;
+    for n in 0..24 {
+        let (forged, name) = (format!("10.0.0.{n}"), format!("someone{n}"));
+        // One header the proxy added to, and one of the caller's own before it.
+        let joined = format!("{forged}, 192.0.2.{n}, 203.0.113.7");
+        let more = [("x-real-ip", forged.as_str()), ("forwarded", "for=10.1.1.1")];
+        let headers = if n % 2 == 0 { [&[("x-forwarded-for", joined.as_str())][..], &more].concat() } else { vec![("x-forwarded-for", forged.as_str()), ("x-forwarded-for", "203.0.113.7")] };
+        waits += usize::from(attempt(&headers, &name, "wrong wrong wrong").await == 429);
+    }
+    assert_eq!(waits, 4, "20 are free for one address");
+    // Another address the proxy says is another caller.
+    assert_eq!(attempt(&[("x-forwarded-for", "203.0.113.7, 203.0.113.8")], "ada", PASSWORD).await, 200);
+    // What cannot be read is the proxy's own address, never the forged one.
+    assert_eq!(attempt(&[("x-forwarded-for", "203.0.113.9, <b>unknown</b>")], "ada", PASSWORD).await, 200);
+    let seen: Vec<(String, String)> = sqlx::query_as("SELECT DISTINCT action, address FROM audit_log WHERE how = 'sign_in' ORDER BY 1, 2").fetch_all(&s.pool).await.unwrap();
+    let want = [("sign_in.done", "127.0.0.1"), ("sign_in.done", "203.0.113.8"), ("sign_in.failed", "203.0.113.7")];
+    assert_eq!(seen, want.map(|(a, b)| (a.to_string(), b.to_string())));
+    // Not configured, the header is nothing: all of these are one caller.
+    let Some(s) = Server::with_everyone("si_forged_off").await else { return };
+    for n in 0..21 {
+        let a = s.call_from("192.0.2.1", "POST", "/api/session", &[("x-forwarded-for", &format!("10.0.0.{n}"))], Some(json!({"name": format!("someone{n}"), "password": "wrong wrong wrong"}))).await;
+        assert_eq!(a.status, if n < 20 { 401 } else { 429 });
+    }
+}
+
+#[tokio::test]
+async fn a_name_is_plain_a_role_exact_and_a_large_body_is_refused_with_the_real_limit() {
+    let Some(s) = Server::with_everyone("si_input").await else { return };
+    let cookie = s.sign_in("ada").await;
+    let c = [("cookie", cookie.as_str())];
+    let add = async |name: &str, role: &str| s.call("POST", "/api/accounts", &c, Some(json!({"name": name, "role": role, "password": "another made up one"}))).await.status;
+    for role in ["ADMIN", "Admin", "admin ", " admin", "owner", ""] {
+        assert_eq!(add("new", role).await, 400, "{role:?}");
+    }
+    assert_eq!(add("<img src=x onerror=alert(1)>", "viewer").await, 400);
+    let id = s.call("GET", "/api/account", &c, None).await.body["id"].as_str().unwrap().to_string();
+    assert_eq!(s.call("PUT", &format!("/api/accounts/{id}"), &c, Some(json!({"role": "admin "}))).await.status, 400);
+    let large = Some(json!({"name": "x".repeat(17 * 1024), "password": "x"}));
+    for (path, headers) in [("/api/session", &[][..]), ("/api/accounts", &c)] {
+        let a = s.call("POST", path, headers, large.clone()).await;
+        assert_eq!((a.status, a.body["error"].as_str()), (413, Some("The request is too large (over 16 KB).")), "{path}");
+    }
+    // A module that sets no limit has axum's.
+    let a = s.call("PUT", "/api/guidelines/defaults/react", &c, Some(json!({"text": "x".repeat(2_100_000)}))).await;
+    assert_eq!((a.status, a.body["error"].as_str()), (413, Some("The request is too large (over 2 MB).")));
+}
+
+#[tokio::test]
+async fn many_tokens_made_at_once_stay_under_the_limit() {
+    let Some(s) = Server::with_everyone("si_token_limit").await else { return };
+    let cookie = s.sign_in("rex").await;
+    let make = async || s.call("POST", "/api/account/tokens", &[("cookie", &cookie)], Some(json!({"name": "ci"}))).await.status;
+    for _ in 0..accounts::model::MAX_TOKENS - 2 {
+        assert_eq!(make().await, 201);
+    }
+    let mut got = futures_util::future::join_all((0..8).map(|_| make())).await;
+    got.sort();
+    assert_eq!(got, [201, 201, 409, 409, 409, 409, 409, 409]);
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM account_tokens").fetch_one(&s.pool).await.unwrap();
+    assert_eq!(n, accounts::model::MAX_TOKENS);
+}
+
+/// A browser two people use: each is known there, whoever signed in last,
+/// and one's own sign-ins buy no guesses at the other's.
+#[tokio::test]
+async fn a_shared_browser_is_known_to_each_of_its_accounts() {
+    let Some(s) = Server::with_everyone("si_shared").await else { return };
+    let post = async |device: &str, name: &str, password: &str| s.call("POST", "/api/session", &[("cookie", device)], Some(json!({"name": name, "password": password}))).await;
+    let one = post("", "ada", PASSWORD).await.device();
+    let two = post(&one, "rex", PASSWORD).await.device();
+    // A new value when somebody new signs in: the one it came with may have
+    // been planted by whoever knows it.
+    assert_ne!(one, two);
+    // Both kept waiting by a stranger.
+    for name in ["ada", "rex"] {
+        for _ in 0..5 {
+            post("", name, "wrong wrong wrong").await;
+        }
+        assert_eq!(post("", name, PASSWORD).await.status, 429, "{name}");
+        let a = post(&two, name, PASSWORD).await;
+        assert_eq!((a.status, a.device()), (200, two.clone()), "{name}");
+    }
+    let mut last = 0;
+    for _ in 0..12 {
+        last = post(&two, "ada", "wrong wrong wrong").await.status;
+        assert_eq!(post(&two, "rex", PASSWORD).await.status, 200);
+    }
+    assert_eq!(last, 429);
+}
+
+/// What was written is in the audit log also when reading it back, or what
+/// follows it, fails.
+#[tokio::test]
+async fn a_change_that_was_written_is_logged_whatever_comes_after() {
+    let Some(pool) = accounts::pool_in("si_written").await else { return };
+    // Broken on purpose below, so made anew each time.
+    let clean = async || {
+        sqlx::query("DROP SCHEMA IF EXISTS si_written CASCADE").execute(&pool).await.unwrap();
+    };
+    clean().await;
+    let s = Server::with_everyone("si_written").await.unwrap();
+    let cookie = s.sign_in("ada").await;
+    let c = [("cookie", cookie.as_str())];
+    let id = uuid::Uuid::from_u128(7);
+    sqlx::query("INSERT INTO repositories (id, full_name) VALUES ($1, 'ann/shop')").bind(id).execute(&s.pool).await.unwrap();
+    let breaks = async |name: &str, on: &str, what: &str| {
+        let sql = format!("CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {what}; RETURN NULL; END $$; CREATE TRIGGER {name} AFTER {on} EXECUTE FUNCTION {name}();");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&s.pool).await.unwrap();
+    };
+    breaks("no_sweep", "DELETE ON audit_log", "RAISE EXCEPTION 'made to fail'").await;
+    let a = s.call("PUT", "/api/audit/retention", &c, Some(json!({"keep_days": 60}))).await;
+    assert_eq!((a.status, a.body), (200, json!({"keep_days": 60, "removed": null})));
+    breaks("no_repository", "UPDATE ON repositories", "DELETE FROM repositories").await;
+    let a = s.call("PUT", &format!("/api/repositories/{id}"), &c, Some(json!({"auto_post": true}))).await;
+    assert_eq!(a.status, 404, "{}", a.body);
+    breaks("no_reviews", "UPDATE ON settings", "ALTER TABLE reviews RENAME TO gone").await;
+    let a = s.call("PUT", "/api/settings", &c, Some(json!({"max_concurrent_reviews": 2}))).await;
+    assert_eq!(a.status, 500, "{}", a.body);
+    let log: Vec<_> = s.audit().await.into_iter().skip(4).map(|e| (e.1.unwrap(), e.2, e.3)).collect();
+    let entry = |action: &str, target: &str| ("ada".to_string(), action.to_string(), target.to_string());
+    assert_eq!(log, [entry("audit.retention_changed", "audit log"), entry("repository.changed", "ann/shop"), entry("settings.changed", "settings")]);
+    clean().await;
+}
+
 #[tokio::test]
 async fn the_last_enabled_admin_stays_even_when_two_go_at_once() {
     let Some(s) = Server::with_everyone("si_last").await else { return };
@@ -606,19 +775,32 @@ async fn the_last_enabled_admin_stays_even_when_two_go_at_once() {
 async fn without_an_account_only_this_machine_is_answered_and_none_is_made_over_http() {
     let Some(s) = Server::new("si_open", Front::default()).await else { return };
     let put = Some(json!({"budget_usd": 9}));
-    assert_eq!(s.call("PUT", "/api/costs/budget", &[], put.clone()).await.status, 200);
-    let me = s.call("GET", "/api/session", &[], None).await.body;
+    assert_eq!(s.here("PUT", "/api/costs/budget", &[], put.clone()).await.status, 200);
+    let me = s.here("GET", "/api/session", &[], None).await.body;
     assert_eq!((me["sign_in"].as_bool(), me["role"].as_str()), (Some(false), Some("admin")));
     // DNS rebinding: the page's own name is in Host, reads included.
     for (host, origin) in [("evil.example:8088", "http://evil.example:8088"), ("192.168.1.4:8088", "http://192.168.1.4:8088")] {
-        assert_eq!(s.call("GET", "/api/costs/budget", &[("host", host), ("origin", origin), ("sec-fetch-site", "same-origin")], None).await.status, 403);
+        assert_eq!(s.here("GET", "/api/costs/budget", &[("host", host), ("origin", origin), ("sec-fetch-site", "same-origin")], None).await.status, 403);
     }
     // A page elsewhere that posts to 127.0.0.1, and a proxy in front.
-    assert_eq!(s.call("PUT", "/api/costs/budget", &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")], put.clone()).await.status, 403);
-    assert_eq!(s.call("GET", "/api/costs/budget", &[("x-forwarded-for", "198.51.100.9")], None).await.status, 403);
+    assert_eq!(s.here("PUT", "/api/costs/budget", &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")], put.clone()).await.status, 403);
+    assert_eq!(s.here("GET", "/api/costs/budget", &[("x-forwarded-for", "198.51.100.9")], None).await.status, 403);
+    // nginx's default: the server's inside name, from this machine; and a
+    // connection from elsewhere that says it is for this machine.
+    for h in ["x-real-ip", "x-forwarded-proto", "forwarded", "via"] {
+        assert_eq!(s.here("GET", "/api/costs/budget", &[(h, "x")], None).await.status, 403, "{h}");
+    }
+    // The one exception: that the server runs, and nothing else.
+    for h in [("host", "evil.example"), ("x-forwarded-for", "198.51.100.9")] {
+        let a = s.call_from("198.51.100.1", "GET", "/api/health", &[h], None).await;
+        assert_eq!((a.status, a.body), (200, json!({"status": "ok"})));
+    }
+    for from in ["198.51.100.1", "192.168.1.9", "::ffff:192.168.1.9"] {
+        assert_eq!(s.call_from(from, "GET", "/api/costs/budget", &[], None).await.status, 403, "{from}");
+    }
     // The first admin is not made here.
     for path in ["/api/accounts", "/api/session"] {
-        let a = s.call("POST", path, &[], Some(json!({"name": "eve", "role": "admin", "password": PASSWORD}))).await;
+        let a = s.here("POST", path, &[], Some(json!({"name": "eve", "role": "admin", "password": PASSWORD}))).await;
         assert_eq!(a.status, 409, "{path}");
         assert!(a.body["error"].as_str().unwrap().contains("reviewer-server account add <name> --role admin"), "{}", a.body);
     }
@@ -627,7 +809,7 @@ async fn without_an_account_only_this_machine_is_answered_and_none_is_made_over_
     assert_eq!(s.audit().await.iter().map(|e| (e.0.as_str(), e.1.clone(), e.2.as_str())).collect::<Vec<_>>(), [("open", None, "budget.changed")]);
     // Made by the command while it runs: from the next request on, sign in.
     accounts::command::add_for_tests(&s.pool, "ada", Role::Admin, PASSWORD).await;
-    assert_eq!(s.call("GET", "/api/costs/budget", &[], None).await.status, 401);
+    assert_eq!(s.here("GET", "/api/costs/budget", &[], None).await.status, 401);
 }
 
 #[tokio::test]
@@ -681,7 +863,17 @@ async fn the_audit_log_says_who_did_what_filters_and_forgets_only_as_told() {
     let a = s.call("PUT", "/api/audit/retention", &c, Some(json!({"keep_days": 30}))).await;
     assert_eq!((a.status, a.body["removed"].as_i64()), (200, Some(3)));
     let log = s.audit().await;
-    assert_eq!((log.len(), log.last().unwrap().2.as_str(), log.last().unwrap().4.as_str()), (5, "audit.retention_changed", "keep 30 days; 3 older entries removed"));
+    assert_eq!((log.len(), log.last().unwrap().2.as_str(), log.last().unwrap().4.as_str()), (5, "audit.retention_changed", "kept: everything before, 30 days now; 3 older entries removed"));
+    // Nobody removes what they have just done, nor that they shortened it.
+    for days in [0, 1, 29] {
+        assert_eq!(s.call("PUT", "/api/audit/retention", &c, Some(json!({"keep_days": days}))).await.status, 400);
+    }
+    sqlx::query("UPDATE audit_log SET at = now() - interval '4000 days'").execute(&s.pool).await.unwrap();
+    assert_eq!(s.call("PUT", "/api/audit/retention", &c, Some(json!({"keep_days": 31}))).await.body["removed"], 4);
+    assert_eq!(s.call("PUT", "/api/audit/retention", &c, Some(json!({"keep_days": 31}))).await.status, 200);
+    let log: Vec<_> = s.audit().await.into_iter().map(|e| (e.1.unwrap(), e.2, e.4)).collect();
+    let entry = |detail: &str| ("ada".to_string(), "audit.retention_changed".to_string(), detail.to_string());
+    assert_eq!(log, [entry("kept: everything before, 30 days now; 3 older entries removed"), entry("kept: 30 days before, 31 days now; 4 older entries removed")]);
 }
 
 #[tokio::test]

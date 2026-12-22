@@ -41,8 +41,9 @@ impl Role {
         }
     }
 
+    /// As written by `name`, letter for letter.
     pub fn parse(s: &str) -> Option<Role> {
-        Role::ALL.into_iter().find(|r| r.name() == s.trim().to_ascii_lowercase())
+        Role::ALL.into_iter().find(|r| r.name() == s)
     }
 
     /// With its article, for a sentence.
@@ -207,9 +208,11 @@ mod tests {
     fn a_role_may_do_what_the_ones_before_it_may() {
         assert!(Role::Admin > Role::Reviewer && Role::Reviewer > Role::Viewer);
         for r in Role::ALL {
-            assert_eq!(Role::parse(&r.name().to_uppercase()), Some(r));
+            assert_eq!(Role::parse(r.name()), Some(r));
         }
-        assert_eq!(Role::parse("owner"), None);
+        for no in ["owner", "ADMIN", "Admin", "admin ", " admin", "admin\n", ""] {
+            assert_eq!(Role::parse(no), None, "{no:?}");
+        }
     }
 
     #[test]

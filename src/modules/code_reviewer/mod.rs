@@ -160,7 +160,7 @@ impl ReviewerState {
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/repos", get(api::list_repos))
         .route("/estimates", post(api::estimate))
         .route("/reviews", post(api::create).get(api::list))
@@ -180,9 +180,8 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/calibration/runs", post(calibration::start_run))
         .route("/calibration/runs/import", post(calibration::import))
         .route("/calibration/lines", put(calibration::put_lines).delete(calibration::delete_lines))
-        .route("/calibration/runs/{id}/points/{key}", put(calibration::label_point))
-        .layer(axum::extract::DefaultBodyLimit::max(model::MAX_BODY_BYTES))
-        .with_state(state)
+        .route("/calibration/runs/{id}/points/{key}", put(calibration::label_point));
+    crate::server::http::with_body_limit(routes, model::MAX_BODY_BYTES).with_state(state)
 }
 
 /// Makes the module's folders, requeues what a previous process left
