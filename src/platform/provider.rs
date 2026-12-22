@@ -33,8 +33,8 @@ pub trait ChatModel: Sync {
     /// `content: None`, as it may still have been billed.
     fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply>;
 
-    /// `complete_json`, given up as soon as `stop` is set: an error then,
-    /// and nothing of the call left behind (the connection closed, the
+    /// `complete_json`, given up as soon as `stop` is set: a `GivenUp` error
+    /// then, and nothing of the call left behind (the connection closed, the
     /// agent and what it started stopped). A model that does not say how
     /// answers when it is done.
     fn complete_json_unless(&self, system: &str, user: &str, stop: &Stop) -> Result<ChatReply> {
@@ -127,7 +127,8 @@ pub fn complete_parsed<T>(
 }
 
 /// `complete_parsed` with at most `attempts` attempts in all, the call
-/// given up (and counted so) once `stop` is set.
+/// given up (and counted so) once `stop` is set. No attempt starts after
+/// that: one that was over by then keeps its own error.
 #[allow(clippy::too_many_arguments)]
 pub fn complete_parsed_within<T>(
     attempts: u32,
@@ -140,7 +141,11 @@ pub fn complete_parsed_within<T>(
     usage: &mut ChatUsage,
 ) -> Result<T> {
     let mut attempt = 1;
+    let stopped = || stop.is_some_and(Stop::is_set);
     loop {
+        if stopped() {
+            return Err(GivenUp { started: false }.into());
+        }
         let reply = match stop {
             Some(stop) => llm.complete_json_unless(system, user, stop),
             None => llm.complete_json(system, user),
@@ -169,19 +174,20 @@ pub fn complete_parsed_within<T>(
                     }
                 }
             }
-            // It may have been running, and charged for: not known.
-            Err(e) if stop.is_some_and(Stop::is_set) => {
-                usage.given_up += 1;
-                return Err(e);
-            }
             Err(e) => {
+                // Only a call that ended because of `stop`: one that failed
+                // for a reason of its own at that moment failed.
+                if let Some(given_up) = e.downcast_ref::<GivenUp>() {
+                    usage.given_up += u64::from(given_up.started);
+                    return Err(e);
+                }
                 usage.failed_calls += 1;
                 Err(e)
             }
         };
         match answer {
             Ok(v) => return Ok(v),
-            Err(e) if attempt < attempts => {
+            Err(e) if attempt < attempts && !stopped() => {
                 eprintln!("  {what} request failed (attempt {attempt}), retrying: {e:#}");
                 usage.retries += 1;
                 attempt += 1;
@@ -212,6 +218,22 @@ impl Stop {
     }
 }
 
+/// The error of a call that ended because its `Stop` was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GivenUp {
+    /// It was running: what it used, and may be charged for, is not known.
+    /// False when nothing had been sent or started.
+    pub started: bool,
+}
+
+impl std::fmt::Display for GivenUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.started { "given up before it answered" } else { "given up before it was asked" })
+    }
+}
+
+impl std::error::Error for GivenUp {}
+
 /// How often a call looks whether it is to be given up.
 const STOP_EVERY: Duration = Duration::from_millis(20);
 
@@ -223,7 +245,7 @@ fn post_unless(url: &str, key: &str, body: &serde_json::Value, stop: &Stop) -> R
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting the call")?;
     let answer = runtime.block_on(async {
         let call = async {
-            let client = reqwest::Client::builder().build().context("the HTTP client could not be built")?;
+            let client = client_settings().build().context("the HTTP client could not be built")?;
             let resp = client.post(url).timeout(CHAT_TIMEOUT).bearer_auth(key).json(body).send().await.with_context(|| format!("calling {url}"))?;
             Ok((resp.status(), resp.text().await?))
         };
@@ -234,12 +256,18 @@ fn post_unless(url: &str, key: &str, body: &serde_json::Value, stop: &Stop) -> R
         };
         tokio::select! {
             answer = call => answer,
-            () = stopped => Err(anyhow!("given up before it answered")),
+            () = stopped => Err(GivenUp { started: true }.into()),
         }
     });
     // Not held for a name still being looked up.
     runtime.shutdown_background();
     answer
+}
+
+/// How every HTTP client here is set up, the blocking one and the one a call
+/// that can be given up has to itself.
+fn client_settings() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
 }
 
 /// One HTTP client for every call to an API, chat and decision alike, built
@@ -248,7 +276,7 @@ fn post_unless(url: &str, key: &str, body: &serde_json::Value, stop: &Stop) -> R
 fn http() -> Result<&'static reqwest::blocking::Client> {
     static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| reqwest::blocking::Client::builder().build().map_err(|e| e.to_string()))
+        .get_or_init(|| reqwest::blocking::ClientBuilder::from(client_settings()).build().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| anyhow!("the HTTP client could not be built: {e}"))
 }
@@ -288,6 +316,9 @@ impl OpenAiCompatChat {
         }
         let send = |body: &serde_json::Value| -> Result<(reqwest::StatusCode, String)> {
             if let Some(stop) = stop {
+                if stop.is_set() {
+                    return Err(GivenUp { started: false }.into());
+                }
                 return post_unless(&url, &self.api_key, body, stop);
             }
             let resp = http()?.post(&url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
@@ -1092,6 +1123,9 @@ impl CliChat {
 
 impl CliChat {
     fn ask(&self, system: &str, user: &str, stop: Option<&Stop>) -> Result<ChatReply> {
+        if stop.is_some_and(Stop::is_set) {
+            return Err(GivenUp { started: false }.into());
+        }
         let (args, stdin) = self.command(system, user);
         let dir = EmptyDir::new()?;
         let env = [("NO_COLOR".to_string(), "1".to_string())];
@@ -1100,7 +1134,7 @@ impl CliChat {
             Ok(out) => out,
             Err(ProgramFailure::NotFound) => bail!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program),
             Err(ProgramFailure::TimedOut) => bail!("`{}` gave no answer within {} s and was stopped", self.program, self.timeout.as_secs()),
-            Err(ProgramFailure::GivenUp) => bail!("`{}` was stopped before it answered", self.program),
+            Err(ProgramFailure::GivenUp) => return Err(GivenUp { started: true }.into()),
             Err(ProgramFailure::OutputIncomplete(e)) => bail!("`{}` ended, but its output could not be read completely, so its reply is not used: {e}", self.program),
             Err(ProgramFailure::Other(e)) => bail!("`{}` could not be run: {e}", self.program),
         };
@@ -1726,7 +1760,7 @@ mod tests {
             }
             let at = Instant::now();
             stop.set();
-            assert!(call.join().unwrap().unwrap_err().to_string().contains("was stopped before it answered"));
+            assert!(call.join().unwrap().unwrap_err().is::<GivenUp>());
             at.elapsed()
         });
         assert!(took < Duration::from_secs(5), "{took:?}");
@@ -1738,6 +1772,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!((usage.given_up, usage.calls, usage.failed_calls, usage.retries), (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn once_stopped_no_attempt_starts_and_an_error_of_its_own_is_not_a_call_given_up() {
+        /// Is stopped while its call runs, which then ends by itself.
+        struct Ends {
+            stop: Stop,
+            reply: Option<&'static str>,
+            asked: AtomicU64,
+        }
+        impl ChatModel for Ends {
+            fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                self.stop.set();
+                let content = self.reply.ok_or_else(|| anyhow!("HTTP 401"))?;
+                Ok(ChatReply { content: Some(content.into()), usage: Some(TokenUsage { prompt_tokens: 5, completion_tokens: 1 }), cost_usd: None })
+            }
+        }
+        let ask = |llm: &dyn ChatModel, stop: &Stop| {
+            let mut usage = ChatUsage::default();
+            let e = complete_parsed_within(3, Some(stop), llm, "s", "u", "summary", |_| -> Result<()> { bail!("not usable") }, &mut usage).unwrap_err();
+            (e, usage)
+        };
+        // An unrelated error, and a reply that cannot be used: neither is
+        // asked again, neither is counted as given up.
+        for (reply, says, counts) in [(None, "HTTP 401", (0, 1, 0)), (Some("x"), "not usable", (1, 0, 1))] {
+            let stop = Stop::default();
+            let llm = Ends { stop: stop.clone(), reply, asked: AtomicU64::new(0) };
+            let (e, u) = ask(&llm, &stop);
+            assert_eq!((e.to_string().as_str(), llm.asked.load(Ordering::SeqCst)), (says, 1));
+            assert_eq!((u.calls, u.failed_calls, u.unusable_replies), counts);
+            assert_eq!((u.given_up, u.retries), (0, 0));
+            // Stopped before the first: nothing is asked at all.
+            let (e, u) = ask(&llm, &stop);
+            assert_eq!((e.downcast_ref(), llm.asked.load(Ordering::SeqCst)), (Some(&GivenUp { started: false }), 1));
+            assert_eq!(u, ChatUsage::default());
+        }
+        // Nor does either real model start anything by itself.
+        let stop = Stop::default();
+        stop.set();
+        let (cli, seen) = recording(CliFlavour::ClaudeCode, None, ok(""));
+        assert_eq!(cli.complete_json_unless("s", "u", &stop).unwrap_err().downcast_ref(), Some(&GivenUp { started: false }));
+        assert!(seen.lock().unwrap().is_empty());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let api = OpenAiCompatChat { base_url: format!("http://{}/v1", listener.local_addr().unwrap()), api_key: "k".into(), model: "m".into(), effort: Some("low".into()) };
+        assert_eq!(api.complete_json_unless("s", "u", &stop).unwrap_err().downcast_ref(), Some(&GivenUp { started: false }));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

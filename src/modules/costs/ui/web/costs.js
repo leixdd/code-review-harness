@@ -192,7 +192,7 @@ function totals(m) {
   const s = m.totals;
   const tile = (label, value, sub) => h("div", { class: "cost-tile" }, h("p", { class: "cost-tile-label" }, label), h("p", { class: "cost-tile-value" }, value), sub ? h("p", { class: "cost-tile-sub" }, sub) : null);
   return h("div", { class: "cost-tiles" },
-    tile("Billed", money(s.billed_usd), `over ${plural(s.known, "review", "reviews")} with a known cost` + (s.at_least ? `; at least that: ${plural(s.at_least, "review", "reviews")} gave up on a summary whose cost is not known` : "")),
+    tile("Billed", money(s.billed_usd), `over ${plural(s.known, "review", "reviews")} with a known cost` + (s.at_least ? `; at least that: ${plural(s.at_least, "review", "reviews")} gave up a call that may have been billed` : "")),
     tile("Chat model", money(s.chat_usd), `${plural(s.api, "review", "reviews")} on the API` + (s.summary_usd ? `; of it, summaries of changes ${money(s.summary_usd)}` : "")),
     tile("Decision model", money(s.decision_usd), "the second look, billed per call"),
     tile("Reviews", String(s.reviews), s.unknown ? `${s.unknown} with an unknown cost, not in the sums` : "every cost known"),
@@ -225,7 +225,8 @@ function topList(m) {
       h("a", { href: "/reviews/" + r.id, class: "cost-top-what" }, what),
       h("span", { class: "cost-top-money" }, money(r.billed_usd)),
       h("span", { class: "muted small cost-top-sub" },
-        `chat ${money(r.chat_usd)}${r.summary_usd === null ? " (and a summary given up, its cost not known)" : r.summary_usd ? ` (its summary ${money(r.summary_usd)})` : ""}, decision ${money(r.decision_usd)}`,
+        `chat ${money(r.chat_usd)}${r.summary_usd ? ` (its summary ${money(r.summary_usd)})` : ""}, decision ${money(r.decision_usd)}`,
+        r.given_up ? ` · at least that: ${plural(r.given_up, "call", "calls")} given up, the cost not known` : r.summary_usd === null ? " · the cost of its summary is not known" : "",
         r.billing === "login" ? " · on a login" : "",
         r.reported_usd !== null ? ` · ${money(r.reported_usd)} ${REPORTED}` : "",
         ` · ${r.trigger}${r.status === "failed" ? " · failed" : ""} · ${when}`));

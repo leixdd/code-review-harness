@@ -605,6 +605,53 @@ mod tests {
     }
 
     #[test]
+    fn the_summarys_share_and_its_call_given_up_are_said_on_the_api_and_on_a_login() {
+        use crate::platform::usage::{Prices, TokenUsage};
+        use super::super::summary::TOOL;
+        let price = |per_m| Prices { input_per_m: per_m, output_per_m: 0.0, from: "provider".into() };
+        let used = |provider: &str, summary: bool| {
+            let mut u = Usage { provider: provider.into(), ..Usage::new("m") };
+            u.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+            if summary {
+                u.tool(TOOL).add_reply(Some(TokenUsage { prompt_tokens: 100_000, completion_tokens: 0 }));
+            } else {
+                u.tool(TOOL).given_up += 1;
+            }
+            u
+        };
+        let near = |c: &Charges, chat: f64, summary: Option<f64>, given_up: u64| {
+            assert!((c.chat_usd.unwrap() - chat).abs() < 1e-12, "{c:?}");
+            assert!(c.summary_usd.zip(summary).is_none_or(|(a, b)| (a - b).abs() < 1e-12), "{c:?}");
+            assert_eq!((c.summary_usd.is_some(), c.given_up), (summary.is_some(), given_up), "{c:?}");
+        };
+        // On the API it is part of the chat charge; given up, the rest is
+        // charged and its own share is not known.
+        for (answered, chat, summary, given_up) in [(true, 0.33, Some(0.03), 0), (false, 0.3, None, 1)] {
+            let mut u = used("api", answered);
+            u.price(price(0.3));
+            near(&charges(Some(&u), true), chat, summary, given_up);
+        }
+        // On the login too, nothing of it is charged.
+        for answered in [true, false] {
+            let mut u = used("claude-cli", answered);
+            u.on_login();
+            near(&charges(Some(&u), true), 0.0, Some(0.0), 0);
+        }
+        // On an API of its own, it is the login review's only chat charge.
+        for (answered, chat, summary, given_up) in [(true, 0.2, Some(0.2), 0), (false, 0.0, None, 1)] {
+            let mut u = used("claude-cli", answered);
+            u.price_tool(TOOL, price(2.0));
+            u.on_login();
+            near(&charges(Some(&u), true), chat, summary, given_up);
+        }
+        // A review with no summary has none given up.
+        let mut u = Usage::new("m");
+        u.tool("review-changes").add_reply(Some(TokenUsage { prompt_tokens: 1_000_000, completion_tokens: 0 }));
+        u.price(price(0.3));
+        near(&charges(Some(&u), true), 0.3, Some(0.0), 0);
+    }
+
+    #[test]
     fn charges_are_split_by_model_and_unknown_is_never_zero() {
         use crate::platform::usage::Prices;
         let mut api = Usage::new("m");

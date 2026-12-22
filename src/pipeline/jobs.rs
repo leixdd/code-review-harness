@@ -510,7 +510,7 @@ impl JobSettings {
 
     /// The summary's job. Values that cannot be used are its `problem`,
     /// not an error: they leave a review without a summary and never stop
-    /// it. A model, effort or base URL of its own with no provider would be
+    /// it. A model, effort or base URL of its own beside `chat` would be
     /// passed over in silence: that is a problem too.
     fn resolve_summary(&self, review: &JobModel) -> JobModel {
         let job = Job::Summary;
@@ -518,7 +518,7 @@ impl JobSettings {
         let env = self.env_of(job);
         if self.asked(job).value == "chat" && (env.model.is_some() || env.effort.is_some() || env.base_url.is_some()) {
             let p = job.env_prefix();
-            return with(format!("the summary job has a model, effort or base URL of its own but no provider: set {p}_PROVIDER ({}) with it, or leave them unset for the review's model", job.providers()[1..].join(", ")));
+            return with(format!("the summary job has a model, effort or base URL of its own, but its provider is chat, the review's model, which takes none: set {p}_PROVIDER to one of its own ({}), or leave the others unset", job.providers()[1..].join(", ")));
         }
         self.resolve_one(job, Some(review)).unwrap_or_else(with)
     }
@@ -965,7 +965,9 @@ mod tests {
         for (vars, words) in [
             (vec![("REVIEWER_SUMMARY_PROVIDER", "decision")], "cannot write a summary"),
             (vec![("REVIEWER_SUMMARY_PROVIDER", "gpt-cli")], "unknown provider `gpt-cli` for the summary job"),
-            (vec![("REVIEWER_SUMMARY_MODEL", "m")], "no provider: set REVIEWER_SUMMARY_PROVIDER (api, claude-cli, opencode-cli)"),
+            // Not set, or set to it: `chat` takes no model of its own.
+            (vec![("REVIEWER_SUMMARY_MODEL", "m")], "its provider is chat, the review's model, which takes none: set REVIEWER_SUMMARY_PROVIDER to one of its own (api, claude-cli, opencode-cli)"),
+            (vec![("REVIEWER_SUMMARY_PROVIDER", "chat"), ("REVIEWER_SUMMARY_EFFORT", "low")], "its provider is chat, the review's model, which takes none"),
         ] {
             let m = summary(&settings(Globals::default(), &[&[n][..], &vars].concat()));
             assert!(m.problem.as_deref().unwrap().contains(words), "{:?}", m.problem);

@@ -202,7 +202,7 @@ For a checkout, the estimate counts the context beyond the diff its review would
 
 `estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. When the checks will use the decision model, `estimate.checks_billed_usd` is what they are expected to be billed, a number on any route, also when `priced` is false and the other `*_usd` figures are 0 (the decision model is billed per call even on a login); it is absent otherwise. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
 
-`estimate.summary` is the summary of the change's one request, `{input_tokens, output_tokens, billed_usd}`, in the totals when `priced`; absent when none is asked for, as always on this route (a repository's rules or the CLI's `--summary` ask for one).
+The summary of the change (decision 0038) is not in this route's figures: only a repository's rules ask for one, and this route estimates no repository's pull request. The CLI's `--estimate --summary` counts its one request.
 
 `estimate.checks_by` says which model the checks are estimated for: `decision` or `chat`. An estimate stored before this field existed has no `checks_by`, and reads as `chat`. A decision check is estimated at about 650 input tokens, plus a provisional allowance for the checks that reason (15% of them, at 4.6 times the input), at `REVIEWER_CLASSIFIER_PRICE` with no output billed, and at most 2 attempts in `up_to_usd`.
 
@@ -332,7 +332,7 @@ The words a finished pull request review would be posted with, to show and edit 
                 "why": "below this repository's minimum severity to post, major"}]}
 ```
 
-`change_summary` (absent when the review has none): `{"title", "text"}`, the summary of the change as Markdown. It is posted as one folded section of the same review, right after the headline.
+`change_summary` (absent when the review has none): `{"title", "text"}`, the summary of the change as Markdown. It is posted as one folded section of the same review, right after the headline. What the model wrote in it is made inert as in `comments` below; a person's own text in its place is posted as written.
 
 `held_back`: the findings held back (decisions 0034 and 0035), as they would be posted. They are not posted unless their ids are sent in `comments`; `body` says how many there are and why ("Held back, not posted here: …"). `reason` is `{"kind": "below_severity", "minimum"}` or `{"kind": "dismissed", "learning": "<id>"}`; it may gain kinds: show `why`.
 
@@ -799,9 +799,9 @@ The costs module (decision 0030): what the reviews cost and one monthly budget. 
 
 **Who can change the budget:** an admin. Each change is in the audit log.
 
-**What is billed.** `billed_usd` = `chat_usd` + `decision_usd` (`summary_usd` is the part of `chat_usd` that summaries of changes cost; `at_least` counts the known reviews that gave up on a summary whose cost is not known, so the sums are the least it was, and such a review in `top` has `summary_usd` null), over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
+**What is billed.** `billed_usd` = `chat_usd` + `decision_usd` (`summary_usd` is the part of `chat_usd` that summaries of changes cost; `at_least` counts the known reviews that gave up a call that may have been billed, so the sums are the least it was; in `top`, `given_up` is the number of those calls, and `summary_usd` is null when the summary was one of them or its model has no price), over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
 
-A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
+A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, at_least, unknown, api, login, reported_usd, reported}`.
 
 ### `GET /api/costs?month=YYYY-MM`
 
@@ -811,10 +811,10 @@ One month; the current one without `month`. 400 for a month that is not `YYYY-MM
 
 ```json
 {"month": "2026-12", "timezone": "UTC", "reviews_available": true, "truncated": false,
- "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
+ "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "at_least": 0, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
  "by_repository": [{"repository": "ann/shop", "reviews": 6, "billed_usd": 0.96, "...": "the same sums"}],
  "top": [{"id": "…", "finished_at": "…", "status": "done", "repository": "ann/shop", "pull_number": 4, "trigger": "auto",
-          "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "summary_usd": 0.01, "decision_usd": 0.0, "reported_usd": null}],
+          "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "summary_usd": 0.01, "given_up": 0, "decision_usd": 0.0, "reported_usd": null}],
  "reported_note": "Reported by the tool, not a charge: …"}
 ```
 

@@ -37,21 +37,23 @@ pub fn section(s: &ChangeSummary) -> Option<Section> {
         format!("\n{}: {}{more}.\n", neutralise(&n.text), n.files.iter().map(|f| code(f)).collect::<Vec<_>>().join(", "))
     });
     let end = format!("\n<sub>{WRITTEN_BY}</sub>");
-    let cut = "\n(The rest is in the review itself.)\n";
+    // What is left out is in no other part of the post, so it is counted.
+    let parts: Vec<String> = lines.chain(notes).collect();
+    let cut = |n: usize| format!("\n({n} more line{} of this summary left out: it is too long for the post.)\n", if n == 1 { "" } else { "s" });
     let mut text = head;
     if !s.files.is_empty() {
         text.push('\n');
     }
-    let room = MAX_SECTION_CHARS - end.chars().count() - cut.len();
+    let room = MAX_SECTION_CHARS - end.chars().count() - cut(parts.len()).chars().count();
     let mut left = room.saturating_sub(text.chars().count());
-    for part in lines.chain(notes) {
+    for (i, part) in parts.iter().enumerate() {
         let n = part.chars().count();
         if n > left {
-            text.push_str(cut);
+            text.push_str(&cut(parts.len() - i));
             break;
         }
         left -= n;
-        text.push_str(&part);
+        text.push_str(part);
     }
     Some(Section { title: s.title(), text: text + &end })
 }
@@ -95,7 +97,9 @@ mod tests {
         let line = |n: usize| SummaryLine { files: vec![format!("src/{}/{n}.rs", "d".repeat(120))], what: "@".repeat(200) + "a" };
         let s = ChangeSummary { overview: "x&".repeat(500), files: (0..30).map(line).collect(), ..ChangeSummary::default() };
         let t = section(&s).unwrap().text;
-        assert!(t.chars().count() <= MAX_SECTION_CHARS && t.contains("(The rest is in the review itself.)\n\n<sub>Written"), "{}", t.chars().count());
+        // Every line is there or counted, and nobody is sent to look for it.
+        let left = 30 - t.matches("\n- `src/").count();
+        assert!(t.chars().count() <= MAX_SECTION_CHARS && left > 1 && t.contains(&format!("\n({left} more lines of this summary left out: it is too long for the post.)\n\n<sub>Written")), "{t}");
         let last = ChangeSummary { overview: "&".repeat(1_000), ..ChangeSummary::default() };
         assert!(section(&last).unwrap().text.chars().count() <= MAX_SECTION_CHARS);
     }

@@ -7,8 +7,8 @@
 //   node rec-change-summary.js <base> <outdir> [repository id] [review id]
 //
 // No model is called and nothing is posted: the preview is cancelled. The
-// rules are the repository's own again at the end, also when it fails
-// part-way; a review that starts meanwhile takes the ones shown. The
+// switch is as it was again at the end, also when it fails part-way, and
+// the other rules are not touched; a review that starts meanwhile takes the ones shown. The
 // review is the repository's newest with a summary, one not posted yet
 // first (none: that part is left out; all posted: no preview).
 const { chromium } = require("playwright");
@@ -50,7 +50,7 @@ const CURSOR = () => {
   try {
     const first = givenRepo ? { id: givenRepo } : (await api("GET", "/repositories")).repositories[0];
     if (!first) throw new Error("No repository is connected.");
-    // Read by its id just before anything changes: these are put back.
+    // Read by its id just before anything changes: its `summary` is put back.
     repo = await api("GET", `/repositories/${first.id}`);
     if (!repo.rules || typeof repo.rules.summary !== "boolean") throw new Error("The server gives no rule for a summary: nothing could be put back.");
     const has = (r) => r.change_summary && !r.change_summary.none;
@@ -128,9 +128,11 @@ const CURSOR = () => {
   }
   // Both are said when both go wrong.
   try {
-    await api("PUT", `/repositories/${repo.id}`, { rules: repo.rules });
+    // Only the rule changed here: the others may be somebody's since.
+    const now = await api("GET", `/repositories/${repo.id}`);
+    if (now.rules.summary !== repo.rules.summary) await api("PUT", `/repositories/${repo.id}`, { rules: { summary: repo.rules.summary } });
   } catch (e) {
-    console.error(`The rules were NOT put back (${e.message}). They were: ${JSON.stringify(repo.rules)}`);
+    console.error(`The switch was NOT put back (${e.message}). It was: ${repo.rules.summary ? "on" : "off"}`);
     failed = failed || e;
   }
   await ctx.close();

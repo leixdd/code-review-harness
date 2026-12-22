@@ -1829,6 +1829,27 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_of_the_change_is_replaced_left_out_or_refused() {
+        let with = || Draft { change_summary: Some(Section { title: "Summary of the change".into(), text: "Drafted.".into() }), ..draft() };
+        let edit = |d: Draft, text: Option<&str>| apply_edit(d, Some(PostEdit { change_summary: Some(text.map(str::to_owned)), ..PostEdit::default() }));
+        // Not given: as drafted. Text: the person's own, under the same title.
+        assert_eq!(apply_edit(with(), Some(PostEdit::default())).unwrap(), with());
+        let longest = "é".repeat(MAX_EDITED_SECTION);
+        for text in ["My words, @ann", &longest] {
+            let s = edit(with(), Some(text)).unwrap();
+            assert_eq!(s.change_summary, Some(Section { title: "Summary of the change".into(), text: text.into() }));
+            assert_eq!((s.body, s.comments), (with().body, with().comments));
+        }
+        // Null or blank: left out, also when there is none.
+        for text in [None, Some(""), Some(" \n")] {
+            assert_eq!(edit(with(), text).unwrap(), draft());
+            assert_eq!(edit(draft(), text).unwrap(), draft());
+        }
+        assert_eq!(edit(with(), Some(&(longest + "x"))).unwrap_err(), "The summary of the change is longer than 4000 characters.");
+        assert_eq!(edit(draft(), Some("x")).unwrap_err(), "This review has no summary of the change to replace.");
+    }
+
+    #[test]
     fn a_review_on_a_login_shows_its_tokens_and_the_tools_figure_never_as_a_cost() {
         use crate::platform::usage::TokenUsage;
         let mut usage = Usage::new("");

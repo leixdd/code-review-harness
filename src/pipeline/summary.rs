@@ -5,7 +5,7 @@
 //! the pipeline's.
 
 use crate::platform::prompts::Prompts;
-use crate::platform::provider::{ChatModel, Stop};
+use crate::platform::provider::{ChatModel, GivenUp, Stop};
 use crate::platform::usage::{ChatUsage, Usage};
 use crate::shared::change_summary::ChangeSummary;
 use crate::shared::globs::Globs;
@@ -142,9 +142,9 @@ impl<'s> Running<'s> {
         usage.tool(TOOL).add(&used);
         match result {
             Ok(s) => ChangeSummary { since: self.since, ..s },
-            Err(_) if used.given_up > 0 => {
+            Err(e) if e.is::<GivenUp>() => {
                 eprintln!("  the summary of the change was not ready: its call was given up");
-                ChangeSummary::failed("it was not ready in time", if limit.is_zero() { "its call was given up: no request of the review was answered".into() } else { format!("its call was given up {} s after the rest of the review was done", limit.as_secs()) }, self.since)
+                ChangeSummary::failed("it was not ready in time", if limit.is_zero() { "its call was given up: no request of the review was answered".into() } else { format!("its call was given up {} s after the rest of the review was done", limit.as_secs_f32()) }, self.since)
             }
             Err(e) => {
                 eprintln!("  the change could not be summarised: {e:#}");
@@ -304,7 +304,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.given_up.store(true, std::sync::atomic::Ordering::SeqCst);
-            Err(anyhow!("stopped"))
+            Err(GivenUp { started: true }.into())
         }
     }
 
@@ -344,6 +344,7 @@ mod tests {
         let s = std::thread::scope(|s| Running::start(s, input(), None, &llm, &prompts).finish(Duration::from_millis(300), &mut usage));
         assert!(at.elapsed() >= Duration::from_millis(300) && at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
         assert_eq!((s.failed, s.no_summary().unwrap().as_str()), (true, "No summary of the change: it was not ready in time."));
+        assert_eq!(s.detail.as_deref(), Some("its call was given up 0.3 s after the rest of the review was done"));
         assert_eq!((usage.by_tool[TOOL].given_up, usage.by_tool[TOOL].failed_calls), (1, 0));
         // Let go of without being finished, it is given up too.
         std::thread::scope(|s| drop(Running::start(s, input(), None, &llm, &prompts)));

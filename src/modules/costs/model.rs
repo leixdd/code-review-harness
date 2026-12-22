@@ -102,7 +102,7 @@ pub struct Sums {
     pub decision_usd: f64,
     /// Reviews whose bill is known (in the sums above).
     pub known: u32,
-    /// Known reviews of which a call was given up unanswered, billed or not:
+    /// Known reviews of which a call that may have been billed was given up unanswered:
     /// their part of the sums is the least it was.
     pub at_least: u32,
     /// Reviews whose bill is not known: not in the sums, never counted as 0.
@@ -168,8 +168,12 @@ pub struct ReviewCost {
     pub billing: String,
     pub billed_usd: f64,
     pub chat_usd: f64,
-    /// `None` when not known: its call was given up.
+    /// `None` when not known: its call was given up, or its model has no
+    /// price. 0 with no summary.
     pub summary_usd: Option<f64>,
+    /// Calls given up that may have been billed: the figures are then the
+    /// least it was.
+    pub given_up: u64,
     pub decision_usd: f64,
     /// Not a charge.
     pub reported_usd: Option<f64>,
@@ -214,6 +218,7 @@ pub fn month_costs(records: &[ReviewRecord], month: Month, reviews_available: bo
                     billed_usd: billed,
                     chat_usd: chat,
                     summary_usd: r.charges.summary_usd,
+                    given_up: r.charges.given_up,
                     decision_usd: decision,
                     reported_usd: r.charges.reported_usd,
                 });
@@ -597,6 +602,10 @@ mod tests {
         // A summary given up: the rest is known, the sum is the least it was.
         let mut least = Sums::default();
         least.add(&ReviewRecord { charges: Charges { summary_usd: None, given_up: 1, ..api(0.3, 0.02) }, ..records[0].clone() });
+        let top = |charges| month_costs(&[rec(1, "2026-12-01T10:00:00Z", None, charges)], Month { year: 2026, month: 12 }, true, false).top.remove(0);
+        // The list says a call was given up only when one was.
+        assert_eq!(top(Charges { summary_usd: None, given_up: 1, ..api(0.3, 0.02) }).given_up, 1);
+        assert_eq!((top(Charges { summary_usd: Some(0.0), ..api(0.3, 0.02) }).given_up, m.top[0].given_up), (0, 0));
         assert_eq!((least.known, least.unknown, least.at_least, least.summary_usd), (1, 0, 1, 0.0));
         assert!((s.billed_usd - 0.38).abs() < 1e-9 && (s.chat_usd - 0.35).abs() < 1e-9 && (s.summary_usd - 0.175).abs() < 1e-9 && (s.decision_usd - 0.03).abs() < 1e-9, "{s:?}");
         // The tool's figure is apart, never in the bill.

@@ -75,9 +75,10 @@ fn start_of(f: &DiffFile, room: usize) -> Option<(DiffFile, bool)> {
         }
         hunks.push(part);
     }
-    // Only lines around the change say nothing of it.
+    // Only lines around the change say nothing of it. Never more than the
+    // room, however `chars` counts.
     let part = DiffFile { hunks, ..f.clone() };
-    (changed(&part) > 0).then_some((part, true))
+    (changed(&part) > 0 && part.chars() <= room).then_some((part, true))
 }
 
 /// Chooses what one summary is shown of `files` (already redacted) within
@@ -116,20 +117,20 @@ pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
     let mut parts: Vec<Option<(DiffFile, bool)>> = Vec::new();
     for f in read.iter().take(MAX_LISTED) {
         let part = start_of(f, share.min(left)).filter(|(p, cut)| !cut || p.chars() >= MIN_ROOM);
-        left -= part.as_ref().map_or(0, |(p, _)| p.chars());
+        left = left.saturating_sub(part.as_ref().map_or(0, |(p, _)| p.chars()));
         parts.push(part);
     }
     for (f, part) in read.iter().zip(&mut parts).filter(|(_, part)| !matches!(part, Some((_, false)))) {
         let had = part.as_ref().map_or(0, |(p, _)| p.chars());
         if let Some(more) = start_of(f, had + left).filter(|(p, cut)| !cut || p.chars() >= MIN_ROOM.max(had)) {
-            left = had + left - more.0.chars();
+            left = (had + left).saturating_sub(more.0.chars());
             *part = Some(more);
         }
     }
 
     let mut listed: Vec<String> = Vec::new();
     let mut diff: Vec<String> = Vec::new();
-    for (f, part) in read.iter().zip(parts.into_iter().chain(std::iter::repeat(None))) {
+    for (i, (f, part)) in read.iter().zip(parts.into_iter().chain(std::iter::repeat(None))).enumerate() {
         let said = match part {
             Some((part, cut)) => {
                 diff.push(part.render());
@@ -140,7 +141,8 @@ pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
                 if cut { "; only its start is shown" } else { "" }
             }
             None => {
-                out.not_seen.push(NotSeen { file: f.path.clone(), why: "no room for it in the one request".into() });
+                let why = if i < MAX_LISTED { "no room for it in the one request".into() } else { format!("not among the {MAX_LISTED} most changed files") };
+                out.not_seen.push(NotSeen { file: f.path.clone(), why });
                 "; its contents are not shown"
             }
         };
@@ -264,12 +266,40 @@ mod tests {
         let s = choose(&many, &Globs::none(), 1_000_000);
         assert_eq!((s.seen.len(), s.not_seen.len(), s.diff.matches("### ").count()), (200, 30, 200));
         assert_eq!(s.seen, s.named);
+        assert!(s.not_seen.iter().all(|n| n.why == "not among the 200 most changed files"), "{:?}", s.not_seen);
         // A first file no line of which fits leaves its room to the others.
         let mut files = vec![file("min.js", 6_000), file("big.rs", 5_000), file("b.rs", 60), file("c.rs", 2)];
         files[0].hunks[0].lines[0].text = "x".repeat(50_000);
         let s = choose(&files, &Globs::none(), 12_000);
         assert_eq!((s.seen.join(" "), names(&s.not_seen)), ("big.rs b.rs c.rs".into(), vec![("min.js", "no room for it in the one request")]));
         assert!(s.diff.len() > 11_000 && s.diff.len() <= 12_000, "{}", s.diff.len());
+    }
+
+    #[test]
+    fn a_part_is_never_larger_than_its_room_whatever_the_file_holds() {
+        // Long line numbers, lines of every length and more than one byte a
+        // character, several hunks with long headers, a long path.
+        let hunk = |from: u32| Hunk {
+            old_start: from,
+            new_start: from,
+            header: "fn 見出し() ".repeat(from as usize % 5),
+            lines: (0..40u32).map(|n| DiffLine { kind: if n % 3 == 0 { LineKind::Context } else { LineKind::Added }, old: None, new: Some(from + n), text: "é漢x".repeat(n as usize % 17) }).collect(),
+        };
+        let file = |path: &str| DiffFile { path: path.into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: [1, 99_990, 4_000_003].map(hunk).into() };
+        let files = [file("a.rs"), file(&"深い/".repeat(60)), file("c.rs"), file("d.rs")];
+        for f in &files {
+            for room in 0..f.chars() + 2 {
+                if let Some((part, cut)) = start_of(f, room) {
+                    assert!(part.chars() <= room && cut == (room < f.chars()), "{room}");
+                }
+            }
+        }
+        let whole: usize = files.iter().map(DiffFile::chars).sum();
+        for budget in (0..whole + 200).step_by(37) {
+            let s = choose(&files, &Globs::none(), budget);
+            assert!(s.diff.len() <= budget, "{} > {budget}", s.diff.len());
+            assert_eq!(s.seen.len() + s.not_seen.len(), files.len());
+        }
     }
 
     #[test]

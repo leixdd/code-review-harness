@@ -395,8 +395,14 @@ impl Usage {
     pub fn given_up_note(&self) -> Option<String> {
         let n = self.total().given_up;
         let calls = if n == 1 { "1 call was".to_string() } else { format!("{n} calls were") };
-        let what = if self.given_up_billed() > 0 { "what it used and cost is not known, so the cost shown is the least it was" } else { "what it used is not known" };
-        (n > 0).then(|| format!("{calls} given up before an answer: {what}."))
+        let they = if n == 1 { "it" } else { "they" };
+        let billed = match self.given_up_billed() {
+            0 => "",
+            1 if n == 1 => " It may have been billed: a cost shown is the least it was.",
+            all if all == n => " They may have been billed: a cost shown is the least it was.",
+            _ => " Some may have been billed: a cost shown is the least it was.",
+        };
+        (n > 0).then(|| format!("{calls} given up before an answer: what {they} used is not known.{billed}"))
     }
 
     /// The chat calls of the tools priced with the review's prices.
@@ -473,12 +479,18 @@ mod tests {
         u.tool("summarize-changes").given_up += 1;
         u.price(Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
         assert_eq!((u.billed_for("summarize-changes"), u.given_up_billed(), u.cost_usd), (None, 1, Some(0.3)));
-        assert_eq!(u.given_up_note().unwrap(), "1 call was given up before an answer: what it used and cost is not known, so the cost shown is the least it was.");
+        assert_eq!(u.given_up_note().unwrap(), "1 call was given up before an answer: what it used is not known. It may have been billed: a cost shown is the least it was.");
         // On a login nothing is billed: that much is known.
         u.price_tool("summarize-changes", Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() });
         assert_eq!((u.billed_for("summarize-changes"), u.given_up_billed()), (Some(0.0), 0));
         assert_eq!(u.given_up_note().unwrap(), "1 call was given up before an answer: what it used is not known.");
         assert_eq!(Usage::new("m").given_up_note(), None);
+        // More than one, of any tool.
+        u.tool("review-changes").given_up += 2;
+        assert_eq!(u.given_up_note().unwrap(), "3 calls were given up before an answer: what they used is not known. Some may have been billed: a cost shown is the least it was.");
+        let mut u = Usage::new("m");
+        u.tool("review-changes").given_up += 2;
+        assert_eq!(u.given_up_note().unwrap(), "2 calls were given up before an answer: what they used is not known. They may have been billed: a cost shown is the least it was.");
     }
 
     #[test]
