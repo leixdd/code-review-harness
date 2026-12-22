@@ -16,6 +16,7 @@
 
 import { get, put, del } from "../../shell/api.js";
 import { h } from "../../shell/dom.js";
+import { may, session, why } from "../../shell/session.js";
 import { on, off } from "../../shell/registry.js";
 
 const OUTCOME = {
@@ -32,13 +33,15 @@ function outcomeText(o) {
   return text;
 }
 
-const SAID = {
-  useful: "Marked useful. Press it again to take the mark back.",
-  wrong: "Marked wrong. Press it again to take the mark back.",
-};
+// What the mark is and, where the server has accounts, whose.
+function said(mark, by) {
+  const who = by ? ` by ${by}` : session().sign_in && by === null ? " (by whom: not recorded)" : "";
+  return `Marked ${mark}${who}.` + (may("reviewer") ? " Press it again to take the mark back." : "");
+}
 
 export function feedbackFor(reviewId) {
   const marks = new Map();
+  const markers = new Map(); // finding id -> who marked it (null: not recorded)
   // Each finding's drawn buttons: [{box, update}], pruned once off the page.
   const views = new Map();
   let failed = null;
@@ -63,7 +66,10 @@ export function feedbackFor(reviewId) {
     try {
       const r = await get(`/insights/reviews/${encodeURIComponent(reviewId)}/feedback`);
       marks.clear();
-      for (const f of r.feedback) marks.set(f.finding_id, f.mark);
+      for (const f of r.feedback) {
+        marks.set(f.finding_id, f.mark);
+        markers.set(f.finding_id, f.marked_by);
+      }
       failed = null;
     } catch (e) {
       failed = "Your marks could not be loaded: " + e.message;
@@ -115,6 +121,7 @@ export function feedbackFor(reviewId) {
     if (!d || d.review_id !== reviewId) return;
     if (d.mark) marks.set(d.finding_id, d.mark);
     else marks.delete(d.finding_id);
+    markers.set(d.finding_id, d.marked_by);
     paint(d.finding_id, true);
   }
 
@@ -139,8 +146,8 @@ export function feedbackFor(reviewId) {
       drawn = true;
       loadOutcomes();
     }
-    const useful = h("button", { type: "button", class: "fb-button fb-useful", "aria-pressed": "false" }, "Useful");
-    const wrong = h("button", { type: "button", class: "fb-button fb-wrong", "aria-pressed": "false" }, "Wrong");
+    const useful = h("button", { type: "button", class: "fb-button fb-useful", disabled: !may("reviewer"), title: may("reviewer") ? null : why("reviewer"), "aria-pressed": "false" }, "Useful");
+    const wrong = h("button", { type: "button", class: "fb-button fb-wrong", disabled: !may("reviewer"), title: may("reviewer") ? null : why("reviewer"), "aria-pressed": "false" }, "Wrong");
     const note = h("span", { class: "muted small fb-note", role: "status" });
     // Apart from the mark: the outcome badge and the reactions on GitHub.
     const after = h("span", { class: "fb-after" });
@@ -155,7 +162,7 @@ export function feedbackFor(reviewId) {
       useful.setAttribute("aria-pressed", String(m === "useful"));
       wrong.setAttribute("aria-pressed", String(m === "wrong"));
       note.className = error || failed ? "error small fb-note" : "muted small fb-note";
-      note.textContent = error || failed || (m ? SAID[m] : "");
+      note.textContent = error || failed || (m ? said(m, markers.get(findingId)) : "");
       after.replaceChildren();
       const o = found ? outcomes.get(findingId) : null;
       if (o) {
@@ -184,6 +191,7 @@ export function feedbackFor(reviewId) {
         } else {
           const r = await put(path, { mark });
           marks.set(findingId, r.mark);
+          markers.set(findingId, r.marked_by);
         }
         // The server answered: an earlier failure to load no longer holds.
         failed = null;

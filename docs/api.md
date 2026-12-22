@@ -3,15 +3,160 @@
 Everything the reviewer does is behind this API, under `/api`. The web page in `web/` and `src/modules/*/ui/web/` is one front end of it and does nothing the API does not; another (a desktop app, a page served elsewhere) talks to the same routes. Run the server with `REVIEWER_WEB_DIR=none` (or `--web-dir none`) to serve only `/api`.
 
 - Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
-- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}`. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is `413 "The request is too large (over 4 MB). Review a smaller change."`
-- There is no sign-in: the server is for local or trusted-network use. Anyone who can reach it can use every route, including the [guidelines](#guidelines) routes that change what the reviewer is told.
+- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}` for a signed-in caller; for anyone else it is the 401 of every other route. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is a 413 that says the limit: 16 KB for the accounts module's routes (`"The request is too large (over 16 KB)."`), a 4 MB diff for the code reviewer's (`"The request is too large (over 4 MB). Review a smaller change."`), 2 MB for the rest.
+- An address with characters a URL may not hold (a raw `<`, `>`, `"` or space: encode them, `%3C`) is a 400 with an empty body: it is refused before any route is looked at.
+- Every route needs a signed-in person with the role it names, once the server has an account ([Signing in](#signing-in)).
 - GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
+
+## Signing in
+
+The accounts module (decision 0036) and the shell's guard. Accounts are local: a name, a password and a role. The first admin is made on the server's machine, never over HTTP: `reviewer-server account add <name> --role admin` ([deploying.md](deploying.md)).
+
+**While there is no account** the server answers without sign-in, as an admin, and only to its own machine: it refuses to start on an address that is not loopback, and refuses (403) a request that does not come from a loopback address, whose `Host` is not `localhost`, `127.0.0.1` or `[::1]`, or that has a header a proxy adds (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). A proxy on the same machine that adds none of them cannot be told apart ([deploying.md](deploying.md)). The one exception is `GET /api/health`, answered to anyone. **From the first account on, sign-in is always needed**, on a running server too.
+
+**Two ways to be signed in:**
+
+- **An API token**, for scripts and other programs: `Authorization: Bearer rvw_...`. Made on the "Your account" page or by `POST /api/account/tokens`; it has its owner's role, read at each request, and cannot make more tokens.
+- **A session cookie**, for a page in a browser: `POST /api/session` sets `reviewer_session` (HttpOnly, SameSite=Strict; behind https `Secure` and named `__Host-reviewer_session`). It ends after 72 hours unused and 30 days in all. A second cookie, `reviewer_device`, only tells the throttle that this browser has signed in before.
+
+**Roles**, each with what the one before may do:
+
+| Role | May |
+|---|---|
+| `viewer` | read everything but the accounts and the audit log; manage their own password, sessions and tokens |
+| `reviewer` | also estimate, start and post reviews, mark findings, dismiss a finding ("Don't flag this here"), send a merge check again |
+| `admin` | also repositories and their rules, settings and models, calibration, the budget, guidelines, learnings, passing a merge check, accounts, the audit log |
+
+Each route below says the role it needs. The open ones: `GET /api/health`, `GET /api/session`, `POST /api/session`, and the page's own files, which hold no data.
+
+| Answer | When |
+|---|---|
+| **401** `"Sign in first."` with `WWW-Authenticate: Bearer` | Not signed in: no cookie or token, or one that ended. Also for an unknown path, so nobody learns which routes exist. |
+| **403** | Signed in, but the role is too low (the sentence names the one needed); a request with a cookie, or without any account, that writes and comes from another site's page (`Origin`, `Sec-Fetch-Site`); a route its module did not declare. |
+| **429** with `Retry-After` | Too many failed sign-ins. |
+| **500** | The accounts could not be read. No data is answered then. |
+
+An open WebSocket is closed (4401) when its sign-in ends, and when that could not be looked at for 60 seconds.
+
+A page of another origin cannot use the cookie; a front end served elsewhere uses a token. Every `/api` answer is `Cache-Control: no-store`.
+
+### `GET /api/health`
+
+Open. To anyone, whatever the `Host`, the address and the headers, also while there is no account. `{"status": "ok"}`: the process answers, and says nothing else. It does not look at the database.
+
+### `GET /api/session`
+
+Open. Whether sign-in is needed and who is signed in: `{"sign_in": true, "account": {"id": "...", "name": "ada", "role": "admin"}, "role": "admin", "notice": null}`. `account` and `role` are null when nobody is; with no account made yet `sign_in` is false, `role` is `admin`, and `notice` says how to make the first one.
+
+### `POST /api/session`
+
+Open. `{"name": "ada", "password": "..."}` → 200 `{"account": {"id", "name", "role"}}` and the cookies, always with a new session id. **401** `"The name or the password is not right."`, the same for an unknown name, a wrong password and a disabled account. **429** with `Retry-After`: after 5 failures on a name, or 20 from an address (an IPv6 /64), the next try waits 30 s, doubling to 15 minutes, forgotten an hour after the last one. A browser that has signed in before is counted by itself (10 free), so strangers cannot lock an owner out. **409** while there is no account.
+
+### `DELETE /api/session`
+
+Role: viewer.
+
+Signs out this session. 204. **400** when asked with a token: revoke that instead.
+
+### `GET /api/account`
+
+Role: viewer.
+
+The caller's own account, with when the password was last changed and how many sessions are open.
+
+### `PUT /api/account/password`
+
+Role: viewer.
+
+`{"current": "...", "new": "..."}`. At least 12 characters, at most 200, not the account's name. 204. Ends every other session and all API tokens at once; the caller's session goes on under a new id (a token that asked ends with the rest). **400** for a wrong current password or a new one refused; **429** after too many wrong ones.
+
+### `DELETE /api/account/sessions`
+
+Role: viewer.
+
+Signs out everywhere, here included. 204. Tokens stay.
+
+### `GET /api/account/tokens`
+
+Role: viewer.
+
+The caller's tokens: `{"tokens": [{"id", "name", "created_at", "expires_at", "expired", "last_used_at"}]}`. Never a token itself.
+
+### `POST /api/account/tokens`
+
+Role: viewer.
+
+`{"name": "nightly report", "expires_in_days": 90}` (`expires_in_days` left out: does not expire) → 201 with `token`, `rvw_` and 64 hex digits, **shown this once**: only its hash is kept. **403** when asked with a token; **409** past 50 tokens.
+
+### `DELETE /api/account/tokens/{id}`
+
+Role: viewer.
+
+Revokes one of the caller's own at once. 204. **404** for another's.
+
+### `GET /api/accounts`
+
+Role: admin.
+
+Every account with its role, whether it is enabled, when it last signed in, and how many sessions and tokens it has.
+
+### `POST /api/accounts`
+
+Role: admin.
+
+`{"name": "rex", "role": "reviewer", "password": "..."}` → 201 the account. A name is 1 to 64 letters, digits and `. _ - @ +`, one person's whatever its case. A role is `viewer`, `reviewer` or `admin`, written exactly so; anything else is a **400**. **409** for a name in use.
+
+### `GET /api/accounts/{id}`
+
+Role: admin.
+
+One account.
+
+### `PUT /api/accounts/{id}`
+
+Role: admin.
+
+Any of `{"role": "viewer", "enabled": false, "password": "..."}`. A new password or disabling ends the account's sessions, tokens and open WebSockets at once; a new role holds from the next request. **409** when it would leave no enabled admin; **400** for a new password of one's own (`PUT /api/account/password` asks for the current one).
+
+### `DELETE /api/accounts/{id}`
+
+Role: admin.
+
+Removes it with its sessions and tokens. 204. The audit log keeps its name. **409** for the last enabled admin.
+
+### `GET /api/audit`
+
+Role: admin.
+
+Who did what, when, to what, newest first. Filters: `who` (a name, or `automatic`), `action` (one of `actions`), `about` (part of the target or the detail), `before` (an entry's id), `limit` (50, at most 200).
+
+```json
+{"entries": [{"id": 812, "at": "2026-12-22T05:49:10Z", "actor": "ada", "how": "session", "token": null, "action": "review.posted",
+              "target": "review 087f71e8-...", "detail": "https://github.com/ann/shop/pull/2#pullrequestreview-2", "address": "127.0.0.1"}],
+ "next": 763, "actions": ["account.added", "..."]}
+```
+
+`next` is the `before` of the next page, null on the last. `how`: `session`, `token` (then `token` is its name), `open` (no account existed), `command` (on the server's machine), `sign_in` (somebody trying to), `automatic` (the server by itself). A null `actor` is "not recorded". Entries hold names and ids, never a password, a token, a guideline's text or a diff. No route changes or deletes an entry.
+
+### `GET /api/audit/retention`
+
+Role: admin.
+
+`{"keep_days": null}`: null keeps everything, the default.
+
+### `PUT /api/audit/retention`
+
+Role: admin.
+
+`{"keep_days": 365}` (30 to 3650, or null) → `{"keep_days": 365, "removed": 12}`. Older entries are deleted at once and then hourly; `removed` is null when they could not be deleted now (the value is saved). The change is itself in the log, with the old and the new value, and those entries are never deleted: shortening it leaves a trace for good.
 
 ## The shell
 
-The shell's routes: `GET /api/modules` below, and `GET /api/events`, the live events ([Events](#events)).
+The shell's routes: `GET /api/health` above, `GET /api/modules` below, and `GET /api/events`, the live events ([Events](#events)).
 
 ### `GET /api/modules`
+
+Role: viewer.
 
 What any front end builds its navigation from.
 
@@ -25,9 +170,13 @@ What any front end builds its navigation from.
 
 ### `GET /api/repos`
 
+Role: viewer.
+
 The git checkouts in the server's repos folder that a review may name: `{"repos": ["shop", "api-server"]}`.
 
 ### `POST /api/estimates`
+
+Role: reviewer.
 
 What a review would cost and which guidelines it would use. No model is called and nothing is stored.
 
@@ -61,13 +210,19 @@ Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not the
 
 ### `POST /api/reviews`
 
+Role: reviewer.
+
 Queues a review of a checkout or a pasted diff. The same body as `/estimates`. Answers `201` with the review (below), `status: "queued"`. Same errors: pasted text that is no unified diff is refused with the same 400 as `/estimates`, before anything is queued or written (a checkout's base and head are read when the review runs).
 
 ### `GET /api/reviews`
 
+Role: viewer.
+
 The newest 50, as `{"reviews": [Review]}`, each with `review`, `usage` and `prompts` null (the other keys as below).
 
 ### `GET /api/reviews/{id}`
+
+Role: viewer.
 
 One review:
 
@@ -154,6 +309,8 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 ### `GET /api/reviews/{id}/report`
 
+Role: viewer.
+
 For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and lists the findings held back from posting apart, each labelled with why; the counts per OWASP category include them, and the heading says so, as in the posted summary.
 
 (When the decision model checked, the report says under the guidelines which model and which lines labelled the findings, and where the lines came from.)
@@ -161,6 +318,8 @@ For a follow-up it carries the follow-up line, each finding labelled `_new_` or 
 The finished review as Markdown (`text/markdown`). 400 when it has not finished.
 
 ### `GET /api/reviews/{id}/post-preview`
+
+Role: viewer.
 
 The words a finished pull request review would be posted with, to show and edit before posting. Nothing is sent.
 
@@ -182,6 +341,8 @@ The words a finished pull request review would be posted with, to show and edit 
 Errors (400, the same as posting): not a pull request review; not finished; failed; already posted.
 
 ### `POST /api/reviews/{id}/post`
+
+Role: reviewer.
 
 Posts a finished pull request review to its pull request now, as one GitHub review that only comments (never approves or requests changes). A review is posted at most once. Answers `200` with the review, `posted_url` set.
 
@@ -205,6 +366,8 @@ Errors: 400 for any of the preview's reasons, a bad edit (each a sentence naming
 ## Code reviewer: settings
 
 ### `GET /api/settings`
+
+Role: viewer.
 
 How many reviews may run at the same time, the queue now, and (read-only) which model the server uses:
 
@@ -259,6 +422,8 @@ More than `max_concurrent_reviews` wait in the queue, oldest first, and start as
 
 ### `PUT /api/settings`
 
+Role: admin.
+
 Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`; only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources and the models per job to the next review that starts (a running review keeps what it started with).
 
 `job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review or the summary job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` to this machine is taken only from the server's environment, never stored), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for, so a stored base URL can only name a place the server's environment already gave a key for: never a new host, nor an internal, loopback, link-local or metadata address the operator did not configure; `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, a job (the check; the summary, for `chat`) runs on the review's model with its effort and base URL, and one of these given with it is refused with a sentence, not ignored. A changed base URL receives the redacted diff and the findings.
@@ -269,6 +434,8 @@ Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not 
 
 ### `GET /api/github`
 
+Role: viewer.
+
 Whether the server can reach GitHub, and how it got its token (never the token):
 
 ```json
@@ -278,6 +445,8 @@ Whether the server can reach GitHub, and how it got its token (never the token):
 `source` is `environment` (one of the variables), `gh` (the GitHub CLI's login on the server's machine) or null. When `configured` is false, connecting repositories and reviewing pull requests do not work: log in on the server's machine with `gh auth login`, or set `REVIEWER_GITHUB_TOKEN`, then restart the server.
 
 ### `POST /api/repositories`
+
+Role: admin.
 
 Connects a repository after checking the server's token can see it.
 
@@ -297,9 +466,13 @@ Errors: 400 for an address that is not a GitHub repository, GitHub not connected
 
 ### `GET /api/repositories`
 
+Role: viewer.
+
 `{"repositories": [Repository]}`, by name.
 
 ### `GET /api/repositories/{id}`
+
+Role: viewer.
 
 One repository. 404 when there is none.
 
@@ -317,20 +490,26 @@ With `rules.fail_check_at` set (decision 0037), the server sets a commit status 
    "earlier": [{"review_id": "…", "severity": "major", "file": "app/db.ts", "line": 12, "title": "…"}], "dismissed": 0}
   ```
 
-  `set_at`: when GitHub took it; `send_error`: why it did not (a token that may not write statuses, say). `shown_for`: another pull request with the same commit whose worse check GitHub shows instead. `passed`: `{"at", "reason"}` when a person passed it. `later_review`: a later review of the same commit decides it now. `earlier`: the counted findings of earlier reviews. `dismissed`: how many of this review's findings at or above the line do not count because their kind was dismissed; the description says it too ("No findings at or above major; 1 dismissed finding not counted"). For a review that ended before the check was switched on: only `state` (null), `context`, `fail_at` and `sha`; it can be set with the request below.
+  `set_at`: when GitHub took it; `send_error`: why it did not (a token that may not write statuses, say). `shown_for`: another pull request with the same commit whose worse check GitHub shows instead. `passed`: `{"at", "reason", "by"}` when a person passed it. `later_review`: a later review of the same commit decides it now. `earlier`: the counted findings of earlier reviews. `dismissed`: how many of this review's findings at or above the line do not count because their kind was dismissed; the description says it too ("No findings at or above major; 1 dismissed finding not counted"). For a review that ended before the check was switched on: only `state` (null), `context`, `fail_at` and `sha`; it can be set with the request below.
 - `check` on a pull request's newest review in `GET /api/repositories/{id}/pulls`: `{state, description, send_error, shown_for, passed}` or null.
 - Failing to set it never fails a review. No answer, a 5xx or a rate limit (a 429, or GitHub's 403 for one) is tried twice more, after the seconds `Retry-After` names (or until the limit starts again), else after 5 and then 30; a wait over 120 seconds is not waited for. Any other refusal is not tried again by itself. What stopped it is `send_error`.
 - `follow_up` may have, for this: `still_open` (`{review_id, finding, unposted?, same_as?}`: earlier findings that still stand though the other lists do not show them so), `unposted_changed` (severities of held-back earlier findings whose lines changed) and `earlier_incomplete`; each absent when empty.
 
-#### `POST /api/reviews/{id}/check`
+### `POST /api/reviews/{id}/check`
+
+Role: reviewer.
 
 Works the check out again at the repository's `fail_check_at` now and sends it, one try. Answers the review; `check.send_error` says when GitHub refused again. Errors: 404; 400 when the review is of no pull request or the check is off; 409 while it is queued or running, or when a later review is of the same commit.
 
-#### `POST /api/reviews/{id}/check/pass`
+### `POST /api/reviews/{id}/check/pass`
 
-`{"reason": "a false alarm: the query is parameterised"}`: a person passes the failing check. The status becomes `success`, "Passed by hand. It was: …"; the reason (required, at most 300 characters) is kept in `check.passed` and not sent to GitHub. For this review's commit only: new commits, or another review of the same one, are judged anew. Each pass is written to the server's log (time, review, pull request; not the reason). Answers the review. Errors: 404; 400 for no reason or a long one; 409 when nothing is failing, while the review runs, or when a later review is of the same commit.
+Role: admin.
+
+`{"reason": "a false alarm: the query is parameterised"}`: a person passes the failing check. The status becomes `success`, "Passed by hand. It was: …"; the reason (required, at most 300 characters) is kept in `check.passed` and not sent to GitHub. For this review's commit only: new commits, or another review of the same one, are judged anew. Who passed it is kept (`check.passed.by`, null when not recorded), and the audit log has it (the review and pull request, and that a reason was given, not the reason). Answers the review. Errors: 404; 400 for no reason or a long one; 409 when nothing is failing, while the review runs, or when a later review is of the same commit.
 
 ### `PUT /api/repositories/{id}`
+
+Role: admin.
 
 Changes its settings; only the keys given change.
 
@@ -357,9 +536,13 @@ Answers `200` with the repository. Errors: 400 when no key is given, a value is 
 
 ### `DELETE /api/repositories/{id}`
 
+Role: admin.
+
 Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). Its queued reviews fail, in the same transaction, with `error` "The repository was removed before this review ran."; one already running finishes but is not posted by itself (`post_error`: "The repository was removed, so the review was not posted."). Once the transaction is committed it publishes `repository.changed`, `review.failed` for each queued review it failed, and one `queue.changed`. 404 when there is none.
 
 ### `GET /api/repositories/{id}/pulls`
+
+Role: viewer.
 
 **Changed with the review rules (decision 0034):** drafts used to be left out and are now listed with `draft: true`. A client that took every pull request here to be ready for review must filter or label on `draft`.
 
@@ -390,9 +573,13 @@ Errors: 404; 502 with the sentence when GitHub refused or could not be reached.
 
 ### `GET /api/repositories/{id}/pulls/{number}/reviews`
 
+Role: viewer.
+
 `{"number": 12, "reviews": [PullReview]}`: every review of that pull request here, oldest first, without asking GitHub (also for a pull request no longer open). 404 for no such repository or a number that is not a positive integer.
 
 ### `POST /api/repositories/{id}/pulls/{number}/reviews`
+
+Role: reviewer.
 
 Queues a review of the pull request now (the Review and Review again buttons). When a review of it has finished here before, it is a follow-up of the commits since the head the newest finished one covered (`follows`, `since_sha`; that review is chosen in the same transaction and under the same per-pull-request lock as the check that none is queued or running); `"full": true` reviews the whole pull request instead (Review whole again). Whether it is posted when it finishes is the repository's `auto_post` at this moment.
 
@@ -405,6 +592,8 @@ Errors: 404 for no such repository or a number that is not a positive integer; 4
 The decision model's lines (decision 0026): where its chance that a finding is real makes the finding confirmed (at or above `confirm_at`) or rejected (at or below `reject_at`). They come, in this order, from the server's flags (`--confirm-at`, `--reject-at`) or else its environment (`REVIEWER_CONFIRM_AT`, `REVIEWER_REJECT_AT`; both lines from one or the other, never mixed), the current decision model's profile (saved here), or the instruction file (`check_finding/prompts/settings.md`, the default). A review reads them when it starts and records them (`usage.decision_lines`, and `second_look` on `GET /api/reviews/{id}`). Lines are fractions from 0 to 1. A point is one finding of an evaluation run that the decision model checked: `{key, case, finding_id, file, line, severity, title, probability, label, relabelled}`, `label` one of `real`, `false`, `unlabelled`, `key` is `<case>:<finding id>`.
 
 ### `GET /api/calibration`
+
+Role: viewer.
 
 ```json
 {"decision_model": "autotrust/jev-27b-vl", "check_with": "decision", "check_source": "second look: ...", "review_model": "...",
@@ -422,27 +611,37 @@ The decision model's lines (decision 0026): where its chance that a finding is r
 
 ### `POST /api/calibration/runs`
 
+Role: admin.
+
 `{}` → **202** the run (`run`'s shape, `status: "queued"`, and `notice`, the cost sentence). Runs every case of the evaluation set (`REVIEWER_EVAL_DIR`, default `devtools/eval/cases`) on the server's own provider and decision model, off the request, with the lines a review would use now. **It uses model calls**: as many as reviewing every case once and checking every finding (on the API they are paid; the decision model's calls are paid on any provider). One at a time: **409** `"A calibration run is already queued or running: wait for it to finish."`. A run left queued or running with no task behind it (its last write failed, or its task stopped) does not block: the next start marks it failed and goes ahead. A run is claimed only while still queued, and its end is written only over `running`, so a failed run is never turned back to done. **400** when the second look is not the decision model, or when the evaluation set's folder is missing. `calibration.changed` is published as it is queued, starts running, and ends (`done` or `failed`). A run still going when the server stops is marked failed at the next start.
 
 ### `POST /api/calibration/runs/import`
+
+Role: admin.
 
 Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "done"`) with its `calibration`. No model is called. A run stored before points were recorded is scored again with the server's evaluation set to make them. **400** when it has no decision probabilities (checked by the chat model, or not checked), when its `decision_model` is another model than the server's, or when it is not an `eval.json`.
 
 ### `PUT /api/calibration/lines`
 
+Role: admin.
+
 `{"confirm_at": 0.95, "reject_at": 0.3}` → 200, the whole `GET /api/calibration` answer. Stores the lines as the current decision model's profile; reviews started from now on use them (unless the server's flag is set, which wins). **400**: `"Give both lines: ..."`, `"Each line is a fraction from 0 to 1 (0.95 for 95%)."`, `"The reject line (30%) must be below the confirm line (30%)."`. Publishes `calibration.changed`.
 
 ### `DELETE /api/calibration/lines`
+
+Role: admin.
 
 → 200, the `GET /api/calibration` answer: the profile is removed and the instruction file's lines apply again. Publishes `calibration.changed`.
 
 ### `PUT /api/calibration/runs/{id}/points/{key}`
 
+Role: admin.
+
 `{"label": "real" | "false" | "unlabelled"}` → 200 the run's `calibration` worked out again. A person labels or relabels one point of a finished run (`relabelled: true` from then on); this is how unlabelled findings become evidence. The label is kept with the run, not written back to the case. **404** for an unknown or unfinished run (`"finished calibration run not found"`) or point (`"point not found"`); **400** for another label. Publishes `calibration.changed`.
 
 ## Insights
 
-The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines,learnings`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines,learnings,accounts`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. A mark carries who gave it (`marked_by`, null when not recorded: given before accounts existed, or while there was none); any reviewer can change or take back another's. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
 **What happened afterwards** (decision 0033). Each finding of a pull request review has an outcome, worked out on demand (no model, nothing stored) from the later reviews of its pull request and the pull request's state as last read from GitHub:
 
@@ -458,6 +657,8 @@ Each comes with `why`, a sentence of ours saying how it is known (the badge's to
 **Reactions** on the posted line comments are a second source of marks (`source: "github"`), kept apart from the marks given in the page (`source: "page"`): both are answered and counted, neither overwrites the other. Only the `+1` and `-1` counts are kept (no author, no text). The server reads them every `REVIEWER_REACTIONS_MINS` (default 60; 0: never) for the reviews posted in the last `REVIEWER_REACTIONS_DAYS` (default 14), one list of a posted review's comments each, and the reviewed pull requests' states every `REVIEWER_PULL_STATES_MINS` (default 60; 0: never): one list of open pull requests per repository with a pull request reviewed in the last 90 days, and one read of a pull request that left the list. A run stops while GitHub's rate limit, as last seen, is under 500 before its reset (with no reset time given, for an hour after it was seen). A comment is matched to its finding by the review it belongs to, its path and the line it was posted on (GitHub's `original_line`; its `line` is null once new commits make it outdated). A failed read or write for one pull request or review is logged and the rest are still read. Migration 2002 adds `pull_states`, `finding_reactions` and `github_reads`.
 
 ### `GET /api/insights?days=30`
+
+Role: viewer.
 
 The dashboard over the reviews that **finished** (done or failed) in the last `days` calendar days in UTC, today included (`since` is midnight of the first day). `days` is a whole number from 1 to 365, default 30 (the page offers 7, 30 and 90); anything else is a 400.
 
@@ -496,6 +697,8 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
 
 ### `GET /api/insights/reviews?days=30`
 
+Role: viewer.
+
 `{"days", "reviews_available", "truncated", "reviews": [record, ...]}`: each review finished in the period, newest first, as its record. A record holds no model text (no title, comment or reason):
 
 ```json
@@ -512,7 +715,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
  "head_sha": "c1aa...", "posted_at": "...",
  "follow_up": {"follows": "5b2e...", "whole": false, "already_reported": [{"finding_id": "f-1", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}],
                "lines_changed": [{"review_id": "5b2e...", "finding_id": "f-2"}], "carried": []},
- "feedback": [{"review_id": "6f1c...", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "source": "page"}],
+ "feedback": [{"review_id": "6f1c...", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "marked_by": "ada", "source": "page"}],
  "reactions": [{"finding_id": "f-1", "up": 2, "down": 1, "read_at": "...", "source": "github"}],
  "outcomes": [{"finding_id": "f-1", "outcome": "still_there", "why": "The follow-up of ... found it again, and the pull request was open when last read (...).", "told_by": "9d0a...", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}]}
 ```
@@ -523,13 +726,19 @@ A finding also has `held_back: true` when it was held back from posting and nobo
 
 ### `GET /api/insights/reviews/{id}`
 
+Role: viewer.
+
 One finished review's record with its marks, reactions and outcomes (worked out from every finished review of its pull request). 404 `"finished review not found"` when it is not there, not finished, or the code reviewer is off.
 
 ### `GET /api/insights/reviews/{id}/feedback`
 
-`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "source": "page"}], "reactions": [{"finding_id", "up", "down", "read_at", "source": "github"}]}`: the marks given in the page on a review's findings (one per finding), and apart, the reactions read on its posted comments.
+Role: viewer.
+
+`{"review_id": "...", "feedback": [{"review_id", "finding_id": "f-1", "mark": "useful", "marked_at": "...", "marked_by": "ada", "source": "page"}], "reactions": [{"finding_id", "up", "down", "read_at", "source": "github"}]}`: the marks given in the page on a review's findings (one per finding), and apart, the reactions read on its posted comments.
 
 ### `GET /api/insights/reviews/{id}/outcomes`
+
+Role: viewer.
 
 What happened to a finished review's findings afterwards, for the review page's badges:
 
@@ -544,6 +753,8 @@ What happened to a finished review's findings afterwards, for the review page's 
 
 ### `GET /api/insights/findings?days=30`
 
+Role: viewer.
+
 Each finding of the reviews finished in the period, newest review first, by ids only (no model text), with what a later change needs to calibrate the decision model on real pull requests:
 
 ```json
@@ -556,13 +767,19 @@ Each finding of the reviews finished in the period, newest review first, by ids 
 
 ### `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
 
-`{"mark": "useful"}` or `{"mark": "wrong"}`: a person marks a finding of a finished review; a mark replaces the one given before. Answers the mark as stored (`{review_id, finding_id, mark, marked_at}`) and publishes `insights.feedback`. 400 for another mark; 404 when the review is not there or not finished, or it has no such finding (`f-` and a number).
+Role: reviewer.
+
+`{"mark": "useful"}` or `{"mark": "wrong"}`: a person marks a finding of a finished review; a mark replaces the one given before. Answers the mark as stored (`{review_id, finding_id, mark, marked_at, marked_by}`) and publishes `insights.feedback`. 400 for another mark; 404 when the review is not there or not finished, or it has no such finding (`f-` and a number).
 
 ### `DELETE /api/insights/reviews/{id}/findings/{finding}/feedback`
+
+Role: reviewer.
 
 Takes the mark back (undo): 204 whether or not there was one; `insights.feedback` with `mark: null` when there was.
 
 ### `GET /api/metrics`
+
+Role: viewer.
 
 The server's health now, as JSON; there in API-only mode too.
 
@@ -578,15 +795,17 @@ The server's health now, as JSON; there in API-only mode too.
 
 ## Costs
 
-The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines,learnings`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
+The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines,learnings,accounts`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
 
-**Who can change the budget.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and set it low with `pause_auto` to stop automatic review on every repository. No author or history is kept. Until B-11, the budget is as trustworthy as the network the server is on.
+**Who can change the budget:** an admin. Each change is in the audit log.
 
 **What is billed.** `billed_usd` = `chat_usd` + `decision_usd` (`summary_usd` is the part of `chat_usd` that summaries of changes cost; `at_least` counts the known reviews that gave up on a summary whose cost is not known, so the sums are the least it was, and such a review in `top` has `summary_usd` null), over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
 
 A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
 
 ### `GET /api/costs?month=YYYY-MM`
+
+Role: viewer.
 
 One month; the current one without `month`. 400 for a month that is not `YYYY-MM` (2000-01 to 2100-12).
 
@@ -603,9 +822,13 @@ One month; the current one without `month`. 400 for a month that is not `YYYY-MM
 
 ### `GET /api/costs/months`
 
+Role: viewer.
+
 The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "reviews_available": true, "truncated": false, "months": [{"month": "2026-01", "truncated": false, ...sums}], "reported_note": "…"}`. Each month is read on its own; its `truncated` says it was not read whole (its sums are a lower bound), and the top-level `truncated` is true when any month is.
 
 ### `GET /api/costs/budget`
+
+Role: viewer.
 
 ```json
 {"budget_usd": 1.1, "warn_at_percent": 80, "on_exceed": "pause_auto", "month": "2026-12", "timezone": "UTC",
@@ -620,13 +843,15 @@ The last 12 months, oldest first, the current one last: `{"timezone": "UTC", "re
 
 ### `PUT /api/costs/budget`
 
+Role: admin.
+
 `{"budget_usd": 25, "warn_at_percent": 80, "on_exceed": "warn"}`; only the keys given change. `budget_usd`: above 0 and at most 1,000,000 US dollars a month, rounded to cents, or null to remove the budget. `warn_at_percent`: a whole number from 1 to 99. `on_exceed`: `warn` (reviews go on) or `pause_auto`. Answers as `GET`, with the settings as saved. 400 for a value out of range, an unknown key or an empty object. The keys given are changed in one statement, so two updates of different keys at once never undo each other. Publishes `costs.changed`, then checks the month (which may publish `costs.budget`); if that check cannot be made the answer still has the saved settings, with `state: "unknown"` and `problem` saying the month could not be checked.
 
 ## Guidelines
 
 The guidelines module (decision 0031): the review guidelines kept on the server and edited in the page.
 
-**Anyone who can reach this API can change what the reviewer is told.** There is no sign-in (B-11 is parked), and these routes have no access check: a caller can replace `general` or `owasp` with text that tells the model to ignore whole classes of problems, for every later review, and no author or history is kept. Until B-11, the server must not be reachable by anyone you would not let edit the reviewer's rules (bind it to `127.0.0.1` or a trusted network). To switch the module off, leave `guidelines` out of `REVIEWER_MODULES`: its routes are gone and reviews use the files only. A change is noticeable after the fact: each review records which default files were overridden and a fingerprint of every guideline text it sent (`review.guidelines.overridden`, `.texts`), and its instructions fingerprint (`prompts.fingerprint`) changes with any override.
+**An admin decides what the reviewer is told**: a changed `general` or `owasp` can switch off whole classes of findings for every later review. Each change is in the audit log by file name, never its text, and the file says who saved it last (`updated_by`, null when not recorded). A change also shows afterwards: each review records which default files were overridden and a fingerprint of every guideline text it sent (`review.guidelines.overridden`, `.texts`), and its instructions fingerprint (`prompts.fingerprint`) changes with any override. To switch the module off, leave `guidelines` out of `REVIEWER_MODULES`: reviews then use the files only.
 
 On by default (`REVIEWER_MODULES` defaults to every module): a server upgraded without that variable runs its migration (4001: `guideline_defaults`, `guideline_repositories`) and serves these routes. Works in API-only mode.
 
@@ -635,6 +860,8 @@ On by default (`REVIEWER_MODULES` defaults to every module): a server upgraded w
 A text is Markdown, at most 20,000 characters, sent as written with `<!-- comments -->` left out, where the built-in guidelines go (before the diff's block; every opening and closing tag of the blocks in it, `<diff`, `</diff`, `<context`, `</context`, in any case and with spaces after `<` or `/`, is written with `&lt;`, so it can never open or close a block). It is never executed or interpreted, and the page shows it only as text.
 
 ### `GET /api/guidelines`
+
+Role: viewer.
 
 ```json
 {"limit_chars": 20000,
@@ -647,6 +874,8 @@ A text is Markdown, at most 20,000 characters, sent as written with `<!-- commen
 
 ### `GET /api/guidelines/defaults/{name}`
 
+Role: viewer.
+
 ```json
 {"name": "react", "label": "React", "built_in": "- Hooks called conditionally …", "text": "- Our rules …" , "overridden": true, "differs": true,
  "updated_at": "…", "fingerprint": "4bc3c37b", "built_in_fingerprint": "a1b2c3d4", "limit_chars": 20000}
@@ -656,13 +885,19 @@ A text is Markdown, at most 20,000 characters, sent as written with `<!-- commen
 
 ### `PUT /api/guidelines/defaults/{name}`
 
+Role: admin.
+
 `{"text": "…"}`. Stores the override (answers the file as above). The same text as the file's (comments and surrounding space aside) removes the override instead (`overridden: false`). 400 with a sentence for a text over 20,000 characters ("The text is 20,001 characters long; guidelines may be at most 20,000 characters per file. Shorten it and save again."), a comment never closed, or an empty text: `general` and `owasp` can be replaced but never switched off ("The OWASP Top 10 guidelines cannot be switched off: an empty text is refused. …"); an empty stack file is refused too (go back to the built-in instead).
 
 ### `DELETE /api/guidelines/defaults/{name}`
 
+Role: admin.
+
 Back to the file's text for reviews started afterwards. Answers the file (`overridden: false`), whether or not there was an override.
 
 ### `GET /api/guidelines/repositories/{owner}/{name}`
+
+Role: viewer.
 
 ```json
 {"repository": "ann/shop", "connected": true, "text": "…", "stored": true, "updated_at": "…", "fingerprint": "dc69d6e7", "limit_chars": 20000}
@@ -672,13 +907,19 @@ Back to the file's text for reviews started afterwards. Answers the file (`overr
 
 ### `PUT /api/guidelines/repositories/{owner}/{name}`
 
+Role: admin.
+
 `{"text": "…"}`. Stores guidelines for a connected repository (kept under its name as connected), used when it has no `.reviewer/guidelines.md`. 404 with a sentence for a repository that is not connected; 409 with a sentence while the code reviewer is off (which repositories are connected cannot be known, so nothing is stored for any); 400 as for a default file (an empty text: remove them instead).
 
 ### `DELETE /api/guidelines/repositories/{owner}/{name}`
 
+Role: admin.
+
 Removes them, connected or not. Answers the repository (`stored: false`).
 
 ### `GET /api/guidelines/preview?stacks=react,nextjs&repository=ann/shop`
+
+Role: viewer.
 
 What the reviewer will be told: the first request of a review, built by the run's own code (`pipeline::preview`) with the stored texts read as a review reads them, and no model call. `stacks`: a comma list of `typescript`, `react`, `nextjs`, `rust`, `python` (none: the general guidelines and the OWASP Top 10 only); `repository` optional.
 
@@ -694,9 +935,11 @@ What the reviewer will be told: the first request of a review, built by the run'
 
 What a repository's team turned down (decision 0035). On by default (migration 5001).
 
-> **Anyone who can reach these routes can silence findings.** There is no sign-in (B-11): a learning holds a kind of finding back in every later review of its repository, and who added it is not known (each change is said in the server's log with its time). A critical finding, a secret and a known vulnerability are never held back.
+> **A reviewer can silence a kind of finding**: a learning holds it back in every later review of its repository, and a later merge check does not count it (decision 0037). Who added it is kept (`made_by`, null when not recorded) and each change is in the audit log, never its text. A critical finding, a secret and a known vulnerability are never held back. Changing or removing a learning, and adding one typed by hand, is an admin's.
 
 ### `GET /api/learnings?repository=ann/shop&review_id=...`
+
+Role: viewer.
 
 Both filters are optional. Newest first:
 
@@ -711,30 +954,48 @@ A `Learning`:
 {"id": "…", "repository": "ann/shop", "title": "Console logging left in the handler", "comment": "…",
  "file": "app/a.ts", "severity": "minor", "tool": "review-changes", "owasp": null, "cwe": null,
  "reason": "Request logs are wanted here.", "scope": "", "enabled": true,
- "review_id": "…", "finding_id": "f-1", "created_at": "…", "updated_at": "…",
+ "review_id": "…", "finding_id": "f-1", "made_by": "rex", "created_at": "…", "updated_at": "…",
  "held_back": 4, "labelled": 0, "last_applied_at": "…", "last_review_id": "…"}
 ```
 
 - `title`, `comment` are a model's words and `reason` a person's: show them only as text.
 - `scope`: empty is the whole repository; one path pattern, read as `ignore_paths` of the review rules is (`*.test.ts` in any folder, `src/legacy/**`) and refused with the same sentences, except that a folder's path (`src/legacy`) is also everything under it and one that ends with `/` is stored with `**` added; at most 197 characters without that ending.
 - `held_back`: findings held back because of it (posted by hand since or not); `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off, and in the answer to a change when they could not be read (the change is made).
-- `review_id`, `finding_id`, `severity`, `tool` are `null` for one added by hand. `repositories`: the connected ones (`repositories_known: false` when the code reviewer is off).
+- `made_by`: who added it, `null` when not recorded. `review_id`, `finding_id`, `severity`, `tool` are `null` for one added by hand. `repositories`: the connected ones (`repositories_known: false` when the code reviewer is off).
 
 ### `POST /api/learnings`
 
-`{"review_id": "…", "finding_id": "f-1", "reason": "…", "scope": "…"}` dismisses a finding of a finished pull request review (`reason` and `scope` optional). Or by hand, for a connected repository: `{"repository": "ann/shop", "title": "…", "comment"?, "owasp"?, "cwe"?, "reason"?, "scope"?}`. Answers `201` with the learning. Reviews that compare their findings from then on use it.
+Role: reviewer.
+
+`{"review_id": "…", "finding_id": "f-1", "reason": "…", "scope": "…"}` dismisses a finding of a finished pull request review (`reason` and `scope` optional). Or by hand, for a connected repository, which needs an **admin** (403 for a reviewer): `{"repository": "ann/shop", "title": "…", "comment"?, "owasp"?, "cwe"?, "reason"?, "scope"?}`. Answers `201` with the learning. Reviews that compare their findings from then on use it.
 
 Errors: 400 with a sentence (a reason over 500 characters, a scope that is not one, a secret or a known vulnerability, a review that is not of a pull request); 404 for a review or finding that is not there, or a repository not connected; 409 when that finding was dismissed already, the repository has 500 learnings, or the code reviewer is off.
 
-### `GET /api/learnings/{id}`, `PUT`, `DELETE`
+### `GET /api/learnings/{id}`
 
-`PUT` takes any of `{"reason", "scope", "enabled"}` and answers the learning; `enabled: false` keeps it and stops applying it. `DELETE` answers `204`; findings held back earlier stay so in their reviews. 404 when it is not there.
+Role: viewer.
+
+One learning. 404 when it is not there.
+
+### `PUT /api/learnings/{id}`
+
+Role: admin.
+
+Any of `{"reason", "scope", "enabled"}`; answers the learning. `enabled: false` keeps it and stops applying it. 404 when it is not there.
+
+### `DELETE /api/learnings/{id}`
+
+Role: admin.
+
+204. Findings held back earlier stay so in their reviews. 404 when it is not there.
 
 ## Events
 
 ### `GET /api/events` (WebSocket)
 
-What the background jobs are doing, as it happens, for any front end; there in API-only mode too. Connect with a WebSocket upgrade (`ws://host/api/events`, `wss://` behind TLS); a plain GET without the upgrade is `426 {"error": "This is a WebSocket: ..."}`.
+Role: viewer.
+
+What the background jobs are doing, as it happens, for any front end; there in API-only mode too. Connect with a WebSocket upgrade (`ws://host/api/events`, `wss://` behind TLS); a plain GET without the upgrade is `426 {"error": "This is a WebSocket: ..."}`. It takes the session cookie (from the server's own page only) or an `Authorization: Bearer` header; when that sign-in ends the server closes it with code 4401: sign in again, do not just reconnect.
 
 Every frame from the server is one JSON text message:
 
@@ -763,7 +1024,7 @@ Every frame from the server is one JSON text message:
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued), or a merge check of one was set on GitHub or refused. |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
-| `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |
+| `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null, marked_by}` | A person marked a finding, or took the mark back (`null`). `marked_by` is their name, null when not recorded or taken back. |
 | `insights.reactions` | `{review_id, findings}` | The reactions read on a posted review's comments changed (`findings`: how many findings' counts changed, or were read the first time). |
 | `insights.outcomes` | `{repository, pull_number, state: "open" \| "closed" \| "merged"}` | A reviewed pull request's state, as read from GitHub, changed (outcomes worked out from it change). |
 | `costs.budget` | `{month, state: "warning" \| "over", percent_used, warn_at_percent, auto_paused}` | This month crossed the warning threshold or the budget, upward; once per crossing (kept across restarts). A fall (the budget raised) publishes nothing, so a later crossing is published again. Checked after each review finishes or fails, when the budget is saved, at start and every 5 minutes. |

@@ -9,6 +9,7 @@
 
 import { get, post, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { may, needs } from "../../shell/session.js";
 import { field, statusBadge, toggle, when } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { checkInShort } from "./merge-check.js";
@@ -74,14 +75,14 @@ export function drawRepositories(main, go) {
       h("header", { class: "repo-head" },
         h("a", { href: "/repositories/" + r.id }, h("strong", {}, r.full_name)),
         h("span", { class: "muted small" }, `${r.reviews} review${r.reviews === 1 ? "" : "s"}`)),
-      h("div", { class: "toggles" },
+      h("fieldset", { class: "plain toggles", disabled: !may("admin") },
         toggle(`auto-review-${r.id}`, "Auto review", r.auto_review, (on) => put("/repositories/" + r.id, { auto_review: on }), null, `Auto review for ${r.full_name}`),
         toggle(`auto-post-${r.id}`, "Auto post", r.auto_post, (on) => put("/repositories/" + r.id, { auto_post: on }), null, `Auto post for ${r.full_name}`),
         toggle(`new-commits-${r.id}`, "New commits", r.review_new_commits, (on) => put("/repositories/" + r.id, { review_new_commits: on }), null, `Review new commits for ${r.full_name}`)),
       h("p", { class: "muted small" }, r.last_polled_at ? `Last checked ${when(r.last_polled_at)}.` : r.auto_review ? "Not checked yet." : "Automatic review is off."),
       r.auto_paused ? h("p", { class: "notice small" }, r.auto_paused) : null,
       r.last_error ? h("p", { class: "error small" }, r.last_error) : null,
-      removeArea);
+      may("admin") ? removeArea : null);
   }
 
   let stopped = false;
@@ -106,8 +107,9 @@ export function drawRepositories(main, go) {
     notice,
     h("form", { class: "card", onsubmit: connect },
       h("h2", {}, "Connect a GitHub repository"),
-      field("repo-url", "Repository", url, "The server's GitHub login must be able to see it."),
-      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Connect")),
+      needs("admin",
+        field("repo-url", "Repository", url, "The server's GitHub login must be able to see it."),
+        h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Connect"))),
       note),
     h("section", {}, h("h2", {}, "Connected"), list));
   githubNotice(notice);
@@ -134,7 +136,7 @@ function reviewCell(review, openPost, panelFor) {
     if (review.post_error) parts.push(h("span", { class: "error small block" }, review.post_error));
     const opener = h("button", { type: "button", class: "secondary small-button", hidden: panelFor === review.id }, "Post to pull request");
     opener.addEventListener("click", () => openPost(opener));
-    parts.push(opener);
+    if (may("reviewer")) parts.push(opener);
   } else if (review.status === "queued" || review.status === "running") {
     parts.push(h("span", { class: "muted small block" }, review.post ? "Posted when it finishes." : "Not posted by itself."));
   }
@@ -173,7 +175,7 @@ export function drawRepository(main, id) {
   function drawConfig() {
     clear(config).append(
       h("h2", {}, "Configuration"),
-      toggle("auto-review", AUTO_REVIEW, repo.auto_review, async (on) => {
+      needs("admin", toggle("auto-review", AUTO_REVIEW, repo.auto_review, async (on) => {
         repo = await put("/repositories/" + id, { auto_review: on });
         drawInfo();
       }, "When on, each pull request opened from now on is reviewed once, as soon as the server sees it."),
@@ -185,7 +187,7 @@ export function drawRepository(main, id) {
         repo = await put("/repositories/" + id, { auto_post: on });
         drawInfo();
         loadPulls();
-      }, "When off, a finished review waits here until you post it with the Post button. The merge check, if it is on in the review rules, is set either way."),
+      }, "When off, a finished review waits here until you post it with the Post button. The merge check, if it is on in the review rules, is set either way.")),
       info);
     drawInfo();
   }
@@ -271,12 +273,13 @@ export function drawRepository(main, id) {
             h("td", { "data-label": "Review" }, reviewCell(p.review, (opener) => openPost(p.review.id, opener), panelFor),
               (p.auto_skipped || []).length ? h("span", { class: "muted small block auto-skipped" }, `Not reviewed automatically: ${p.auto_skipped.map((s) => s.why).join(", ")}.`) : null,
               (p.reviews || []).length > 1 ? reviewHistory(p.reviews) : null),
-            h("td", { "data-label": "" }, button));
+            h("td", { "data-label": "" }, may("reviewer") ? button : null));
         })));
       clear(pullsArea).append(
         h("p", { class: "muted" }, repo.auto_post
           ? "The review is posted to the pull request when it finishes."
           : "When a review finishes, preview it and post it with the Post button."),
+        may("reviewer") ? null : needs("reviewer"),
         pulls.length ? table : h("p", { class: "muted" }, "No open pull requests."));
       drawInfo();
       shown = new Set(pulls.filter((p) => p.review).map((p) => p.review.id));

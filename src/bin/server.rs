@@ -7,15 +7,27 @@ use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
+use reviewer::modules::accounts;
+use reviewer::server::guard::{Front, PublicUrl};
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Accounts, on the server's machine: the first admin is made here.
+    #[command(subcommand)]
+    Account(accounts::command::Command),
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "reviewer-server", version, about = "The reviewer's API, workers and web page")]
 struct Args {
+    /// Without a command, the server runs.
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
     database_url: String,
     /// The modules switched on (a comma list).
@@ -32,6 +44,12 @@ struct Args {
     repos_dir: Option<PathBuf>,
     #[arg(long, env = "REVIEWER_BIND", default_value = "127.0.0.1:8090")]
     bind: String,
+    /// The address people open when it is not this machine's own, as https://reviews.example.com: a proxy with TLS in front. With https the cookies are sent over https only.
+    #[arg(long, env = "REVIEWER_PUBLIC_URL")]
+    public_url: Option<String>,
+    /// A proxy of yours is in front and adds the caller's address as the last of X-Forwarded-For. Never set it otherwise: anyone could then write any address there.
+    #[arg(long, env = "REVIEWER_BEHIND_PROXY", default_value = "off", value_parser = pipeline::parse_on_off, action = clap::ArgAction::Set)]
+    behind_proxy: bool,
     /// The web shell's folder; `none` serves only /api (for a front end deployed elsewhere, or a desktop app).
     #[arg(long, env = "REVIEWER_WEB_DIR", default_value = "web")]
     web_dir: PathBuf,
@@ -154,6 +172,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::Account(command)) = args.command {
+        return server::account_command(&args.database_url, command).await;
+    }
+    let front = Front {
+        public_url: args.public_url.filter(|u| !u.trim().is_empty()).map(|u| PublicUrl::parse(&u)).transpose()?,
+        behind_proxy: args.behind_proxy,
+    };
     let env = |name: &str| std::env::var(name).ok();
     let keys = KeySources::read(args.api_key, args.classifier_key, &env);
     let given = |v: Option<String>| v.filter(|u| !u.trim().is_empty());
@@ -249,6 +274,7 @@ async fn main() -> Result<()> {
         repos_dir: args.repos_dir.unwrap_or_else(|| args.data_dir.join("repos")),
         data_dir: args.data_dir,
         bind: args.bind,
+        front,
         web_dir: (args.web_dir.as_os_str() != "none").then_some(args.web_dir),
         poll_secs: args.poll_secs.max(15),
         reactions_mins: args.reactions_mins,

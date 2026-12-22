@@ -4,10 +4,10 @@
 //! it, and the shell (`server`) puts them together.
 
 use axum::extract::rejection::{BytesRejection, JsonRejection};
-use axum::extract::FromRequest;
+use axum::extract::{DefaultBodyLimit, Extension, FromRequest};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Json, Router};
 use serde_json::json;
 
 /// An error answered as `{"error": message}`.
@@ -58,9 +58,10 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let max = req.extensions().get::<BodyLimit>().map_or(AXUMS_LIMIT, |l| l.0);
         match Json::<T>::from_request(req, state).await {
             Ok(Json(v)) => Ok(ApiJson(v)),
-            Err(e) => Err(json_rejection(&e)),
+            Err(e) => Err(json_rejection(&e, max)),
         }
     }
 }
@@ -90,29 +91,41 @@ fn not_json() -> ApiError {
     ApiError::bad_request(format!("{NOT_THE_JSON}: it is not valid JSON."))
 }
 
-/// A body over the limit: 413, in whole MB (the limit is the largest diff
-/// a review takes, and some room).
-pub fn too_large() -> ApiError {
-    ApiError::new(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        format!("The request is too large (over {} MB). Review a smaller change.", crate::tools::fetch_diff::MAX_DIFF_BYTES / 1_048_576),
-    )
+/// The largest body a module's routes take, for the sentence that says so.
+#[derive(Clone, Copy)]
+struct BodyLimit(usize);
+
+/// What axum takes where no limit is set.
+const AXUMS_LIMIT: usize = 2 * 1_048_576;
+
+/// The routes, taking bodies of up to `max` bytes.
+pub fn with_body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -> Router<S> {
+    routes.layer(DefaultBodyLimit::max(max)).layer(Extension(BodyLimit(max)))
 }
 
-fn json_rejection(e: &JsonRejection) -> ApiError {
+/// A body over the limit: 413, with the limit in whole MB or KB. Where a
+/// diff fits, it is the largest one a review takes, and some room.
+fn too_large(max: usize) -> ApiError {
+    let size = if max >= 1_048_576 { format!("{} MB", max / 1_048_576) } else { format!("{} KB", max / 1024) };
+    let hint = if max >= crate::tools::fetch_diff::MAX_DIFF_BYTES { " Review a smaller change." } else { "" };
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("The request is too large (over {size}).{hint}"))
+}
+
+fn json_rejection(e: &JsonRejection, max: usize) -> ApiError {
     match e {
         JsonRejection::JsonDataError(d) => wrong_shape(&innermost(d)),
         JsonRejection::JsonSyntaxError(_) => not_json(),
         JsonRejection::MissingJsonContentType(_) => ApiError::bad_request(format!("{NOT_THE_JSON}: it is not sent as JSON (content-type: application/json).")),
-        _ if e.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(),
+        _ if e.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(max),
         _ => ApiError::new(e.status(), format!("The request body could not be read: {}.", innermost(e))),
     }
 }
 
-/// A body read as bytes that could not be read (too large, cut off).
-pub fn bytes_rejection(e: BytesRejection) -> ApiError {
+/// A body read as bytes that could not be read (too large, cut off), on a
+/// route that takes `max` bytes.
+pub fn bytes_rejection(e: BytesRejection, max: usize) -> ApiError {
     if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        too_large()
+        too_large(max)
     } else {
         ApiError::new(e.status(), format!("The request body could not be read: {}.", innermost(&e)))
     }
@@ -140,9 +153,7 @@ mod tests {
     }
 
     async fn send(body: String, content_type: &str) -> (u16, String) {
-        let app = axum::Router::new()
-            .route("/x", post(|ApiJson(b): ApiJson<Body>| async move { b.name }))
-            .layer(axum::extract::DefaultBodyLimit::max(1024));
+        let app = with_body_limit(axum::Router::new().route("/x", post(|ApiJson(b): ApiJson<Body>| async move { b.name })), 1024);
         let req = axum::http::Request::post("/x").header("content-type", content_type).body(axum::body::Body::from(body)).unwrap();
         let res = app.oneshot(req).await.unwrap();
         let status = res.status().as_u16();
@@ -166,7 +177,8 @@ mod tests {
         let (status, body) = send("{}".into(), "application/json").await;
         assert!(status == 400 && error(&body).contains("missing field `name`"), "{body}");
         let (status, body) = send(format!(r#"{{"name": "{}"}}"#, "x".repeat(2000)), "application/json").await;
-        assert_eq!((status, error(&body).as_str()), (413, "The request is too large (over 4 MB). Review a smaller change."));
+        assert_eq!((status, error(&body).as_str()), (413, "The request is too large (over 1 KB)."));
+        assert_eq!(too_large(crate::tools::fetch_diff::MAX_DIFF_BYTES + 256 * 1024).message, "The request is too large (over 4 MB). Review a smaller change.");
         let (status, body) = send(r#"{"name": "ok"}"#.into(), "text/plain").await;
         assert!(status == 415 || status == 400, "{status}");
         assert!(error(&body).contains("not sent as JSON"), "{body}");

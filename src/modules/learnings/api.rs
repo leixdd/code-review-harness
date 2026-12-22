@@ -1,11 +1,12 @@
 //! The learnings module's handlers. Each checks the request, reads or
 //! writes the module's table, and answers what `model` builds. A change,
 //! once written, is published as `learnings.changed` `{id, repository,
-//! change}` and said in the server's log with the time (never a text, and
-//! not yet by whom: there is no sign-in, B-11).
+//! change}`, and noted for the audit log: the repository, the learning's id
+//! and what was changed, never a text.
 
 use super::model::{self, Change, New, NewLearning, View};
 use super::{db, Applied, LearningsState, Reviews};
+use crate::server::access::{Actor, Note, Role};
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -22,8 +23,9 @@ fn learning_id(raw: &str) -> Result<Uuid, ApiError> {
     raw.parse().map_err(|_| ApiError::not_found("learning"))
 }
 
-fn changed(state: &LearningsState, id: Uuid, repository: &str, change: &str) {
-    eprintln!("{} learning {id} of {repository}: {change}", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
+fn changed(state: &LearningsState, note: &Note, id: Uuid, repository: &str, change: &str, detail: &str) {
+    note.target(repository);
+    note.detail(format!("learning {id}: {detail}"));
     state.events.publish("learnings.changed", json!({"id": id, "repository": repository, "change": change}));
 }
 
@@ -101,8 +103,12 @@ async fn from_finding(state: &LearningsState, review: Uuid, finding: &str, n: &N
     model::from_finding(review, found, finding, n).map_err(ApiError::bad_request)
 }
 
-/// One typed by hand, for a connected repository.
-async fn by_hand(state: &LearningsState, n: &NewLearning) -> Result<New, ApiError> {
+/// One typed by hand, for a connected repository: an admin's, since it can
+/// hold back what no review has shown yet.
+async fn by_hand(state: &LearningsState, actor: &Actor, n: &NewLearning) -> Result<New, ApiError> {
+    if actor.role < Role::Admin {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, format!("Adding a learning by hand needs an admin: {} is {}. A reviewer dismisses a finding of a review.", actor.name, actor.role.a())));
+    }
     let name = n.repository.as_deref().unwrap_or_default().trim();
     if !model::repository_ok(name) {
         return Err(ApiError::bad_request("Give review_id and finding_id, or repository (owner/name) and title."));
@@ -117,24 +123,28 @@ async fn by_hand(state: &LearningsState, n: &NewLearning) -> Result<New, ApiErro
 /// `POST /api/learnings`: a finding turned down for its repository
 /// (`{review_id, finding_id, reason?, scope?}`), or a kind typed by hand
 /// (`{repository, title, comment?, owasp?, cwe?, reason?, scope?}`). 201.
-pub async fn add(State(state): AppState, ApiJson(n): ApiJson<NewLearning>) -> Result<impl IntoResponse, ApiError> {
+pub async fn add(State(state): AppState, actor: Actor, note: Note, ApiJson(n): ApiJson<NewLearning>) -> Result<impl IntoResponse, ApiError> {
     let new = match (n.review_id, n.finding_id.as_deref()) {
         (Some(review), Some(finding)) => from_finding(&state, review, finding, &n).await?,
-        (None, None) => by_hand(&state, &n).await?,
+        (None, None) => by_hand(&state, &actor, &n).await?,
         _ => return Err(ApiError::bad_request("Give both review_id and finding_id.")),
     };
-    let row = match db::add(&state.pool, &new).await? {
+    let row = match db::add(&state.pool, &new, actor.recorded()).await? {
         db::Added::Made(row) => *row,
         db::Added::Already => return Err(ApiError::new(StatusCode::CONFLICT, "This finding was dismissed for the repository already: change it on the Learnings page.")),
         db::Added::Full => return Err(ApiError::new(StatusCode::CONFLICT, format!("{} has {} learnings, the most a repository may have: remove some that no longer hold anything back.", new.repository, db::MAX_PER_REPOSITORY))),
     };
-    changed(&state, row.id, &row.repository, "added");
+    let from = match (row.review_id, &row.finding_id) {
+        (Some(review), Some(finding)) => format!("{finding} of review {review} dismissed"),
+        _ => "added by hand".to_string(),
+    };
+    changed(&state, &note, row.id, &row.repository, "added", &from);
     Ok((StatusCode::CREATED, written(&state, row).await))
 }
 
 /// `PUT /api/learnings/{id}` `{reason?, scope?, enabled?}`: what is not
 /// given stays.
-pub async fn change(State(state): AppState, Path(id): Path<String>, ApiJson(c): ApiJson<Change>) -> Result<Json<View>, ApiError> {
+pub async fn change(State(state): AppState, note: Note, Path(id): Path<String>, ApiJson(c): ApiJson<Change>) -> Result<Json<View>, ApiError> {
     let id = learning_id(&id)?;
     if c.reason.is_none() && c.scope.is_none() && c.enabled.is_none() {
         return Err(ApiError::bad_request("Give reason, scope or enabled to change."));
@@ -142,15 +152,16 @@ pub async fn change(State(state): AppState, Path(id): Path<String>, ApiJson(c): 
     let reason = c.reason.as_deref().map(model::reason).transpose().map_err(ApiError::bad_request)?;
     let scope = c.scope.as_deref().map(crate::shared::learnings::check_scope).transpose().map_err(ApiError::bad_request)?;
     let row = db::change(&state.pool, id, reason.as_deref(), scope.as_deref(), c.enabled).await?.ok_or_else(|| ApiError::not_found("learning"))?;
-    changed(&state, id, &row.repository, "updated");
+    let what = [c.enabled.map(|on| if on { "switched on" } else { "switched off" }), reason.map(|_| "reason given"), scope.map(|_| "paths given")];
+    changed(&state, &note, id, &row.repository, "updated", &what.into_iter().flatten().collect::<Vec<_>>().join(", "));
     Ok(written(&state, row).await)
 }
 
 /// `DELETE /api/learnings/{id}`: 204. The reviews it was applied in keep
 /// its id.
-pub async fn remove(State(state): AppState, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+pub async fn remove(State(state): AppState, note: Note, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let id = learning_id(&id)?;
     let repository = db::remove(&state.pool, id).await?.ok_or_else(|| ApiError::not_found("learning"))?;
-    changed(&state, id, &repository, "removed");
+    changed(&state, &note, id, &repository, "removed", "removed");
     Ok(StatusCode::NO_CONTENT)
 }

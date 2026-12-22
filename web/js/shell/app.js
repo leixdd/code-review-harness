@@ -1,17 +1,20 @@
 // The web shell: asks which modules are on, loads each one's entry, draws
 // the navigation and routes between the modules' pages, places the modules'
 // status widgets in the header and keeps the live connection to the server
-// (live.js). It names no module.
+// (live.js). It names no module. Where the server needs a sign-in, that comes
+// first (session.js), and nothing else is loaded before it.
 
 import { get } from "./api.js";
 import { h, clear } from "./dom.js";
 import { allPages, allStatus, on } from "./registry.js";
 import { start as startLive } from "./live.js";
+import { load, may, onSession, askAgain, signInView, signOut, signedOut, stillSignedIn, why } from "./session.js";
 
 const main = document.getElementById("main");
 const nav = document.getElementById("nav");
 const now = document.getElementById("now");
 const live = document.getElementById("live");
+const who = document.getElementById("who");
 let leave = null;
 let shown = null; // the path and query the view on screen was drawn for
 // Our place in the history (history.state.i), so a refused back or forward
@@ -52,6 +55,7 @@ function route() {
   }
   clear(nav);
   for (const p of pages) {
+    if (!p.nav || (p.role && !may(p.role))) continue;
     nav.append(h("a", { href: p.paths[0], class: p === page ? "current" : "", "aria-current": p === page ? "page" : null }, p.nav));
   }
   clear(main);
@@ -60,6 +64,10 @@ function route() {
     return;
   }
   shown = here();
+  if (page.role && !may(page.role)) {
+    main.append(h("h1", {}, page.nav || "Not for your role"), h("p", { class: "notice" }, why(page.role)));
+    return;
+  }
   leave = page.draw(main, location.pathname, go) || null;
   main.focus();
 }
@@ -96,14 +104,45 @@ function liveState({ connected }) {
   live.title = connected ? "Updates arrive as they happen." : "The page lost its live connection; it checks every few seconds until it is back.";
 }
 
+// "Signed in as ann (admin)" and Sign out; without accounts, that there is
+// no sign-in.
+function whoState(me) {
+  clear(who);
+  if (!me.sign_in) {
+    who.append(h("a", { href: "/account", class: "who-name", title: me.notice }, "No sign-in"));
+  } else if (me.account) {
+    who.append(
+      h("a", { href: "/account", class: "who-name", "aria-label": `Signed in as ${me.account.name}, ${me.account.role}: your account` }, me.account.name, h("span", { class: "muted" }, ` (${me.account.role})`)),
+      h("button", { type: "button", class: "link", onclick: leaveAndSignOut }, "Sign out"));
+  } else if (nav.childElementCount) {
+    who.append(h("button", { type: "button", class: "link", onclick: () => askAgain() }, "Sign in"));
+  }
+}
+
+async function leaveAndSignOut() {
+  if (staying()) return;
+  try {
+    // Its unsaved text was asked about just now: the browser need not ask again.
+    if (leave) leave();
+    leave = null;
+    await signOut();
+  } catch (e) {
+    clear(main).append(h("p", { class: "error" }, "You could not be signed out: " + e.message));
+  }
+}
+
 async function start() {
   index = placeOf(history.state);
   history.replaceState({ ...(history.state || {}), i: index }, "");
   on("live.state", liveState);
-  live.textContent = "Connecting…";
-  live.className = "live";
-  startLive();
+  onSession(whoState);
   try {
+    await load();
+    if (signedOut()) await signInView(main);
+    clear(main);
+    live.textContent = "Connecting…";
+    live.className = "live";
+    startLive(stillSignedIn);
     const { modules } = await get("/modules");
     const enabled = modules.filter((m) => m.enabled).sort((a, b) => a.order - b.order);
     for (const m of enabled) {

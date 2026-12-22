@@ -5,6 +5,7 @@
 
 import { post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { needs } from "../../shell/session.js";
 import { when } from "./parts.js";
 
 const WORDS = { pending: "waiting", success: "passes", failure: "fails", error: "error" };
@@ -73,7 +74,7 @@ export function checkCard(r, reload) {
   const lines = [h("h2", {}, "Merge check ", checkBadge(c))];
   if (c.state) {
     lines.push(h("p", {}, c.description + (/[.?!]$/.test(c.description) ? "" : ".")));
-    if (c.passed) lines.push(h("p", {}, `Passed by hand ${when(c.passed.at)}: `, h("q", {}, c.passed.reason)));
+    if (c.passed) lines.push(h("p", {}, `Passed by hand ${when(c.passed.at)} by ${c.passed.by || "somebody not recorded"}: `, h("q", {}, c.passed.reason)));
   } else {
     lines.push(h("p", {}, "This review finished before the merge check was switched on, so its commit has none."));
   }
@@ -102,7 +103,7 @@ export function checkCard(r, reload) {
         error.textContent = err.message;
       }
     });
-    actions.push(again);
+    actions.push(needs("reviewer", again));
   }
   if (c.can_pass) {
     const open = h("button", { type: "button", class: "secondary" }, "Pass this check…");
@@ -116,7 +117,7 @@ export function checkCard(r, reload) {
       clear(area).append(panel.form);
       panel.reason.focus();
     });
-    actions.push(open);
+    actions.push(needs("admin", open));
   }
   if (c.can_pass && c.state === "failure") {
     lines.push(h("p", { class: "muted small" }, "Dismissing a finding that is already posted does not pass this check: it counts until the check is passed here or the whole pull request is reviewed again."));

@@ -25,6 +25,7 @@ mod db;
 pub mod model;
 
 use crate::pipeline::record::ReviewRecord;
+use crate::server::access::{Log, Role, Route};
 use crate::server::events::{Events, Received};
 use crate::server::module::Module;
 use crate::shared::types::Material;
@@ -48,9 +49,18 @@ pub static MODULE: Module = Module {
     order: 3,
     name: "Costs",
     pages: &["/costs"],
+    routes: ROUTES,
     migrations: &MIGRATIONS,
     bridges: &[],
 };
+
+/// What each route needs, and its name in the audit log.
+const ROUTES: &[Route] = &[
+    Route::get("/costs", Role::Viewer),
+    Route::get("/costs/months", Role::Viewer),
+    Route::get("/costs/budget", Role::Viewer),
+    Route::put("/costs/budget", Role::Admin, Log::As("budget.changed")),
+];
 
 /// Its tables: `migrations/*.sql`, versions 3000-3999.
 static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/costs/migrations");

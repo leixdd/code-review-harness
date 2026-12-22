@@ -21,6 +21,7 @@ mod api;
 mod db;
 pub mod model;
 
+use crate::server::access::{Log, Role, Route};
 use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::learnings::{Learning, Store};
@@ -43,9 +44,20 @@ pub static MODULE: Module = Module {
     order: 5,
     name: "Learnings",
     pages: &["/learnings", "/learnings/{*rest}"],
+    routes: ROUTES,
     migrations: &MIGRATIONS,
     bridges: &[],
 };
+
+/// Who may call what. Turning a finding down is a reviewer's; typing one by
+/// hand, on the same route, is an admin's (`api::add`), as managing them is.
+const ROUTES: &[Route] = &[
+    Route::get("/learnings", Role::Viewer),
+    Route::post("/learnings", Role::Reviewer, Log::As("learning.added")),
+    Route::get("/learnings/{id}", Role::Viewer),
+    Route::put("/learnings/{id}", Role::Admin, Log::As("learning.changed")),
+    Route::delete("/learnings/{id}", Role::Admin, Log::As("learning.removed")),
+];
 
 /// Its table: `migrations/*.sql`, versions 5000-5999.
 static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/learnings/migrations");
@@ -135,6 +147,7 @@ pub fn router(state: Arc<LearningsState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::access::Actor;
     use crate::shared::types::Severity;
     use serde_json::{json, Value};
     use tower::ServiceExt;
@@ -181,7 +194,9 @@ mod tests {
                     applied: Arc::new(|_| Box::pin(async { Ok(vec![]) })),
                 };
                 let failing = Reviews { applied: Arc::new(|_| Box::pin(async { anyhow::bail!("no counts") })), ..reviews.clone() };
-                let app = router(start(pool.clone(), events, Some(reviews)));
+                let ada = Actor { id: Some(Uuid::nil()), name: "ada".into(), role: Role::Admin };
+                let open = router(start(pool.clone(), events, Some(reviews)));
+                let app = open.clone().layer(axum::Extension(ada.clone()));
                 let call = |method: &'static str, path: String, body: Option<Value>| {
                     let app = app.clone();
                     async move {
@@ -200,7 +215,7 @@ mod tests {
                 let (status, l) = add(json!({"review_id": pull, "finding_id": "f-1", "reason": " Fine here. ", "scope": "src/", "title": "ignored"})).await;
                 assert_eq!(status, 201, "{l}");
                 assert_eq!((l["repository"].as_str(), l["title"].as_str(), l["reason"].as_str(), l["scope"].as_str(), l["cwe"].as_str(), l["enabled"].as_bool()), (Some(repo.as_str()), Some("Magic <b>number</b>"), Some("Fine here."), Some("src/**"), Some("CWE-547"), Some(true)));
-                assert_eq!((l["held_back"].as_i64(), l["last_applied_at"].clone()), (Some(0), Value::Null));
+                assert_eq!((l["held_back"].as_i64(), l["last_applied_at"].clone(), l["made_by"].as_str()), (Some(0), Value::Null, Some("ada")));
                 let id = l["id"].as_str().unwrap().to_string();
                 let crate::server::events::Received::Event(e) = heard.next().await else { panic!() };
                 assert_eq!((e.kind.as_str(), e.data.clone()), ("learnings.changed", json!({"id": id, "repository": repo, "change": "added"})));
@@ -233,6 +248,10 @@ mod tests {
                     let res = app.clone().oneshot(req.body(axum::body::Body::from(json!({"repository": repo, "title": "From elsewhere"}).to_string())).unwrap()).await.unwrap();
                     assert_eq!(res.status().as_u16(), 400, "{kind}");
                 }
+                // A reviewer turns a finding down but types none.
+                let rex = open.layer(axum::Extension(Actor { role: Role::Reviewer, name: "rex".into(), ..ada.clone() }));
+                let res = rex.oneshot(axum::http::Request::post("/learnings").header("content-type", "application/json").body(axum::body::Body::from(json!({"repository": repo, "title": "Mine"}).to_string())).unwrap()).await.unwrap();
+                assert_eq!(res.status().as_u16(), 403);
                 // By hand, in the repository's own spelling.
                 let (status, hand) = add(json!({"repository": repo.to_lowercase(), "title": "Missing docs", "cwe": "cwe-1059", "owasp": "A05"})).await;
                 assert_eq!((status, hand["repository"].as_str(), hand["cwe"].as_str(), hand["owasp"].as_str(), hand["review_id"].clone()), (201, Some(repo.as_str()), Some("CWE-1059"), Some("A05:2025"), Value::Null));
@@ -265,7 +284,7 @@ mod tests {
                 assert_eq!((call("DELETE", path.clone(), None).await.0, call("GET", path, None).await.0, call("GET", "/learnings/x".into(), None).await.0), (404, 404, 404));
                 // A change that is written is answered as written, also when
                 // the counts cannot be read; reading says it failed.
-                let uncounted = router(start(pool.clone(), Events::new(), Some(failing)));
+                let uncounted = router(start(pool.clone(), Events::new(), Some(failing))).layer(axum::Extension(ada.clone()));
                 let ask = |method: &str, path: &str, body: Value| uncounted.clone().oneshot(axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap());
                 let res = ask("POST", "/learnings", json!({"repository": repo, "title": "Another"})).await.unwrap();
                 assert_eq!(res.status().as_u16(), 201);
@@ -286,7 +305,7 @@ mod tests {
                 statuses.sort();
                 assert_eq!(statuses, [201, 409, 409, 409, 409, 409, 409, 409]);
                 // Without the code reviewer: listed and edited, nothing new made.
-                let blind = router(start(pool.clone(), Events::new(), None));
+                let blind = router(start(pool.clone(), Events::new(), None)).layer(axum::Extension(ada.clone()));
                 for body in [json!({"repository": repo, "title": "x"}), json!({"review_id": pull, "finding_id": "f-1"})] {
                     let req = axum::http::Request::post("/learnings").header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
                     assert_eq!(blind.clone().oneshot(req).await.unwrap().status().as_u16(), 409);

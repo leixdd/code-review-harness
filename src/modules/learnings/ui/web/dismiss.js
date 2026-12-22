@@ -12,6 +12,7 @@
 import { get, post } from "../../shell/api.js";
 import { clear, h } from "../../shell/dom.js";
 import { on, off } from "../../shell/registry.js";
+import { may } from "../../shell/session.js";
 import { reasonAndScope } from "./fields.js";
 
 export function dismissFor(reviewId) {
@@ -49,6 +50,7 @@ export function dismissFor(reviewId) {
         return;
       }
       if (open) return;
+      if (!may("reviewer")) return void clear(box);
       const button = h("button", { type: "button", class: "lrn-button", "aria-expanded": "false" }, "Don't flag this here");
       button.addEventListener("click", form);
       clear(box).append(button);

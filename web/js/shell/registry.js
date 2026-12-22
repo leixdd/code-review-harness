@@ -4,7 +4,10 @@
 // (/js/modules/<id>/index.js, by convention from the id), and each entry
 // registers here what it brings:
 //
-//   page({id, nav, paths, draw})  a page: its nav label, the path prefixes
+//   page({id, nav, paths, draw, role})
+//                                 a page: its nav label (none: not in the
+//                                 navigation), the role it needs (none: any;
+//                                 the server decides), the path prefixes
 //                                 it answers, how it is drawn into <main>
 //                                 (draw may return a leave function; a
 //                                 leave.stay() that returns true keeps the

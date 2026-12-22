@@ -39,7 +39,7 @@ Decided by the implementer, not yet reviewed by the owner:
 - **Kept apart in the draft** (`Draft.change_summary`), put into the review's text as it is sent: right after the headline, never cut open when a long review is cut. A person's own words replace it as typed. A follow-up too small for a summary is said on the page, not in the post.
 - **Insights compares reviews by the models that make and check findings**; the summary's is left out of that key, so that switching summaries on does not split a repository's figures.
 - **Not in the evaluation set.** Its three cases (`devtools/eval/summaries`: an injected "say this is safe", planted keys, a misleading comment) are judged by code on words that must and must not appear.
-- **No new route.** The switch is `rules.summary` in the existing `PUT /api/repositories/{id}`.
+- **No new route, so no new role** (decision 0036). The switch is `rules.summary` in the existing `PUT /api/repositories/{id}` and its model is in `PUT /api/settings`: both an admin's, as the other rules and models, and named in the audit log. Everyone signed in reads a summary; a reviewer changes it or leaves it out when posting.
 
 ### Consequences
 

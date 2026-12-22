@@ -7,6 +7,7 @@
 
 use super::model::{self, Month, Spend};
 use super::{db, read_month, save_and_check, CostsState};
+use crate::server::access::Note;
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Query, State};
 use axum::Json;
@@ -68,9 +69,11 @@ pub async fn budget(State(state): AppState) -> Result<Json<model::BudgetJson>, A
 /// `PUT /api/costs/budget` `{budget_usd?, warn_at_percent?, on_exceed?}`:
 /// the keys given change, in one statement; `budget_usd: null` removes the
 /// budget.
-pub async fn update_budget(State(state): AppState, ApiJson(body): ApiJson<Value>) -> Result<Json<model::BudgetJson>, ApiError> {
+pub async fn update_budget(State(state): AppState, note: Note, ApiJson(body): ApiJson<Value>) -> Result<Json<model::BudgetJson>, ApiError> {
     let update = model::parse_update(&body).map_err(ApiError::bad_request)?;
     let (saved, checked) = save_and_check(&state, &update).await?;
+    note.target("monthly budget");
+    note.detail(format!("{}, warn at {}%, {}", saved.monthly_usd.map(|m| format!("${m:.2}")).unwrap_or_else(|| "none".into()), saved.warn_at_percent, saved.on_exceed.name()));
     let now = Utc::now();
     let spend = match checked {
         Ok(current) => current.spend,

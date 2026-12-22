@@ -12,6 +12,7 @@
 // one that shows "Held back". What the recording adds is removed at the
 // end, also when it fails part-way; learnings already there are not touched.
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const [base = "http://127.0.0.1:8090", out = "rec-learnings", review, later] = process.argv.slice(2);
 if (!review) {
   console.error("usage: node rec-learnings.js <base> <outdir> <review id> [held-back review id]");
@@ -28,6 +29,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

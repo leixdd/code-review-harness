@@ -2,7 +2,7 @@
 
 What a repository's team turned down ("we do not flag this here"), so later reviews of that repository hold the same kind back instead of posting it again (decision 0035).
 
-> **Anyone who can reach the API can silence findings.** There is no sign-in (B-11, parked) and no access check on these routes: a caller can add a learning that holds a kind of finding back in every later review of a repository, and who did it is not known (each change is said in the server's log with its time, id and repository, never its text). What limits the harm: a critical finding, a secret and a known vulnerability are never held back, a finding held back stays in the review with its label, and the pull request's summary says how many were. Until B-11, the server must not be reachable by anyone you would not let switch findings off.
+> **A reviewer can silence a kind of finding**: a learning holds it back in every later review of its repository, and a later merge check does not count it (decision 0037). Who added it is kept (`made_by`, null when not recorded) and each change is in the audit log, never its text. A critical finding, a secret and a known vulnerability are never held back. A finding held back stays in the review with its label, and the pull request's summary says how many were. Dismissing a finding is a reviewer's; typing a learning by hand, changing, switching off and removing are an admin's (decision 0036).
 
 - **What you give it:** on a finding of a pull request's review, "Don't flag this here", with a reason (optional, at most 500 characters) and the paths it applies to (optional: a folder, a file or a pattern; empty is the whole repository). Or one typed by hand for a connected repository.
 - **What you get:** later reviews of that repository hold back findings of the same kind; the list of learnings with how often each held something back and when last; edit the reason or the paths, switch one off, remove it.
@@ -27,7 +27,7 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#learnings).
 
 ## Tables (migrations 5000-5999)
 
-- `learnings` (5001): the finding's words and tags as they were, the reason, the scope, on or off, the review and finding it came from, and an empty `made_by` for B-11 to fill. No foreign key to the code reviewer's tables (another module's): a learning outlives its review and its repository's connection.
+- `learnings` (5001): the finding's words and tags as they were, the reason, the scope, on or off, the review and finding it came from, and who added it (`made_by`; null, "not recorded", from before there were accounts or on a server without any). No foreign key to the code reviewer's tables (another module's): a learning outlives its review and its repository's connection.
 
 How often one was applied is not stored: it is read from the stored reviews (`review.learnings`) when asked.
 
@@ -44,4 +44,4 @@ It imports none. The shell hands it (`Reviews`) a review's finding, the connecte
 
 ## Not built yet
 
-Offering "Wrong" marks as suggestions, who added a learning (needs sign-in, B-11), learnings across repositories, and learnings for the CLI.
+Offering "Wrong" marks as suggestions, learnings across repositories, and learnings for the CLI.

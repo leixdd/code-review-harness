@@ -12,6 +12,7 @@
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { needs } from "../../shell/session.js";
 import { on, off } from "../../shell/registry.js";
 import { connected } from "../../shell/live.js";
 
@@ -117,7 +118,7 @@ function budgetForm(b, saved, message) {
     save({ budget_usd: text === "" ? null : Number(text), warn_at_percent: Number(warn.value), on_exceed: exceed ? exceed.value : "warn" });
   } },
     h("h2", {}, "Monthly budget"),
-    h("div", { class: "fields" },
+    needs("admin", h("div", { class: "fields" },
       h("div", { class: "field" }, h("label", { for: "cost-budget" }, "Budget (US dollars a month)"), amount, h("p", { class: "help" }, "Empty: no budget. Months are calendar months in UTC.")),
       h("div", { class: "field" }, h("label", { for: "cost-warn" }, "Warn at (% of the budget)"), warn, h("p", { class: "help" }, "A notice here and in the page header, and one event per crossing."))),
     h("fieldset", { class: "plain" }, h("legend", { class: "cost-legend" }, "When the budget is exceeded"),
@@ -125,7 +126,7 @@ function budgetForm(b, saved, message) {
       choice("pause_auto", "Pause automatic review", "Automatic reviews and follow-ups are not queued while over; pull requests opened meanwhile are reviewed once the budget allows. Manual reviews still run.")),
     h("div", { class: "actions" },
       h("button", { type: "submit", class: "primary" }, "Save"),
-      b.budget_usd !== null ? h("button", { type: "button", class: "secondary", onclick: () => save({ budget_usd: null }) }, "Remove the budget") : null),
+      b.budget_usd !== null ? h("button", { type: "button", class: "secondary", onclick: () => save({ budget_usd: null }) }, "Remove the budget") : null)),
     note);
   return form;
 }

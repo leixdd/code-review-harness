@@ -14,6 +14,7 @@
 // repository's newest whose check can be passed (none: that part is left
 // out).
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const [base = "http://127.0.0.1:8090", out = "rec-merge-check", givenRepo, givenReview, pass] = process.argv.slice(2);
 const CURSOR = () => {
   addEventListener("DOMContentLoaded", () => {
@@ -26,6 +27,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

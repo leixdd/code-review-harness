@@ -6,6 +6,7 @@
 
 import { get, post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { may } from "../../shell/session.js";
 import { money, pullLabel, statusBadge, when } from "./parts.js";
 import { debounced, fallback, listen } from "./live.js";
 
@@ -74,7 +75,7 @@ export function drawList(main, go) {
   const list = h("div", { class: "list" }, h("p", { class: "muted" }, "Loading…"));
   main.append(
     h("h1", {}, "Reviews"),
-    h("section", { class: "card" },
+    !may("reviewer") ? h("p", { class: "muted" }, "A viewer reads reviews; a reviewer or an admin starts them.") : h("section", { class: "card" },
       h("h2", {}, "New review"),
       h("div", { class: "tabs", role: "group", "aria-label": "What to review" }, tabs),
       repoFields,

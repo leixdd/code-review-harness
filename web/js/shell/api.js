@@ -1,7 +1,14 @@
 // The thin client: every call to the server goes through here. An error
 // answer ({"error": "..."}) becomes a thrown Error with that sentence.
+// When the session has ended (401) the page is asked to sign in again
+// (session.js, through onUnauthorized) and the call is then made once more.
 
-async function call(method, path, body) {
+let unauthorized = null;
+export function onUnauthorized(fn) {
+  unauthorized = fn;
+}
+
+async function call(method, path, body, again = false) {
   const res = await fetch("/api" + path, {
     method,
     headers: body === undefined ? {} : { "content-type": "application/json" },
@@ -14,6 +21,7 @@ async function call(method, path, body) {
   } catch {
     data = null;
   }
+  if (res.status === 401 && path !== "/session" && !again && unauthorized && (await unauthorized())) return call(method, path, body, true);
   if (!res.ok) throw new Error((data && data.error) || `The server answered ${res.status}.`);
   return data;
 }

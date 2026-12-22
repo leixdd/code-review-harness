@@ -9,6 +9,7 @@ use crate::config::guidelines::{default_file, default_files, DefaultFile, GUIDEL
 use crate::config::run_prompts;
 use crate::pipeline;
 use crate::platform::prompts::Prompts;
+use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -96,13 +97,14 @@ pub async fn default_one(State(state): AppState, Path(name): Path<String>) -> Re
 /// that replaces the file's text for reviews started afterwards. The same
 /// text as the file's removes the override; a text over the limit, empty,
 /// or with an unclosed comment is a 400 with a sentence.
-pub async fn save_default(State(state): AppState, Path(name): Path<String>, ApiJson(new): ApiJson<NewText>) -> Result<Json<model::DefaultView>, ApiError> {
+pub async fn save_default(State(state): AppState, actor: Actor, note: Note, Path(name): Path<String>, ApiJson(new): ApiJson<NewText>) -> Result<Json<model::DefaultView>, ApiError> {
     let d = file(&name)?;
     let texts = built_in(&state);
     let built = texts.get(&d);
+    note.target(format!("default {}", d.name));
     let stored = match model::save_default(d.name, &new.text, built).map_err(ApiError::bad_request)? {
         Save::Store => {
-            let s = db::set_default(&state.pool, d.name, &new.text).await?;
+            let s = db::set_default(&state.pool, d.name, &new.text, actor.recorded()).await?;
             changed(&state, "default", d.name, true);
             Some(s)
         }
@@ -110,6 +112,9 @@ pub async fn save_default(State(state): AppState, Path(name): Path<String>, ApiJ
             // An event only when an override was removed: nothing else changed.
             if db::delete_default(&state.pool, d.name).await? {
                 changed(&state, "default", d.name, false);
+                note.detail("the same text as the file's: the override was removed");
+            } else {
+                note.nothing();
             }
             None
         }
@@ -118,10 +123,13 @@ pub async fn save_default(State(state): AppState, Path(name): Path<String>, ApiJ
 }
 
 /// `DELETE /api/guidelines/defaults/{name}`: back to the file's text.
-pub async fn reset_default(State(state): AppState, Path(name): Path<String>) -> Result<Json<model::DefaultView>, ApiError> {
+pub async fn reset_default(State(state): AppState, note: Note, Path(name): Path<String>) -> Result<Json<model::DefaultView>, ApiError> {
     let d = file(&name)?;
+    note.target(format!("default {}", d.name));
     if db::delete_default(&state.pool, d.name).await? {
         changed(&state, "default", d.name, false);
+    } else {
+        note.nothing();
     }
     Ok(Json(model::default_view(&d, built_in(&state).get(&d), None)))
 }
@@ -147,7 +155,7 @@ pub async fn repository_one(State(state): AppState, Path((owner, name)): Path<(S
 /// guidelines for a connected repository, used when it has no
 /// `.reviewer/guidelines.md` of its own. Refused (409) while which
 /// repositories are connected is not known (the code reviewer off).
-pub async fn save_repository(State(state): AppState, Path((owner, name)): Path<(String, String)>, ApiJson(new): ApiJson<NewText>) -> Result<Json<model::RepositoryView>, ApiError> {
+pub async fn save_repository(State(state): AppState, actor: Actor, note: Note, Path((owner, name)): Path<(String, String)>, ApiJson(new): ApiJson<NewText>) -> Result<Json<model::RepositoryView>, ApiError> {
     let full = repository_name(&owner, &name)?;
     crate::config::guidelines::check_text(None, &new.text).map_err(ApiError::bad_request)?;
     let list = connected(&state).await?;
@@ -164,17 +172,22 @@ pub async fn save_repository(State(state): AppState, Path((owner, name)): Path<(
             ))
         }
     }
-    let stored = db::set_repository(&state.pool, &full, &new.text).await?;
+    let stored = db::set_repository(&state.pool, &full, &new.text, actor.recorded()).await?;
     changed(&state, "repository", &stored.key, true);
+    note.target(&stored.key);
     Ok(Json(model::repository_view(&full, on, Some(&stored))))
 }
 
 /// `DELETE /api/guidelines/repositories/{owner}/{name}`: removes them,
 /// connected or not.
-pub async fn remove_repository(State(state): AppState, Path((owner, name)): Path<(String, String)>) -> Result<Json<model::RepositoryView>, ApiError> {
+pub async fn remove_repository(State(state): AppState, note: Note, Path((owner, name)): Path<(String, String)>) -> Result<Json<model::RepositoryView>, ApiError> {
     let full = repository_name(&owner, &name)?;
     if db::delete_repository(&state.pool, &full).await? {
         changed(&state, "repository", &full, false);
+        note.target(&full);
+        note.happened();
+    } else {
+        note.nothing();
     }
     let list = connected(&state).await?;
     Ok(Json(model::repository_view(&full, is_connected(&list, &full), None)))

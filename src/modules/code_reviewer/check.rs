@@ -15,6 +15,7 @@
 
 use super::model::{self, NewPass, ReviewJson};
 use super::{api, db, notify, ReviewerState};
+use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
 use crate::shared::github::{GitHost, HostError};
 use crate::shared::merge_check::{self, CheckState, CommitStatus, Outcome, CONTEXT};
@@ -77,6 +78,7 @@ struct CheckRow {
     shown_for: Option<i32>,
     passed_at: Option<DateTime<Utc>>,
     pass_reason: Option<String>,
+    passed_by: Option<String>,
 }
 
 impl CheckRow {
@@ -372,7 +374,7 @@ async fn later_review(pool: &PgPool, row: &db::ReviewRow) -> sqlx::Result<bool> 
 }
 
 fn passed_json(r: &CheckRow) -> serde_json::Value {
-    r.passed_at.map_or(serde_json::Value::Null, |at| json!({ "at": at, "reason": r.pass_reason }))
+    r.passed_at.map_or(serde_json::Value::Null, |at| json!({ "at": at, "reason": r.pass_reason, "by": r.passed_by }))
 }
 
 /// A review's merge check as the API shows it: null when it has none. An
@@ -457,23 +459,32 @@ async fn answer(state: &Arc<ReviewerState>, id: Uuid, commits: Vec<Commit>) -> R
 /// `POST /api/reviews/{id}/check`: works the check out again at the
 /// repository's line now and sends it once more: after GitHub refused it,
 /// after the line was changed, or for a review from before it was on.
-pub async fn set_again(State(state): State<Arc<ReviewerState>>, Path(id): Path<String>) -> Result<Json<ReviewJson>, ApiError> {
+pub async fn set_again(State(state): State<Arc<ReviewerState>>, note: Note, Path(id): Path<String>) -> Result<Json<ReviewJson>, ApiError> {
     let row = to_settle(&state, &id).await?;
+    noted(&note, &row, "");
     let line = db::rules_of_review(&state.pool, row.id).await?.and_then(|r| r.fail_check_at);
     let commits = judge(&state.pool, row.id, line, true).await?;
     if commits.is_empty() {
         return Err(ApiError::bad_request("The merge check is off for this repository: say at which severity it fails in its review rules first."));
     }
+    note.happened();
     answer(&state, row.id, commits).await
+}
+
+/// What the audit log says the check is of.
+fn noted(note: &Note, row: &db::ReviewRow, more: &str) {
+    note.target(format!("review {}", row.id));
+    note.detail(format!("{} #{}{more}", row.request.0.pull_repo.as_deref().unwrap_or_default(), row.pr_number.unwrap_or_default()));
 }
 
 /// Marks a failing check passed; false when it is not failing, or passed
 /// already.
-async fn mark_passed(pool: &PgPool, review: Uuid, sha: &str, reason: &str) -> sqlx::Result<bool> {
-    sqlx::query("UPDATE merge_checks SET passed_at = now(), pass_reason = $3 WHERE review_id = $1 AND sha = $2 AND passed_at IS NULL AND state IN ('failure', 'error')")
+async fn mark_passed(pool: &PgPool, review: Uuid, sha: &str, reason: &str, by: Option<&str>) -> sqlx::Result<bool> {
+    sqlx::query("UPDATE merge_checks SET passed_at = now(), pass_reason = $3, passed_by = $4 WHERE review_id = $1 AND sha = $2 AND passed_at IS NULL AND state IN ('failure', 'error')")
         .bind(review)
         .bind(sha)
         .bind(reason)
+        .bind(by)
         .execute(pool)
         .await
         .map(|r| r.rows_affected() == 1)
@@ -481,15 +492,16 @@ async fn mark_passed(pool: &PgPool, review: Uuid, sha: &str, reason: &str) -> sq
 
 /// `POST /api/reviews/{id}/check/pass`: `{reason}`. A person passes the
 /// failing check of this commit; a new commit is judged as usual.
-pub async fn pass(State(state): State<Arc<ReviewerState>>, Path(id): Path<String>, ApiJson(new): ApiJson<NewPass>) -> Result<Json<ReviewJson>, ApiError> {
+pub async fn pass(State(state): State<Arc<ReviewerState>>, actor: Actor, note: Note, Path(id): Path<String>, ApiJson(new): ApiJson<NewPass>) -> Result<Json<ReviewJson>, ApiError> {
     let reason = model::check_pass(&new).map_err(ApiError::bad_request)?;
     let row = to_settle(&state, &id).await?;
-    if !mark_passed(&state.pool, row.id, row.head_sha.as_deref().unwrap_or_default(), &reason).await? {
+    if !mark_passed(&state.pool, row.id, row.head_sha.as_deref().unwrap_or_default(), &reason, actor.recorded()).await? {
         return Err(conflict("There is no failing check on this review to pass."));
     }
-    // Not the reason: it may name what is wrong. Who is `passed_by`, once
-    // there is sign-in.
-    eprintln!("{} merge check passed by hand: review {}, pull request #{} of {}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"), row.id, row.pr_number.unwrap_or_default(), row.request.0.pull_repo.as_deref().unwrap_or_default());
+    // Written whatever comes after. Not the reason: it may name what is
+    // wrong.
+    note.happened();
+    noted(&note, &row, ", with a reason");
     let commits = judge(&state.pool, row.id, None, false).await?;
     answer(&state, row.id, commits).await
 }
@@ -581,7 +593,7 @@ mod tests {
         let nowhere = "http://127.0.0.1:9";
         let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() };
         let dir = std::env::temp_dir();
-        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), check_locks: Default::default() })
+        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default() })
     }
 
     /// Runs `body` as its own task, so the schema goes away also when an
@@ -603,7 +615,7 @@ mod tests {
     async fn call(state: &Arc<ReviewerState>, method: &str, path: String, body: serde_json::Value) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
         let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
-        let res = super::super::router(state.clone()).oneshot(req).await.unwrap();
+        let res = super::super::router(state.clone()).layer(axum::Extension(Actor { id: Some(Uuid::nil()), name: "ada".into(), role: crate::server::access::Role::Admin })).oneshot(req).await.unwrap();
         let status = res.status().as_u16();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
@@ -665,7 +677,7 @@ mod tests {
             assert_eq!((code, v["check"]["state"].as_str(), v["check"]["passed"]["reason"].as_str()), (200, Some("success"), Some("a false alarm")));
             assert_eq!(pass("again").await.0, 409);
             let by: Option<String> = sqlx::query_scalar("SELECT passed_by FROM merge_checks").fetch_one(&state.pool).await.unwrap();
-            assert_eq!(by, None);
+            assert_eq!((by.as_deref(), v["check"]["passed"]["by"].as_str()), (Some("ada"), Some("ada")));
             let (_, one) = call(&state, "GET", format!("/reviews/{id}"), json!({})).await;
             assert_eq!(one["check"]["description"], "Passed by hand. It was: 1 finding at or above major");
             assert!(!hub.on(&head).iter().any(|s| s.to_string().contains("false alarm")));
@@ -846,8 +858,8 @@ mod tests {
             assert_eq!((on.len(), on[k].pr_number), (2, 1));
             // Passed: stays so when judged again (its review posted), for that review.
             // Not the head it did not cover, one waiting or green, nor twice.
-            assert!(!mark_passed(&pool, two, &y, "r").await.unwrap() && !mark_passed(&pool, one, &"c".repeat(40), "r").await.unwrap());
-            assert!(mark_passed(&pool, one, &y, "r").await.unwrap() && !mark_passed(&pool, one, &y, "s").await.unwrap());
+            assert!(!mark_passed(&pool, two, &y, "r", None).await.unwrap() && !mark_passed(&pool, one, &"c".repeat(40), "r", None).await.unwrap());
+            assert!(mark_passed(&pool, one, &y, "r", None).await.unwrap() && !mark_passed(&pool, one, &y, "s", None).await.unwrap());
             judge(&pool, one, None, false).await.unwrap();
             judge(&pool, one, None, false).await.unwrap();
             let p = said(one, y.clone()).await;
