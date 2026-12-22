@@ -128,7 +128,7 @@ fn by_review<'a, T>(items: impl Iterator<Item = (Uuid, &'a T)>) -> HashMap<Uuid,
 }
 
 fn mark_json(f: &Feedback) -> Value {
-    json!({"review_id": f.review_id, "finding_id": f.finding_id, "mark": f.mark, "marked_at": f.marked_at, "source": "page"})
+    json!({"review_id": f.review_id, "finding_id": f.finding_id, "mark": f.mark, "marked_at": f.marked_at, "marked_by": f.marked_by, "source": "page"})
 }
 
 fn reaction_json(r: &Reaction) -> Value {
@@ -266,8 +266,8 @@ pub async fn review_outcomes(State(state): AppState, Path(id): Path<String>) -> 
     Ok(Json(outcomes_json(&r, &k, &states, reads(&state))))
 }
 
-fn event(review: Uuid, finding: &str, mark: Option<Mark>) -> Value {
-    json!({"review_id": review, "finding_id": finding, "mark": mark})
+fn event(review: Uuid, finding: &str, mark: Option<Mark>, by: Option<&str>) -> Value {
+    json!({"review_id": review, "finding_id": finding, "mark": mark, "marked_by": by})
 }
 
 /// `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
@@ -285,7 +285,7 @@ pub async fn mark(State(state): AppState, actor: Actor, note: Note, Path((id, fi
     let saved = db::set(&state.pool, id, &finding, mark, actor.recorded()).await?;
     note.target(format!("review {id}"));
     note.detail(format!("{finding}: {}", mark.name()));
-    state.events.publish("insights.feedback", event(id, &finding, Some(mark)));
+    state.events.publish("insights.feedback", event(id, &finding, Some(mark), saved.marked_by.as_deref()));
     Ok(Json(saved))
 }
 
@@ -297,7 +297,7 @@ pub async fn unmark(State(state): AppState, note: Note, Path((id, finding)): Pat
         return Err(ApiError::not_found("finding"));
     }
     if db::delete(&state.pool, id, &finding).await? {
-        state.events.publish("insights.feedback", event(id, &finding, None));
+        state.events.publish("insights.feedback", event(id, &finding, None, None));
         note.target(format!("review {id}"));
         note.detail(&finding);
     } else {
@@ -388,14 +388,14 @@ mod tests {
         let at = Utc::now();
         let found = outcomes::outcomes(&[first.clone(), later], &HashMap::new());
         let k = Known {
-            feedback: vec![Feedback { review_id: first.id, finding_id: "f-1".into(), mark: Mark::Wrong, marked_at: at, marked_by: None }],
+            feedback: vec![Feedback { review_id: first.id, finding_id: "f-1".into(), mark: Mark::Wrong, marked_at: at, marked_by: Some("ann".into()) }],
             reactions: vec![Reaction { review_id: first.id, finding_id: "f-1".into(), up: 3, down: 0, read_at: at }],
             outcomes: found,
         };
         let marks: Vec<&Feedback> = k.feedback.iter().collect();
         let reactions: Vec<&Reaction> = k.reactions.iter().collect();
         let v = with_known(&first, &marks, &reactions, &k.outcomes).unwrap();
-        assert_eq!((v["outcomes"][0]["outcome"].as_str(), v["feedback"][0]["source"].as_str(), v["reactions"][0]["source"].as_str()), (Some("addressed"), Some("page"), Some("github")));
+        assert_eq!((v["outcomes"][0]["outcome"].as_str(), v["feedback"][0]["source"].as_str(), v["feedback"][0]["marked_by"].as_str(), v["reactions"][0]["source"].as_str()), (Some("addressed"), Some("page"), Some("ann"), Some("github")));
         // A page mark and a disagreeing reaction: both there, apart.
         assert_eq!((v["feedback"][0]["mark"].as_str(), v["reactions"][0]["up"].as_u64()), (Some("wrong"), Some(3)));
         let rows = finding_rows(std::slice::from_ref(&first), &k);

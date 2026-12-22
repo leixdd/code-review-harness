@@ -172,15 +172,18 @@ mod tests {
             migrator.run(&pool).await.unwrap();
             let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
             let first = set(&pool, a, "f-1", Mark::Useful, None).await.unwrap();
-            assert_eq!((first.mark, first.finding_id.as_str()), (Mark::Useful, "f-1"));
+            assert_eq!((first.mark, first.finding_id.as_str(), first.marked_by), (Mark::Useful, "f-1", None));
             // Marked again: the mark is replaced, still one row.
             let again = set(&pool, a, "f-1", Mark::Wrong, Some("ann")).await.unwrap();
             assert!(again.mark == Mark::Wrong && again.marked_at >= first.marked_at);
+            assert_eq!(again.marked_by.as_deref(), Some("ann"));
             set(&pool, a, "f-2", Mark::Useful, None).await.unwrap();
             set(&pool, b, "f-1", Mark::Useful, None).await.unwrap();
             let mut got = for_reviews(&pool, &[a]).await.unwrap();
             got.sort_by(|x, y| x.finding_id.cmp(&y.finding_id));
-            assert_eq!(got.iter().map(|f| (f.finding_id.as_str(), f.mark)).collect::<Vec<_>>(), [("f-1", Mark::Wrong), ("f-2", Mark::Useful)]);
+            assert_eq!(got.iter().map(|f| (f.finding_id.as_str(), f.mark, f.marked_by.as_deref())).collect::<Vec<_>>(), [("f-1", Mark::Wrong, Some("ann")), ("f-2", Mark::Useful, None)]);
+            // Whoever marked it last, also when that is not recorded.
+            assert_eq!(set(&pool, a, "f-1", Mark::Wrong, None).await.unwrap().marked_by, None);
             assert_eq!(for_reviews(&pool, &[a, b]).await.unwrap().len(), 3);
             assert!(for_reviews(&pool, &[]).await.unwrap().is_empty());
             // Taken back: true once, then false; a bad id is refused by the table.

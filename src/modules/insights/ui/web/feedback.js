@@ -121,10 +121,8 @@ export function feedbackFor(reviewId) {
     if (!d || d.review_id !== reviewId) return;
     if (d.mark) marks.set(d.finding_id, d.mark);
     else marks.delete(d.finding_id);
-    markers.delete(d.finding_id);
+    markers.set(d.finding_id, d.marked_by);
     paint(d.finding_id, true);
-    // The event does not say who: read it.
-    if (d.mark && session().sign_in) load();
   }
 
   function resync() {
