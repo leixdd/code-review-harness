@@ -35,6 +35,7 @@ From the brief: off by default, per repository. Answered are the pull request's 
 - **Polling:** one request per repository and look, a 304 when nothing changed; every 15 minutes where a comment webhook has worked within a day; none while GitHub has fewer than 500 requests left.
 - **A withdrawal ends when the finding is found again on lines that changed,** or by a review of the whole pull request: it was about other code. It then counts again, confirmed or not. There is no way to take a confirmation back except such a review.
 - **Costs** are counted beside the reviews (`replies`, `replies_usd`) and in the billed total and the budget.
+- **A model never writes a block GitHub applies with a click** (decision 0042): `post_review`'s rules drop the word that makes one from a code block in any prose of a model's, a finding's comment too.
 - **A person's draft is posted as written,** with our footer and mark: it is their text, not a model's.
 
 ### Consequences
@@ -48,6 +49,6 @@ From the brief: off by default, per repository. Answered are the pull request's 
 
 ## More Information
 
-Cases: [devtools/eval/replies](../../devtools/eval/replies/README.md). Run against stand-ins only; GitHub itself has not been asked. Routes: [api.md](../api.md#replies-to-review-comments).
+Cases: [devtools/eval/replies](../../devtools/eval/replies/README.md). All nine passed once on Claude Sonnet with the decision model as the second look (2026-12-22): one sample each, and the second look was asked once (99.99%). Otherwise run against stand-ins only; GitHub itself has not been asked. Routes: [api.md](../api.md#replies-to-review-comments).
 
 To revisit: the 80% line, once real withdrawals can be compared with what people decided; asking GitHub for a person's permission instead of the association (one request per person).

@@ -205,6 +205,7 @@ table.cal-table { border-collapse: collapse; margin: 8px 0; width: 100%; max-wid
 .check-card li, .check-card q, .check-short { overflow-wrap: anywhere; }
 .pass-panel { margin-top: 12px; }
 /* Replies to posted comments (B-14), under their finding. */
+li > code { overflow-wrap: anywhere; }
 .replies h4 { margin: 12px 0 4px; }
 .reply-list { list-style: none; margin: 0; padding: 0; }
 .reply { border-top: 1px solid var(--line); padding: 8px 0; }
