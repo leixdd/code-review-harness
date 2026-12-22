@@ -81,6 +81,11 @@ pub fn settings(limit: i32, vulnerability_sources: &[String]) -> Value {
     json!({ "max_concurrent_reviews": limit, "vulnerability_sources": vulnerability_sources })
 }
 
+/// `webhooks.changed`: signed deliveries arrived or were dealt with.
+pub fn webhooks(outcome: &str) -> Value {
+    json!({ "outcome": outcome })
+}
+
 /// `calibration.changed`: a calibration run's status changed (`what`:
 /// `run`), a point of a run was relabelled (`labels`), or the decision
 /// model's lines were saved or put back to the default (`lines`, with no

@@ -270,7 +270,7 @@ fn bad_gateway(e: anyhow::Error) -> ApiError {
 }
 
 /// The sentence for a server with no GitHub token.
-const NOT_CONNECTED: &str = "GitHub is not connected: log in on the server's machine with `gh auth login`, or set REVIEWER_GITHUB_TOKEN, then restart the server.";
+pub(super) const NOT_CONNECTED: &str = "GitHub is not connected: log in on the server's machine with `gh auth login`, or set REVIEWER_GITHUB_TOKEN, then restart the server.";
 
 /// `GET /api/github`: whether the server has a GitHub token, and where it
 /// came from (never the token).

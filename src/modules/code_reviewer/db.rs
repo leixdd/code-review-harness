@@ -147,6 +147,19 @@ pub async fn insert_pull(pool: &PgPool, new_id: Uuid, q: &QueuedPull) -> sqlx::R
     if busy && held.is_none() {
         return Ok(Queued::InFlight);
     }
+    if q.trigger == super::model::Trigger::Auto {
+        // The poller and a webhook may both have decided on what was true a
+        // moment ago: a head tried already is not reviewed again by itself,
+        // nor a first review made twice.
+        let newest: Option<Option<String>> = sqlx::query_scalar("SELECT head_sha FROM reviews WHERE repository_id = $1 AND pr_number = $2 ORDER BY created_at DESC LIMIT 1")
+            .bind(q.repository_id)
+            .bind(q.number)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if newest.is_some_and(|head| !q.follow || head.as_deref() == Some(q.head_sha.as_str())) {
+            return Ok(Queued::NothingNew("This pull request was reviewed at this head already.".into()));
+        }
+    }
     let (follows, since_sha) = if q.follow {
         let latest: Option<(Uuid, Option<String>)> =
             sqlx::query_as("SELECT id, head_sha FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1")
@@ -266,6 +279,9 @@ pub async fn update_settings(pool: &PgPool, id: Uuid, s: &RepositorySettings, ru
     if let Some(rules) = rules {
         set_rules(&mut *tx, id, rules).await?;
     }
+    // What they let through is looked for at once, also in a repository the
+    // poller leaves out while its webhook works (`webhooks`).
+    sqlx::query("UPDATE repositories SET look_wanted_at = clock_timestamp() WHERE id = $1").bind(id).execute(&mut *tx).await?;
     tx.commit().await
 }
 
@@ -458,6 +474,15 @@ pub async fn save_limits(pool: &PgPool, provider: &str, reading: Reading, asked:
         .await?;
     tx.commit().await?;
     Ok(unreadable)
+}
+
+/// Whether an automatic review of this pull request waits in the queue.
+pub async fn auto_queued(pool: &PgPool, repository: Uuid, number: i32) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'queued' AND trigger = 'auto')")
+        .bind(repository)
+        .bind(number)
+        .fetch_one(pool)
+        .await
 }
 
 /// Puts a running review of the poller's back in the queue, in its place;
@@ -1035,6 +1060,42 @@ mod tests {
             // Of no connected repository: no rules.
             sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&pool).await.unwrap();
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), None);
+        });
+    }
+
+    /// 1012 came to main after 1013: a database that ran 1013 gets it all the
+    /// same, keeps its rows, and ends like a fresh one.
+    #[test]
+    fn a_database_that_ran_a_later_migration_still_gets_an_earlier_one() {
+        use sqlx::migrate::Migrator;
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let schema = format!("order_{}", Uuid::new_v4().simple());
+            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+            let pool = PgPool::connect_with(options.options([("search_path", &schema)])).await.unwrap();
+            let run = |sql: &str| { let (pool, sql) = (pool.clone(), sql.to_string()); async move { sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap() } };
+            let shape = || sqlx::query_scalar::<_, String>("SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default) FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY 1").fetch_all(&pool);
+            let all: Vec<_> = super::super::MIGRATIONS.iter().cloned().collect();
+            let before: Vec<_> = all.iter().filter(|m| m.version != 1012).cloned().collect();
+            assert_eq!((before.len() + 1, before.iter().any(|m| m.version == 1013)), (all.len(), true));
+
+            run(&format!("CREATE SCHEMA {schema}")).await;
+            Migrator::with_migrations(all.clone()).run(&pool).await.unwrap();
+            let fresh = shape().await.unwrap();
+            run(&format!("DROP SCHEMA {schema} CASCADE")).await;
+
+            run(&format!("CREATE SCHEMA {schema}")).await;
+            Migrator::with_migrations(before).run(&pool).await.unwrap();
+            assert!(limits(&pool, "claude-cli").await.is_err());
+            insert_repository(&pool, Uuid::new_v4(), "o/r").await.unwrap().unwrap();
+            // Twice: the second start has nothing to do.
+            Migrator::with_migrations(all.clone()).run(&pool).await.unwrap();
+            Migrator::with_migrations(all).run(&pool).await.unwrap();
+            let (hold_at, reading) = limits(&pool, "claude-cli").await.unwrap();
+            let (later, kept) = (shape().await.unwrap(), repository_named(&pool, "o/r").await.unwrap().is_some());
+            run(&format!("DROP SCHEMA {schema} CASCADE")).await;
+            assert!(hold_at.is_none() && reading.unwrap().is_none() && kept);
+            assert_eq!(later, fresh);
         });
     }
 }

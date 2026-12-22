@@ -8,6 +8,7 @@ use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFA
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::modules::accounts;
+use reviewer::modules::code_reviewer::WebhookSecrets;
 use reviewer::server::guard::{Front, PublicUrl};
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
@@ -281,6 +282,8 @@ async fn main() -> Result<()> {
         reactions_days: args.reactions_days.clamp(1, 90),
         pull_states_mins: args.pull_states_mins,
         github_source: github.map(|(_, s)| s),
+        // From the environment only: an argument is seen by whoever lists the processes.
+        webhook_secrets: WebhookSecrets::from_env(&|name| std::env::var_os(name))?,
         modules: Enabled::parse(&args.modules)?,
         modules_dir: args.modules_dir,
         eval_dir: args.eval_dir,

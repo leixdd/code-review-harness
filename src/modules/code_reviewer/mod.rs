@@ -17,9 +17,11 @@
 //! calibration (`calibration.rs`): `GET /calibration`,
 //! `POST /calibration/runs`, `POST /calibration/runs/import`,
 //! `PUT|DELETE /calibration/lines`,
-//! `PUT /calibration/runs/{id}/points/{key}`. The whole API is in
+//! `PUT /calibration/runs/{id}/points/{key}`; GitHub's webhooks
+//! (`webhooks.rs`): `POST /webhooks/github`, `GET /webhooks`. The whole API is in
 //! docs/api.md. Tables: `reviews`, `repositories`, `settings`,
-//! `decision_profiles`, `calibration_runs`, `merge_checks`, `subscription_limits`, `symbols` (each source file's
+//! `decision_profiles`, `calibration_runs`, `merge_checks`,
+//! `subscription_limits`, `webhook_deliveries`, `symbols` (each source file's
 //! names and definitions by content id, for the context beyond the diff)
 //! (migrations 1000-1999).
 //! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
@@ -45,8 +47,13 @@ pub mod model;
 mod notify;
 mod poller;
 mod records;
+mod signed;
 mod symbols;
+mod webhooks;
 mod worker;
+
+pub use signed::Secrets as WebhookSecrets;
+pub use webhooks::{Setup as WebhookSetup, Webhooks};
 
 pub use records::{finding_of, finished_between, finished_of_pulls, finished_one, finished_since, learnings_applied, queue_now, MAX_RECORDS};
 
@@ -57,6 +64,7 @@ use crate::server::module::Module;
 use crate::shared::github::TokenSource;
 use crate::shared::types::Material;
 use anyhow::{Context, Result};
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -104,6 +112,9 @@ const ROUTES: &[Route] = &[
     Route::get("/repositories/{id}/pulls", Role::Viewer),
     Route::get("/repositories/{id}/pulls/{number}/reviews", Role::Viewer),
     Route::post("/repositories/{id}/pulls/{number}/reviews", Role::Reviewer, Log::As("review.started")),
+    // GitHub's, by its signature: the only write open without sign-in.
+    Route::signed("/webhooks/github", "each delivery is listed by GET /webhooks, and GitHub sends many"),
+    Route::get("/webhooks", Role::Viewer),
     Route::get("/calibration", Role::Viewer),
     Route::post("/calibration/runs", Role::Admin, Log::As("calibration.run_started")),
     Route::post("/calibration/runs/import", Role::Admin, Log::As("calibration.run_imported")),
@@ -151,6 +162,8 @@ pub struct ReviewerState {
     pub check_locks: check::Locks,
     /// What of the subscription's limits cannot be read now.
     pub limits_outages: limits::Outages,
+    /// GitHub's webhooks: the secrets, and the looks they asked for.
+    pub webhooks: webhooks::Webhooks,
 }
 
 impl ReviewerState {
@@ -180,6 +193,8 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/repositories/{id}", get(api::repository).put(api::update_repository).delete(api::remove_repository))
         .route("/repositories/{id}/pulls", get(api::pulls))
         .route("/repositories/{id}/pulls/{number}/reviews", post(api::review_pull).get(api::pull_reviews))
+        .route("/webhooks", get(webhooks::list))
+        .route("/webhooks/github", post(webhooks::receive).layer(DefaultBodyLimit::max(webhooks::MAX_BODY_BYTES)))
         .route("/calibration", get(calibration::get))
         .route("/calibration/runs", post(calibration::start_run))
         .route("/calibration/runs/import", post(calibration::import))
@@ -196,7 +211,7 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
 /// at once is the `settings` table's limit, checked where a review is
 /// claimed (`db::claim`), so it can change while the server runs.
 #[allow(clippy::too_many_arguments)]
-pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>, automatic: Automatic) -> Result<Arc<ReviewerState>> {
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>, automatic: Automatic, webhooks: WebhookSetup) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
@@ -213,7 +228,8 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default() });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default(), webhooks: webhooks::Webhooks::new(webhooks) });
+    webhooks::left_over(&state).await?;
     tokio::spawn(check::sweep(state.clone()));
     tokio::spawn(limits::watch(state.clone()));
     for _ in 0..model::MAX_CONCURRENT {

@@ -726,6 +726,17 @@ impl Default for CliSettings {
     }
 }
 
+/// Whether a variable of the server's own environment is kept from an agent
+/// it starts: the server's settings, keys and secrets, its database and its
+/// GitHub token. An agent reads text from the change under review and needs
+/// none of them. The Novita key goes to OpenCode only, which may be set up
+/// to use that provider itself.
+fn withheld(program: &str, name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let opencode = Path::new(program).file_stem().is_some_and(|p| p == "opencode");
+    name.starts_with("REVIEWER_") || ["DATABASE_URL", "GITHUB_TOKEN", "GH_TOKEN"].contains(&name.as_str()) || (name == "NOVITA_API_KEY" && !opencode)
+}
+
 /// One run of a program: arguments as a list (never a shell), the text
 /// for its standard input, its working folder, extra environment variables
 /// and how long it may take.
@@ -795,6 +806,9 @@ impl RunProgram for SystemPrograms {
         use std::sync::{mpsc, Arc, Mutex};
 
         let mut cmd = Command::new(run.program);
+        for (name, _) in std::env::vars_os().filter(|(name, _)| withheld(run.program, &name.to_string_lossy())) {
+            cmd.env_remove(name);
+        }
         cmd.args(run.args).current_dir(run.dir).envs(run.env.iter().map(|(k, v)| (k, v))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         {
@@ -1188,14 +1202,32 @@ impl ChatModel for CliChat {
 }
 
 /// The JSON object in a reply: models sometimes wrap it in a code fence or
-/// a sentence, so the text from the first `{` to the last `}` is read.
+/// a sentence, so it is read from the first `{`, and what follows the whole
+/// object is ignored. Two different objects are refused: taking one of them
+/// could leave findings out without a word.
 pub fn json_object(text: &str) -> Result<serde_json::Value> {
     let (start, end) = (text.find('{'), text.rfind('}'));
     let (Some(start), Some(end)) = (start, end) else { bail!("the reply holds no JSON object") };
     if end < start {
         bail!("the reply holds no JSON object");
     }
-    serde_json::from_str(&text[start..=end]).context("the reply's JSON could not be read")
+    let text = &text[start..=end];
+    let first = |text: &str| {
+        let mut values = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+        values.next().map(|v| (v, values.byte_offset()))
+    };
+    let Some((object, read)) = first(text) else { bail!("the reply holds no JSON object") };
+    let object = object.context("the reply's JSON could not be read")?;
+    let mut rest = &text[read..];
+    while let Some(at) = rest.find('{') {
+        rest = &rest[at..];
+        rest = match first(rest) {
+            Some((Ok(v), read)) if v == object || v.as_object().is_some_and(|o| o.is_empty()) => &rest[read..],
+            Some((Ok(_), _)) => bail!("the reply holds two different JSON objects"),
+            _ => &rest[1..],
+        };
+    }
+    Ok(object)
 }
 
 // ---------- The decision model ----------
@@ -1490,6 +1522,24 @@ mod tests {
         assert_eq!(json_object(&r.content.unwrap()).unwrap()["x"], 2);
         assert!(read_chat_reply(r#"{"choices":[{"message":{"content":""}}]}"#).unwrap().content.is_none());
         assert!(json_object("no object here").is_err());
+        // What follows a whole object is ignored, whatever it holds.
+        for after in ["\n\n}", "\n\nI left {b} out.", "\n```\n{\"a\": [1]}", " {}"] {
+            assert_eq!(json_object(&format!("Here: {{\"a\": [1]}}{after}")).unwrap(), json!({"a": [1]}), "{after}");
+        }
+        // Never one of two answers, and never a piece of a broken one.
+        assert!(json_object(r#"{"findings": []} Corrected: {"findings": [{"line": 1}]}"#).unwrap_err().to_string().contains("two different"));
+        assert!(json_object(r#"{"findings": [{"line": 1}, {"line": 2"#).is_err());
+    }
+
+    #[test]
+    fn an_agent_is_not_given_the_servers_own_secrets() {
+        for name in ["REVIEWER_API_KEY", "REVIEWER_WEBHOOK_SECRET", "REVIEWER_GITHUB_TOKEN", "reviewer_check_api_key", "DATABASE_URL", "GITHUB_TOKEN", "GH_TOKEN", "NOVITA_API_KEY"] {
+            assert!(withheld("claude", name), "{name}");
+        }
+        assert!(withheld("opencode", "GH_TOKEN") && !withheld("opencode", "NOVITA_API_KEY"));
+        for name in ["PATH", "HOME", "HTTPS_PROXY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"] {
+            assert!(!withheld("claude", name), "{name}");
+        }
     }
 
     /// Each run seen: the program, its arguments, its stdin, its folder,

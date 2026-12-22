@@ -28,6 +28,12 @@ pub trait GitHost: Sync {
     /// Its open pull requests, drafts included, in the host's order.
     fn open_pulls(&self, full_name: &str) -> Result<Vec<PullRequest>>;
     fn pull(&self, full_name: &str, number: u64) -> Result<PullRequest>;
+    /// The same while it is open, as `open_pulls` would list it; `None`
+    /// once it is closed or merged.
+    fn open_pull(&self, full_name: &str, number: u64) -> Result<Option<PullRequest>> {
+        let _ = (full_name, number);
+        bail!("this git host cannot say whether one pull request is open")
+    }
     /// The pull request's unified diff (its base's merge base against its head).
     fn pull_diff(&self, full_name: &str, number: u64) -> Result<String>;
     /// A file's text at a branch or commit; `None` when it is not there.
@@ -248,6 +254,12 @@ fn pull_of(v: &Value) -> Result<PullRequest> {
         created_at: time_of(v, "created_at")?,
         updated_at: time_of(v, "updated_at")?,
     })
+}
+
+/// The pull request when GitHub's JSON says it is open. An answer that does
+/// not say is an error.
+fn open_pull_of(v: &Value) -> Result<Option<PullRequest>> {
+    Ok(if pull_state_of(v)?.state == PullStatus::Open { Some(pull_of(v)?) } else { None })
 }
 
 /// A repository's files from GitHub's tree JSON (`git/trees/{sha}?recursive=1`):
@@ -484,6 +496,10 @@ impl GitHost for GitHubApi {
         pull_of(&self.json(&format!("/repos/{full_name}/pulls/{number}"), &format!("pull request #{number} of {full_name}"))?)
     }
 
+    fn open_pull(&self, full_name: &str, number: u64) -> Result<Option<PullRequest>> {
+        open_pull_of(&self.json(&format!("/repos/{full_name}/pulls/{number}"), &format!("pull request #{number} of {full_name}"))?)
+    }
+
     fn pull_diff(&self, full_name: &str, number: u64) -> Result<String> {
         let what = format!("pull request #{number} of {full_name}");
         let resp = self.send(Self::client()?.get(self.url(&format!("/repos/{full_name}/pulls/{number}"))), "application/vnd.github.v3.diff", &what)?;
@@ -685,6 +701,15 @@ mod tests {
         let p = pull_of(&v).unwrap();
         assert_eq!((p.number, p.author.as_str(), p.draft, p.head_sha.as_str(), p.base_ref.as_str(), p.head_ref.as_str()), (5, "ann", true, "abc", "main", "feat"));
         assert_eq!(p.created_at.to_rfc3339(), "2026-12-20T10:00:00+00:00");
+        // One pull request asked for by its number: only while it is open.
+        let with = |state: &str| {
+            let mut v = v.clone();
+            v["state"] = state.into();
+            open_pull_of(&v)
+        };
+        assert_eq!(with("open").unwrap().unwrap().number, 5);
+        assert!(with("closed").unwrap().is_none());
+        assert!(open_pull_of(&v).is_err(), "an answer that does not say is no yes");
         assert_eq!(encode_path(".reviewer/guidelines.md"), ".reviewer/guidelines.md");
         assert_eq!(encode("release/1.0 x"), "release%2F1.0%20x");
         let api = GitHubApi { api_url: DEFAULT_API_URL.into(), token: Some("ghp_secret".into()) };
