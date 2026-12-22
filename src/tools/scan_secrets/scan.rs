@@ -106,7 +106,7 @@ const PRIVATE_KEY: &str = "a private key";
 fn key_body(line: &str) -> bool {
     let t = line.trim().trim_start_matches(['"', '\'', '`', '+', '#', '*', ' ']);
     let t = t.trim_end_matches(['"', '\'', '`', '+', ',', ';', ')', '\\', ' ']);
-    let t = t.strip_suffix("\\n").or_else(|| t.strip_suffix("\\r\\n")).unwrap_or(t);
+    let t = t.strip_suffix("\\r\\n").or_else(|| t.strip_suffix("\\n")).unwrap_or(t);
     t.starts_with("Proc-Type:") || t.starts_with("DEK-Info:") || t.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
 }
 
@@ -304,10 +304,12 @@ mod tests {
         assert_eq!(text, ["let before = 1;", REDACTED, REDACTED, "", REDACTED, REDACTED, "-----END RSA PRIVATE KEY-----", "let after = 2;"]);
 
         // In a string literal, line by line.
-        let mut lines: Vec<String> = ["k = \"-----BEGIN PRIVATE KEY-----\\n\" +", &format!("  \"{}\\n\" +", BODY[0]), "  \"-----END PRIVATE KEY-----\";", "run();"].map(String::from).to_vec();
-        redact_lines(&mut lines);
-        assert!(lines.iter().all(|l| !l.contains("MIIE")), "{lines:?}");
-        assert_eq!(lines[3], "run();");
+        for end in ["\\n", "\\r\\n"] {
+            let mut lines: Vec<String> = [format!("k = \"-----BEGIN PRIVATE KEY-----{end}\" +"), format!("  \"{}{end}\" +", BODY[0]), "  \"-----END PRIVATE KEY-----\";".into(), "run();".into()].to_vec();
+            redact_lines(&mut lines);
+            assert!(lines.iter().all(|l| !l.contains("MIIE")), "{lines:?}");
+            assert_eq!(lines[3], "run();");
+        }
     }
 
     #[test]
