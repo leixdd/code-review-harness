@@ -2,7 +2,7 @@
 
 use super::instructions::{same_at, DECLARATION, QUESTION, SHOWN};
 use crate::platform::prompts::{fill, Prompts};
-use crate::platform::provider::{Ask, Classifier, Part};
+use crate::platform::provider::{Ask, Classifier, GivenUp, Part};
 use crate::platform::usage::ClassifierUsage;
 use crate::shared::learnings::{in_scope, ComparedBy, Learning, LearningMatch, LearningsApplied};
 use crate::shared::types::{neutralise_tag, Finding};
@@ -116,6 +116,8 @@ fn ask(model: &dyn Classifier, prompts: &Prompts, f: &Finding, l: &Learning, usa
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
                 d.probabilities.and_then(|p| chance_of_yes(&p))
             }
+            // Never sent: not a failed call, and not asked again.
+            Err(e) if e.is::<GivenUp>() => return Err(e.to_string()),
             Err(e) => {
                 usage.failed_calls += 1;
                 Err(format!("{e:#}"))

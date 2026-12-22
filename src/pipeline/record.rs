@@ -433,7 +433,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         charges: charges(usage, row.started_at.is_some()),
         requests,
         dropped: review.map(|r| r.dropped).unwrap_or(0),
-        not_reviewed: review.map(|r| r.skipped.iter().filter(|s| !s.by_design).count() as u32).unwrap_or(0),
+        not_reviewed: review.map(|r| (r.skipped.iter().filter(|s| !s.by_design).count() + r.cut.as_ref().map_or(0, |c| c.left_out.len())) as u32).unwrap_or(0),
         second_look: look,
         severities,
         findings,

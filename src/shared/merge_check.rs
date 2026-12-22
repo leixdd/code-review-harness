@@ -151,6 +151,16 @@ fn fitted(first: String, more: &[String]) -> String {
     out
 }
 
+/// Where the earlier findings that still count are from: the rest of a review
+/// is at the same commit as the review before it.
+fn before(review: &Review) -> &'static str {
+    if review.follow_up.as_ref().is_some_and(|u| u.rest.is_some()) {
+        "the review before"
+    } else {
+        "earlier commits"
+    }
+}
+
 /// The check of a finished review: `success` only when everything known of
 /// the pull request was looked at and nothing counts at `line`. `posted`:
 /// the review is on the pull request.
@@ -168,7 +178,7 @@ pub fn outcome(review: &Review, line: Severity, posted: bool) -> Outcome {
     };
     let mut parts = Vec::new();
     if !c.earlier.is_empty() {
-        parts.push(format!("{} from earlier commits", c.earlier.len()));
+        parts.push(format!("{} from {}", c.earlier.len(), before(review)));
     }
     if c.unposted > 0 {
         parts.push(format!("{} held back from posting", c.unposted));
@@ -177,13 +187,23 @@ pub fn outcome(review: &Review, line: Severity, posted: bool) -> Outcome {
     let not_posted = if posted { String::new() } else { "; the review is not posted".into() };
     if review.status == Status::Incomplete {
         let so_far = if c.total() > 0 { format!("; {} {at} so far", findings(c.total())) } else { String::new() };
-        return Outcome { state: CheckState::Error, description: fitted("The review is incomplete: part of the change was not reviewed".into(), &[so_far, not_posted]) };
+        // The ceiling's own line: ours, with no path in it.
+        let why = match review.cut.as_ref().filter(|cut| !cut.left_out.is_empty()) {
+            Some(cut) => cut.line().trim_end_matches('.').to_string(),
+            None => "The review is incomplete: part of the change was not reviewed".into(),
+        };
+        return Outcome { state: CheckState::Error, description: fitted(why, &[so_far, not_posted]) };
     }
     if c.total() > 0 {
         return Outcome { state: CheckState::Failure, description: fitted(format!("{} {at}", findings(c.total())), &[of_which, turned_down, gone, not_posted]) };
     }
     if review.follow_up.as_ref().is_some_and(|u| u.earlier_incomplete) {
         return Outcome { state: CheckState::Error, description: fitted("Part of an earlier change was never reviewed: review the whole pull request again".into(), &[not_posted]) };
+    }
+    let left = review.not_yet_reviewed().len();
+    if left > 0 {
+        let what = if left == 1 { "1 file is".to_string() } else { format!("{left} files are") };
+        return Outcome { state: CheckState::Error, description: fitted(format!("{what} still not reviewed: an earlier review reached its ceiling; review the rest"), &[not_posted]) };
     }
     let first = if review.status == Status::NothingToReview { format!("Nothing in this change to review; no findings {at}") } else { format!("No findings {at}") };
     let dropped = if review.dropped > 0 { format!("; {} dropped (on no line of the diff)", review.dropped) } else { String::new() };
@@ -239,7 +259,7 @@ pub fn summary(review: &Review, line: Severity) -> String {
     };
     let what = match o.state {
         CheckState::Failure => {
-            let from = if c.earlier.is_empty() { String::new() } else { format!(", {} of them from earlier commits and still open", c.earlier.len()) };
+            let from = if c.earlier.is_empty() { String::new() } else { format!(", {} of them from {} and still open", c.earlier.len(), before(review)) };
             format!("{} at or above {}{from}", findings(c.total()), line.name())
         }
         _ => o.description.split("; ").next().unwrap_or_default().to_string(),
@@ -324,6 +344,28 @@ mod tests {
         r.dropped = 2;
         assert_eq!(say(&r, Severity::Major).1, "No findings at or above major; 2 dropped (on no line of the diff)");
         assert_eq!((waiting().state, failed().state, superseded(&"c".repeat(40)).state), (CheckState::Pending, CheckState::Error, CheckState::Error));
+    }
+
+    #[test]
+    fn a_ceiling_never_lets_it_turn_green_until_every_file_was_reviewed() {
+        let left = json!([{"file": "b.rs", "why": "code"}]);
+        let mut r = review("incomplete", vec![]);
+        r.cut = serde_json::from_value(json!({"limit": {"usd": 0.5}, "used": 0.4, "files": 2, "reviewed": 1, "taken": [], "left_out": left, "unchecked": 0})).unwrap();
+        let (state, said) = say(&r, Severity::Major);
+        assert!(state == CheckState::Error && said.contains("Reviewed 1 of 2 files"), "{said}");
+        // A complete follow-up of the commits since does not change that.
+        let mut r = review("complete", vec![]);
+        r.follow_up = follow_up(json!({"not_reviewed": left}));
+        let (state, said) = say(&r, Severity::Major);
+        assert!(state == CheckState::Error && said.contains("1 file is still not reviewed"), "{said}");
+        // The rest reviewed: with what the first part found, one whole review.
+        let mut r = review("complete", vec![]);
+        r.follow_up = follow_up(json!({"rest": {"files": ["b.rs"], "before": 1}}));
+        assert_eq!(say(&r, Severity::Major).0, CheckState::Success);
+        r.follow_up = follow_up(json!({"rest": {"files": ["b.rs"], "before": 1}, "carried": [{"review_id": "r1", "finding": finding("f-9", "major", "review-changes", Some("confirmed"))}]}));
+        assert_eq!(say(&r, Severity::Major), (CheckState::Failure, "1 finding at or above major (1 from the review before)".into()));
+        r.follow_up = follow_up(json!({"rest": {"files": ["b.rs"], "before": 1}, "earlier_incomplete": true}));
+        assert_eq!(say(&r, Severity::Major).0, CheckState::Error);
     }
 
     #[test]

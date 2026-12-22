@@ -6,7 +6,7 @@ use super::check::{context_block, hunk_for, said};
 use super::instructions::{DECLARATION, QUESTION, SHOWN};
 use super::settings::DecisionSettings;
 use crate::platform::prompts::{fill, Prompts};
-use crate::platform::provider::{Ask, Classifier, Part, Thinking};
+use crate::platform::provider::{Ask, Classifier, GivenUp, Part, Thinking};
 use crate::platform::usage::ClassifierUsage;
 use crate::shared::types::{render_hunks, Check, CheckedBy, DiffFile, Finding, Verdict};
 
@@ -127,6 +127,8 @@ pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &Dec
                 usage.add_reply(d.prompt_tokens, d.completion_tokens);
                 d.probabilities.and_then(|p| chance_of_yes(&p)).map(|p| (p, d.reasoning))
             }
+            // Never sent: not a failed call, and not asked again.
+            Err(e) if e.is::<GivenUp>() => return not_checked(format!("The check was not made: {e}.")),
             Err(e) => {
                 usage.failed_calls += 1;
                 Err(format!("{e:#}"))

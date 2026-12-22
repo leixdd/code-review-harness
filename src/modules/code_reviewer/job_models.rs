@@ -9,6 +9,7 @@ use super::{db, model, ReviewerState};
 use crate::pipeline::jobs::{self, JobModel, Layer};
 use crate::pipeline::{self, Config, Job, JobSettings};
 use crate::platform::provider::{program_found, JobProvider, Provider, DEFAULT_CLASSIFIER_URL};
+use crate::shared::ceiling::Ceiling;
 use serde_json::{json, Value};
 
 /// The stored models per job, read now; a sentence when they cannot be.
@@ -50,6 +51,14 @@ pub async fn config_for_review(state: &ReviewerState) -> Result<Config, String> 
 /// refused (what the Calibration page shows).
 pub async fn config_with_saved(state: &ReviewerState, need_keys: bool) -> Result<Config, String> {
     let mut config = config_from(&state.config, &stored_now(state).await?, need_keys)?;
+    // The ceilings: the environment's, else the Settings page's, else the
+    // default. Unreadable, the review does not run: it might cost what
+    // somebody ruled out.
+    let saved = db::ceiling(&state.pool).await.map_err(|e| {
+        eprintln!("reading the ceiling of a review failed: {e}");
+        "The ceiling for a review could not be read from the settings, so the review was not started.".to_string()
+    })?;
+    config.ceiling = config.ceiling.over(saved).over(Ceiling::SERVER);
     config.check_lines = super::calibration::lines_for(state, &config.classifier.model).await;
     Ok(config)
 }

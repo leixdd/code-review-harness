@@ -5,7 +5,8 @@
 //! `Pending::new` when it fetches, `Pending::keep` once the diff is parsed,
 //! and `Pending::finish` when the review is put together.
 
-use crate::shared::types::{DiffFile, EarlierFinding, Finding, FollowUp, Severity, LinesChanged, SameAs, Since, StillOpen};
+use crate::shared::ceiling::RankedFile;
+use crate::shared::types::{DiffFile, EarlierFinding, FileStatus, Finding, FollowUp, Severity, LinesChanged, SameAs, Since, StillOpen};
 use crate::tools::fetch_pull_request::Covered;
 use crate::tools::match_findings::{self, Changes, Matched};
 
@@ -26,6 +27,10 @@ impl Pending {
     /// for a first review.
     pub(crate) fn new(since: Option<&Since>, covered: &Covered, head: &str) -> Option<Pending> {
         let since = since?.clone();
+        // The files left out at this same head: there is nothing in between.
+        if since.rest.is_some() {
+            return Some(Pending { since, head: head.to_string(), whole: None, files: Vec::new() });
+        }
         let whole = match covered {
             Covered::WholeInstead { why, .. } => Some(why.clone()),
             Covered::Whole => Some("the earlier head was not compared".to_string()),
@@ -42,9 +47,35 @@ impl Pending {
     /// Keeps the parsed diff between the heads (not when the whole pull
     /// request was reviewed: its lines say nothing about the earlier head).
     pub(crate) fn keep(&mut self, files: &[DiffFile]) {
-        if self.whole.is_none() {
+        if self.whole.is_none() && self.since.rest.is_none() {
             self.files = files.to_vec();
         }
+    }
+
+    /// The files to review when only those an earlier review left out are.
+    pub(crate) fn rest(&self) -> Option<&[String]> {
+        self.since.rest.as_ref().map(|r| r.files.as_slice())
+    }
+
+    /// The files the earlier findings are about.
+    pub(crate) fn found_in(&self) -> impl Iterator<Item = &str> {
+        self.since.earlier.iter().chain(&self.since.unposted).map(|e| e.finding.file.as_str())
+    }
+
+    /// The files a ceiling left out earlier that this review did not cover
+    /// either: under the name they have now, without those deleted since. A
+    /// file whose new lines were reviewed is still one: the rest of its
+    /// change was not.
+    fn still_left(&self) -> Vec<RankedFile> {
+        if self.whole.is_some() || self.since.rest.is_some() {
+            return Vec::new();
+        }
+        let now = |f: &RankedFile| match self.files.iter().find(|c| c.old_path.as_ref().unwrap_or(&c.path) == &f.file || c.path == f.file) {
+            Some(c) if c.status == FileStatus::Deleted => None,
+            Some(c) => Some(RankedFile { file: c.path.clone(), why: f.why.clone() }),
+            None => Some(f.clone()),
+        };
+        self.since.left_out.iter().filter_map(now).collect()
     }
 
     /// The follow-up's record: which findings were reported before, which
@@ -84,7 +115,8 @@ impl Pending {
         // whole review, whose own judgement of every line stands.
         let (still_open, unposted_changed) = if self.whole.is_some() { (Vec::new(), Vec::new()) } else { still_open(findings, &self.since, &m, changes) };
         let earlier_incomplete = self.since.incomplete && self.whole.is_none();
-        FollowUp { since: self.since.head, head: self.head, whole: self.whole, already_reported, lines_changed, earlier: earlier.len() as u32, carried, still_open, unposted_changed, earlier_incomplete }
+        let not_reviewed = self.still_left();
+        FollowUp { not_reviewed, rest: self.since.rest, since: self.since.head, head: self.head, whole: self.whole, already_reported, lines_changed, earlier: earlier.len() as u32, carried, still_open, unposted_changed, earlier_incomplete }
     }
 }
 
@@ -195,7 +227,7 @@ mod tests {
     }
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting { on: false, ..ContextSetting::default() }, guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting { on: false, ..ContextSetting::default() }, guidelines: None, learnings: None, rules: None, summary: false, ceiling: Default::default(), jobs: Default::default() }
     }
 
     fn earlier(id: &str, file: &str, line: u32, title: &str) -> EarlierFinding {
@@ -259,6 +291,7 @@ mod tests {
             earlier: vec![earlier("f-1", "app/page.tsx", 40, "SQL injection in the search query"), earlier("f-2", "app/page.tsx", 60, "Eval of user input")],
             unposted: vec![earlier("f-3", "app/page.tsx", 2, "Debug flag left on"), earlier("f-4", "app/page.tsx", 90, "Unused import")],
             incomplete: true,
+            ..Since::default()
         };
         let now = |id: &str, line: u32, title: &str, severity, verdict| {
             let mut f = Finding { id: id.into(), severity, line, ..earlier("x", "app/page.tsx", line, title).finding };

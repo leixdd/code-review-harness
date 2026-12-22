@@ -88,6 +88,7 @@ const ROUTES: &[Route] = &[
     Route::get("/reviews/{id}/report", Role::Viewer),
     Route::get("/reviews/{id}/post-preview", Role::Viewer),
     Route::post("/reviews/{id}/post", Role::Reviewer, Log::As("review.posted")),
+    Route::post("/reviews/{id}/rest", Role::Reviewer, Log::As("review.started")),
     Route::post("/reviews/{id}/check", Role::Reviewer, Log::As("check.sent_again")),
     // It opens a merge the check holds back.
     Route::post("/reviews/{id}/check/pass", Role::Admin, Log::As("check.passed")),
@@ -168,6 +169,7 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/reviews/{id}/report", get(api::report))
         .route("/reviews/{id}/post-preview", get(api::post_preview))
         .route("/reviews/{id}/post", post(api::post))
+        .route("/reviews/{id}/rest", post(api::review_rest))
         .route("/reviews/{id}/check", post(check::set_again))
         .route("/reviews/{id}/check/pass", post(check::pass))
         .route("/settings", get(api::settings).put(api::update_settings))

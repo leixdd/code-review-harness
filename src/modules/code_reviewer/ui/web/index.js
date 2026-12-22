@@ -20,7 +20,7 @@ export default {
       paths: ["/reviews"],
       draw(main, path, go) {
         const id = path.split("/")[2];
-        return id ? drawReview(main, id) : drawList(main, go);
+        return id ? drawReview(main, id, go) : drawList(main, go);
       },
     });
     page({

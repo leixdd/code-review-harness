@@ -4,6 +4,7 @@
 use super::model::{CheckedJobs, CheckedRules, Progress, QueuedPull, RepositorySettings, StoredRequest};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
+use crate::shared::ceiling::Ceiling;
 use crate::shared::types::{CalibrationPoint, HeldFinding, PointLabel, Review, ReviewRules, Severity};
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
@@ -35,11 +36,13 @@ pub struct ReviewRow {
     /// The earlier review a follow-up follows, and the head it covered.
     pub follows: Option<Uuid>,
     pub since_sha: Option<String>,
+    /// It reviews the files that one left out, at the same head.
+    pub rest: bool,
 }
 
 macro_rules! columns {
     () => {
-        "id, status, stage, progress, request, result, usage, prompts, error, created_at, started_at, finished_at, repository_id, pr_number, head_sha, trigger, post, posted_at, posted_url, post_error, follows, since_sha"
+        "id, status, stage, progress, request, result, usage, prompts, error, created_at, started_at, finished_at, repository_id, pr_number, head_sha, trigger, post, posted_at, posted_url, post_error, follows, since_sha, rest"
     };
 }
 
@@ -87,6 +90,8 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
             min_severity: severity("min_severity")?,
             fail_check_at: severity("fail_check_at")?,
             summary: row.try_get("summary")?,
+            max_cost: row.try_get("max_cost")?,
+            max_input_tokens: row.try_get::<Option<i64>, _>("max_input_tokens")?.map(|t| t.max(0) as u64),
         }))
     }
 }
@@ -94,7 +99,7 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
 macro_rules! repository {
     () => {
         "SELECT r.id, r.full_name, r.auto_review, r.auto_since, r.auto_post, r.last_polled_at, r.last_error, r.created_at, r.review_new_commits,
-                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary,
+                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary, r.max_cost, r.max_input_tokens,
                 (SELECT count(*) FROM reviews v WHERE v.repository_id = r.id) AS reviews
          FROM repositories r "
     };
@@ -110,7 +115,8 @@ pub enum Queued {
     Inserted(Box<ReviewRow>),
     /// A review of the same pull request is queued or running.
     InFlight,
-    /// A follow-up was asked for and there are no new commits (the sentence).
+    /// A follow-up was asked for and there are no new commits, or the rest of
+    /// a review that is not the newest any more (the sentence).
     NothingNew(String),
 }
 
@@ -132,14 +138,18 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
     if busy {
         return Ok(Queued::InFlight);
     }
-    let (follows, since_sha) = if q.follow {
+    let (follows, since_sha) = if q.follow || q.rest_of.is_some() {
         let latest: Option<(Uuid, Option<String>)> =
             sqlx::query_as("SELECT id, head_sha FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1")
                 .bind(q.repository_id)
                 .bind(q.number)
                 .fetch_optional(&mut *tx)
                 .await?;
-        match super::model::follow_from(latest, &q.head_sha) {
+        let from = match q.rest_of {
+            Some(of) => super::model::rest_from(latest, of, &q.head_sha).map(Some),
+            None => super::model::follow_from(latest, &q.head_sha),
+        };
+        match from {
             Ok(Some((id, head))) => (Some(id), Some(head)),
             Ok(None) => (None, None),
             Err(why) => return Ok(Queued::NothingNew(why)),
@@ -148,7 +158,7 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
         (None, None)
     };
     let row = sqlx::query_as(concat!(
-        "INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post, follows, since_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
+        "INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post, follows, since_sha, rest) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
         columns!()
     ))
     .bind(id)
@@ -160,6 +170,7 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
     .bind(q.post)
     .bind(follows)
     .bind(&since_sha)
+    .bind(q.rest_of.is_some())
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -179,6 +190,7 @@ pub struct PullReviewRow {
     pub head_sha: Option<String>,
     pub follows: Option<Uuid>,
     pub since_sha: Option<String>,
+    pub rest: bool,
     pub post: bool,
     pub posted_url: Option<String>,
     pub post_error: Option<String>,
@@ -190,9 +202,9 @@ pub struct PullReviewRow {
 /// the list's form (`PullReviewRow`).
 pub async fn reviews_of_pulls(pool: &PgPool, repository_id: Uuid, numbers: &[i32]) -> sqlx::Result<Vec<PullReviewRow>> {
     sqlx::query_as(
-        "SELECT id, status, created_at, pr_number, trigger, head_sha, follows, since_sha, post, posted_url, post_error, error,
+        "SELECT id, status, created_at, pr_number, trigger, head_sha, follows, since_sha, rest, post, posted_url, post_error, error,
                 CASE WHEN result IS NULL THEN NULL ELSE jsonb_set(
-                    result #- '{follow_up,carried}' #- '{follow_up,still_open}', '{findings}',
+                    result #- '{follow_up,carried}' #- '{follow_up,still_open}' #- '{cut,taken}', '{findings}',
                     COALESCE((SELECT jsonb_agg((f - 'suggestion') || jsonb_build_object('comment', '')) FROM jsonb_array_elements(result->'findings') f), '[]'::jsonb))
                 END AS result
          FROM reviews WHERE repository_id = $1 AND pr_number = ANY($2) ORDER BY created_at",
@@ -258,7 +270,8 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
     sqlx::query(
         "UPDATE repositories SET base_branches = COALESCE($2, base_branches), skip_drafts = COALESCE($3, skip_drafts), skip_bots = COALESCE($4, skip_bots),
                 ignore_paths = COALESCE($5, ignore_paths), min_severity = CASE WHEN $6 THEN $7 ELSE min_severity END,
-                fail_check_at = CASE WHEN $8 THEN $9 ELSE fail_check_at END, summary = COALESCE($10, summary)
+                fail_check_at = CASE WHEN $8 THEN $9 ELSE fail_check_at END, summary = COALESCE($10, summary),
+                max_cost = CASE WHEN $11 THEN $12 ELSE max_cost END, max_input_tokens = CASE WHEN $13 THEN $14 ELSE max_input_tokens END
          WHERE id = $1",
     )
     .bind(id)
@@ -271,16 +284,55 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
     .bind(c.fail_check_at.is_some())
     .bind(c.fail_check_at.flatten().map(Severity::name))
     .bind(c.summary)
+    .bind(c.max_cost.is_some())
+    .bind(c.max_cost.flatten())
+    .bind(c.max_input_tokens.is_some())
+    .bind(c.max_input_tokens.flatten().map(|t| t as i64))
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+/// The ceilings the Settings page sets; what it leaves out is the server's
+/// default (`Ceiling::SERVER`).
+pub async fn ceiling(pool: impl PgExecutor<'_>) -> sqlx::Result<Ceiling> {
+    let (max_cost, tokens): (Option<f64>, Option<i64>) = sqlx::query_as("SELECT max_cost, max_input_tokens FROM settings WHERE id").fetch_one(pool).await?;
+    Ok(Ceiling { max_cost, max_input_tokens: tokens.map(|t| t.max(0) as u64) })
+}
+
+/// Changes the ceilings given: `Some(None)` goes back to the default.
+pub async fn set_ceiling(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, max_cost: Option<Option<f64>>, max_input_tokens: Option<Option<u64>>) -> sqlx::Result<()> {
+    if max_cost.is_none() && max_input_tokens.is_none() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE settings SET max_cost = CASE WHEN $1 THEN $2 ELSE max_cost END, max_input_tokens = CASE WHEN $3 THEN $4 ELSE max_input_tokens END, updated_at = now() WHERE id")
+        .bind(max_cost.is_some())
+        .bind(max_cost.flatten())
+        .bind(max_input_tokens.is_some())
+        .bind(max_input_tokens.flatten().map(|t| t as i64))
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
+/// The newest finished review of a pull request, and whether one is queued
+/// or running.
+pub async fn newest_done(pool: &PgPool, repository_id: Uuid, number: i32) -> sqlx::Result<(Option<Uuid>, bool)> {
+    sqlx::query_as(
+        "SELECT (SELECT id FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1),
+                EXISTS (SELECT 1 FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status IN ('queued', 'running'))",
+    )
+    .bind(repository_id)
+    .bind(number)
+    .fetch_one(pool)
+    .await
 }
 
 /// The rules of a review's repository now, read when it starts; `None`
 /// when it is of no connected repository.
 pub async fn rules_of_review(pool: &PgPool, review_id: Uuid) -> sqlx::Result<Option<ReviewRules>> {
     let row: Option<StoredRules> = sqlx::query_as(
-        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary
+        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary, r.max_cost, r.max_input_tokens
          FROM repositories r JOIN reviews v ON v.repository_id = r.id WHERE v.id = $1",
     )
     .bind(review_id)
@@ -860,8 +912,8 @@ mod tests {
             let Queued::Inserted(review) = insert_pull(&pool, Uuid::new_v4(), &queued(id, 1, &sha('a'), false)).await.unwrap() else { panic!("not queued") };
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(ReviewRules::default()));
             set_rules(&pool, id, &CheckedRules { base_branches: Some(vec!["main".into(), "release/*".into()]), min_severity: Some(Some(Severity::Major)), ..CheckedRules::default() }).await.unwrap();
-            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), fail_check_at: Some(Some(Severity::Critical)), summary: Some(true), ..CheckedRules::default() }).await.unwrap();
-            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major), fail_check_at: Some(Severity::Critical), summary: true };
+            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), fail_check_at: Some(Some(Severity::Critical)), summary: Some(true), max_cost: Some(Some(0.25)), max_input_tokens: Some(Some(0)), ..CheckedRules::default() }).await.unwrap();
+            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major), fail_check_at: Some(Severity::Critical), summary: true, max_cost: Some(0.25), max_input_tokens: Some(0) };
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(want.clone()));
             assert_eq!(repositories(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap().rules.0, want);
             set_rules(&pool, id, &CheckedRules { min_severity: Some(None), base_branches: Some(vec![]), ..CheckedRules::default() }).await.unwrap();
@@ -887,6 +939,55 @@ mod tests {
             // Of no connected repository: no rules.
             sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&pool).await.unwrap();
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), None);
+        });
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one: the rest of a review is queued once, only for the newest
+    /// finished review at the pull request's head, and the Settings page's
+    /// ceilings are kept, set and taken back one by one.
+    #[test]
+    fn the_rest_is_queued_once_and_the_ceilings_change_one_by_one() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            let id = Uuid::new_v4();
+            insert_repository(&pool, id, &format!("test/{id}")).await.unwrap().unwrap();
+            let Queued::Inserted(cut) = insert_pull(&pool, Uuid::new_v4(), &queued(id, 1, &sha('a'), false)).await.unwrap() else { panic!("not queued") };
+            finish_at(&pool, cut.id, &sha('a')).await;
+            assert_eq!(newest_done(&pool, id, 1).await.unwrap(), (Some(cut.id), false));
+            let rest = |head: char| QueuedPull { rest_of: Some(cut.id), ..queued(id, 1, &sha(head), false) };
+            // The pull request moved on: refused.
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &rest('b')).await.unwrap(), Queued::NothingNew(_)));
+            // Two at once: one is queued, following the cut review at its own head.
+            let again = rest('a');
+            let (one, two) = tokio::join!(insert_pull(&pool, Uuid::new_v4(), &again), insert_pull(&pool, Uuid::new_v4(), &again));
+            let queued_now: Vec<ReviewRow> = [one.unwrap(), two.unwrap()].into_iter().filter_map(|q| if let Queued::Inserted(r) = q { Some(*r) } else { None }).collect();
+            assert_eq!(queued_now.len(), 1);
+            let r = &queued_now[0];
+            assert_eq!((r.rest, r.follows, r.since_sha.clone()), (true, Some(cut.id), Some(sha('a'))));
+            assert_eq!(newest_done(&pool, id, 1).await.unwrap(), (Some(cut.id), true));
+            // Done, it is the newest: the first one's rest is not reviewed again.
+            finish_at(&pool, r.id, &sha('a')).await;
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &rest('a')).await.unwrap(), Queued::NothingNew(_)));
+            // The list's form of a cut review, without its long list of files taken, still reads.
+            let of_cut = serde_json::json!({"limit": {"usd": 0.5}, "used": 0.4, "files": 2, "reviewed": 1, "taken": [{"file": "a.rs", "why": "code"}], "left_out": [{"file": "b.md", "why": "documentation"}], "unchecked": 0});
+            sqlx::query("UPDATE reviews SET result = result || jsonb_build_object('cut', $2::jsonb) WHERE id = $1").bind(cut.id).bind(of_cut).execute(&pool).await.unwrap();
+            let list = reviews_of_pulls(&pool, id, &[1]).await.unwrap();
+            assert!(list.iter().any(|v| v.rest) && list.iter().any(|v| v.id == cut.id && v.result.as_ref().unwrap().0.not_yet_reviewed().len() == 1));
+
+            // In one transaction taken back, so no other test sees it.
+            let mut tx = pool.begin().await.unwrap();
+            set_ceiling(&mut tx, Some(Some(0.5)), Some(Some(0))).await.unwrap();
+            assert_eq!(ceiling(&mut *tx).await.unwrap(), Ceiling { max_cost: Some(0.5), max_input_tokens: Some(0) });
+            set_ceiling(&mut tx, None, Some(None)).await.unwrap();
+            assert_eq!(ceiling(&mut *tx).await.unwrap(), Ceiling { max_cost: Some(0.5), max_input_tokens: None });
+            tx.rollback().await.unwrap();
+            sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&pool).await.unwrap();
         });
     }
 }

@@ -1,6 +1,6 @@
 # split_diff: split a unified diff into reviewable batches
 
-**Its one job:** Parse a diff into files and hunks with line numbers, leave out what should not be reviewed, and group the rest into batches a model can read with care.
+**Its one job:** Parse a diff into files and hunks with line numbers, leave out what should not be reviewed, put the riskiest files first when asked, and group the rest into batches a model can read with care.
 
 | | |
 |---|---|
@@ -17,12 +17,34 @@
 - Also left out on purpose, first of all: a file whose path a rule of the repository ignores, with the pattern in its reason (decision 0034). The caller scans the whole diff for secrets and dependencies before planning.
 - A file over the budget is split by hunk into parts, and a hunk over the budget (a long new file is one hunk) is cut by lines into numbered parts. Only a single line over the budget is skipped and marked `by_design: false`, which makes the review incomplete.
 
+## The order of risk
+
+When a review has a ceiling (decision 0041) `rank` puts the riskiest files first, so that what does not fit is what matters least. Plain points, no model; a file's points are added up, and its reasons are shown beside its name:
+
+| Points | Reason | When |
+|---|---|---|
+| 200 | something that looks like a secret was found in it | `scan_secrets` found one |
+| 200 | it adds a package with a known vulnerability | `scan_dependencies` found one (not known to an estimate, which looks nothing up) |
+| 100 | an earlier review had findings in it | a follow-up |
+| 50 | authentication or access | a whole word of the path: `auth`, `login`, `session`, `password`, `token`, `permission`, `role`, `middleware`, `admin`, `account`, `access`, ... |
+| 50 | payment | `payment`, `billing`, `checkout`, `invoice`, `price`, ... |
+| 50 | CI, deployment or permissions | `.github/`, `.gitlab/`, `Dockerfile*`, `docker-compose*`, `*.tf`, `CODEOWNERS`, `Makefile`, ... |
+| 40 | SQL or a migration | `sql`, `migration`, `schema`, `query`, ... |
+| 30, 25, 15, 10, 0 | code, configuration, another kind of file, a test, documentation | the file's extension and folder; always one of them |
+| 15 or 8 | how many lines changed | from 400, from 100 |
+| 2 | a new file | |
+
+- A word counts only whole (`auth` in `src/auth/login.ts` and `userAuth.ts`, not in `authors.ts`), and not for a test or a document: what those are about does not make them risky.
+- **The same diff gives the same order**: files with equal points keep the diff's order.
+- **What a change says cannot move a file down.** Only paths, counts of lines and what our own checks found are used, never the text of a line. A change can still name its own files harmlessly, or add many risky-looking ones that use the ceiling up: the review therefore always lists every file it left out, with its reason, and is not complete until they are reviewed.
+
 ## Files
 
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
 | `parse.rs` | `parse`: diff text to `Vec<DiffFile>`. |
+| `rank.rs` | `rank`, `Facts`: the order of risk and each file's reason. |
 | `plan.rs` | `plan`, `Plan`, `DEFAULT_BATCH_CHARS`. The skip rule by path is `shared::sources::skip_reason`, shared with the context beyond the diff, so a file left out of the diff is never read as context either. |
 
 ## Limits

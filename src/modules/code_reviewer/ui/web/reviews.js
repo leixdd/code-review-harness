@@ -7,6 +7,7 @@
 import { get, post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { may } from "../../shell/session.js";
+import { ceilingEstimate } from "./ceiling.js";
 import { money, pullLabel, statusBadge, when } from "./parts.js";
 import { debounced, fallback, listen } from "./live.js";
 
@@ -58,6 +59,7 @@ export function drawList(main, go) {
         : e.priced === false
           ? `${e.no_price || "No per-call price."} ${e.batches} request${e.batches === 1 ? "" : "s"}, about ${e.review_input_tokens} input tokens.`
           : `About ${money(e.total_usd)} for ${e.batches} request${e.batches === 1 ? "" : "s"}; up to ${money(e.up_to_usd)} if every request has to be asked again.`));
+      note.append(...ceilingEstimate(e.ceiling));
     } catch (err) {
       clear(note).append(h("p", { class: "error" }, err.message));
     }

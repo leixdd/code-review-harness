@@ -2,6 +2,7 @@
 //! a parsed diff, a finding and its check, and a review as reported. No
 //! logic that belongs to one tool lives here.
 
+use super::ceiling::{named, Cut, Limit, RankedFile};
 use super::learnings::LearningsApplied;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -579,6 +580,11 @@ pub struct Review {
     /// `None` when it was not asked for, and in reviews stored before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_summary: Option<super::change_summary::ChangeSummary>,
+    /// What its ceiling cut (decision 0041): the files left out make it
+    /// incomplete; `None` when nothing was cut, and in reviews stored
+    /// before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
 }
 
 impl Review {
@@ -611,11 +617,17 @@ pub struct ReviewRules {
     /// Each review adds a short summary of the change (decision 0038): one
     /// more model call.
     pub summary: bool,
+    /// Its own ceilings for a review (`shared::ceiling`, decision 0041), in
+    /// US dollars and in input tokens; `None`: the server's; 0: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
 }
 
 impl Default for ReviewRules {
     fn default() -> ReviewRules {
-        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false }
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false, max_cost: None, max_input_tokens: None }
     }
 }
 
@@ -650,6 +662,13 @@ impl ReviewRules {
         }
         if self.summary {
             parts.push("a summary of the change added".to_string());
+        }
+        for (own, said) in [(self.max_cost, self.max_cost.map(|c| Limit::Usd(c).to_string())), (self.max_input_tokens.map(|t| t as f64), self.max_input_tokens.map(|t| Limit::InputTokens(t).to_string()))] {
+            match (own, said) {
+                (Some(0.0), Some(said)) => parts.push(format!("no ceiling in {}", if said.starts_with('$') { "US dollars" } else { "input tokens" })),
+                (Some(_), Some(said)) => parts.push(format!("a ceiling of {said} per review")),
+                _ => {}
+            }
         }
         Some(format!("Review rules: {}.", parts.join("; ")))
     }
@@ -721,9 +740,27 @@ pub struct Since {
     #[serde(default)]
     pub unposted: Vec<EarlierFinding>,
     /// Part of the pull request was not reviewed by the earlier review, or
-    /// by one before it, and nothing has reviewed it whole since.
+    /// by one before it, and nothing has reviewed it whole since. Not said
+    /// for files a ceiling left out: `left_out` names those.
     #[serde(default)]
     pub incomplete: bool,
+    /// The files a ceiling left out that nothing has reviewed since.
+    #[serde(default)]
+    pub left_out: Vec<RankedFile>,
+    /// Set: review those files now, at the same head (decision 0041);
+    /// otherwise the commits since it are.
+    #[serde(default)]
+    pub rest: Option<Rest>,
+}
+
+/// A review of the files an earlier one of the same head left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rest {
+    /// The files asked for: every one left out.
+    pub files: Vec<String>,
+    /// The files the reviews before it reviewed at this head; 0: not known
+    /// (they reviewed only some commits).
+    pub before: u32,
 }
 
 /// An earlier finding that still stands though a follow-up's own lists do
@@ -800,6 +837,14 @@ pub struct FollowUp {
     /// incomplete and this one covered only the commits since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier_incomplete: bool,
+    /// Files of the pull request a ceiling left out earlier, still not
+    /// reviewed: this review covered only the commits since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_reviewed: Vec<RankedFile>,
+    /// Set: it reviewed the files the earlier review left out, at the same
+    /// head, and there were no new commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<Rest>,
 }
 
 /// A short commit id for a sentence.
@@ -825,6 +870,14 @@ impl FollowUp {
     /// earlier finding whose lines were changed."
     pub fn line(&self, findings: &[Finding]) -> String {
         let (new, already) = self.counts(findings);
+        if let Some(rest) = &self.rest {
+            return format!(
+                "The rest of the review of {}: the {} its ceiling left out. {}, {already} already reported (not repeated).",
+                short_sha(&self.head),
+                plural(rest.files.len(), "file", "files"),
+                plural(new, "new finding", "new findings")
+            );
+        }
         let what = match &self.whole {
             Some(why) => format!("Follow-up of {}, reviewed whole: {why}", short_sha(&self.head)),
             None => format!("Follow-up of the commits since {} (now {})", short_sha(&self.since), short_sha(&self.head)),
@@ -995,6 +1048,11 @@ pub struct Tree {
     pub truncated: bool,
 }
 
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -1016,6 +1074,24 @@ impl Review {
         l.line(l.matches.iter().filter(|m| !self.dismissed(&m.finding_id)).count())
     }
 
+    /// The files of the change a ceiling left out that nothing has reviewed
+    /// yet: this review's, then those an earlier one left out; each once.
+    pub fn not_yet_reviewed(&self) -> Vec<&RankedFile> {
+        let mut out: Vec<&RankedFile> = Vec::new();
+        for f in self.cut.iter().flat_map(|c| &c.left_out).chain(self.follow_up.iter().flat_map(|u| &u.not_reviewed)) {
+            if !out.iter().any(|o| o.file == f.file) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    /// "Not reviewed: a.rs, b.rs and 78 more." of those files; `None`: none.
+    pub fn not_reviewed_line(&self) -> Option<String> {
+        let files: Vec<RankedFile> = self.not_yet_reviewed().into_iter().cloned().collect();
+        (!files.is_empty()).then(|| format!("Not reviewed: {}.", named(&files)))
+    }
+
     /// The review in one sentence: how it ended and what it found. Only a
     /// complete review with no findings says the code came back clean.
     pub fn headline(&self) -> String {
@@ -1029,7 +1105,24 @@ impl Review {
         } else {
             format!("{} and {} the check thinks {} wrong", plural(kept, "finding", "findings"), doubtful, if doubtful == 1 { "is" } else { "are" })
         };
+        if let Some(cut) = self.cut.as_ref().filter(|c| !c.left_out.is_empty()) {
+            let failed = self.skipped.iter().filter(|s| !s.by_design).count();
+            let other = if failed > 0 { format!(" {} could not be reviewed for another reason.", plural(failed, "part", "parts")) } else { String::new() };
+            return format!("{} {} so far.{other} This is not a complete review, and not a clean result.", cut.line(), capital(&found));
+        }
+        let unseen = self.not_yet_reviewed().len();
         match self.status {
+            // What a ceiling left out earlier is still not reviewed.
+            Status::Complete if unseen > 0 => format!(
+                "New commits reviewed: {files}, {found}. {} of this pull request {} still not reviewed: the ceiling of an earlier review was reached. This is not a clean result.",
+                plural(unseen, "file", "files"),
+                if unseen == 1 { "is" } else { "are" }
+            ),
+            Status::Complete if self.follow_up.as_ref().is_some_and(|u| u.rest.is_some() && !u.earlier_incomplete) => {
+                let before = self.follow_up.iter().filter_map(|u| u.rest.as_ref()).map(|r| r.before as usize).sum::<usize>();
+                let all = if before > 0 { format!("all {} files are", before + self.files_reviewed.len()) } else { "every file is".to_string() };
+                format!("Review complete: the {files} left out before reviewed, {found} in them; with the review before it, {all} reviewed.")
+            }
             // Proposals that were all dropped are not a clean result.
             Status::Complete if self.findings.is_empty() && self.dropped > 0 => format!(
                 "Review complete: {files} reviewed, no findings on its lines; {} the reviewer proposed pointed at no line of the diff and {} dropped. This is not a clean result.",

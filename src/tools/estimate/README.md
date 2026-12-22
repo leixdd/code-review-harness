@@ -14,12 +14,14 @@
 
 - Input tokens are the request's characters divided by 4; output and check figures are constants in `cost.rs`.
 
+- When the review has a ceiling, `Estimate.ceiling` (`CeilingEstimate`) says whether it would be reached, how many files would be reviewed and which would be left out. The run chooses the files with the same figures (`src/pipeline/budget.rs`), so they say the same; only a known vulnerability, which an estimate does not look up, can move a file.
+
 ## Files
 
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `cost.rs` | `estimate`, `Estimate`, the constants and where they came from. |
+| `cost.rs` | `estimate`, `Estimate`, `CeilingEstimate`, the constants and where they came from. |
 
 ## Limits
 

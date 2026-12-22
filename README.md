@@ -142,6 +142,14 @@ It is one more model call per review, made beside the review, on the review's mo
 
 It is a model's text from the diff: it describes, and is told never to call a change safe, tested or good. Nothing checks it, and no finding, status or merge check depends on it.
 
+### Large pull requests: the ceiling
+
+A review has a ceiling: US dollars where its model has a price per call, input tokens on a Claude Code or OpenCode login. On the server it is $1.00 or 1,000,000 tokens unless you set another, under **Settings, Ceiling per review**, with `REVIEWER_MAX_COST` and `REVIEWER_MAX_INPUT_TOKENS`, or for one repository under its Review rules; 0 switches it off. On the CLI there is none unless you give `--max-cost 0.50` or `--max-input-tokens 500000`.
+
+The files that fit are chosen from the estimate before the first request, the riskiest first ([the rules](src/tools/split_diff/README.md#the-order-of-risk)), and a running total stops new calls if the estimate was too low. The review then says "Reviewed 40 of 120 files: the ceiling of $0.50 was reached" and lists the others: it is `incomplete`, never clean, and its merge check does not pass. Secrets and known vulnerabilities are looked for in every file all the same. An estimate says all this beforehand.
+
+On a pull request's review, **Review the rest** reviews only the files left out, under a new ceiling; the two together then count as one whole review. Until that is done, later reviews of new commits go on listing them.
+
 ## Context beyond the diff
 
 A reviewer that sees only the changed lines guesses about the code it cannot see: it calls a dependency unused when its import is in another file, a field missing when the type that defines it is elsewhere, a value possibly null when its type says it is not. So, when the review has a repository to read (a checkout, a pull request; not a pasted diff), the reviewer is also given the unchanged code a person would open beside the diff (backlog B-02, decision 0027):
@@ -257,6 +265,8 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
+| `REVIEWER_MAX_COST` | server: 1.00; CLI: `off` | The most one review may cost in US dollars, where its model has a price per call; `off` or 0: no ceiling. On the server it goes over the Settings page. |
+| `REVIEWER_MAX_INPUT_TOKENS` | server: 1000000; CLI: `off` | The same in input tokens, for a review on a login. |
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
 | `REVIEWER_REACTIONS_MINS` | 60 (0: never) | How often the insights module reads the +1/-1 reactions on posted review comments (one list per posted review) (server). |
 | `REVIEWER_REACTIONS_DAYS` | 14 (1 to 90) | Reviews posted in the last this many days have their reactions read (server). |

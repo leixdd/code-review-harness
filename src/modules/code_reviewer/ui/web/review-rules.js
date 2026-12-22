@@ -10,7 +10,7 @@ import { field } from "./parts.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
-const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary) });
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), max_cost: r.max_cost ?? null, max_input_tokens: r.max_input_tokens ?? null });
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));
@@ -66,6 +66,10 @@ export function rulesCard(id, first, saved) {
   const check_at = h("select", { id: "rules-check", "aria-describedby": "rules-check-help" },
     h("option", { value: "" }, "Off"),
     SEVERITIES.slice(0, 3).map((s) => h("option", { value: s }, s === "critical" ? "Fail at critical" : `Fail at ${s} and above`)));
+  const limit = (name, step) => h("input", { id: name, type: "number", min: "0", step, inputmode: "decimal", placeholder: "the server's", "aria-describedby": name + "-help" });
+  const cost_limit = limit("rules-max-cost", "any");
+  const token_limit = limit("rules-max-input-tokens", "1");
+  const number = (input) => (input.value.trim() === "" ? null : Number(input.value));
   // Never disabled: that would take the keyboard focus away.
   const save = h("button", { type: "submit", class: "primary" }, "Save rules");
   const undo = h("button", { type: "button", class: "secondary", hidden: true }, "Undo changes");
@@ -81,6 +85,8 @@ export function rulesCard(id, first, saved) {
     min_severity: severity.value || null,
     fail_check_at: check_at.value || null,
     summary: summary.checked,
+    max_cost: number(cost_limit),
+    max_input_tokens: number(token_limit),
   });
   // A check stricter than what is posted fails for findings the author
   // does not see on the pull request.
@@ -108,6 +114,8 @@ export function rulesCard(id, first, saved) {
     drafts.checked = server.skip_drafts;
     bots.checked = server.skip_bots;
     summary.checked = Boolean(server.summary);
+    cost_limit.value = server.max_cost ?? "";
+    token_limit.value = server.max_input_tokens ?? "";
     severity.value = minimum(server) || "";
     check_at.value = server.fail_check_at || "";
     elsewhere.hidden = true;
@@ -177,7 +185,11 @@ export function rulesCard(id, first, saved) {
       text(paths, "Paths to ignore", "One per line: dist/** for a folder, *.snap for a file name anywhere. Ignored files are listed as not reviewed; secrets and known vulnerabilities in them are still reported."),
       h("div", { class: "rules-severity" }, field("rules-severity", "Findings to post", severity)),
       h("p", { class: "help", id: "rules-severity-help" }, "Findings below this stay in the review and are held back from the pull request. Secrets and known vulnerabilities are always posted."),
-      check(summary, "Add a summary of the change", "A few sentences on what the pull request does and a line per file, at the top of the review and folded in its post. One more model call per review; it changes no finding. A follow-up summarises only its new commits, and none under 10 changed lines. Its model is chosen on the Settings page.")),
+      check(summary, "Add a summary of the change", "A few sentences on what the pull request does and a line per file, at the top of the review and folded in its post. One more model call per review; it changes no finding. A follow-up summarises only its new commits, and none under 10 changed lines. Its model is chosen on the Settings page."),
+      h("div", { class: "fields" },
+        text(cost_limit, "Ceiling per review, in US dollars", "For a model priced per call. Empty: the server's, from Settings. 0: none."),
+        text(token_limit, "Ceiling per review, in input tokens", "For a Claude Code or OpenCode login. Empty: the server's. 0: none.")),
+      h("p", { class: "help" }, "When a change does not fit, the riskiest files are reviewed and the others listed as not reviewed.")),
     h("fieldset", { class: "plain" },
       h("legend", { class: "rules-legend" }, "Merge check"),
       h("div", { class: "rules-severity" }, field("rules-check", "Set a status on the reviewed commit", check_at)),

@@ -299,6 +299,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            cut: None,
         }
     }
 

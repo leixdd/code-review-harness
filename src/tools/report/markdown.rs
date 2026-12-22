@@ -95,6 +95,10 @@ pub fn markdown(review: &Review) -> String {
     if let Some(s) = &review.change_summary {
         out.push_str(&change_summary(s));
     }
+    if let Some(cut) = &review.cut {
+        let line = if cut.left_out.is_empty() { format!("{} ", cut.line()) } else { String::new() };
+        out.push_str(&format!("\n{line}{}\n", cut.detail()));
+    }
     let g = &review.guidelines;
     let source = g.source_phrase();
     out.push_str(&format!("\nGuidelines: {source}."));
@@ -154,8 +158,12 @@ pub fn markdown(review: &Review) -> String {
             out.push_str(&format!("- {} `{}:{}` {}\n", f.severity.name().to_uppercase(), f.file.replace('`', "'"), f.line, plain(&f.title)));
         }
     }
-    if !review.skipped.is_empty() {
+    let left_out = review.not_yet_reviewed();
+    if !review.skipped.is_empty() || !left_out.is_empty() {
         out.push_str("\n## Not reviewed\n\n");
+        for f in &left_out {
+            out.push_str(&format!("- `{}`: left out by the ceiling ({})\n", f.file.replace('`', "'"), plain(&f.why)));
+        }
         for s in &review.skipped {
             out.push_str(&format!("- `{}`: {}\n", s.file.replace('`', "'"), plain(&s.reason)));
         }
@@ -166,7 +174,9 @@ pub fn markdown(review: &Review) -> String {
     if !review.checked && review.findings.iter().any(|f| f.source == "review-changes") {
         out.push_str("\nThe findings were not checked a second time.\n");
     }
-    if !review.files_reviewed.is_empty() {
+    if let Some(cut) = review.cut.as_ref().filter(|c| !c.taken.is_empty()) {
+        out.push_str(&format!("\n## Reviewed\n\nIn order of risk, with why each came where it did.\n\n{}\n", cut.taken.iter().map(|f| format!("- `{}`: {}", f.file.replace('`', "'"), plain(&f.why))).collect::<Vec<_>>().join("\n")));
+    } else if !review.files_reviewed.is_empty() {
         out.push_str(&format!("\n## Reviewed\n\n{}\n", review.files_reviewed.iter().map(|f| format!("- `{f}`")).collect::<Vec<_>>().join("\n")));
     }
     out
@@ -193,6 +203,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            cut: None,
         }
     }
 
@@ -332,5 +343,16 @@ mod tests {
         // A security finding held back is counted, as in the posted summary.
         r.findings[1].owasp = Some("A05:2025".into());
         assert!(markdown(&r).contains("\n## Security findings by OWASP category, those held back included\n\n- A05:2025 Injection: 1\n"));
+    }
+
+    #[test]
+    fn what_a_ceiling_left_out_is_said_at_the_top_and_listed() {
+        use crate::shared::ceiling::{Cut, Limit, RankedFile};
+        let left_out: Vec<RankedFile> = (0..25).map(|i| RankedFile { file: format!("docs/n{i:02}.md"), why: "documentation".into() }).collect();
+        let taken = vec![RankedFile { file: "src/auth.rs".into(), why: "authentication".into() }];
+        let r = Review { cut: Some(Cut { limit: Limit::Usd(0.5), used: 0.41, files: 26, reviewed: 1, taken, left_out, unchecked: 0 }), ..review(Status::Incomplete, vec![], 0) };
+        let text = markdown(&r);
+        assert!(text.contains("Reviewed 1 of 26 files: the ceiling of $0.50 was reached.") && text.contains("- `docs/n24.md`: left out by the ceiling (documentation)"), "{text}");
+        assert!(text.contains("- `src/auth.rs`: authentication"), "{text}");
     }
 }

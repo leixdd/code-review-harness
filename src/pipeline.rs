@@ -10,6 +10,7 @@
 //! nothing reviewable is `nothing_to_review`. Only `complete` with no
 //! findings means the code came back clean.
 
+mod budget;
 pub mod evaluate;
 mod follow_up;
 pub mod jobs;
@@ -24,6 +25,7 @@ pub fn tests_config() -> Config {
     tests::config()
 }
 
+use budget::Rate;
 pub use jobs::{CheckChoice, Globals, Job, JobChoice, JobModel, JobSettings, KeySources};
 
 use crate::config::{guidelines, run_prompts};
@@ -33,17 +35,18 @@ use crate::platform::provider::{
     DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
 };
 use crate::platform::usage::{ChatUsage, ClassifierUsage, LinesUsed, Prices, Usage};
+use crate::shared::ceiling::{Ceiling, Cut, Limit, RankedFile};
 use crate::shared::git;
 use crate::shared::learnings::{self, Learning, LearningsApplied};
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::globs::{self, Globs};
 use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
 use crate::shared::symbols::{Index, MemoryCache, SymbolCache};
-use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesSource, GuidelinesUsed, Review, ReviewRules, Since, Skipped, Status};
+use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesSource, GuidelinesUsed, Review, ReviewRules, Since, Skipped, Status, DEPENDENCY_SOURCE, short_sha};
 use crate::shared::vulns::{self, VulnSource};
 use crate::tools::detect_stack::{self, Manifests};
-use crate::tools::estimate::{self, Estimate};
-use crate::tools::split_diff::{self, Plan};
+use crate::tools::estimate::{self, CeilingEstimate, Estimate};
+use crate::tools::split_diff::{self, Facts, Plan};
 use crate::tools::post_review;
 use crate::tools::check_finding::{CheckUsage, CheckWith, Contexts};
 use crate::tools::{check_finding, fetch_diff, fetch_pull_request, index_repository, match_learnings, read_context, review_changes, scan_dependencies, scan_secrets};
@@ -124,6 +127,10 @@ pub struct Config {
     /// Whether a summary of the change is added (`--summary`; decision
     /// 0038); a repository's rules ask for one with their own switch.
     pub summary: bool,
+    /// What one review may use (`--max-cost`, `--max-input-tokens`; the
+    /// server's default; decision 0041), a repository's own over it; empty:
+    /// no ceiling, and the requests are byte for byte as before there was one.
+    pub ceiling: Ceiling,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -647,7 +654,11 @@ pub struct RunFailure {
 /// Everything decided before a model is called.
 struct Prepared {
     scope: String,
-    plan: Plan,
+    /// The changed files, redacted, until they are planned (`Prepared::plan`).
+    changed: Vec<DiffFile>,
+    ignore: Globs,
+    /// What is known of them beside their paths, for the order of risk.
+    facts: Facts,
     secrets: Vec<Finding>,
     /// The packages the change adds or moves to a new version.
     dependencies: scan_dependencies::Extracted,
@@ -660,6 +671,17 @@ struct Prepared {
     follow: Option<follow_up::Pending>,
     /// What a summary of the change is written from, when one is asked for.
     summary: Option<summary::Input>,
+}
+
+impl Prepared {
+    /// The changed files as batches, and, when the review has a ceiling,
+    /// riskiest first, each with why it comes where it does. Without one the
+    /// diff's order is kept.
+    fn plan(&mut self, config: &Config) -> (Plan, Vec<RankedFile>) {
+        let files = std::mem::take(&mut self.changed);
+        let (files, ranked) = if ceiling_of(config).is_some() { split_diff::rank(files, &self.facts) } else { (files, Vec::new()) };
+        (split_diff::plan(files, config.batch_chars, &self.ignore), ranked)
+    }
 }
 
 /// Where a review's files come from, for its context beyond the diff.
@@ -721,6 +743,54 @@ fn repository_of(req: &Request) -> Option<&str> {
         Source::Pull { repo, .. } => Some(repo.as_str()),
         _ => None,
     }
+}
+
+/// The ceiling in force for a run with these settings: the server's (or
+/// the command line's) with the repository's own over it, in dollars when
+/// the review's model has a price per call, else in input tokens.
+fn ceiling_of(config: &Config) -> Option<Limit> {
+    let own = config.rules.as_ref().map_or(Ceiling::default(), |r| Ceiling { max_cost: r.max_cost, max_input_tokens: r.max_input_tokens });
+    own.over(config.ceiling).limit(is_priced(config))
+}
+
+/// What each job's calls count against the ceiling, as the run's costs are
+/// worked out (`settle`). In dollars, a job on a login beside a priced
+/// review counts nothing: it costs nothing per call.
+fn ceiling_rates(limit: Limit, config: &Config, models: Models, checks: bool) -> budget::Rates {
+    let (check_job, summary_job) = (own_check_chat(config), own_summary_chat(config));
+    let decides = checker(config) == Checker::Decision;
+    match limit {
+        Limit::InputTokens(_) => {
+            let of = |job: Option<&JobModel>| Rate::tokens(matches!(job.and_then(JobModel::chat).unwrap_or(config.provider).route(), Route::Login(_)));
+            budget::Rates { review: of(None), check: of(check_job), summary: of(summary_job), decision: Rate::tokens(false), decides, checks }
+        }
+        Limit::Usd(_) => {
+            let usd = |p: Prices| Rate::usd((p.input_per_m, p.output_per_m));
+            let review = usd(prices(models.chat, config));
+            let of = |job: Option<&JobModel>, own: Option<&dyn ChatModel>| job.zip(own).map_or(review, |(j, own)| usd(job_prices(j, Some(own), config)));
+            budget::Rates { review, check: of(check_job, models.check_chat), summary: of(summary_job, models.summary_chat), decision: Rate::usd((config.classifier.price, 0.0)), decides, checks }
+        }
+    }
+}
+
+/// Whether the review's model has a price per call: then the ceiling is in
+/// dollars, else in input tokens.
+pub fn is_priced(config: &Config) -> bool {
+    matches!(config.provider.route(), Route::Api)
+}
+
+/// Why the ceilings given would not hold this review back though one was
+/// asked for: dollars for a login, which has no price per call, or tokens
+/// for a priced review; `None` when one does, or none was given.
+pub fn ceiling_problem(config: &Config) -> Option<String> {
+    let c = &config.ceiling;
+    if ceiling_of(config).is_some() || (c.limit(true).is_none() && c.limit(false).is_none()) {
+        return None;
+    }
+    Some(match config.provider.tool() {
+        Some(tool) => format!("--max-cost cannot hold this review back: it runs on the {tool} login, which has no price per call. Give --max-input-tokens."),
+        None => "--max-input-tokens is for a review on a login; this one is priced per call. Give --max-cost.".to_string(),
+    })
 }
 
 /// The run's instructions, with the guidelines the owner stored on the
@@ -800,7 +870,13 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
             (text.clone(), "a pasted diff".to_string())
         }
         Source::Pull { repo, number, since } => {
-            let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE, since.as_ref().map(|s| s.head.as_str()))?;
+            // The files an earlier review left out are reviewed as the whole
+            // pull request changes them, not as the commits since do.
+            let from = since.as_ref().filter(|s| s.rest.is_none());
+            let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE, from.map(|s| s.head.as_str()))?;
+            if let Some(s) = since.as_ref().filter(|s| s.rest.is_some() && s.head != fetched.head_sha) {
+                bail!("the pull request has new commits since {}: review those first, then the rest", short_sha(&s.head));
+            }
             follow = follow_up::Pending::new(since.as_ref(), &fetched.covered, &fetched.head_sha);
             if fetched.diff.len() > fetch_diff::MAX_DIFF_BYTES {
                 bail!("the pull request's diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
@@ -836,9 +912,18 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
     // After the scans above: a secret or a vulnerable package in an
     // ignored file is still reported.
     let ignore = config.rules.as_ref().map_or_else(Globs::none, |r| Globs::stored(&r.ignore_paths, globs::Kind::Path));
-    let summary = wants_summary(config).then(|| summary::Input::new(&files, &ignore, follow.as_ref().and_then(follow_up::Pending::since)));
-    let plan = split_diff::plan(files, config.batch_chars, &ignore);
-    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary })
+    // The rest of a review adds none: the review it completes has it.
+    let rest = follow.as_ref().and_then(follow_up::Pending::rest);
+    let summary = (wants_summary(config) && rest.is_none()).then(|| summary::Input::new(&files, &ignore, follow.as_ref().and_then(follow_up::Pending::since)));
+    if let Some(rest) = rest {
+        files.retain(|f| rest.contains(&f.path));
+    }
+    let facts = Facts {
+        secrets: secrets.iter().map(|f| f.file.clone()).collect(),
+        earlier: follow.iter().flat_map(follow_up::Pending::found_in).map(str::to_owned).collect(),
+        ..Facts::default()
+    };
+    Ok(Prepared { scope, changed: files, ignore, facts, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary })
 }
 
 /// The files a review's context is read from: the ones given (the tests'
@@ -859,7 +944,20 @@ fn source_of<'a>(from: &'a FilesFrom, host: &'a dyn GitHost) -> Box<dyn SourceFi
 struct RunContext {
     index: Option<Index>,
     per_batch: Vec<Option<String>>,
+    /// Each batch's pieces read and left out, as `used` adds them up.
+    counts: Vec<(u32, u32)>,
     used: ContextUsed,
+}
+
+impl RunContext {
+    /// Only these batches are sent: the others' context is not.
+    fn keep(&mut self, batches: &[usize]) {
+        let kept = |n: &usize| self.per_batch.get(*n).cloned().flatten();
+        let per_batch = batches.iter().map(kept).collect();
+        let counts: Vec<(u32, u32)> = batches.iter().filter_map(|n| self.counts.get(*n).copied()).collect();
+        (self.used.pieces, self.used.left_out) = counts.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+        (self.per_batch, self.counts) = (per_batch, counts);
+    }
 }
 
 fn read_contexts(files: &dyn SourceFiles, batches: &[Vec<DiffFile>], setting: &ContextSetting, local: bool) -> RunContext {
@@ -873,10 +971,11 @@ fn read_contexts(files: &dyn SourceFiles, batches: &[Vec<DiffFile>], setting: &C
         Err(e) => {
             let why: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();
             eprintln!("  the repository could not be indexed, so the review goes on without context: {why}");
-            RunContext { index: None, per_batch: vec![None; batches.len()], used: ContextUsed { error: Some(why), seconds: started.elapsed().as_secs_f64(), ..ContextUsed::default() } }
+            RunContext { index: None, per_batch: vec![None; batches.len()], counts: Vec::new(), used: ContextUsed { error: Some(why), seconds: started.elapsed().as_secs_f64(), ..ContextUsed::default() } }
         }
         Ok(index) => {
             let mut used = ContextUsed { files_indexed: index.files_indexed, symbols: index.symbols, files_left_out: index.left_out, truncated_tree: index.truncated, ..ContextUsed::default() };
+            let mut counts = Vec::new();
             let per_batch = batches
                 .iter()
                 .map(|batch| {
@@ -886,11 +985,12 @@ fn read_contexts(files: &dyn SourceFiles, batches: &[Vec<DiffFile>], setting: &C
                     });
                     used.pieces += c.pieces.len() as u32;
                     used.left_out += c.left_out;
+                    counts.push((c.pieces.len() as u32, c.left_out));
                     (!c.is_empty()).then_some(c.text)
                 })
                 .collect();
             used.seconds = started.elapsed().as_secs_f64();
-            RunContext { index: Some(index), per_batch, used }
+            RunContext { index: Some(index), per_batch, counts, used }
         }
     }
 }
@@ -912,11 +1012,11 @@ fn finding_contexts(findings: &[Finding], sent: &[DiffFile], index: &Index, file
 }
 
 /// The context a run would use, for the estimate and the prompt preview.
-fn preview_context(p: &Prepared, config: &Config, host: &dyn GitHost) -> Option<RunContext> {
+fn preview_context(p: &Prepared, plan: &Plan, config: &Config, host: &dyn GitHost) -> Option<RunContext> {
     let from = p.files.as_ref().filter(|_| config.context.on)?;
     let source = source_of(from, host);
     let remembered = Remembering::new(source.as_ref());
-    Some(read_contexts(&remembered, &p.plan.batches, &config.context, from.is_local_checkout()))
+    Some(read_contexts(&remembered, &plan.batches, &config.context, from.is_local_checkout()))
 }
 
 /// The model for these settings: the API, or a command-line agent. It
@@ -984,6 +1084,21 @@ fn job_prices(job: &JobModel, llm: Option<&dyn ChatModel>, config: &Config) -> P
     }
 }
 
+/// The characters of each batch's whole request.
+fn request_chars(prompts: &Prompts, batches: &[Vec<DiffFile>], guidelines: &str, context: Option<&RunContext>) -> Vec<usize> {
+    let of = |(n, batch): (usize, &Vec<DiffFile>)| {
+        let c = context.and_then(|c| c.per_batch.get(n)).and_then(|c| c.as_deref());
+        let (system, user) = review_changes::request_with_context(prompts, batch, guidelines, c);
+        system.len() + user.len()
+    };
+    batches.iter().enumerate().map(of).collect()
+}
+
+/// The files the batches hold, each once (a large one is in several).
+fn unique_files(batches: &[Vec<DiffFile>]) -> std::collections::HashSet<&str> {
+    batches.iter().flatten().map(|f| f.path.as_str()).collect()
+}
+
 /// What the run would cost, and which guidelines it would use, without
 /// calling a model.
 pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed)> {
@@ -995,19 +1110,10 @@ pub fn estimate(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesU
 pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate, GuidelinesUsed, Option<ContextUsed>)> {
     let (prompts, stored) = instructions(config, repository_of(req))?;
     let host = config.github();
-    let p = prepare(req, config, &prompts, stored.as_deref(), &host, &mut || {})?;
-    let context = preview_context(&p, config, &host);
-    let chars: Vec<usize> = p
-        .plan
-        .batches
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let c = context.as_ref().and_then(|c| c.per_batch[i].as_deref());
-            let (system, user) = review_changes::request_with_context(&prompts, b, &p.guidelines, c);
-            system.len() + user.len()
-        })
-        .collect();
+    let mut p = prepare(req, config, &prompts, stored.as_deref(), &host, &mut || {})?;
+    let (plan, ranked) = p.plan(config);
+    let context = preview_context(&p, &plan, config, &host);
+    let chars = request_chars(&prompts, &plan.batches, &p.guidelines, context.as_ref());
     let decision = checker(config) == Checker::Decision;
     let mut e = match config.provider.route() {
         Route::Api => {
@@ -1025,13 +1131,22 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
             e
         }
     };
-    if let Some(chars) = p.summary.as_ref().and_then(|s| s.request_chars(&prompts)).filter(|_| summary_problem(config).is_none()) {
+    let summary_chars = p.summary.as_ref().and_then(|s| s.request_chars(&prompts)).filter(|_| summary_problem(config).is_none());
+    if let Some(chars) = summary_chars {
         // At its own prices; `None`: on a login, nothing billed.
         let priced = match (own_summary_chat(config), summary_chat(config)) {
             (Some(job), Some(own)) => Some(job_prices(job, Some(own.as_ref()), config)).filter(|p| p.from != "subscription"),
             _ => matches!(config.provider.route(), Route::Api).then(|| prices(model(config).as_ref(), config)),
         };
         e.add_summary(chars, priced.map(|p| (p.input_per_m, p.output_per_m)));
+    }
+    if let Some(limit) = ceiling_of(config) {
+        let (chat, check, summary) = (model(config), check_chat(config).ok().flatten(), summary_chat(config));
+        let models = Models { chat: chat.as_ref(), classifier: None, check_chat: check.as_deref(), summary_chat: summary.as_deref() };
+        let rates = ceiling_rates(limit, config, models, req.checks);
+        let choice = budget::choose(limit, &rates, &plan.batches, &chars, summary_chars.map_or(0.0, |c| rates.one_summary(c)));
+        let files = unique_files(&plan.batches).len();
+        e.ceiling = Some(CeilingEstimate::new(limit, choice.expected, files, ranked.into_iter().filter(|r| choice.left_out.contains(&r.file)).collect()));
     }
     Ok((e, p.guidelines_used, context.map(|c| c.used)))
 }
@@ -1045,15 +1160,16 @@ pub fn show_prompt(req: &Request, config: &Config) -> Result<String> {
 /// `show_prompt` with the git host given (the seam the tests use).
 pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> Result<String> {
     let (prompts, stored) = instructions(config, repository_of(req))?;
-    let p = prepare(req, config, &prompts, stored.as_deref(), host, &mut || {})?;
+    let mut p = prepare(req, config, &prompts, stored.as_deref(), host, &mut || {})?;
+    let (plan, _) = p.plan(config);
     let summary = p.summary.as_ref().and_then(|s| s.request(&prompts)).map(|(system, user)| format!("\n--- summary: system ---\n{system}\n\n--- summary: user ---\n{user}\n")).unwrap_or_default();
-    let Some(first) = p.plan.batches.first() else { return Ok(format!("No review request would be sent: the diff holds no reviewable changes.\n{summary}")) };
-    let context = preview_context(&p, config, host);
+    let Some(first) = plan.batches.first() else { return Ok(format!("No review request would be sent: the diff holds no reviewable changes.\n{summary}")) };
+    let context = preview_context(&p, &plan, config, host);
     let c = context.as_ref().and_then(|c| c.per_batch[0].as_deref());
     let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c);
     let said = context.map(|c| format!(" {}", c.used.line())).unwrap_or_default();
     let fingerprint = instructions_fingerprint(&prompts.used, &p.guidelines_used).fingerprint;
-    Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n{summary}", p.plan.batches.len()))
+    Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n{summary}", plan.batches.len()))
 }
 
 /// A whole review with the model these settings name.
@@ -1174,7 +1290,11 @@ pub fn run_with_files(
     // The guidelines chosen, once they are: a run that fails after that
     // records the fingerprint of what it was told, as a finished one does.
     let mut chosen: Option<GuidelinesUsed> = None;
-    let result = stages(req, config, models, host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
+    // With a ceiling every call goes through the one running total.
+    let budget = ceiling_of(config).map(|limit| budget::Budget::new(limit, ceiling_rates(limit, config, models, req.checks)));
+    let metered = budget.as_ref().map(|b| budget::Metered::new(b, models.chat, models.check_chat, models.summary_chat, models.classifier));
+    let asked = metered.as_ref().map_or(models, |m| Models { chat: m.review(), classifier: m.classifier(), check_chat: Some(m.check()), summary_chat: Some(m.summary()) });
+    let result = stages(req, config, asked, budget.as_ref(), host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     settle(&mut usage, models, config);
     match result {
@@ -1194,6 +1314,7 @@ fn stages(
     req: &Request,
     config: &Config,
     models: Models,
+    budget: Option<&budget::Budget>,
     host: &dyn GitHost,
     sources: &[&dyn VulnSource],
     given_files: Option<&dyn SourceFiles>,
@@ -1220,9 +1341,10 @@ fn stages(
 
     // The summary of the change is written beside the review, from here on.
     let input = prepared.summary.take();
+    let summary_cost = budget.zip(input.as_ref().and_then(|i| i.request_chars(prompts))).filter(|_| summary_problem(config).is_none()).map_or(0.0, |(b, chars)| b.rates.one_summary(chars));
     std::thread::scope(|s| {
         let mut summary = input.map(|i| summary::Running::start(s, i, summary_problem(config), models.summary_chat.unwrap_or(models.chat), prompts));
-        let review = review_prepared(req, config, models, host, sources, given_files, prompts, prepared, &mut summary, usage, on_stage, on_progress);
+        let review = review_prepared(req, config, models, budget, host, sources, given_files, prompts, prepared, summary_cost, &mut summary, usage, on_stage, on_progress);
         // A review that failed part-way is reported at once: the summary is
         // given up, and what it used, if it was done, is counted.
         if let Some(running) = summary {
@@ -1239,11 +1361,13 @@ fn review_prepared<'s>(
     req: &Request,
     config: &Config,
     models: Models,
+    budget: Option<&budget::Budget>,
     host: &dyn GitHost,
     sources: &[&dyn VulnSource],
     given_files: Option<&dyn SourceFiles>,
     prompts: &Prompts,
-    prepared: Prepared,
+    mut prepared: Prepared,
+    summary_cost: f64,
     summary: &mut Option<summary::Running<'s>>,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
@@ -1255,14 +1379,13 @@ fn review_prepared<'s>(
         usage.stages.insert(stage.to_string(), clock.elapsed().as_secs_f64());
         clock = Instant::now();
     };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary: _ } = prepared;
-
-    let mut findings = secrets;
-    let mut skipped = plan.skipped;
+    let mut findings = std::mem::take(&mut prepared.secrets);
+    // What could not be looked up, then (`plan`) what is not sent.
+    let mut skipped: Vec<Skipped> = Vec::new();
     // Known vulnerabilities in the packages the change adds: no model, and
     // never sent to the second look. A source that cannot be reached makes
     // the review incomplete rather than clean.
-    let scan_dependencies::Extracted { found: dependencies, unclear } = dependencies;
+    let scan_dependencies::Extracted { found: dependencies, unclear } = std::mem::take(&mut prepared.dependencies);
     let mut files: Vec<&str> = Vec::new();
     for d in &dependencies {
         if !files.contains(&d.file.as_str()) {
@@ -1297,6 +1420,11 @@ fn review_prepared<'s>(
         }
     }
 
+    prepared.facts.vulnerable = findings.iter().filter(|f| f.source == DEPENDENCY_SOURCE).map(|f| f.file.clone()).collect();
+    let (mut plan, ranked) = prepared.plan(config);
+    let Prepared { scope, guidelines, guidelines_used, pull, files: files_from, follow, .. } = prepared;
+    skipped.splice(0..0, std::mem::take(&mut plan.skipped));
+
     // The context beyond the diff: the repository indexed, each batch's
     // unchanged code read and redacted. Never a reason for the review to fail.
     let owned_files = match (given_files, &files_from) {
@@ -1306,7 +1434,7 @@ fn review_prepared<'s>(
     let source: Option<&dyn SourceFiles> = given_files.or(owned_files.as_deref());
     let remembered = source.map(Remembering::new);
     let local = files_from.as_ref().is_some_and(FilesFrom::is_local_checkout);
-    let context = match (&remembered, config.context.on && !plan.batches.is_empty()) {
+    let mut context = match (&remembered, config.context.on && !plan.batches.is_empty()) {
         (Some(files), true) => {
             on_stage(Stage::Indexing);
             let c = read_contexts(files, &plan.batches, &config.context, local);
@@ -1315,6 +1443,23 @@ fn review_prepared<'s>(
         }
         _ => None,
     };
+
+    // With a ceiling: the files that fit, chosen before the first request.
+    let all_files = unique_files(&plan.batches).len();
+    let mut left_out: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(b) = budget {
+        let chars = request_chars(prompts, &plan.batches, &guidelines, context.as_ref());
+        let choice = budget::choose(b.limit, &b.rates, &plan.batches, &chars, summary_cost);
+        if !choice.left_out.is_empty() {
+            let mut batches: Vec<Option<Vec<DiffFile>>> = plan.batches.into_iter().map(Some).collect();
+            plan.batches = choice.batches.iter().filter_map(|n| batches[*n].take()).collect();
+            plan.batches.iter_mut().for_each(|b| b.retain(|f| !choice.left_out.contains(&f.path)));
+            if let Some(c) = &mut context {
+                c.keep(&choice.batches);
+            }
+            left_out = choice.left_out;
+        }
+    }
 
     on_stage(Stage::Reviewing);
     let total = plan.batches.len();
@@ -1343,10 +1488,15 @@ fn review_prepared<'s>(
             usage.tool("review-changes").add(&used);
             match result {
                 Ok(reviewed) => {
+                    if let Some(b) = budget {
+                        b.found(reviewed.findings.len());
+                    }
                     findings.extend(reviewed.findings);
                     dropped += reviewed.dropped;
                     answered += 1;
                 }
+                // The estimate was too low: what was planned does not fit.
+                Err(e) if budget::refused(&e) => left_out.extend(batch.iter().map(|f| f.path.clone())),
                 Err(e) => {
                     eprintln!("  a batch could not be reviewed: {e:#}");
                     let cause: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(160).collect();
@@ -1366,6 +1516,9 @@ fn review_prepared<'s>(
     let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
     if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
         on_stage(Stage::Checking);
+        if let Some(b) = budget {
+            b.checking();
+        }
         let mut used = CheckUsage::default();
         let with = match models.classifier {
             Some(c) => CheckWith::Decision(c),
@@ -1392,6 +1545,8 @@ fn review_prepared<'s>(
         }
         lap(usage, Stage::Checking.name());
     }
+
+    let unchecked = budget.map_or(0, budget::Budget::checks_refused);
 
     // A follow-up: which findings were reported before, which earlier lines changed.
     let follow_up = follow.map(|f| f.finish(&findings));
@@ -1436,20 +1591,25 @@ fn review_prepared<'s>(
     let failed: Vec<&str> = skipped.iter().filter(|s| !s.by_design).map(|s| s.file.as_str()).collect();
     let mut files_reviewed: Vec<String> = Vec::new();
     for f in &sent {
-        if !files_reviewed.contains(&f.path) && !failed.contains(&f.path.as_str()) {
+        if !files_reviewed.contains(&f.path) && !failed.contains(&f.path.as_str()) && !left_out.contains(&f.path) {
             files_reviewed.push(f.path.clone());
         }
     }
     // Something that should have been looked at and was not (a batch, a
     // source of known vulnerabilities) makes it incomplete, even when no
     // batch was sent.
-    let status = if !failed.is_empty() {
+    let status = if !failed.is_empty() || !left_out.is_empty() {
         Status::Incomplete
     } else if total == 0 {
         Status::NothingToReview
     } else {
         Status::Complete
     };
+    let cut = budget.filter(|_| !left_out.is_empty() || unchecked > 0).map(|b| {
+        let (left, rest): (Vec<RankedFile>, Vec<RankedFile>) = ranked.into_iter().partition(|r| left_out.contains(&r.file));
+        let taken: Vec<RankedFile> = rest.into_iter().filter(|r| files_reviewed.contains(&r.file)).collect();
+        Cut { limit: b.limit, used: b.used(), files: all_files as u32, reviewed: taken.len() as u32, taken, left_out: left, unchecked }
+    });
     // What the repository's rules and learnings keep out of the post, worked
     // out once here.
     let held_back = post_review::hold_back(&findings, follow_up.as_ref(), config.rules.as_ref(), learnings.as_ref());
@@ -1468,6 +1628,7 @@ fn review_prepared<'s>(
         rules: config.rules.clone(),
         held_back,
         change_summary,
+        cut,
     };
     Ok((review, pull))
 }
@@ -1654,7 +1815,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     pub(crate) fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, ceiling: Default::default(), jobs: Default::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -1858,6 +2019,183 @@ diff --git a/package-lock.json b/package-lock.json
         assert!(e.total_usd > 0.0 && used.notice.is_some());
         let shown = show_prompt(&request(DIFF), &config()).unwrap();
         assert!(shown.starts_with("Request 1 of 1") && shown.contains("--- user ---") && shown.contains("[REDACTED]"));
+    }
+
+    /// One changed line in each file.
+    fn change(files: &[&str]) -> String {
+        files.iter().map(|f| format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1,2 @@\n const a = 1;\n+const b = \"{}\";\n", "x".repeat(4000))).collect()
+    }
+
+    /// Finds one problem in each file it is shown.
+    struct Finds {
+        seen: Mutex<Vec<String>>,
+        /// The input tokens it says a review request used.
+        used: u64,
+    }
+    impl Finds {
+        fn new(used: u64) -> Finds {
+            Finds { seen: Mutex::default(), used }
+        }
+        /// The review requests, and the second looks.
+        fn asked(&self) -> (usize, usize) {
+            let seen = self.seen.lock().unwrap();
+            let checks = seen.iter().filter(|s| s.contains("<finding>")).count();
+            (seen.len() - checks, checks)
+        }
+    }
+    impl ChatModel for Finds {
+        fn complete_json(&self, _: &str, user: &str) -> Result<ChatReply> {
+            self.seen.lock().unwrap().push(user.to_string());
+            if user.contains("<finding>") {
+                let usage = Some(TokenUsage { prompt_tokens: 500, completion_tokens: 0 });
+                return Ok(ChatReply { content: Some(r#"{"verdict": "confirmed", "confidence": 0.9, "reason": "yes"}"#.into()), usage, cost_usd: None });
+            }
+            let found: Vec<String> = ["src/auth/login.js", "src/list.js", "docs/a.md", "docs/b.md"].iter().filter(|f| user.contains(*f)).map(|f| format!(r#"{{"file": "{f}", "line": 2, "severity": "major", "title": "T in {f}", "comment": "c", "suggestion": null}}"#)).collect();
+            Ok(ChatReply { content: Some(format!(r#"{{"findings": [{}]}}"#, found.join(", "))), usage: Some(TokenUsage { prompt_tokens: self.used, completion_tokens: 0 }), cost_usd: None })
+        }
+    }
+
+    const FOUR: [&str; 4] = ["docs/a.md", "src/list.js", "docs/b.md", "src/auth/login.js"];
+
+    /// One file to a request; a dollar a million tokens in, so a ceiling of
+    /// $0.01 is 10,000 tokens (output counts nothing here).
+    fn with_ceiling(usd: f64) -> Config {
+        Config { batch_chars: 5_000, output_price: 0.0, ceiling: Ceiling { max_cost: Some(usd), max_input_tokens: Some(1_000) }, ..config() }
+    }
+
+    fn names(files: &[RankedFile]) -> Vec<&str> {
+        files.iter().map(|f| f.file.as_str()).collect()
+    }
+
+    #[test]
+    fn a_ceiling_reviews_the_riskiest_files_that_fit_and_says_what_it_left_out() {
+        let mut req = request(&change(&FOUR));
+        req.checks = false;
+        // What one request is expected to cost, from the estimate itself.
+        let whole = estimate(&req, &with_ceiling(5.0)).unwrap().0.ceiling.unwrap();
+        assert!(whole.left_out.is_empty() && whole.line.starts_with("Within the ceiling of $5.00"), "{}", whole.line);
+        let c = with_ceiling(whole.expected * 0.6);
+        let said = estimate(&req, &c).unwrap().0.ceiling.unwrap();
+        assert_eq!((said.files, said.reviewed, names(&said.left_out)), (4, 2, vec!["docs/a.md", "docs/b.md"]));
+        let llm = Finds::new(1000);
+        let r = run_with_host(&req, &c, &llm, &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        // The run decides as the estimate did.
+        let cut = r.review.cut.as_ref().unwrap();
+        assert_eq!((names(&cut.taken), names(&cut.left_out)), (vec!["src/auth/login.js", "src/list.js"], vec!["docs/a.md", "docs/b.md"]));
+        assert_eq!((llm.asked(), r.review.status, r.review.files_reviewed.len()), ((2, 0), Status::Incomplete, 2));
+        assert!(cut.taken[0].why.contains("authentication") && cut.left_out[0].why.contains("documentation"), "{cut:?}");
+        assert!((cut.used - 0.002).abs() < 1e-9 && cut.line().starts_with("Reviewed 2 of 4 files: the ceiling of $"), "{}", cut.line());
+        assert!(r.review.headline().ends_with("not a clean result.") && r.review.skipped.is_empty(), "{}", r.review.headline());
+        // The same diff, the same order; without a ceiling the diff's own, and every file.
+        let again = run_with_host(&req, &c, &Finds::new(1000), &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(again.review.cut, r.review.cut);
+        for off in [Ceiling::default(), Ceiling { max_cost: Some(0.0), max_input_tokens: Some(1) }] {
+            let c = Config { ceiling: off, ..c.clone() };
+            let r = run_with_host(&req, &c, &Finds::new(1000), &c.github(), &mut |_| {}, &|_| {}).unwrap();
+            assert_eq!((r.review.status, r.review.cut, r.review.files_reviewed), (Status::Complete, None, FOUR.map(String::from).to_vec()));
+        }
+        // Nothing fits: nothing is sent, and it is no "nothing to review".
+        let c = with_ceiling(0.001);
+        let llm = Finds::new(1000);
+        let r = run_with_host(&req, &c, &llm, &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!((llm.asked(), r.review.status, r.review.cut.unwrap().left_out.len()), ((0, 0), Status::Incomplete, 4));
+    }
+
+    #[test]
+    fn the_repositorys_own_ceiling_wins_and_free_checks_cover_what_is_left_out() {
+        let text = format!("{}{DIFF}", change(&["src/list.js"]));
+        let rules = |max_cost| Some(ReviewRules { max_cost, ..ReviewRules::default() });
+        // None for this repository, whatever the server's is.
+        let c = Config { rules: rules(Some(0.0)), ..with_ceiling(0.001) };
+        assert_eq!(run_with_host(&request(&text), &c, &Finds::new(1000), &c.github(), &mut |_| {}, &|_| {}).unwrap().review.status, Status::Complete);
+        // Its own, lower than the server's: nothing is sent, the secret is still found.
+        let c = Config { rules: rules(Some(0.001)), ..with_ceiling(5.0) };
+        let llm = Finds::new(1000);
+        let r = run_with_host(&request(&text), &c, &llm, &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!((llm.asked(), r.review.status), ((0, 0), Status::Incomplete));
+        assert_eq!(r.review.findings.iter().map(|f| f.source.as_str()).collect::<Vec<_>>(), ["scan-secrets"]);
+        // The file with a secret comes first.
+        assert_eq!(names(&r.review.cut.unwrap().left_out), ["app/page.tsx", "src/list.js"]);
+    }
+
+    #[test]
+    fn when_the_estimate_was_wrong_no_new_call_starts_and_nothing_is_lost() {
+        let req = request(&change(&FOUR));
+        let c = with_ceiling(estimate(&req, &with_ceiling(5.0)).unwrap().0.ceiling.unwrap().expected);
+        assert!(estimate(&req, &c).unwrap().0.ceiling.unwrap().left_out.is_empty());
+        // Every request uses more than the whole review was to: calls under way end, no other starts.
+        let llm = Finds::new((c.ceiling.max_cost.unwrap() * 1e6) as u64 + 1);
+        let r = run_with_host(&req, &c, &llm, &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        let (reviews, checks) = llm.asked();
+        assert!((1..=4).contains(&reviews) && checks == 0, "{reviews} {checks}");
+        let cut = r.review.cut.clone().unwrap();
+        assert_eq!((cut.reviewed as usize, cut.left_out.len()), (reviews, 4 - reviews));
+        // What was found is kept, and said to be unchecked, never confirmed.
+        assert_eq!((r.review.findings.len(), cut.unchecked as usize), (reviews, reviews));
+        for f in &r.review.findings {
+            let check = f.check.as_ref().unwrap();
+            assert_eq!(check.verdict, Verdict::NotChecked);
+            assert!(check.reason.contains("ceiling of $"), "{}", check.reason);
+        }
+        assert!(cut.used >= c.ceiling.max_cost.unwrap());
+        // Refused calls were never made: none counts as failed.
+        assert!(r.usage.by_tool.values().all(|t| t.failed_calls == 0), "{:?}", r.usage.by_tool);
+        assert!(r.review.skipped.is_empty());
+    }
+
+    /// A pull request with `FOUR`'s files, at head1.
+    struct Large;
+    impl GitHost for Large {
+        fn repository(&self, _: &str) -> Result<crate::shared::types::RepoInfo> {
+            unreachable!()
+        }
+        fn open_pulls(&self, _: &str) -> Result<Vec<crate::shared::types::PullRequest>> {
+            unreachable!()
+        }
+        fn pull(&self, name: &str, number: u64) -> Result<crate::shared::types::PullRequest> {
+            host().pull(name, number)
+        }
+        fn pull_diff(&self, _: &str, _: u64) -> Result<String> {
+            Ok(change(&FOUR))
+        }
+        fn file_at(&self, _: &str, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn post_review(&self, _: &str, _: u64, _: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_rest_reviews_only_the_files_left_out_and_completes_the_review() {
+        let pull = |since| Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since }, guidelines: None, checks: false };
+        let whole = {
+            let c = with_ceiling(5.0);
+            run_with_host(&pull(None), &c, &Finds::new(1000), &Large, &mut |_| {}, &|_| {}).unwrap().review
+        };
+        assert!(whole.cut.is_none() && whole.status == Status::Complete);
+        let rest = |head: &str, files: &[&str]| crate::shared::types::Since {
+            head: head.into(),
+            rest: Some(crate::shared::types::Rest { files: files.iter().map(|f| f.to_string()).collect(), before: 2 }),
+            earlier: vec![crate::shared::types::EarlierFinding { review_id: "r1".into(), finding: whole.findings.iter().find(|f| f.file == "src/list.js").unwrap().clone() }],
+            ..Default::default()
+        };
+        let c = Config { summary: true, ..with_ceiling(5.0) };
+        let llm = Finds::new(1000);
+        let r = run_with_host(&pull(Some(rest("head1", &["docs/a.md", "docs/b.md"]))), &c, &llm, &Large, &mut |_| {}, &|_| {}).unwrap().review;
+        // Two requests, no summary: nothing done is repeated.
+        assert_eq!((llm.asked().0, r.files_reviewed.clone(), r.status), (2, vec!["docs/a.md".to_string(), "docs/b.md".to_string()], Status::Complete));
+        assert!(r.change_summary.is_none() && r.headline().contains("all 4 files are reviewed"), "{}", r.headline());
+        // What the first part found still counts.
+        let f = r.follow_up.as_ref().unwrap();
+        assert!(f.carried.iter().any(|e| e.finding.file == "src/list.js") && f.lines_changed.is_empty(), "{f:?}");
+        // Its own ceiling, reached again: what is left is still listed.
+        let r = run_with_host(&pull(Some(rest("head1", &["docs/a.md", "docs/b.md"]))), &with_ceiling(0.001), &Finds::new(1000), &Large, &mut |_| {}, &|_| {}).unwrap().review;
+        assert_eq!((r.status, r.not_yet_reviewed().len()), (Status::Incomplete, 2));
+        // The pull request moved on: said, nothing reviewed.
+        let llm = Finds::new(1000);
+        let e = run_with_host(&pull(Some(rest("head0", &["docs/a.md"]))), &c, &llm, &Large, &mut |_| {}, &|_| {}).unwrap_err().error;
+        assert!(e.contains("new commits since") && llm.asked() == (0, 0), "{e}");
     }
 
     /// A pull request whose base and head hold different guidelines;

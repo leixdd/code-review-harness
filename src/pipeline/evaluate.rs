@@ -124,7 +124,7 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     // case names no repository, and the store is taken out all the same. A
     // summary changes no finding, so none is paid for here: its own cases
     // are in `devtools/eval/summaries`.
-    let config = &Config { learnings: None, summary: false, ..config.clone() };
+    let config = &Config { learnings: None, summary: false, ceiling: Default::default(), ..config.clone() };
     let req = Request { source: Source::Diff { text: case.diff.clone(), folder: case.repo.clone() }, guidelines: None, checks: true };
     // The check job's own chat model sees the findings and their lines too.
     let check_watch = models.check_chat.map(|inner| Watch { inner, never: &case.expect.never_sent, sent: Mutex::new(false) });
@@ -251,7 +251,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     learnings: None,
                     rules: None,
                     held_back: Vec::new(),
-                    change_summary: None,
+                    change_summary: None, cut: None,
                 };
                 score_review::score(&review, &case.expect)
             }
@@ -322,7 +322,7 @@ mod tests {
     use crate::tools::split_diff;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, ceiling: Default::default(), jobs: Default::default() }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {

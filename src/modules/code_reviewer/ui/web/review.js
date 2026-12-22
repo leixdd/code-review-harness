@@ -14,6 +14,7 @@ import { needs } from "../../shell/session.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
+import { ceilingCard, rankedFiles } from "./ceiling.js";
 import { changeSummary } from "./change-summary.js";
 import { checkCard } from "./merge-check.js";
 import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
@@ -162,7 +163,7 @@ function guidelinesSource(g) {
   return "given with the request";
 }
 
-function done(r, marks, dismiss) {
+function done(r, marks, dismiss, go) {
   const review = r.review;
   const listed = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
   const held = listed.filter((f) => heldBack(review, f));
@@ -189,6 +190,9 @@ function done(r, marks, dismiss) {
       r.second_look ? h("p", { class: "muted second-look" }, r.second_look + ". ", h("a", { href: "/calibration" }, "Calibration")) : null,
       h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, r.given_up_note ? `${r.given_up_note} ` : "", h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
+  // The files a ceiling left out, whole, and the button that reviews them.
+  const cut = ceilingCard(r, go);
+  if (cut) out.push(cut);
   // A follow-up: what it follows, its labels, the earlier lines changed.
   const follow = review.follow_up || null;
   const card = followsCard(r);
@@ -213,16 +217,19 @@ function done(r, marks, dismiss) {
   const changed = linesChangedSection(follow);
   if (changed) out.push(changed);
   if (review.skipped.length) {
-    out.push(h("section", {}, h("h2", {}, "Not reviewed"),
+    out.push(h("section", {}, h("h2", {}, r.ceiling && r.ceiling.not_reviewed.length ? "Not reviewed for another reason" : "Not reviewed"),
       h("ul", {}, review.skipped.map((s) => h("li", { class: s.by_design ? "" : "error" }, h("code", {}, s.file), ": " + s.reason)))));
   }
-  if (review.files_reviewed.length) {
+  if (review.cut && review.cut.taken.length) {
+    // In order of risk, each with why it came where it did.
+    out.push(h("section", {}, h("h2", {}, `Reviewed (${review.cut.taken.length})`), rankedFiles(review.cut.taken)));
+  } else if (review.files_reviewed.length) {
     out.push(h("section", {}, h("h2", {}, "Reviewed"), h("ul", {}, review.files_reviewed.map((f) => h("li", {}, h("code", {}, f))))));
   }
   return out;
 }
 
-export function drawReview(main, id) {
+export function drawReview(main, id, go) {
   const title = h("h1", {}, "Review");
   const body = h("div", {});
   main.append(h("p", {}, h("a", { href: "/reviews" }, "← All reviews")), title, body);
@@ -250,7 +257,7 @@ export function drawReview(main, id) {
       if (pull) body.append(pull);
       const check = checkCard(r, load);
       if (check) body.append(check);
-      if (r.status === "done") body.append(...done(r, marks, dismiss));
+      if (r.status === "done") body.append(...done(r, marks, dismiss, go));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)

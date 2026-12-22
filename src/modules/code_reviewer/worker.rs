@@ -57,7 +57,15 @@ async fn since_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Option<S
     let found = found.ok_or_else(|| unreadable.clone())?;
     model::check_followed(row, &found).map_err(str::to_string)?;
     let review = found.result.ok_or(unreadable)?;
-    Ok(Some(Since { head: head.to_string(), earlier: model::earlier_findings(earlier, &review.0), unposted: model::unposted_findings(earlier, &review.0), incomplete: model::left_unreviewed(&review.0) }))
+    let review = &review.0;
+    Ok(Some(Since {
+        head: head.to_string(),
+        earlier: model::earlier_findings(earlier, review),
+        unposted: model::unposted_findings(earlier, review),
+        incomplete: if row.rest { model::left_before(review) } else { model::left_unreviewed(review) },
+        left_out: review.not_yet_reviewed().into_iter().cloned().collect(),
+        rest: row.rest.then(|| model::rest_of(review)),
+    }))
 }
 
 /// The pipeline's request for a stored one, read when the review starts.

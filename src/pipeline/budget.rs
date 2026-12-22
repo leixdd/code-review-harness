@@ -1,0 +1,449 @@
+//! A review's ceiling (backlog B-06, decision 0041). Two guards: before
+//! the first call the files that fit are chosen from the estimate, riskiest
+//! first (`choose`); and every model call of the run, retries included,
+//! asks the running total first (`Metered`), since an estimate can be
+//! wrong. A call that does not fit is refused before it is sent. Without a
+//! ceiling none of this is in the run's way.
+
+use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision, GivenUp, Part, Stop, Thinking};
+use crate::shared::ceiling::Limit;
+use crate::shared::types::DiffFile;
+use crate::tools::estimate::{decision_check_input_tokens, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, REVIEW_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS};
+use crate::tools::read_context::FINDING_BUDGET_CHARS;
+use anyhow::{Error, Result};
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+/// The input tokens a command-line agent adds to every request with its own
+/// instructions, and what our four characters to a token miss: 1,870 to
+/// 2,650 on 23 single requests of the evaluation set's stored run on Claude
+/// Code (decision 0041). The most of them: room is kept rather than missed.
+pub(super) const LOGIN_CALL_TOKENS: f64 = 2_650.0;
+
+/// What a token of a job counts, in the ceiling's own unit, and the input
+/// tokens every call of it has beside what we send.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Rate {
+    input: f64,
+    output: f64,
+    extra: f64,
+}
+
+impl Rate {
+    /// Input tokens: a login counts them, whatever a token costs elsewhere.
+    pub(super) fn tokens(login: bool) -> Rate {
+        Rate { input: 1.0, output: 0.0, extra: if login { LOGIN_CALL_TOKENS } else { 0.0 } }
+    }
+
+    /// US dollars, from the prices per million input and output tokens.
+    pub(super) fn usd((input, output): (f64, f64)) -> Rate {
+        Rate { input: input / 1_000_000.0, output: output / 1_000_000.0, extra: 0.0 }
+    }
+
+    /// A call that sends `input` tokens and gets `output` back.
+    fn call(&self, input: f64, output: f64) -> f64 {
+        (input + self.extra) * self.input + output * self.output
+    }
+}
+
+/// What each job's calls count.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Rates {
+    pub(super) review: Rate,
+    pub(super) check: Rate,
+    pub(super) summary: Rate,
+    pub(super) decision: Rate,
+    /// The decision model takes the second look.
+    pub(super) decides: bool,
+    /// Findings are checked at all.
+    pub(super) checks: bool,
+}
+
+impl Rates {
+    /// One second look, as the estimate has it, with the context beyond the
+    /// diff at its most: room kept for it is better too much than too little.
+    fn one_check(&self) -> f64 {
+        let context = FINDING_BUDGET_CHARS as f64 / CHARS_PER_TOKEN;
+        match (self.checks, self.decides) {
+            (false, _) => 0.0,
+            (_, true) => self.decision.call(decision_check_input_tokens() + context, 0.0),
+            (_, false) => self.check.call(CHECK_INPUT_TOKENS + context, CHECK_OUTPUT_TOKENS),
+        }
+    }
+
+    /// One review request of `chars` characters.
+    fn one_review(&self, chars: usize) -> f64 {
+        self.review.call(chars as f64 / CHARS_PER_TOKEN, REVIEW_OUTPUT_TOKENS)
+    }
+
+    /// The summary's one request.
+    pub(super) fn one_summary(&self, chars: usize) -> f64 {
+        self.summary.call(chars as f64 / CHARS_PER_TOKEN, SUMMARY_OUTPUT_TOKENS)
+    }
+}
+
+/// Which files fit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Choice {
+    /// The indexes of the batches to send, and the files left out.
+    pub(super) batches: Vec<usize>,
+    pub(super) left_out: HashSet<String>,
+    /// What the chosen calls are expected to use.
+    pub(super) expected: f64,
+}
+
+/// The files that fit under `limit`, from the first (riskiest) on: a file
+/// is taken when every request that holds a part of it fits beside those
+/// taken before it, each with the second look of what it is expected to
+/// find; one that does not is left out whole and the next is tried.
+/// `chars` has each request's size, `first` what is spent beside them (the
+/// summary).
+pub(super) fn choose(limit: Limit, rates: &Rates, batches: &[Vec<DiffFile>], chars: &[usize], first: f64) -> Choice {
+    let mut of_file: Vec<(&str, Vec<usize>)> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for (n, batch) in batches.iter().enumerate() {
+        for f in batch {
+            let i = *at.entry(f.path.as_str()).or_insert_with(|| {
+                of_file.push((f.path.as_str(), Vec::new()));
+                of_file.len() - 1
+            });
+            if of_file[i].1.last() != Some(&n) {
+                of_file[i].1.push(n);
+            }
+        }
+    }
+    let cost = |n: usize| rates.one_review(chars[n]) + FINDINGS_PER_BATCH * rates.one_check();
+    let mut out = Choice { expected: first, ..Choice::default() };
+    let mut open = vec![false; batches.len()];
+    for (file, needs) in of_file {
+        let more: f64 = needs.iter().filter(|n| !open[**n]).map(|n| cost(*n)).sum();
+        if out.expected + more <= limit.amount() {
+            out.expected += more;
+            needs.iter().for_each(|n| open[*n] = true);
+        } else {
+            out.left_out.insert(file.to_string());
+        }
+    }
+    out.batches = (0..batches.len()).filter(|n| open[*n]).collect();
+    out
+}
+
+/// The error of a call that was not made because it did not fit. It is a
+/// `GivenUp` underneath, which every caller already takes as "never sent":
+/// not asked again, not counted as failed.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AtCeiling(Limit);
+
+impl std::fmt::Display for AtCeiling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the review's ceiling of {} was reached", self.0)
+    }
+}
+
+/// Whether a call ended this way.
+pub(super) fn refused(e: &Error) -> bool {
+    e.is::<AtCeiling>()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Review,
+    Check,
+    Summary,
+    Decision,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// What the calls that ended used.
+    used: f64,
+    /// What the calls under way are expected to use.
+    held: f64,
+    /// Kept for the second look of what was found so far.
+    room: f64,
+    /// Calls for the second look refused.
+    checks_refused: u32,
+}
+
+/// The running total of one review.
+pub(super) struct Budget {
+    pub(super) limit: Limit,
+    pub(super) rates: Rates,
+    state: Mutex<State>,
+}
+
+impl Budget {
+    pub(super) fn new(limit: Limit, rates: Rates) -> Budget {
+        Budget { limit, rates, state: Mutex::default() }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn used(&self) -> f64 {
+        self.state().used
+    }
+
+    pub(super) fn checks_refused(&self) -> u32 {
+        self.state().checks_refused
+    }
+
+    /// Keeps room for the second look of `n` more findings.
+    pub(super) fn found(&self, n: usize) {
+        self.state().room += n as f64 * self.rates.one_check();
+    }
+
+    /// The review's own requests are over: the room kept is for the checks.
+    pub(super) fn checking(&self) {
+        self.state().room = 0.0;
+    }
+
+    /// Holds what a call is expected to use, or refuses it. A review
+    /// request also needs room for the checks of what was found so far and
+    /// of what it is expected to find.
+    fn ask(&self, job: Job, call: f64) -> Result<Held<'_>> {
+        let mut s = self.state();
+        let (held, room) = match job {
+            Job::Review => (call + FINDINGS_PER_BATCH * self.rates.one_check(), s.room),
+            _ => (call, 0.0),
+        };
+        // A hair of tolerance: the plan's own sum must fit what it planned.
+        let fits = s.used + s.held + room + held <= self.limit.amount() * (1.0 + 1e-9);
+        if !fits || s.used >= self.limit.amount() {
+            if matches!(job, Job::Check | Job::Decision) {
+                s.checks_refused += 1;
+            }
+            return Err(Error::from(GivenUp { started: false }).context(AtCeiling(self.limit)));
+        }
+        s.held += held;
+        Ok(Held { budget: self, held })
+    }
+}
+
+/// What a call under way holds, given back when it ends, however it ends.
+struct Held<'b> {
+    budget: &'b Budget,
+    held: f64,
+}
+
+impl Held<'_> {
+    fn used(self, amount: f64) {
+        self.budget.state().used += amount;
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.budget.state().held -= self.held;
+    }
+}
+
+/// A chat model whose every call asks the running total first.
+struct MeteredChat<'a> {
+    model: &'a dyn ChatModel,
+    budget: &'a Budget,
+    job: Job,
+}
+
+impl MeteredChat<'_> {
+    fn ask(&self, system: &str, user: &str, call: impl FnOnce() -> Result<ChatReply>) -> Result<ChatReply> {
+        let r = &self.budget.rates;
+        let (rate, output) = match self.job {
+            Job::Check => (r.check, CHECK_OUTPUT_TOKENS),
+            Job::Summary => (r.summary, SUMMARY_OUTPUT_TOKENS),
+            _ => (r.review, REVIEW_OUTPUT_TOKENS),
+        };
+        let input = (system.len() + user.len()) as f64 / CHARS_PER_TOKEN;
+        let held = self.budget.ask(self.job, rate.call(input, output))?;
+        // A call with no reply counts nothing, as in the review's cost.
+        let reply = call()?;
+        held.used(match reply.usage {
+            // What the provider counted, its own additions included.
+            Some(u) => Rate { extra: 0.0, ..rate }.call(u.prompt_tokens as f64, u.completion_tokens as f64),
+            None => rate.call(input, output),
+        });
+        Ok(reply)
+    }
+}
+
+impl ChatModel for MeteredChat<'_> {
+    fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+        self.ask(system, user, || self.model.complete_json(system, user))
+    }
+
+    fn complete_json_unless(&self, system: &str, user: &str, stop: &Stop) -> Result<ChatReply> {
+        self.ask(system, user, || self.model.complete_json_unless(system, user, stop))
+    }
+
+    fn token_prices(&self) -> Option<(f64, f64)> {
+        self.model.token_prices()
+    }
+
+    fn output_limit(&self) -> Option<u64> {
+        self.model.output_limit()
+    }
+}
+
+struct MeteredClassifier<'a> {
+    model: &'a dyn Classifier,
+    budget: &'a Budget,
+}
+
+impl Classifier for MeteredClassifier<'_> {
+    fn decide(&self, content: &[Part], question: &str, ask: &Ask, thinking: Option<Thinking>) -> Result<Decision> {
+        let chars: usize = content.iter().map(|Part::Text(t)| t.len()).sum::<usize>() + question.len();
+        let rate = self.budget.rates.decision;
+        let expected = rate.call(chars as f64 / CHARS_PER_TOKEN, 0.0);
+        let held = self.budget.ask(Job::Decision, expected)?;
+        let d = self.model.decide(content, question, ask, thinking)?;
+        held.used(d.prompt_tokens.map_or(expected, |n| rate.call(n as f64, 0.0)));
+        Ok(d)
+    }
+}
+
+/// A run's models, each call through the one running total.
+pub(super) struct Metered<'a> {
+    review: MeteredChat<'a>,
+    check: MeteredChat<'a>,
+    summary: MeteredChat<'a>,
+    classifier: Option<MeteredClassifier<'a>>,
+}
+
+impl<'a> Metered<'a> {
+    /// The review's chat model, and the check's and the summary's own ones
+    /// (`None`: the review's); the decision model, if one is asked.
+    pub(super) fn new(budget: &'a Budget, review: &'a dyn ChatModel, check: Option<&'a dyn ChatModel>, summary: Option<&'a dyn ChatModel>, classifier: Option<&'a dyn Classifier>) -> Metered<'a> {
+        let chat = |model, job| MeteredChat { model, budget, job };
+        Metered {
+            review: chat(review, Job::Review),
+            check: chat(check.unwrap_or(review), Job::Check),
+            summary: chat(summary.unwrap_or(review), Job::Summary),
+            classifier: classifier.map(|model| MeteredClassifier { model, budget }),
+        }
+    }
+
+    pub(super) fn review(&self) -> &dyn ChatModel {
+        &self.review
+    }
+
+    pub(super) fn check(&self) -> &dyn ChatModel {
+        &self.check
+    }
+
+    pub(super) fn summary(&self) -> &dyn ChatModel {
+        &self.summary
+    }
+
+    pub(super) fn classifier(&self) -> Option<&dyn Classifier> {
+        self.classifier.as_ref().map(|c| c as &dyn Classifier)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::usage::TokenUsage;
+    use crate::shared::types::FileStatus;
+
+    fn file(path: &str) -> DiffFile {
+        DiffFile { path: path.into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![] }
+    }
+
+    /// Input tokens, no second look: a batch of n characters counts n / 4.
+    fn plain() -> Rates {
+        let r = Rate::tokens(false);
+        Rates { review: r, check: r, summary: r, decision: r, decides: false, checks: false }
+    }
+
+    fn tokens(n: u64) -> Limit {
+        Limit::InputTokens(n)
+    }
+
+    fn chars(of_tokens: &[u64]) -> Vec<usize> {
+        of_tokens.iter().map(|t| (*t as f64 * CHARS_PER_TOKEN) as usize).collect()
+    }
+
+    #[test]
+    fn files_are_taken_from_the_riskiest_on_and_a_file_is_whole_or_left_out() {
+        // `big` is in two requests; `c` is too large for what is left, `d` is not.
+        let batches = vec![vec![file("a")], vec![file("big")], vec![file("big"), file("b")], vec![file("c")], vec![file("d")]];
+        let c = chars(&[100, 300, 300, 400, 100]);
+        let left = |limit: u64, first: f64| {
+            let got = choose(tokens(limit), &plain(), &batches, &c, first);
+            let mut l: Vec<String> = got.left_out.into_iter().collect();
+            l.sort();
+            (got.batches, l.join(" "), got.expected.round() as u64)
+        };
+        assert_eq!(left(1200, 0.0), (vec![0, 1, 2, 3, 4], "".into(), 1200));
+        assert_eq!(left(800, 0.0), (vec![0, 1, 2, 4], "c".into(), 800));
+        // Half of `big` never goes alone; its second request is still sent for `b`.
+        assert_eq!(left(400, 0.0), (vec![0, 2], "big c d".into(), 400));
+        // The summary's cost comes first; nothing fits: every file is named.
+        assert_eq!(left(800, 100.0), (vec![0, 1, 2], "c d".into(), 800));
+        assert_eq!(left(99, 0.0), (vec![], "a b big c d".into(), 0));
+    }
+
+    #[test]
+    fn the_second_look_of_what_is_expected_is_part_of_what_a_request_counts() {
+        let rates = Rates { checks: true, ..plain() };
+        let one = choose(tokens(1_000_000), &rates, &[vec![file("a")]], &chars(&[1000]), 0.0);
+        assert!((one.expected - 1000.0 - FINDINGS_PER_BATCH * rates.one_check()).abs() < 1.0 && rates.one_check() > CHECK_INPUT_TOKENS);
+        // In dollars: input and output each at their price.
+        let usd = Rate::usd((1.0, 2.0));
+        assert!((usd.call(1_000_000.0, 500_000.0) - 2.0).abs() < 1e-9);
+        // A login's own instructions are counted beside what we send.
+        assert_eq!(Rate::tokens(true).call(10.0, 99.0), 10.0 + LOGIN_CALL_TOKENS);
+    }
+
+    /// Says it used what it is told, whatever was sent.
+    struct Says(Option<u64>);
+    impl ChatModel for Says {
+        fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+            let usage = self.0.map(|prompt_tokens| TokenUsage { prompt_tokens, completion_tokens: 0 });
+            Ok(ChatReply { content: Some("{}".into()), usage, cost_usd: None })
+        }
+    }
+
+    #[test]
+    fn once_the_real_total_is_at_the_ceiling_no_new_call_starts() {
+        let budget = Budget::new(tokens(1000), plain());
+        // Expected 10 tokens, used 600: the next is let through, the one after not.
+        let model = Says(Some(600));
+        let m = Metered::new(&budget, &model, None, None, None);
+        let user = "x".repeat(chars(&[10])[0]);
+        assert!(m.review().complete_json("", &user).is_ok() && m.review().complete_json("", &user).is_ok());
+        assert_eq!(budget.used(), 1200.0);
+        let e = m.review().complete_json("", &user).unwrap_err();
+        assert!(refused(&e) && e.downcast_ref::<GivenUp>().is_some_and(|g| !g.started));
+        assert_eq!(e.to_string(), "the review's ceiling of 1,000 input tokens was reached");
+        assert_eq!(budget.checks_refused(), 0);
+        assert!(m.check().complete_json("", &user).is_err() && m.summary().complete_json("", &user).is_err());
+        assert_eq!((budget.checks_refused(), budget.used()), (1, 1200.0));
+        // A reply that says no usage counts as it was expected.
+        let budget = Budget::new(tokens(1000), plain());
+        let model = Says(None);
+        Metered::new(&budget, &model, None, None, None).review().complete_json("", &user).unwrap();
+        assert_eq!(budget.used().round(), 10.0);
+    }
+
+    #[test]
+    fn calls_under_way_and_the_checks_of_what_was_found_are_kept_room_for() {
+        let rates = Rates { checks: true, ..plain() };
+        let check = rates.one_check();
+        let limit = tokens((100.0 + (FINDINGS_PER_BATCH + 2.0) * check).ceil() as u64);
+        let budget = Budget::new(limit, rates);
+        // Two under way at once do not both fit; ended, its room is free again.
+        let held = budget.ask(Job::Review, 100.0).unwrap();
+        assert!(budget.ask(Job::Review, 100.0).is_err());
+        drop(held);
+        // Two findings leave room for their checks and one request more; three do not.
+        budget.found(2);
+        drop(budget.ask(Job::Review, 100.0).unwrap());
+        budget.found(1);
+        assert!(budget.ask(Job::Review, 100.0).is_err() && budget.checks_refused() == 0);
+        // The checks themselves may use that room.
+        budget.checking();
+        assert!(budget.ask(Job::Check, check).is_ok());
+    }
+}

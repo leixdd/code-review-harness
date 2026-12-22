@@ -14,6 +14,7 @@ import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { needs } from "../../shell/session.js";
 import { fallback, listen } from "./live.js";
+import { ceilingForm } from "./ceiling.js";
 import { modelsPerJob } from "./models-per-job.js";
 
 export function drawSettings(main) {
@@ -100,11 +101,13 @@ export function drawSettings(main) {
   const check = h("p", { id: "check-source" }, "");
 
   const jobs = modelsPerJob((s) => show(s));
+  const ceiling = ceilingForm((s) => show(s));
   let refreshes = 0; // the settings.changed refreshes asked for so far
 
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
     if (s.job_models) jobs.show(s.job_models);
+    if (s.ceiling) ceiling.show(s.ceiling);
     // A queue event carries the counts only: the model line keeps what the
     // settings answer said.
     if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`, s.models ? h("span", { class: "block muted" }, `Per job: ${s.models}.`) : "");
@@ -172,6 +175,7 @@ export function drawSettings(main) {
         error),
       h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), saved)),
       queue),
+    ceiling.el,
     h("form", { class: "card", onsubmit: saveSources },
       h("h2", {}, "Known vulnerabilities"),
       h("p", { class: "help" }, "When a change adds or updates a package in Cargo.lock, package-lock.json or requirements.txt, it is looked up in these sources; no model is used. A source that cannot be reached makes the review incomplete."),

@@ -61,7 +61,8 @@ fn to_request(state: &ReviewerState, checked: Checked, guidelines: Option<String
 pub async fn estimate(State(state): AppState, ApiJson(new): ApiJson<NewReview>) -> Result<Json<serde_json::Value>, ApiError> {
     let (checked, guidelines, checks) = model::check(&new).map_err(ApiError::bad_request)?;
     let request = to_request(&state, checked, guidelines, checks)?;
-    let config = state.config.clone();
+    // With the models and the ceilings a review started now would have.
+    let config = super::job_models::config_with_saved(&state, false).await.map_err(ApiError::bad_request)?;
     let (estimate, used) = tokio::task::spawn_blocking(move || pipeline::estimate(&request, &config))
         .await
         .map_err(|e| ApiError::internal("estimating", e))?
@@ -128,17 +129,41 @@ async fn done(state: &ReviewerState, row: db::ReviewRow) -> ReviewJson {
         eprintln!("review {}: reading its merge check failed: {e}", row.id);
         None
     });
-    let mut review = ReviewJson::from_row(row, true);
+    let rest = rest_now(&state.pool, &row).await.unwrap_or_else(|e| {
+        eprintln!("review {}: reading whether its rest can be reviewed failed: {e}", row.id);
+        Some("Whether the rest can be reviewed could not be read.".into())
+    });
+    with_rest(ReviewJson::from_row(row, true), check, rest)
+}
+
+fn with_rest(mut review: ReviewJson, check: Option<serde_json::Value>, why_not: Option<String>) -> ReviewJson {
     review.check = check;
+    if let Some(c) = review.ceiling.as_mut().filter(|c| !c.not_reviewed.is_empty()) {
+        (c.can_review_rest, c.why_not) = (why_not.is_none(), why_not);
+    }
     review
+}
+
+/// Why the rest of this review cannot be reviewed now; `None`: it can.
+async fn rest_now(pool: &sqlx::PgPool, row: &db::ReviewRow) -> sqlx::Result<Option<String>> {
+    if let Err(why) = model::check_rest(row) {
+        return Ok(Some(why.into()));
+    }
+    let (Some(repository), Some(number)) = (row.repository_id, row.pr_number) else { return Ok(None) };
+    let (newest, busy) = db::newest_done(pool, repository, number).await?;
+    if busy {
+        return Ok(Some(model::IN_FLIGHT.into()));
+    }
+    // The head is the queue's to compare: here only which review is newest.
+    let head = row.head_sha.clone().unwrap_or_default();
+    Ok(model::rest_from(newest.map(|id| (id, row.head_sha.clone())), row.id, &head).err())
 }
 
 /// One review alone: with its findings and its merge check.
 pub(super) async fn whole(state: &ReviewerState, row: db::ReviewRow) -> Result<ReviewJson, ApiError> {
     let check = check::json(&state.pool, &row).await?;
-    let mut review = ReviewJson::from_row(row, true);
-    review.check = check;
-    Ok(review)
+    let rest = rest_now(&state.pool, &row).await?;
+    Ok(with_rest(ReviewJson::from_row(row, true), check, rest))
 }
 
 async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>, ApiError> {
@@ -170,6 +195,7 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
         "check_source": pipeline::describe_checks(state_config),
         "models": pipeline::combination(state_config),
         "job_models": jobs,
+        "ceiling": model::ceilings_json(state.config.ceiling, db::ceiling(&state.pool).await?, pipeline::is_priced(state_config)),
     })))
 }
 
@@ -211,6 +237,7 @@ pub async fn update_settings(State(state): AppState, note: Note, ApiJson(new): A
         }
         None => None,
     };
+    db::set_ceiling(&mut tx, change.max_cost, change.max_input_tokens).await?;
     let (limit, sources) = db::change_settings(&mut tx, change.max_concurrent_reviews, change.vulnerability_sources.as_deref(), jobs.as_ref()).await?;
     tx.commit().await?;
     note.happened();
@@ -388,20 +415,39 @@ pub async fn review_pull(State(state): AppState, note: Note, Path((id, number)):
     if new.full != Some(true) {
         queued = queued.following();
     }
+    start_pull(&state, &note, &row, queued, "").await
+}
+
+/// `POST /api/reviews/{id}/rest`: the files this review's ceiling left out,
+/// under a new ceiling (the one in force now), at the same commit.
+pub async fn review_rest(State(state): AppState, note: Note, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    let cut = find(&state, &id).await?;
+    model::check_rest(&cut).map_err(|why| ApiError::new(StatusCode::CONFLICT, why))?;
+    let gone = || ApiError::new(StatusCode::CONFLICT, "The repository was removed, so its pull request cannot be reviewed.");
+    let row = db::get_repository(&state.pool, cut.repository_id.ok_or_else(gone)?).await?.ok_or_else(gone)?;
+    let (name, number) = (row.full_name.clone(), cut.request.0.pull_number.unwrap_or_default());
+    let pull = on_host(&state, "reading the pull request", move |host| host.pull(&name, number)).await?.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let mut queued = model::queue_pull(&row, &pull, Trigger::Manual, cut.request.0.guidelines.clone(), cut.request.0.checks);
+    queued.rest_of = Some(cut.id);
+    start_pull(&state, &note, &row, queued, &format!(", the files review {} left out", cut.id)).await
+}
+
+/// Queues a review of a pull request a person asked for.
+async fn start_pull(state: &Arc<ReviewerState>, note: &Note, row: &db::RepositoryRow, queued: model::QueuedPull, what: &str) -> Result<(StatusCode, Json<ReviewJson>), ApiError> {
     let review = match db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await? {
         db::Queued::Inserted(review) => *review,
         db::Queued::InFlight => return Err(ApiError::new(StatusCode::CONFLICT, model::IN_FLIGHT)),
         db::Queued::NothingNew(why) => return Err(ApiError::new(StatusCode::CONFLICT, why)),
     };
     note.target(format!("review {}", review.id));
-    note.detail(format!("{} #{number}", row.full_name));
-    check::queued(&state, &review, row.rules.0.fail_check_at).await;
+    note.detail(format!("{} #{}{what}", row.full_name, queued.number));
+    check::queued(state, &review, row.rules.0.fail_check_at).await;
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
     notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), review.follows).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
-    Ok((StatusCode::CREATED, Json(done(&state, review).await)))
+    Ok((StatusCode::CREATED, Json(done(state, review).await)))
 }
 
 /// `GET /api/repositories/{id}/pulls/{number}/reviews`: every review of

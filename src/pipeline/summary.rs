@@ -142,6 +142,7 @@ impl<'s> Running<'s> {
         usage.tool(TOOL).add(&used);
         match result {
             Ok(s) => ChangeSummary { since: self.since, ..s },
+            Err(e) if super::budget::refused(&e) => ChangeSummary::failed(&e.to_string(), "its call was not made".into(), self.since),
             Err(e) if e.is::<GivenUp>() => {
                 eprintln!("  the summary of the change was not ready: its call was given up");
                 ChangeSummary::failed("it was not ready in time", if limit.is_zero() { "its call was given up: no request of the review was answered".into() } else { format!("its call was given up {} s after the rest of the review was done", limit.as_secs_f32()) }, self.since)

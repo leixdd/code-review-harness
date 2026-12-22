@@ -1,0 +1,60 @@
+---
+status: accepted
+date: 2026-12-22
+decision-makers: the brief of backlog B-06 (a ceiling in dollars or input tokens, planned from the estimate with a running total as second guard, plain rules of risk, everything left out listed, the rest reviewed on request), implementer (the rest, not yet reviewed by the owner)
+---
+
+# A ceiling per review, spent on the riskiest files first, that never reads as complete
+
+## Context and Problem Statement
+
+A very large pull request was reviewed in full, at whatever it cost (backlog B-06). A limit is simple; the danger is what it hides: a review of a third of the files that looks like a review, or a change that pushes its own bad file out of sight by being large.
+
+## Considered Options
+
+What is limited: the number of files or lines; dollars; tokens; dollars or tokens, by what the provider has.
+
+Which files: the diff's order; a model's judgement; plain rules on paths and facts.
+
+When it is reached: stop in the middle; choose beforehand from the estimate; both.
+
+What the status is: complete with a notice; a status of its own; incomplete.
+
+The files left out: review everything again without a ceiling; review only them, as a continuation.
+
+## Decision Outcome
+
+From the brief: US dollars where the review has a known price and input tokens otherwise; a server default, a repository's own and CLI flags, off possible; every model call counted; the files chosen before the first call, and a running total after which no new call starts; a finding whose check did not fit posted as unchecked, never dropped, never confirmed; plain, deterministic rules of risk on paths and facts we compute; what was left out always listed; the free checks on every file; a cut review never clean, never a green merge check, never retried in a loop; the rest on request; left-out files not forgotten by follow-ups.
+
+Decided by the implementer, not yet reviewed by the owner:
+
+- **One of the two holds, never both.** A review on the API has only the dollar ceiling, one on a login only the token ceiling. The CLI refuses one that cannot hold the review back rather than ignore it. A job on a login beside a priced review costs nothing and counts nothing; in tokens every call counts, the decision model's too.
+- **The server's default is $1.00, or 1,000,000 input tokens; the CLI's is off.** Usual changes cost cents: with the default model about $0.007 a request, so $1.00 is about 140 requests of 24,000 characters of diff, and with a model at $3 and $15 per million about 14. A million tokens is about 30 to 100 requests, by how much context they carry. So the default is felt only by a change nobody reads whole anyway, or on an expensive model. On the CLI a person sees the estimate and is there to stop it.
+- **0 is off; empty is "not said here".** A repository's own goes over the environment's, which goes over the Settings page's, which goes over the default.
+- **The points of risk** are in `src/tools/split_diff/README.md`. The order is used whenever a ceiling is in force, also when everything fits, so a change that grows by one file is not reviewed in another way.
+- **A file is reviewed whole or left out.** From the riskiest on, a file is taken when every request with a part of it fits; one too large is left out and the next is tried, so a huge generated-looking file does not use up the rest. Each request counts with what its reply and the second looks at 4 findings are expected to use; the summary of the change comes off first.
+- **The running total holds what calls under way are expected to use**, so parallel calls cannot all pass at once. What can still go over is what the calls already under way use beyond the estimate. A call with no reply counts nothing, as in the review's cost. A refused call is not counted as failed and not asked again; the files of a refused request are left out like the others.
+- **A cut review is `incomplete`**, not a new status: everything that already treats an incomplete review with care does so here. The files are kept apart in `Review.cut`, not in `skipped`. When only second looks did not fit the status stays, since every file was read, and it is said.
+- **Never retried by itself:** automatic review takes each pull request once and follows up only on a new head, and neither looks at the status.
+- **Review the rest is a continuation**, not "everything again": a review row of its own that follows the cut one at the same head. It sees the whole diff for the free checks, sends the model only the files left out (and any that failed), carries the first part's findings as a follow-up does, and has a ceiling of its own, the one in force then. Only the newest finished review of a pull request can be continued, and only while the head is the same; after new commits those are reviewed first and the files stay listed, with the button, on that review. When it covers them all, the two count as one whole review of that head.
+- **A reviewer may review the rest, but not lift the ceiling**: that is an admin's, in Settings or the repository's rules. The rest therefore takes several presses for a very large change; each is a person's choice to spend again.
+- **Only for pull requests.** A checkout or a pasted diff has no head that can be compared; the page says what to do instead.
+- **Files left out stay listed** by every later follow-up under the name they have then, without those deleted, until they are reviewed or the whole pull request is. A file whose new lines a follow-up reviewed is still listed: the rest of its change was not read.
+- **The estimate route uses the saved models and ceilings**, as a review started then would. Before, it used only the environment's.
+- **The evaluation set has no ceiling**, whatever the environment says, so its requests are byte for byte as before.
+
+### Consequences
+
+- Good: no review costs much more than somebody chose, and what was not read is said in every place the review is.
+- Good: nothing written in a change moves a file down the list.
+- Bad: part of a ceiling usually stays unused. Room is kept for replies and checks that often do not come; what fits is not worked out again from what was really used. The review says how much it used.
+- Bad: rules on names are coarse. A dangerous change in `src/util.ts` comes after a harmless one in `src/auth/`. A change can also add many risky-looking files to use the ceiling up: it cannot hide that, but somebody has to press the button.
+- Bad: a merge check that is required now blocks a very large pull request until the rest is reviewed or an admin passes it.
+
+## More Information
+
+**What a login adds to a request.** Claude Code sends instructions of its own with every call. On the 23 cases of the stored evaluation run (2026-12-21, Sonnet) that took one request each, the tool counted 1,873 to 2,646 input tokens more than our estimate (characters divided by 4), 2,156 on average. `LOGIN_CALL_TOKENS` is 2,650, the most of them. It covers what four characters to a token misses too. OpenCode was not measured.
+
+REALRUN
+
+Backlog B-06. Decisions 0029 (follow-ups), 0030 (the month's budget, which is another limit: it pauses automatic reviews), 0032 (a model per job), 0034 (a repository's rules), 0037 (the merge check), 0038 (the summary). Revisit the defaults, the points and the 4 findings a request after some weeks of use.

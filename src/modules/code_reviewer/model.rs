@@ -9,9 +9,10 @@ use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
 use crate::shared::globs::{self, Globs};
+use crate::shared::ceiling::{self, Ceiling, RankedFile};
 use crate::shared::merge_check;
 use crate::shared::change_summary::{ChangeSummary, Note, SummaryLine, WRITTEN_BY};
-use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, HeldFinding, PointLabel, PullRequest, Review, ReviewRules, Severity, Status, StillOpen};
+use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, HeldFinding, PointLabel, PullRequest, Rest, Review, ReviewRules, Severity, Status, StillOpen};
 use crate::tools::calibrate_checks;
 use crate::tools::score_review::EvalReport;
 use crate::shared::vulns;
@@ -202,6 +203,12 @@ pub struct ReviewJson {
     /// covered (it reviews the commits since); null for a first review.
     pub follows: Option<Uuid>,
     pub since_sha: Option<String>,
+    /// It reviews the files the review it follows left out, at the same
+    /// commit (`since_sha`).
+    pub rest: bool,
+    /// What a ceiling cut, in words, and the files still not reviewed (one
+    /// review alone); null when nothing was cut.
+    pub ceiling: Option<CeilingJson>,
     /// The merge check of the commit reviewed (`check::json`): one review
     /// alone; null in the list, and when the check was off.
     pub check: Option<serde_json::Value>,
@@ -214,6 +221,47 @@ pub struct HeldJson {
     pub why: String,
     /// A person ticked it when posting by hand.
     pub posted_by_hand: bool,
+}
+
+/// What a ceiling cut from a review, or from one before it and nothing has
+/// reviewed since (decision 0041).
+#[derive(Debug, Serialize)]
+pub struct CeilingJson {
+    /// "Reviewed 40 of 120 files: the ceiling of $0.50 was reached."; null
+    /// when this review itself was not cut.
+    pub line: Option<String>,
+    pub detail: Option<String>,
+    /// The files still not reviewed, riskiest first, each with why it comes
+    /// where it does.
+    pub not_reviewed: Vec<RankedFile>,
+    /// Whether `POST /api/reviews/{id}/rest` would review them now, and why
+    /// not, in a sentence (whether the pull request has new commits is seen
+    /// only when it is asked).
+    pub can_review_rest: bool,
+    pub why_not: Option<String>,
+}
+
+impl CeilingJson {
+    fn of(r: &Review) -> Option<CeilingJson> {
+        let not_reviewed: Vec<RankedFile> = r.not_yet_reviewed().into_iter().cloned().collect();
+        (r.cut.is_some() || !not_reviewed.is_empty()).then(|| CeilingJson { line: r.cut.as_ref().map(|c| c.line()), detail: r.cut.as_ref().map(|c| c.detail()), not_reviewed, can_review_rest: false, why_not: None })
+    }
+}
+
+/// The ceilings as `GET /api/settings` gives them: those in force and where
+/// each is from, the Settings page's own, and the defaults.
+pub fn ceilings_json(env: Ceiling, saved: Ceiling, priced: bool) -> serde_json::Value {
+    let now = env.over(saved).over(Ceiling::SERVER);
+    let from = |env: bool, saved: bool| if env { "env" } else if saved { "saved" } else { "default" };
+    serde_json::json!({
+        "in_force": now,
+        "from": { "max_cost": from(env.max_cost.is_some(), saved.max_cost.is_some()), "max_input_tokens": from(env.max_input_tokens.is_some(), saved.max_input_tokens.is_some()) },
+        "saved": saved,
+        "default": Ceiling::SERVER,
+        // Which of the two holds for reviews started now, by the review's model.
+        "applies": if priced { "max_cost" } else { "max_input_tokens" },
+        "line": now.limit(priced).map_or("No ceiling for a review.".to_string(), |l| format!("A review may use up to {l}.")),
+    })
 }
 
 /// The summary of a change as the page and an API client show it: the
@@ -344,6 +392,8 @@ impl ReviewJson {
             check: None,
             follows: row.follows,
             since_sha: row.since_sha.clone(),
+            rest: row.rest,
+            ceiling: review.iter().filter(|_| full).find_map(CeilingJson::of),
             headline: review.as_ref().map(Review::headline),
             actual_usd: usage.as_ref().and_then(actual_usd),
             provider: usage.as_ref().map(|u| u.provider.clone()),
@@ -398,7 +448,7 @@ impl RepositorySettings {
             .collect();
         if let Some(r) = &self.rules {
             // Taken apart whole: a rule left out here does not compile.
-            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary } = r;
+            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, max_cost, max_input_tokens } = r;
             let given = [
                 ("base_branches", base_branches.is_some()),
                 ("skip_drafts", skip_drafts.is_some()),
@@ -407,6 +457,8 @@ impl RepositorySettings {
                 ("min_severity", min_severity.is_some()),
                 ("fail_check_at", fail_check_at.is_some()),
                 ("summary", summary.is_some()),
+                ("max_cost", max_cost.is_some()),
+                ("max_input_tokens", max_input_tokens.is_some()),
             ];
             let names: Vec<&str> = given.into_iter().filter(|(_, g)| *g).map(|(n, _)| n).collect();
             parts.push(format!("rules: {}", names.join(", ")));
@@ -431,11 +483,35 @@ pub struct RulesChange {
     pub fail_check_at: Option<Option<String>>,
     /// Whether each review adds a summary of the change (decision 0038).
     pub summary: Option<bool>,
+    /// Its own ceilings for a review (decision 0041): absent: kept; `null`:
+    /// the server's; 0: none; else US dollars, or input tokens.
+    #[serde(deserialize_with = "given_or_null")]
+    pub max_cost: Option<Option<f64>>,
+    #[serde(deserialize_with = "given_or_null")]
+    pub max_input_tokens: Option<Option<f64>>,
 }
 
-fn given_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
+fn given_or_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
+
+/// The two ceilings as given, checked. Each error is a sentence.
+fn check_ceilings(max_cost: Option<Option<f64>>, max_input_tokens: Option<Option<f64>>) -> Result<(CheckedCost, CheckedTokens), String> {
+    let cost = match max_cost {
+        Some(Some(c)) => Some(Some(ceiling::check_cost(c, "The ceiling for a review (max_cost)")?)),
+        other => other,
+    };
+    let tokens = match max_input_tokens {
+        // Whole numbers only; anything else is out of range, with the sentence.
+        Some(Some(t)) => Some(Some(ceiling::check_tokens(if t >= 0.0 && t.fract() == 0.0 && t < 1e15 { t as u64 } else { u64::MAX }, "The ceiling on a login (max_input_tokens)")?)),
+        Some(None) => Some(None),
+        None => None,
+    };
+    Ok((cost, tokens))
+}
+
+type CheckedCost = Option<Option<f64>>;
+type CheckedTokens = Option<Option<u64>>;
 
 /// A change of the rules, checked: the patterns trimmed, without blanks or
 /// repeats.
@@ -448,6 +524,8 @@ pub struct CheckedRules {
     pub min_severity: Option<Option<Severity>>,
     pub fail_check_at: Option<Option<Severity>>,
     pub summary: Option<bool>,
+    pub max_cost: CheckedCost,
+    pub max_input_tokens: CheckedTokens,
 }
 
 /// The rules given, checked whole before anything is written. Each error
@@ -472,6 +550,7 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
             Some(Some(known.ok_or_else(|| format!("The merge check cannot fail at \"{}\": give {names}, or null to switch it off.", s.chars().take(40).collect::<String>()))?))
         }
     };
+    let (max_cost, max_input_tokens) = check_ceilings(c.max_cost, c.max_input_tokens)?;
     let checked = CheckedRules {
         base_branches: list(&c.base_branches, globs::Kind::Branch, "base branch")?,
         skip_drafts: c.skip_drafts,
@@ -480,9 +559,11 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
         min_severity,
         fail_check_at,
         summary: c.summary,
+        max_cost,
+        max_input_tokens,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, max_cost, max_input_tokens.".into());
     }
     Ok(checked)
 }
@@ -647,6 +728,8 @@ pub struct QueuedPull {
     /// if there is one: chosen when it is queued, under the queue's lock
     /// (`db::insert_pull`, `follow_from`).
     pub follow: bool,
+    /// Instead: the files this finished review left out (`rest_from`).
+    pub rest_of: Option<Uuid>,
 }
 
 impl QueuedPull {
@@ -676,6 +759,7 @@ pub fn queue_pull(repository: &RepositoryRow, pull: &PullRequest, trigger: Trigg
         trigger,
         post: repository.auto_post,
         follow: false,
+        rest_of: None,
     }
 }
 
@@ -703,6 +787,8 @@ pub fn pull_review_json(r: &super::db::PullReviewRow) -> serde_json::Value {
         "head_sha": r.head_sha,
         "follows": r.follows,
         "since_sha": r.since_sha,
+        "rest": r.rest,
+        "not_reviewed": review.map_or(0, |v| v.not_yet_reviewed().len()),
         "headline": review.map(Review::headline),
         "follow_up_counts": follow_up_counts,
         "post": r.post,
@@ -842,8 +928,65 @@ pub fn unposted_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
 
 /// Whether part of the pull request was still not reviewed after `review`:
 /// it was incomplete, or followed one that was without reviewing it whole.
+/// The files a ceiling left out are not meant: they are known by name
+/// (`Review::not_yet_reviewed`).
 pub fn left_unreviewed(review: &Review) -> bool {
-    review.status == Status::Incomplete || review.follow_up.as_ref().is_some_and(|u| u.earlier_incomplete)
+    let only_cut = review.cut.as_ref().is_some_and(|c| !c.left_out.is_empty()) && review.skipped.iter().all(|s| s.by_design);
+    (review.status == Status::Incomplete && !only_cut) || left_before(review)
+}
+
+/// Whether a review before `review` left part unreviewed that it did not
+/// cover: what a review of its rest does not cover either.
+pub fn left_before(review: &Review) -> bool {
+    review.follow_up.as_ref().is_some_and(|u| u.earlier_incomplete)
+}
+
+/// What a review of the rest of `review` covers: the files left out, and
+/// those it could not review for another reason.
+pub fn rest_of(review: &Review) -> Rest {
+    let mut files: Vec<String> = review.not_yet_reviewed().into_iter().map(|f| f.file.clone()).collect();
+    for s in review.skipped.iter().filter(|s| !s.by_design) {
+        if !files.contains(&s.file) {
+            files.push(s.file.clone());
+        }
+    }
+    let here = review.files_reviewed.len() as u32;
+    let before = match &review.follow_up {
+        None => here,
+        Some(u) if u.whole.is_some() => here,
+        Some(u) => u.rest.as_ref().filter(|r| r.before > 0).map_or(0, |r| r.before + here),
+    };
+    Rest { files, before }
+}
+
+/// Why the rest of this review cannot be reviewed, in a sentence, as far as
+/// its own row says; the queue has the last word (`rest_from`).
+pub fn check_rest(row: &ReviewRow) -> Result<(), &'static str> {
+    if row.request.0.pull_repo.is_none() {
+        return Err("Only the rest of a pull request's review can be reviewed by itself. For a checkout or a pasted diff, an admin raises the ceiling in Settings, or you review the files left out as a diff of their own.");
+    }
+    if row.status != "done" {
+        return Err("This review is not finished, so there is no rest of it to review yet.");
+    }
+    if row.result.as_ref().is_none_or(|r| r.0.not_yet_reviewed().is_empty()) {
+        return Err("This review left no file out, so there is no rest to review.");
+    }
+    if row.repository_id.is_none() {
+        return Err("The repository was removed, so its pull request cannot be reviewed.");
+    }
+    Ok(())
+}
+
+/// What a review of the rest of `of` follows, chosen under the queue's
+/// lock: `of` itself, when it is still the newest finished review of its
+/// pull request (`latest`) and the pull request is still at its head.
+pub fn rest_from(latest: Option<(Uuid, Option<String>)>, of: Uuid, head: &str) -> Result<(Uuid, String), String> {
+    match latest {
+        Some((id, _)) if id != of => Err("A newer review of this pull request finished: review the rest from that one, which lists what is still not reviewed.".into()),
+        Some((id, Some(covered))) if commit_id(&covered) && covered == head => Ok((id, covered)),
+        Some((_, Some(_))) => Err("The pull request has new commits since this review. Review those first (Review again); the files left out stay listed there, with their own button.".into()),
+        _ => Err("This review does not say which commit it covered, so its rest cannot be reviewed.".into()),
+    }
 }
 
 /// The longest reason for passing a check by hand.
@@ -933,6 +1076,12 @@ pub struct NewSettings {
     /// back to the environment's values and the defaults. Checked by
     /// `check_job_models` against the server's environment.
     pub job_models: Option<serde_json::Value>,
+    /// What one review may use (decision 0041): US dollars, and input
+    /// tokens for a review on a login; 0: no ceiling; `null`: the default.
+    #[serde(default, deserialize_with = "given_or_null")]
+    pub max_cost: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "given_or_null")]
+    pub max_input_tokens: Option<Option<f64>>,
 }
 
 /// What a change of the settings touches, in words for the audit log.
@@ -947,6 +1096,14 @@ pub fn settings_changed(new: &NewSettings) -> String {
     if let Some(jobs) = new.job_models.as_ref().and_then(|v| v.as_object()) {
         parts.push(format!("models of {}", jobs.keys().cloned().collect::<Vec<_>>().join(", ")));
     }
+    for (what, given) in [("ceiling per review in US dollars", new.max_cost), ("ceiling per review in input tokens", new.max_input_tokens)] {
+        match given {
+            Some(Some(0.0)) => parts.push(format!("{what}: none")),
+            Some(Some(v)) => parts.push(format!("{what}: {v}")),
+            Some(None) => parts.push(format!("{what}: the default")),
+            None => {}
+        }
+    }
     parts.join("; ")
 }
 
@@ -955,6 +1112,8 @@ pub fn settings_changed(new: &NewSettings) -> String {
 pub struct SettingsChange {
     pub max_concurrent_reviews: Option<i32>,
     pub vulnerability_sources: Option<Vec<String>>,
+    pub max_cost: CheckedCost,
+    pub max_input_tokens: CheckedTokens,
 }
 
 /// The stored models per job (`settings.job_models`) as the pipeline takes
@@ -1053,8 +1212,9 @@ pub fn check_vulnerability_sources(v: &serde_json::Value) -> Result<Vec<String>,
 
 /// A settings change: each key given is checked; at least one is needed.
 pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String> {
-    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() && new.job_models.is_none() {
-        return Err("Give max_concurrent_reviews, vulnerability_sources or job_models to change.".into());
+    let ceilings = new.max_cost.is_some() || new.max_input_tokens.is_some();
+    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() && new.job_models.is_none() && !ceilings {
+        return Err("Give max_concurrent_reviews, vulnerability_sources, job_models, max_cost or max_input_tokens to change.".into());
     }
     // The models per job are checked against the server's environment and
     // the stored jobs (`check_job_models`, in the same transaction as the
@@ -1063,7 +1223,10 @@ pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String
         let names: Vec<&str> = Job::ALL.iter().map(|j| j.name()).collect();
         return Err(format!("job_models must be an object keyed by job ({}), each a model or null.", names.join(", ")));
     }
+    let (max_cost, max_input_tokens) = check_ceilings(new.max_cost, new.max_input_tokens)?;
     Ok(SettingsChange {
+        max_cost,
+        max_input_tokens,
         max_concurrent_reviews: new.max_concurrent_reviews.as_ref().map(|_| check_concurrency(new)).transpose()?,
         vulnerability_sources: new.vulnerability_sources.as_ref().map(check_vulnerability_sources).transpose()?,
     })
@@ -1577,6 +1740,7 @@ mod tests {
             post_error: None,
             follows: None,
             since_sha: None,
+            rest: false,
         }
     }
 
@@ -1592,6 +1756,66 @@ mod tests {
         assert_eq!(follow_from(Some((id, None)), &b), Ok(None));
         assert_eq!(follow_from(Some((id, Some("-x".into()))), &b), Ok(None));
         assert_eq!(follow_from(Some((id, Some("aaaaaaa".into()))), &b), Ok(None));
+    }
+
+    #[test]
+    fn the_rest_of_a_review_is_the_files_left_out_and_follows_only_the_newest_at_the_same_head() {
+        use serde_json::json;
+        let of = |v: serde_json::Value| {
+            let mut all = json!({"status": "incomplete", "scope": "s", "files_reviewed": ["a.rs", "b.rs"], "skipped": [], "dropped": 0, "checked": true, "findings": [],
+                "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null}});
+            all.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            serde_json::from_value::<Review>(all).unwrap()
+        };
+        let cut = json!({"limit": {"usd": 0.5}, "used": 0.4, "files": 4, "reviewed": 2, "taken": [], "left_out": [{"file": "c.md", "why": "documentation"}], "unchecked": 0});
+        let first = of(json!({"cut": cut}));
+        // Known by name, so not "part unreviewed, which one is not known".
+        assert!(!left_unreviewed(&first));
+        assert_eq!(rest_of(&first), Rest { files: vec!["c.md".into()], before: 2 });
+        // A batch that failed as well is reviewed with the rest.
+        let failed = of(json!({"cut": cut, "skipped": [{"file": "d.rs", "reason": "failed", "by_design": false}, {"file": "x.lock", "reason": "a lock file", "by_design": true}]}));
+        assert!(left_unreviewed(&failed));
+        assert_eq!(rest_of(&failed).files, ["c.md", "d.rs"]);
+        // A rest cut again adds up; after a follow-up of new commits the whole is not known.
+        let up = |v: serde_json::Value| {
+            let mut all = json!({"since": "a", "head": "b", "already_reported": [], "lines_changed": [], "earlier": 0});
+            all.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            all
+        };
+        assert_eq!(rest_of(&of(json!({"cut": cut, "follow_up": up(json!({"rest": {"files": ["b.rs", "c.md"], "before": 3}}))}))).before, 5);
+        let later = of(json!({"status": "complete", "follow_up": up(json!({"not_reviewed": [{"file": "c.md", "why": "documentation"}]}))}));
+        assert_eq!((rest_of(&later), left_unreviewed(&later)), (Rest { files: vec!["c.md".into()], before: 0 }, false));
+
+        let (a, b, id) = (sha("a"), sha("b"), Uuid::from_u128(7));
+        assert_eq!(rest_from(Some((id, Some(a.clone()))), id, &a), Ok((id, a.clone())));
+        assert!(rest_from(Some((Uuid::from_u128(8), Some(a.clone()))), id, &a).unwrap_err().contains("newer review"));
+        assert!(rest_from(Some((id, Some(a.clone()))), id, &b).unwrap_err().contains("new commits"));
+        assert!(rest_from(Some((id, None)), id, &b).is_err() && rest_from(None, id, &b).is_err());
+
+        let mut row = done_row(Some(&a));
+        assert!(check_rest(&row).unwrap_err().starts_with("Only the rest of a pull request's"));
+        row.request.0.pull_repo = Some("ann/shop".into());
+        assert!(check_rest(&row).unwrap_err().contains("no file out"));
+        row.result = Some(sqlx::types::Json(first));
+        assert_eq!(check_rest(&row), Ok(()));
+        assert!(check_rest(&ReviewRow { status: "running".into(), ..row }).is_err());
+    }
+
+    #[test]
+    fn a_ceiling_is_checked_and_what_is_in_force_says_where_it_is_from() {
+        use serde_json::json;
+        let change = |v: serde_json::Value| check_settings_change(&serde_json::from_value(v).unwrap());
+        let ok = change(json!({"max_cost": 0.5, "max_input_tokens": null})).unwrap();
+        assert_eq!((ok.max_cost, ok.max_input_tokens), (Some(Some(0.5)), Some(None)));
+        assert_eq!(change(json!({"max_cost": 0})).unwrap().max_cost, Some(Some(0.0)));
+        for bad in [json!({"max_cost": -1}), json!({"max_cost": 10001}), json!({"max_input_tokens": 10}), json!({"max_input_tokens": 1500.5}), json!({"max_input_tokens": -5})] {
+            assert!(change(bad.clone()).unwrap_err().contains("ceiling"), "{bad}");
+        }
+        let env = Ceiling { max_cost: Some(2.0), max_input_tokens: None };
+        let saved = Ceiling { max_cost: Some(0.5), max_input_tokens: Some(0) };
+        let v = ceilings_json(env, saved, true);
+        assert_eq!((&v["in_force"]["max_cost"], &v["from"]["max_cost"], &v["from"]["max_input_tokens"]), (&json!(2.0), &json!("env"), &json!("saved")));
+        assert_eq!((v["line"].as_str(), ceilings_json(env, saved, false)["line"].as_str()), (Some("A review may use up to $2.00."), Some("No ceiling for a review.")));
     }
 
     #[test]
@@ -1654,6 +1878,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            cut: None,
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();
@@ -1763,15 +1988,15 @@ mod tests {
     fn a_settings_change_checks_only_the_keys_given() {
         use serde_json::json;
         let change = |v: serde_json::Value| check_settings_change(&serde_json::from_value(v).unwrap());
-        assert_eq!(change(json!({"max_concurrent_reviews": 4})), Ok(SettingsChange { max_concurrent_reviews: Some(4), vulnerability_sources: None }));
-        assert_eq!(change(json!({"vulnerability_sources": ["kev", "osv"]})), Ok(SettingsChange { max_concurrent_reviews: None, vulnerability_sources: Some(vec!["osv".into(), "kev".into()]) }));
+        assert_eq!(change(json!({"max_concurrent_reviews": 4})), Ok(SettingsChange { max_concurrent_reviews: Some(4), ..SettingsChange::default() }));
+        assert_eq!(change(json!({"vulnerability_sources": ["kev", "osv"]})), Ok(SettingsChange { vulnerability_sources: Some(vec!["osv".into(), "kev".into()]), ..SettingsChange::default() }));
         assert_eq!(change(json!({"vulnerability_sources": []})).unwrap().vulnerability_sources, Some(vec![]));
         assert_eq!(change(json!({"vulnerability_sources": ["osv", "nvd"]})).unwrap_err(), "\"nvd\" is not a known vulnerability source; the known ones are osv, kev.");
         for bad in [json!("osv,kev"), json!([1]), json!(true), json!({"osv": true})] {
             assert!(change(json!({ "vulnerability_sources": bad })).unwrap_err().starts_with("Vulnerability sources must be a list of source ids (osv, kev)"), "{bad}");
         }
         assert!(change(json!({"max_concurrent_reviews": 0, "vulnerability_sources": ["osv"]})).unwrap_err().contains("1 to 16"));
-        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews, vulnerability_sources or job_models to change.");
+        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews, vulnerability_sources, job_models, max_cost or max_input_tokens to change.");
     }
 
     fn draft() -> Draft {

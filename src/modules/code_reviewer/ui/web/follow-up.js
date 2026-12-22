@@ -39,6 +39,7 @@ function reviewLink(id, text) {
 export function followUpLine(follow, findings) {
   const kept = findings.filter((f) => !rejected(f));
   const before = kept.filter((f) => already(follow, f)).length;
+  if (follow.rest) return `${plural(kept.length - before, "new finding", "new findings")}, ${before} already reported (not repeated).`;
   const what = follow.whole
     ? `Follow-up of ${short(follow.head)}, reviewed whole: ${follow.whole}`
     : `Follow-up of the commits since ${short(follow.since)} (now ${short(follow.head)})`;
@@ -50,7 +51,7 @@ export function followUpLine(follow, findings) {
 export function followsCard(r) {
   const follow = r.review && r.review.follow_up;
   if (!r.follows && !follow) return null;
-  const lines = [h("p", {}, "Follow-up of ", reviewLink(r.follows, "the earlier review"),
+  const lines = [r.rest ? h("p", {}, "The rest of ", reviewLink(r.follows, "the earlier review"), `, at the same commit (${short(r.since_sha)}): the files its ceiling left out.`) : h("p", {}, "Follow-up of ", reviewLink(r.follows, "the earlier review"),
     r.since_sha ? `: the commits since ${short(r.since_sha)}` : "", ".")];
   if (follow) {
     lines.push(h("p", { class: follow.whole ? "notice" : "muted" }, followUpLine(follow, r.review.findings)));
@@ -94,7 +95,10 @@ export function reviewHistory(reviews) {
   return h("ol", { class: "review-history" }, reviews.map((v, i) => {
     const c = v.follow_up_counts && typeof v.follow_up_counts === "object" ? v.follow_up_counts : null;
     const at = v.head_sha ? ` at ${short(v.head_sha)}` : "";
-    const range = v.follows
+    const left = count(v.not_reviewed);
+    const range = v.rest
+      ? `the rest of it${at}`
+      : v.follows
       ? (c && c.whole ? `follow-up, whole again${at}` : `follow-up ${short(v.since_sha)}..${short(v.head_sha)}`)
       : i === 0 ? `first review${at}` : `whole review again${at}`;
     const counts = c ? `${count(c.new)} new, ${count(c.already_reported)} already reported, ${count(c.lines_changed)} with lines changed` : null;
@@ -103,6 +107,6 @@ export function reviewHistory(reviews) {
       reviewLink(v.id, range), " ", statusBadge(v.status),
       v.trigger === "auto" ? [" ", h("span", { class: "badge" }, "auto")] : null,
       posted ? [" ", posted] : null,
-      h("span", { class: "muted small block" }, when(v.created_at), counts ? ` · ${counts}` : ""));
+      h("span", { class: "muted small block" }, when(v.created_at), counts ? ` · ${counts}` : "", left ? ` · ${plural(left, "file", "files")} not reviewed` : ""));
   }));
 }

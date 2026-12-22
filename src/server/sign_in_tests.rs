@@ -103,10 +103,11 @@ async fn every_registered_route_is_declared_and_every_declared_one_registered() 
     assert_eq!(declared.difference(&routes).collect::<Vec<_>>(), Vec::<&(String, String)>::new(), "declared and not registered");
 }
 
-const REVIEWER_WRITES: [(&str, &str); 8] = [
+const REVIEWER_WRITES: [(&str, &str); 9] = [
     ("POST", "/estimates"),
     ("POST", "/reviews"),
     ("POST", "/reviews/{id}/post"),
+    ("POST", "/reviews/{id}/rest"),
     ("POST", "/reviews/{id}/check"),
     ("POST", "/repositories/{id}/pulls/{number}/reviews"),
     ("PUT", "/insights/reviews/{id}/findings/{finding}/feedback"),

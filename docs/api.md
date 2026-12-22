@@ -202,6 +202,8 @@ For a checkout, the estimate counts the context beyond the diff its review would
 
 `estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. When the checks will use the decision model, `estimate.checks_billed_usd` is what they are expected to be billed, a number on any route, also when `priced` is false and the other `*_usd` figures are 0 (the decision model is billed per call even on a login); it is absent otherwise. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
 
+`estimate.ceiling` (absent when no ceiling is in force; decision 0041) says beforehand what the server's ceiling would cut: `{"limit": {"usd": 0.5}, "expected": 0.47, "files": 120, "reviewed": 40, "left_out": [{"file": "docs/a.md", "why": "documentation"}], "line": "The ceiling of $0.50 would be reached: about 40 of 120 files would be reviewed, …"}`. `limit` is `{"usd": n}` or `{"input_tokens": n}`, `expected` in the same unit, `left_out` riskiest first and whole. The estimate uses the models saved on the Settings page, as a review started now would.
+
 The summary of the change (decision 0038) is not in this route's figures: only a repository's rules ask for one, and this route estimates no repository's pull request. The CLI's `--estimate --summary` counts its one request.
 
 `estimate.checks_by` says which model the checks are estimated for: `decision` or `chat`. An estimate stored before this field existed has no `checks_by`, and reads as `chat`. A decision check is estimated at about 650 input tokens, plus a provisional allowance for the checks that reason (15% of them, at 4.6 times the input), at `REVIEWER_CLASSIFIER_PRICE` with no output billed, and at most 2 attempts in `up_to_usd`.
@@ -291,6 +293,17 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
+`ceiling` (on `GET /api/reviews/{id}`; null in the list, and when every file was reviewed): what the review's ceiling cut, or an earlier review's and nothing has reviewed since (decision 0041).
+
+```json
+{"line": "Reviewed 40 of 120 files: the ceiling of $0.50 was reached.", "detail": "It used $0.47; …",
+ "not_reviewed": [{"file": "docs/a.md", "why": "documentation"}], "can_review_rest": true, "why_not": null}
+```
+
+`line` and `detail` are null when this review itself was not cut. `not_reviewed` is whole, riskiest first, each file with why it comes where it does. A review whose ceiling left a file out is `incomplete`, never clean, and the merge check is never `success` until the files are reviewed. When only second looks did not fit, `not_reviewed` is empty, `line` says how many, the status stays as it was, and each such finding has the verdict `not_checked` with that reason. `can_review_rest` and `why_not` (a sentence): whether the request below would review them now. `review.cut` has it as stored (`limit`, `used`, `files`, `reviewed`, `taken`, `left_out`, `unchecked`), and `review.follow_up.not_reviewed` the files an earlier review left out.
+
+`rest`: true for a review of the files the one it follows left out, at the same commit; its `review.follow_up.rest` is `{"files": [...], "before": 40}` (`before`: the files reviewed before it, 0 when that is not known).
+
 `change_summary` (on `GET /api/reviews/{id}`; null in the list and when none was asked for): the summary of the change (decision 0038).
 
 ```json
@@ -306,6 +319,14 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 `rules` (on `GET /api/reviews/{id}` and in the list): the repository's review rules in force when the review started, in words ("Review rules: automatic reviews only into main; drafts not reviewed automatically; findings below major not posted."); null when they were the defaults, when there were none, and for a review stored before them. `review.rules` has them whole. `held_back` (on `GET /api/reviews/{id}`; empty in the list): the findings held back from posting, each `{"finding_id": "f-4", "why": "…", "posted_by_hand": false}`: below the repository's minimum severity (decision 0034) or the same kind as one its team dismissed (decision 0035), which is the reason given when both hold; `review.held_back` has the `reason` as in the preview below. They are in `review.findings` like any other, and a follow-up does not count them as already reported unless they were posted by hand.
 
 `second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
+
+### `POST /api/reviews/{id}/rest`
+
+Role: reviewer.
+
+Reviews the files this review's ceiling left out (`ceiling.not_reviewed`), and any it could not review for another reason, at the same commit, under the ceiling in force now, a new one. Nothing already reviewed is asked again; the free checks (secrets, known vulnerabilities) run on the whole change again, and what an earlier review reported is labelled so and not posted twice. No summary of the change. When it covers them all, it is `complete` and stands for the whole pull request at that head, with what the first part found still counted by the merge check; when its own ceiling is reached, what is left is listed again. No body. Answers `201` with the new review (`rest: true`, `follows`: this one), posted when it finishes as the repository's `auto_post` says. For pull requests only.
+
+Errors, each with a sentence: 404; 409 when nothing was left out, the review is not finished or is not of a connected repository's pull request, a newer review of the pull request finished, one is queued or running, or the pull request has new commits (review those first: the files stay listed there); 400 when GitHub does not have the pull request.
 
 ### `GET /api/reviews/{id}/report`
 
@@ -385,6 +406,8 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
 
 `vulnerability_sources` are the sources the packages a change adds are looked up in for known vulnerabilities (empty: the check is off); `known_vulnerability_sources` lists every source this server knows, with a line on what it is and what it covers. A review uses the list as it is when the review starts.
 
+`ceiling` is what one review may use, every model call counted (decision 0041): `{"in_force": {"max_cost": 1.0, "max_input_tokens": 1000000}, "from": {"max_cost": "default", "max_input_tokens": "default"}, "saved": {"max_cost": null, "max_input_tokens": null}, "default": {…}, "applies": "max_cost", "line": "A review may use up to $1.00."}`. `max_cost` (US dollars) holds for a review whose model has a price per call, `max_input_tokens` for one on a command-line agent's login; `applies` names the one that holds now. 0 is no ceiling. `from` is `env`, `saved` or `default`. A repository's own (`rules`) goes over both.
+
 `provider` is `api`, `claude-cli` or `opencode-cli`; `model` is null when a command-line agent uses its own default; `model_source` says it in words. `check_with` is the model that takes the second look at each finding, `decision` or `chat`; `check_sent_to` is where the finding and the lines it points at are sent for it when that is not where the reviews already go: the decision endpoint's host; the check's own API's host (its base URL, else the API's) unless the review is on that API at the same host and port; or "the Claude Code login" (or OpenCode's) when the check has its own command-line agent and the review is not on it; null when the check runs where the review does; `check_source` says it in words. All of these are as a review started now would have them: the server's environment, the stored models per job, the defaults.
 
 `models` is every job's model in one line (`"review: api deepseek/deepseek-v4.1-flash (effort low) at api.novita.ai · check: decision autotrust/jev-27b-vl at api.novita.ai"`), and `job_models` says, per job, what is in force and where each value comes from (decision 0032):
@@ -424,7 +447,7 @@ More than `max_concurrent_reviews` wait in the queue, oldest first, and start as
 
 Role: admin.
 
-Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`; only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources and the models per job to the next review that starts (a running review keeps what it started with).
+Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`, and/or `{"max_cost": 0.5, "max_input_tokens": 500000}` (the ceilings for a review: from 0.001 to 10,000 US dollars, from 1,000 to 1,000,000,000 input tokens; 0: none; `null`: the default; one the environment sets is stored but not used); only the keys given change, all are checked first, and they are written together (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources, the ceilings and the models per job to the next review that starts (a running review keeps what it started with).
 
 `job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review or the summary job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` to this machine is taken only from the server's environment, never stored), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for, so a stored base URL can only name a place the server's environment already gave a key for: never a new host, nor an internal, loopback, link-local or metadata address the operator did not configure; `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, a job (the check; the summary, for `chat`) runs on the review's model with its effort and base URL, and one of these given with it is refused with a sentence, not ignored. A changed base URL receives the redacted diff and the findings.
 
@@ -455,7 +478,8 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
  "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
- "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null, "summary": false}}
+ "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null, "summary": false,
+           "max_cost": null, "max_input_tokens": null}}
 ```
 
 `rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
@@ -478,7 +502,7 @@ One repository. 404 when there is none.
 
 ### The merge check
 
-With `rules.fail_check_at` set (decision 0037), the server sets a commit status named `reviewer` on the head of each pull request it reviews: `pending` when the review is queued; then, on the head it covered, `success` (complete, nothing at or above the line), `failure` (something is) or `error` (the review failed, was incomplete, or followed an incomplete one without reviewing the whole again). Its link is the posted review, when there is one.
+With `rules.fail_check_at` set (decision 0037), the server sets a commit status named `reviewer` on the head of each pull request it reviews: `pending` when the review is queued; then, on the head it covered, `success` (complete, nothing at or above the line), `failure` (something is) or `error` (the review failed, was incomplete, or followed an incomplete one without reviewing the whole again; also while files a ceiling left out are not reviewed). Its link is the posted review, when there is one.
 
 - **Counted:** findings the second look did not reject, also those held back below the minimum severity, but not those held back as a kind dismissed before in the repository (decision 0035), unless a person posted one by hand; critical findings the second look did not reject, secrets and known vulnerabilities always. A finding an earlier review posted and that was dismissed since still counts until the check is passed or the whole pull request is reviewed again. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines still counts when it is now doubted or graded lower, at the graver of the two severities.
 - `check` on `GET /api/reviews/{id}`, null when there is none (the check off, no pull request) and always null in the list:
@@ -516,7 +540,7 @@ Changes its settings; only the keys given change.
 ```json
 {"auto_review": true, "auto_post": false, "review_new_commits": true,
  "rules": {"base_branches": ["main", "release/*"], "skip_drafts": true, "skip_bots": true,
-           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical", "summary": true}}
+           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical", "summary": true, "max_cost": 0.5}}
 ```
 
 - `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
@@ -529,8 +553,9 @@ Changes its settings; only the keys given change.
   - `min_severity`: `critical`, `major`, `minor`, `trivial`, `info` or `null` (post everything). Findings below it are held back from posting (`held_back` on the review), in every review; secrets and known vulnerabilities never are.
   - `fail_check_at`: `critical`, `major`, `minor` or `null` (off, the default). The merge check: a commit status named `reviewer` on the reviewed head that fails when a finding is at that severity or above ([below](#the-merge-check)). Set whether or not reviews are posted.
   - `summary` (off by default): each review adds a short summary of the change, one more model call (decision 0038): `change_summary` on the review, and a folded section of the post.
+  - `max_cost` (US dollars), `max_input_tokens` (for a review on a login): this repository's own ceilings for a review (decision 0041). `null` (the default): the server's; 0: none; the same ranges as in `PUT /api/settings`.
   - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
-  - `ignore_paths`, `min_severity`, `fail_check_at` and `summary` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
+  - `ignore_paths`, `min_severity`, `fail_check_at`, `summary` and the ceilings are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
 
 Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
@@ -562,12 +587,12 @@ Its open pull requests from GitHub now, drafts included (`draft: true`), newest 
 `review` is null when the pull request has none. `stale` is true when the pull request has new commits since that review. `reviews` is every review of it here, oldest first (the first review, then follow-ups), each a `PullReview`:
 
 ```json
-{"id": "…", "status": "done", "created_at": "…", "trigger": "auto", "head_sha": "c2bb…", "follows": "…", "since_sha": "c1aa…",
+{"id": "…", "status": "done", "created_at": "…", "trigger": "auto", "head_sha": "c2bb…", "follows": "…", "since_sha": "c1aa…", "rest": false, "not_reviewed": 0,
  "headline": "…", "follow_up_counts": {"new": 1, "already_reported": 2, "lines_changed": 0, "whole": null},
  "post": true, "posted_url": "…", "post_error": null, "error": null}
 ```
 
-`follows` and `since_sha` are null only for a first review and for one asked for with `full: true`; a follow-up that fell back to the whole pull request keeps them, and its `follow_up_counts.whole` holds the reason. `follow_up_counts` (numbers, not the arrays of a review's `follow_up`) is null for a review that is no follow-up, and until a follow-up has finished. The list carries no findings' text.
+`follows` and `since_sha` are null only for a first review and for one asked for with `full: true`; a follow-up that fell back to the whole pull request keeps them, and its `follow_up_counts.whole` holds the reason. `follow_up_counts` (numbers, not the arrays of a review's `follow_up`) is null for a review that is no follow-up, and until a follow-up has finished. `rest`: it reviews the files the one it follows left out, at the same commit. `not_reviewed`: how many files a ceiling left out and nothing has reviewed since. The list carries no findings' text.
 
 Errors: 404; 502 with the sentence when GitHub refused or could not be reached.
 
@@ -1022,7 +1047,7 @@ Every frame from the server is one JSON text message:
 | `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued), or a merge check of one was set on GitHub or refused. |
-| `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
+| `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the ceilings or the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null, marked_by}` | A person marked a finding, or took the mark back (`null`). `marked_by` is their name, null when not recorded or taken back. |
 | `insights.reactions` | `{review_id, findings}` | The reactions read on a posted review's comments changed (`findings`: how many findings' counts changed, or were read the first time). |

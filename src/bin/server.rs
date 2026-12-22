@@ -5,6 +5,7 @@ use clap::Parser;
 use reviewer::pipeline::{self, jobs, CheckChoice, CheckLines, ClassifierConfig, Config, ContextSetting, Globals, Job, JobChoice, JobSettings, KeySources};
 use reviewer::platform::prompts::DEFAULT_DIR;
 use reviewer::platform::provider::{parse_cli_effort, CliSettings, Provider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS};
+use reviewer::shared::ceiling::{self, Ceiling};
 use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::modules::accounts;
@@ -127,6 +128,12 @@ struct Args {
     /// The most characters of that context per batch.
     #[arg(long, env = "REVIEWER_CONTEXT_CHARS", default_value_t = DEFAULT_BUDGET_CHARS)]
     context_chars: usize,
+    /// The most one review may cost in US dollars, where the review's model has a price per call: 0.50, or off. Unset, the Settings page's (at first $1). A repository's own is over it.
+    #[arg(long, env = "REVIEWER_MAX_COST", value_parser = |s: &str| ceiling::parse_cost(s, "--max-cost"))]
+    max_cost: Option<f64>,
+    /// The same in input tokens, for reviews on a login, which has no price per call. Unset, the Settings page's (at first 1,000,000).
+    #[arg(long, env = "REVIEWER_MAX_INPUT_TOKENS", value_parser = |s: &str| ceiling::parse_tokens(s, "--max-input-tokens"))]
+    max_input_tokens: Option<u64>,
     /// The decision check's confirm line for every review, over the decision model's profile and the instruction file (95% or 0.95). Give --reject-at with it.
     /// Else REVIEWER_CONFIRM_AT (both lines from the flags, or both from the environment).
     #[arg(long)]
@@ -235,6 +242,9 @@ async fn main() -> Result<()> {
         rules: None,
         // A repository's rules ask for it.
         summary: false,
+        // The environment's own; where it says nothing the Settings page's is
+        // taken when a review starts, and a repository's is over both.
+        ceiling: Ceiling { max_cost: args.max_cost, max_input_tokens: args.max_input_tokens },
     };
     // The jobs as the environment and the defaults set them. Each review
     // resolves them again with the Settings page's stored "Models per job",

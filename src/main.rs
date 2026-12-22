@@ -10,6 +10,7 @@ use reviewer::platform::usage::Usage;
 use reviewer::platform::provider::{
     parse_cli_effort, CliSettings, Provider, StoredProvider, DEFAULT_CLASSIFIER_MODEL, DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLI_TIMEOUT_SECS,
 };
+use reviewer::shared::ceiling::{self, Ceiling};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::shared::types::{Status, Verdict};
@@ -161,6 +162,13 @@ pub struct ModelArgs {
     #[arg(long)]
     reject_at: Option<String>,
 
+    /// The most one review may cost in US dollars, where the review's model has a price per call: 0.50, or off (the default). The riskiest files are reviewed first, and what does not fit is listed as not reviewed (exit code 2). The evaluation set never has a ceiling.
+    #[arg(long, env = "REVIEWER_MAX_COST", value_parser = |s: &str| ceiling::parse_cost(s, "--max-cost"))]
+    max_cost: Option<f64>,
+    /// The same in input tokens, for a review on a login (claude-cli, opencode-cli), which has no price per call: 500000, or off (the default).
+    #[arg(long, env = "REVIEWER_MAX_INPUT_TOKENS", value_parser = |s: &str| ceiling::parse_tokens(s, "--max-input-tokens"))]
+    max_input_tokens: Option<u64>,
+
     #[command(flatten)]
     jobs: JobArgs,
 }
@@ -289,6 +297,7 @@ impl ModelArgs {
             rules: None,
             // `--summary`: put in by `main`.
             summary: false,
+            ceiling: Ceiling { max_cost: self.max_cost, max_input_tokens: self.max_input_tokens },
         };
         // Each job resolved: its provider, model, effort, base URL and key.
         pipeline::apply_jobs(&mut config, need_key)?;
@@ -481,6 +490,11 @@ fn main() -> Result<()> {
     if args.post && config.github_token.is_none() {
         bail!("--post needs a GitHub token: log in with `gh auth login`, or set REVIEWER_GITHUB_TOKEN");
     }
+    // A ceiling given that could not hold this review back is refused, not
+    // passed over.
+    if let Some(problem) = pipeline::ceiling_problem(&config) {
+        bail!("{problem}");
+    }
     let (estimate, guidelines, context) = pipeline::estimate_with_context(&request, &config)?;
     if let Some(notice) = &guidelines.notice {
         eprintln!("Guidelines: {notice}");
@@ -511,6 +525,12 @@ fn main() -> Result<()> {
     }
     if let Some(line) = pipeline::summary_estimate(&estimate, args.summary) {
         eprintln!("{line}");
+    }
+    if let Some(c) = &estimate.ceiling {
+        eprintln!("{}", c.line);
+        for f in &c.left_out {
+            eprintln!("  would not be reviewed: {} ({})", f.file, f.why);
+        }
     }
     if args.estimate {
         eprintln!("Nothing was paid for.");
@@ -560,6 +580,15 @@ fn main() -> Result<()> {
     }
     for s in done.review.skipped.iter().filter(|s| !s.by_design) {
         println!("  NOT REVIEWED {}: {}", s.file, s.reason);
+    }
+    if let Some(cut) = &done.review.cut {
+        for f in &cut.left_out {
+            println!("  NOT REVIEWED {}: the ceiling was reached ({})", f.file, f.why);
+        }
+        if cut.left_out.is_empty() {
+            println!("{}", cut.line());
+        }
+        println!("{}", cut.detail());
     }
     if let Some(line) = pipeline::second_look(&done.usage) {
         eprintln!("{line}.");

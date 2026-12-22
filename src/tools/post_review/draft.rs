@@ -387,6 +387,38 @@ fn merge_check_line(review: &Review, body: &mut String) {
     }
 }
 
+/// Files a ceiling left out that a posted summary names with their reason;
+/// the rest is counted, and the review itself lists every one.
+const MAX_LEFT_OUT: usize = 20;
+
+/// The files left out by the ceiling, for the top of the summary (a few
+/// names: it stays when a long summary is cut) and for its own list.
+fn left_out(review: &Review) -> (String, String) {
+    let files = review.not_yet_reviewed();
+    if files.is_empty() {
+        return (String::new(), String::new());
+    }
+    let more = |shown: usize, of: &str| match files.len().saturating_sub(shown) {
+        0 => String::new(),
+        n => format!("{of}{n} more"),
+    };
+    let named: Vec<String> = files.iter().take(5).map(|f| code(&f.file)).collect();
+    let mut list: String = files.iter().take(MAX_LEFT_OUT).map(|f| format!("- {}: left out by the ceiling ({})\n", code(&f.file), neutralise(&f.why))).collect();
+    if files.len() > MAX_LEFT_OUT {
+        list.push_str(&format!("{}: the review itself lists every one.\n", more(MAX_LEFT_OUT, "- and ")));
+    }
+    (format!("\nNot reviewed: {}{}.\n\n", named.join(", "), more(5, " and ")), list)
+}
+
+/// What a ceiling cut, under the headline.
+fn cut_lines(review: &Review) -> String {
+    let mut out = left_out(review).0;
+    if let Some(cut) = review.cut.as_ref().filter(|c| c.unchecked > 0) {
+        out.push_str(&if cut.left_out.is_empty() { format!("\n{}\n", cut.line()) } else { format!("\n{} not checked a second time: the same ceiling.\n", plural(cut.unchecked as usize, "finding was", "findings were")) });
+    }
+    out
+}
+
 /// A follow-up with nothing new to post: the summary alone (how it ended,
 /// the follow-up's counts, and what could not be reviewed, so an
 /// incomplete review never reads as clean), no line comments.
@@ -397,8 +429,10 @@ fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment
     merge_check_line(review, &mut body);
     body.push_str(security);
     let missed: Vec<_> = review.skipped.iter().filter(|s| !s.by_design).collect();
-    if !missed.is_empty() {
+    let cut = left_out(review).1;
+    if !missed.is_empty() || !cut.is_empty() {
         body.push_str("\n### Not reviewed\n\n");
+        body.push_str(&cut);
         for s in missed {
             body.push_str(&format!("- {}: {}\n", code(&s.file), neutralise(&s.reason)));
         }
@@ -434,6 +468,7 @@ pub fn draft(review: &Review) -> Draft {
     let (inline, over) = kept.split_at(kept.len().min(MAX_INLINE));
 
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
+    body.push_str(&cut_lines(review));
     // One that was asked for and could not be made is said, with why; new
     // commits too few for one are not worth the author's time.
     if let Some(line) = review.change_summary.as_ref().filter(|s| s.failed).and_then(|s| s.no_summary()) {
@@ -506,8 +541,10 @@ pub fn draft(review: &Review) -> Draft {
             body.push_str(&format!("- **{}** {} {}: {reason}\n", f.severity.name().to_uppercase(), code(&format!("{}:{}", f.file, f.line)), title(&f.title)));
         }
     }
-    if !review.skipped.is_empty() {
+    let cut = left_out(review).1;
+    if !review.skipped.is_empty() || !cut.is_empty() {
         body.push_str("\n### Not reviewed\n\n");
+        body.push_str(&cut);
         for s in &review.skipped {
             body.push_str(&format!("- {}: {}\n", code(&s.file), neutralise(&s.reason)));
         }
@@ -569,6 +606,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            cut: None,
         }
     }
 
@@ -948,5 +986,24 @@ mod tests {
         for own in ["Held back, not posted here: some.", "See \"Held back, not posted here: 2 findings\".", ""] {
             assert_eq!(with_held_back(own, &one), own);
         }
+    }
+
+    #[test]
+    fn what_a_ceiling_left_out_is_said_at_the_top_and_listed() {
+        use crate::shared::ceiling::{Cut, Limit, RankedFile};
+        let left_out: Vec<RankedFile> = (0..25).map(|i| RankedFile { file: format!("docs/n{i:02}.md"), why: "documentation".into() }).collect();
+        let taken = vec![RankedFile { file: "src/auth.rs".into(), why: "authentication".into() }];
+        let mut r = Review { status: Status::Incomplete, cut: Some(Cut { limit: Limit::Usd(0.5), used: 0.41, files: 26, reviewed: 1, taken, left_out, unchecked: 2 }), ..review(vec![]) };
+        let body = draft(&r).body;
+        assert!(body.contains("Reviewed 1 of 26 files: the ceiling of $0.50 was reached.") && body.contains("not a clean result"), "{body}");
+        assert!(body.contains("Not reviewed: `docs/n00.md`, `docs/n01.md`, `docs/n02.md`, `docs/n03.md`, `docs/n04.md` and 20 more."), "{body}");
+        assert!(body.contains("- `docs/n19.md`: left out by the ceiling (documentation)\n- and 5 more") && !body.contains("n20.md"), "{body}");
+        assert!(body.contains("2 findings were not checked a second time"), "{body}");
+        // Files an earlier review left out stay listed by a follow-up with nothing new.
+        let cut = r.cut.take().unwrap();
+        r.status = Status::Complete;
+        r.follow_up = Some(serde_json::from_value(serde_json::json!({"since": "a", "head": "b", "already_reported": [], "lines_changed": [], "earlier": 0, "not_reviewed": cut.left_out})).unwrap());
+        let body = draft(&r).body;
+        assert!(body.contains("25 files of this pull request are still not reviewed") && body.contains("- `docs/n19.md`") && !body.contains("no problems found"), "{body}");
     }
 }

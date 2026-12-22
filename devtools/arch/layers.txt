@@ -26,6 +26,7 @@ shared/words 1         # comparing short texts by their words
 shared/learnings 1     # what a team turned down: Learning, its scope, the Store a run reads
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
 shared/globs 1         # name patterns for branches and paths: Globs
+shared/ceiling 1       # what a review may use, and what one cut by its ceiling says
 shared/change_summary 1  # a short summary of a change as a review keeps it, and its words
 shared/merge_check 1   # what a commit status says of a review: which findings count, the state, the words
 
@@ -67,6 +68,7 @@ open tools
 pipeline 3       # a review: the stages in order, usage, the result
 pipeline/evaluate 3  # the evaluation set run through the review, scored
 pipeline/follow_up 3  # a follow-up review: the earlier findings matched, what changed said
+pipeline/budget 3    # a review's ceiling: which files fit, the running total around every call
 pipeline/summary 3   # the summary of the change: what it is given, the one call beside the review
 pipeline/summary_cases 3  # tests only: the summary's own cases
 pipeline/record 3    # one review's record: counts, times, labels, no model text
