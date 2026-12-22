@@ -720,9 +720,9 @@ pub fn default_model_of(p: JobProvider) -> String {
 
 /// The models of a run in one line, in job order: "review: api m (effort
 /// low) · check: decision d at api.novita.ai"; the summary's only when it
-/// has one of its own.
+/// has one of its own that can run.
 pub fn combination(jobs: &[JobModel]) -> String {
-    jobs.iter().filter(|j| j.job != Job::Summary || j.asked.value != "chat").map(|j| format!("{}: {}", j.job.name(), j.used().line())).collect::<Vec<_>>().join(" · ")
+    jobs.iter().filter(|j| j.job != Job::Summary || (j.asked.value != "chat" && j.problem.is_none())).map(|j| format!("{}: {}", j.job.name(), j.used().line())).collect::<Vec<_>>().join(" · ")
 }
 
 impl JobSettings {
@@ -959,6 +959,8 @@ mod tests {
         s.saved.insert(Job::Summary, choice("api", Some("m"), None, Some("https://evil.example.com/v1")));
         assert_eq!(summary(&s).key, None);
         assert!(s.check_saved(Job::Summary, &choice("api", Some("m"), None, Some("https://evil.example.com/v1")), &|_| true).unwrap_err().starts_with("No key in the environment is given for evil.example.com:443"));
+        // One that cannot be used will not run: it is not in the line.
+        assert!(summary(&s).problem.is_some() && !combination(&s.resolve().unwrap()).contains("summary"));
         // What cannot be used is its own problem, never the run's error.
         for (vars, words) in [
             (vec![("REVIEWER_SUMMARY_PROVIDER", "decision")], "cannot write a summary"),

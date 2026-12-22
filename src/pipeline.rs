@@ -52,7 +52,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Batches reviewed at once.
 pub const BATCHES_AT_ONCE: usize = 3;
@@ -951,7 +951,10 @@ fn settle(usage: &mut Usage, models: Models, config: &Config) {
     // provider is.
     for (job, own, tool) in [(own_check_chat(config), models.check_chat, "check-finding"), (own_summary_chat(config), models.summary_chat, summary::TOOL)] {
         if let (Some(j), Some(own), true) = (job, own, usage.by_tool.contains_key(tool)) {
-            usage.price_tool(tool, job_prices(j, own, config));
+            // A provider that answered none of its calls is not asked for its
+            // prices: that could hold the review up again.
+            let answered = usage.by_tool.get(tool).is_some_and(|u| u.calls > 0);
+            usage.price_tool(tool, job_prices(j, answered.then_some(own), config));
         }
     }
     match config.provider.route() {
@@ -971,10 +974,12 @@ fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
     }
 }
 
-/// The prices of a job on a chat model of its own: none on a login.
-fn job_prices(job: &JobModel, llm: &dyn ChatModel, config: &Config) -> Prices {
-    match job.chat().map(Provider::route) {
-        Some(Route::Api) => prices(llm, config),
+/// The prices of a job on a chat model of its own: none on a login; the
+/// ones set when `llm` is not to be asked.
+fn job_prices(job: &JobModel, llm: Option<&dyn ChatModel>, config: &Config) -> Prices {
+    match (job.chat().map(Provider::route), llm) {
+        (Some(Route::Api), Some(llm)) => prices(llm, config),
+        (Some(Route::Api), None) => Prices { input_per_m: config.input_price, output_per_m: config.output_price, from: "settings".into() },
         _ => Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() },
     }
 }
@@ -1023,7 +1028,7 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
     if let Some(chars) = p.summary.as_ref().and_then(|s| s.request_chars(&prompts)).filter(|_| summary_problem(config).is_none()) {
         // At its own prices; `None`: on a login, nothing billed.
         let priced = match (own_summary_chat(config), summary_chat(config)) {
-            (Some(job), Some(own)) => Some(job_prices(job, own.as_ref(), config)).filter(|p| p.from != "subscription"),
+            (Some(job), Some(own)) => Some(job_prices(job, Some(own.as_ref()), config)).filter(|p| p.from != "subscription"),
             _ => matches!(config.provider.route(), Route::Api).then(|| prices(model(config).as_ref(), config)),
         };
         e.add_summary(chars, priced.map(|p| (p.input_per_m, p.output_per_m)));
@@ -1218,9 +1223,10 @@ fn stages(
     std::thread::scope(|s| {
         let mut summary = input.map(|i| summary::Running::start(s, i, summary_problem(config), models.summary_chat.unwrap_or(models.chat), prompts));
         let review = review_prepared(req, config, models, host, sources, given_files, prompts, prepared, &mut summary, usage, on_stage, on_progress);
-        // A review that failed part-way: what the summary used is counted.
+        // A review that failed part-way is reported at once: the summary is
+        // given up, and what it used, if it was done, is counted.
         if let Some(running) = summary {
-            running.finish(usage);
+            running.finish(Duration::ZERO, usage);
         }
         review
     })
@@ -1313,6 +1319,7 @@ fn review_prepared<'s>(
     on_stage(Stage::Reviewing);
     let total = plan.batches.len();
     let mut dropped = 0;
+    let mut answered = 0;
     let mut done = 0;
     for (g, group) in plan.batches.chunks(BATCHES_AT_ONCE).enumerate() {
         let results: Vec<(Result<review_changes::Reviewed>, ChatUsage)> = std::thread::scope(|s| {
@@ -1338,6 +1345,7 @@ fn review_prepared<'s>(
                 Ok(reviewed) => {
                     findings.extend(reviewed.findings);
                     dropped += reviewed.dropped;
+                    answered += 1;
                 }
                 Err(e) => {
                     eprintln!("  a batch could not be reviewed: {e:#}");
@@ -1409,13 +1417,15 @@ fn review_prepared<'s>(
         _ => None,
     };
 
-    // Only what is left of it is waited for, and it never fails the review.
+    // Only what is left of it is waited for, and not for long; a review
+    // whose every request failed does not wait. It never fails the review.
     let change_summary = summary.take().map(|running| {
-        let waited = !running.is_finished();
+        let limit = if total > 0 && answered == 0 { Duration::ZERO } else { summary::WAIT };
+        let waited = !running.is_finished() && !limit.is_zero();
         if waited {
             on_stage(Stage::Summary);
         }
-        let done = running.finish(usage);
+        let done = running.finish(limit, usage);
         if waited {
             lap(usage, Stage::Summary.name());
         }

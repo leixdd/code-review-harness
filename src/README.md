@@ -24,7 +24,7 @@ The only place that knows the order of the tools. `run` does a whole review of a
 3. **Reviewing:** `review_changes` per batch, three at a time, each with its batch's context.
 4. **Checking:** `check_finding` per finding, four at a time, each with its own context (`read_context::for_finding`, redacted) when there is an index.
    Then, in the stage `learnings` (reported only when a question is asked), `match_learnings::compare_all` compares a pull request's new findings with what its repository dismissed (`Config.learnings`, a `shared::learnings::Store`); `post_review::hold_back` keeps the matches from posting, with those below the rules' minimum severity; none is removed (decisions 0034 and 0035).
-   Beside stages 3 and 4, when a summary of the change is asked for (`Config.summary`, or the repository's rules), `pipeline/summary.rs` makes its one call on a thread of its own; what is left of it is waited for before reporting, in the stage `summary` (decision 0038).
+   Beside stages 3 and 4, when a summary of the change is asked for (`Config.summary`, or the repository's rules), `pipeline/summary.rs` makes its one call on a thread of its own; what is left of it is waited for before reporting, at most 20 s, in the stage `summary` (decision 0038).
 5. **Reporting:** the `Review` is put together with its status: `incomplete` when anything that should have been looked at was not (a batch, a source of known vulnerabilities), even if no batch was sent. For a follow-up, `pipeline/follow_up.rs` matches its findings against the earlier ones (`match_findings`, with the parsed diff between the two heads) into `Review.follow_up` (decision 0029).
 
 It returns `RunResult { review, usage, prompts, pull }` (`review.context`: what the context beyond the diff used, or why there was none) (`pull`: the pull request and the commit reviewed, when it was one), or `RunFailure` with what was used up to the failure.
@@ -37,7 +37,7 @@ A model choice per job (decision 0032). `Job` (`review`, `check`, `summary`; `Jo
 
 ## pipeline/summary.rs
 
-The summary of the change (decision 0038). `Input::new` takes the redacted files, redacts their removed and unchanged lines as well, and has `summarize_changes::choose` pick what one request shows; `Running::start` asks beside the review, or settles it at once when there is nothing to show, the new commits are trivial (`TRIVIAL_LINES`) or its model cannot be used; `finish` waits, counts and gives the `ChangeSummary`. An error is a summary that says there is none, never the review's. `summary_cases.rs` (tests only) runs the cases of `devtools/eval/summaries`.
+The summary of the change (decision 0038). `Input::new` takes the redacted files, redacts their removed and unchanged lines as well, and has `summarize_changes::choose` pick what one request shows; `Running::start` asks beside the review, or settles it at once when there is nothing to show, the new commits are trivial (`TRIVIAL_LINES`) or its model cannot be used; `finish` waits for at most the time given (`WAIT`, 20 s, for a finished review; none for one that failed), then gives the call up, counts what is known and gives the `ChangeSummary`. An error is a summary that says there is none, never the review's. `summary_cases.rs` (tests only) runs the cases of `devtools/eval/summaries`.
 
 ## pipeline/follow_up.rs
 

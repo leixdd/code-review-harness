@@ -5,7 +5,7 @@
 //! the pipeline's.
 
 use crate::platform::prompts::Prompts;
-use crate::platform::provider::ChatModel;
+use crate::platform::provider::{ChatModel, Stop};
 use crate::platform::usage::{ChatUsage, Usage};
 use crate::shared::change_summary::ChangeSummary;
 use crate::shared::globs::Globs;
@@ -13,7 +13,9 @@ use crate::shared::types::{DiffFile, LineKind};
 use crate::tools::scan_secrets;
 use crate::tools::summarize_changes::{self, Shown, BUDGET_CHARS};
 use anyhow::{anyhow, Result};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::thread::{Scope, ScopedJoinHandle};
+use std::time::Duration;
 
 /// The tool's name in the usage.
 pub(crate) const TOOL: &str = "summarize-changes";
@@ -21,6 +23,10 @@ pub(crate) const TOOL: &str = "summarize-changes";
 /// New commits that add and remove fewer lines than this get no summary:
 /// reading them takes less time than reading about them.
 pub const TRIVIAL_LINES: usize = 10;
+
+/// The longest a finished review waits for its summary. Then the call is
+/// given up and the review goes on without one.
+pub const WAIT: Duration = Duration::from_secs(20);
 
 /// What the summary is written from.
 pub(crate) struct Input {
@@ -58,9 +64,9 @@ impl Input {
         self.nothing_to_ask().is_none().then(|| summarize_changes::request(prompts, &self.shown))
     }
 
-    /// The one call.
-    pub(crate) fn ask(&self, llm: &dyn ChatModel, prompts: &Prompts, used: &mut ChatUsage) -> Result<ChangeSummary> {
-        summarize_changes::summarize(llm, prompts, &self.shown, used)
+    /// The one call, given up once `stop` is set.
+    pub(crate) fn ask(&self, llm: &dyn ChatModel, prompts: &Prompts, stop: &Stop, used: &mut ChatUsage) -> Result<ChangeSummary> {
+        summarize_changes::summarize(llm, prompts, &self.shown, stop, used)
     }
 
     /// The characters of that request, for the estimate.
@@ -69,16 +75,30 @@ impl Input {
     }
 }
 
-/// The summary while it is being written.
+/// The summary while it is being written. Dropped without `finish` (the
+/// review panicked), its call is given up.
 pub(crate) struct Running<'s> {
     since: Option<String>,
     call: Call<'s>,
 }
 
+struct StopOnDrop(Stop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
 enum Call<'s> {
     /// Known without a call.
     Settled(Box<ChangeSummary>),
-    Asked(ScopedJoinHandle<'s, (Result<ChangeSummary>, ChatUsage)>),
+    Asked {
+        answer: ScopedJoinHandle<'s, (Result<ChangeSummary>, ChatUsage)>,
+        /// Closed when the thread is done.
+        done: Receiver<()>,
+        stop: StopOnDrop,
+    },
 }
 
 impl<'s> Running<'s> {
@@ -94,31 +114,47 @@ impl<'s> Running<'s> {
             eprintln!("  no summary of the change: {problem}");
             return settled(ChangeSummary::failed("the model set for it cannot be used", problem, since.clone()));
         }
-        let handle = scope.spawn(move || {
-            let mut used = ChatUsage::default();
-            let r = input.ask(llm, prompts, &mut used);
-            (r, used)
+        let stop = Stop::default();
+        let (open, done) = channel();
+        let answer = scope.spawn({
+            let stop = stop.clone();
+            move || {
+                let _open = open;
+                let mut used = ChatUsage::default();
+                let r = input.ask(llm, prompts, &stop, &mut used);
+                (r, used)
+            }
         });
-        Running { since, call: Call::Asked(handle) }
+        Running { since, call: Call::Asked { answer, done, stop: StopOnDrop(stop) } }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
         match &self.call {
             Call::Settled(_) => true,
-            Call::Asked(h) => h.is_finished(),
+            Call::Asked { answer, .. } => answer.is_finished(),
         }
     }
 
-    /// Waits for it, counts what it used, and answers the summary or why
-    /// there is none.
-    pub(crate) fn finish(self, usage: &mut Usage) -> ChangeSummary {
+    /// Waits for it, for at most `limit`, then gives its call up; counts
+    /// what it used, as far as known, and answers the summary or why there
+    /// is none.
+    pub(crate) fn finish(self, limit: Duration, usage: &mut Usage) -> ChangeSummary {
         let (result, used) = match self.call {
             Call::Settled(s) => return *s,
-            Call::Asked(h) => h.join().unwrap_or_else(|_| (Err(anyhow!("the summary's thread panicked")), ChatUsage::default())),
+            Call::Asked { answer, done, stop } => {
+                if done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                    stop.0.set();
+                }
+                answer.join().unwrap_or_else(|_| (Err(anyhow!("the summary's thread panicked")), ChatUsage::default()))
+            }
         };
         usage.tool(TOOL).add(&used);
         match result {
             Ok(s) => ChangeSummary { since: self.since, ..s },
+            Err(_) if used.given_up > 0 => {
+                eprintln!("  the summary of the change was not ready: its call was given up");
+                ChangeSummary::failed("it was not ready in time", if limit.is_zero() { "its call was given up: no request of the review was answered".into() } else { format!("its call was given up {} s after the rest of the review was done", limit.as_secs()) }, self.since)
+            }
             Err(e) => {
                 eprintln!("  the change could not be summarised: {e:#}");
                 let detail = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();
@@ -227,6 +263,69 @@ mod tests {
             Err(f) => *f.usage,
         };
         assert_eq!(usage.by_tool[TOOL].calls, 1);
+    }
+
+    /// The summary's model never answers until its call is given up; the
+    /// review's answers, or fails.
+    struct Hangs {
+        review: Option<&'static str>,
+        given_up: std::sync::atomic::AtomicBool,
+    }
+    impl ChatModel for Hangs {
+        fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+            let content = self.review.ok_or_else(|| anyhow!("HTTP 500"))?;
+            Ok(ChatReply { content: Some(content.into()), usage: Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 100 }), cost_usd: None })
+        }
+        fn complete_json_unless(&self, _: &str, _: &str, stop: &Stop) -> Result<ChatReply> {
+            let until = Instant::now() + Duration::from_secs(60);
+            while !stop.is_set() {
+                assert!(Instant::now() < until, "never given up");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.given_up.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(anyhow!("stopped"))
+        }
+    }
+
+    #[test]
+    fn a_review_that_failed_reports_at_once_whatever_the_summary_does() {
+        let on = Config { summary: true, ..config() };
+        // No request of the review was answered.
+        let llm = Hangs { review: None, given_up: Default::default() };
+        let at = Instant::now();
+        let done = run_with_models(&request(), &on, Models::new(&llm, None), &on.github(), &mut |s| assert_ne!(s, Stage::Summary), &|_| {}).unwrap();
+        // Well within the time a finished one waits.
+        assert!(at.elapsed() < WAIT / 2, "{:?}", at.elapsed());
+        assert!(llm.given_up.load(std::sync::atomic::Ordering::SeqCst) && done.review.status == Status::Incomplete);
+        // One that ends in an error part-way: the second look's lines cannot be used.
+        struct Unasked;
+        impl crate::platform::provider::Classifier for Unasked {
+            fn decide(&self, _: &[crate::platform::provider::Part], _: &str, _: &crate::platform::provider::Ask, _: Option<crate::platform::provider::Thinking>) -> Result<crate::platform::provider::Decision> {
+                Err(anyhow!("not asked"))
+            }
+        }
+        let unusable = Config { check_lines: Some(super::super::CheckLines { confirm_at: 0.3, reject_at: 0.7, source: crate::platform::usage::LinesSource::Flag }), ..on };
+        let finding = r#"{"findings": [{"file": "a.rs", "line": 2, "severity": "major", "title": "T", "comment": "C"}]}"#;
+        let llm = Hangs { review: Some(finding), given_up: Default::default() };
+        let at = Instant::now();
+        let failed = run_with_models(&request(), &unusable, Models::new(&llm, Some(&Unasked)), &unusable.github(), &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(at.elapsed() < WAIT / 2 && failed.error.contains("must be lower"), "{:?} {}", at.elapsed(), failed.error);
+        assert_eq!((failed.usage.by_tool[TOOL].given_up, failed.usage.by_tool[TOOL].calls, failed.usage.billed_for(TOOL)), (1, 0, None));
+    }
+
+    #[test]
+    fn a_finished_review_waits_a_bounded_time_then_goes_on_and_says_so() {
+        let llm = Hangs { review: None, given_up: Default::default() };
+        let prompts = Prompts::built_in(&[&summarize_changes::DECLARATION]);
+        let input = || Input::new(&crate::tools::split_diff::parse(DIFF), &Globs::none(), None);
+        let mut usage = Usage::new("m");
+        let at = Instant::now();
+        let s = std::thread::scope(|s| Running::start(s, input(), None, &llm, &prompts).finish(Duration::from_millis(300), &mut usage));
+        assert!(at.elapsed() >= Duration::from_millis(300) && at.elapsed() < Duration::from_secs(10), "{:?}", at.elapsed());
+        assert_eq!((s.failed, s.no_summary().unwrap().as_str()), (true, "No summary of the change: it was not ready in time."));
+        assert_eq!((usage.by_tool[TOOL].given_up, usage.by_tool[TOOL].failed_calls), (1, 0));
+        // Let go of without being finished, it is given up too.
+        std::thread::scope(|s| drop(Running::start(s, input(), None, &llm, &prompts)));
     }
 
     #[test]

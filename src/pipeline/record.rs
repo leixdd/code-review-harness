@@ -164,8 +164,11 @@ pub struct Charges {
     /// a summary on a chat model of its own on the API (0 with none); 0 with no call;
     /// `None` when not known (no price).
     pub chat_usd: Option<f64>,
-    /// Of `chat_usd`, the summary of the change.
+    /// Of `chat_usd`, the summary of the change; `None` when not known.
     pub summary_usd: Option<f64>,
+    /// Calls given up before an answer that may have been billed (the
+    /// summary's): in none of these figures, which are then the least it was.
+    pub given_up: u64,
     /// The decision model's calls billed (on a login too): 0 with no call;
     /// `None` when it was called and has no price.
     pub decision_usd: Option<f64>,
@@ -184,13 +187,14 @@ impl Charges {
 /// The charges of a review from its stored usage; `ran` is whether it
 /// started at all.
 pub fn charges(usage: Option<&Usage>, ran: bool) -> Charges {
-    let unknown = |billing: &str| Charges { billing: billing.into(), chat_usd: None, summary_usd: None, decision_usd: None, reported_usd: None };
+    let unknown = |billing: &str| Charges { billing: billing.into(), chat_usd: None, summary_usd: None, decision_usd: None, reported_usd: None, given_up: 0 };
     let Some(u) = usage else {
-        return if ran { unknown("unknown") } else { Charges { billing: "none".into(), chat_usd: Some(0.0), summary_usd: Some(0.0), decision_usd: Some(0.0), reported_usd: None } };
+        return if ran { unknown("unknown") } else { Charges { billing: "none".into(), chat_usd: Some(0.0), summary_usd: Some(0.0), decision_usd: Some(0.0), reported_usd: None, given_up: 0 } };
     };
     // Only calls that got a reply are counted in tokens and priced.
     let decision = if u.classifier_total().calls == 0 { Some(0.0) } else { u.classifier_cost_usd };
     let summary_usd = u.billed_for(super::summary::TOOL);
+    let given_up = u.given_up_billed();
     match Provider::from_stored(&u.provider) {
         StoredProvider::Known(Provider::Api) => {
             // `cost_usd` is the chat calls plus the decision model's cost when priced.
@@ -199,12 +203,12 @@ pub fn charges(usage: Option<&Usage>, ran: bool) -> Charges {
                 None if u.total().calls == 0 => Some(0.0),
                 None => None,
             };
-            Charges { billing: "api".into(), chat_usd: chat, summary_usd, decision_usd: decision, reported_usd: None }
+            Charges { billing: "api".into(), chat_usd: chat, summary_usd, decision_usd: decision, reported_usd: None, given_up }
         }
         // On a login the chat calls are not charged, except a second look or
         // a summary on a chat model of its own on the API (decisions 0032 and
         // 0038), billed per call.
-        StoredProvider::Known(_) => Charges { billing: "login".into(), chat_usd: Some(u.other_billed_usd.unwrap_or(0.0)), summary_usd, decision_usd: decision, reported_usd: u.reported_cost_usd },
+        StoredProvider::Known(_) => Charges { billing: "login".into(), chat_usd: Some(u.other_billed_usd.unwrap_or(0.0)), summary_usd, decision_usd: decision, reported_usd: u.reported_cost_usd, given_up },
         StoredProvider::Unknown(_) => unknown("unknown"),
     }
 }

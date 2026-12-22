@@ -155,6 +155,9 @@ pub struct ReviewJson {
     /// reported, labelled as the tool's and not a charge, in a sentence;
     /// for an unknown provider, that no cost is shown, with the tokens.
     pub usage_note: Option<String>,
+    /// That a call was given up before an answer, so what it used is not
+    /// in the figures; null when none was.
+    pub given_up_note: Option<String>,
     pub prompts: Option<PromptsUsed>,
     /// The decision model and the lines its checks were labelled with, in
     /// words ("Second look: decision model autotrust/jev-27b-vl, confirmed
@@ -346,6 +349,7 @@ impl ReviewJson {
             provider: usage.as_ref().map(|u| u.provider.clone()),
             ran_on: usage.as_ref().and_then(ran_on),
             usage_note: usage.as_ref().and_then(usage_note),
+            given_up_note: usage.as_ref().and_then(Usage::given_up_note),
             second_look: usage.as_ref().and_then(crate::pipeline::second_look),
             models: usage.as_ref().and_then(crate::pipeline::usage_combination),
             rules: review.as_ref().and_then(|r| r.rules.as_ref()).and_then(ReviewRules::line),

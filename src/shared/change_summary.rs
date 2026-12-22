@@ -43,15 +43,18 @@ pub struct ChangeSummary {
     pub detail: Option<String>,
 }
 
-/// One line of the walkthrough.
+/// One line of the walkthrough. Like the summary, read with keys missing,
+/// so that a stored review always loads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SummaryLine {
     pub files: Vec<String>,
     pub what: String,
 }
 
 /// A file whose changes the model was not shown.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotSeen {
     pub file: String,
     pub why: String,
@@ -147,5 +150,7 @@ mod tests {
         assert!(f.notes().is_empty() && f.failed);
         // One stored by a later build with more keys, or with fewer, still loads.
         assert_eq!(serde_json::from_str::<ChangeSummary>(r#"{"overview": "x", "later": 1}"#).unwrap().overview, "x");
+        let fewer: ChangeSummary = serde_json::from_str(r#"{"files": [{"what": "w"}, {"files": ["a"]}], "not_seen": [{"file": "b"}, {"why": "y"}]}"#).unwrap();
+        assert_eq!((fewer.files.len(), fewer.not_seen[0].file.as_str(), fewer.not_seen[1].why.as_str()), (2, "b", "y"));
     }
 }

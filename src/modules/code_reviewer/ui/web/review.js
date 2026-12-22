@@ -186,7 +186,7 @@ function done(r, marks, dismiss) {
       modelsLine(r),
       // Which decision model labelled the findings, at which lines, and where they came from.
       r.second_look ? h("p", { class: "muted second-look" }, r.second_look + ". ", h("a", { href: "/calibration" }, "Calibration")) : null,
-      h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
+      h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, r.given_up_note ? `${r.given_up_note} ` : "", h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
   // A follow-up: what it follows, its labels, the earlier lines changed.
   const follow = review.follow_up || null;
@@ -253,7 +253,8 @@ export function drawReview(main, id) {
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)
-            : r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`)));
+            : r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`),
+          r.given_up_note ? h("p", { class: "muted" }, r.given_up_note) : null));
       } else {
         card = running(r);
         body.append(card);

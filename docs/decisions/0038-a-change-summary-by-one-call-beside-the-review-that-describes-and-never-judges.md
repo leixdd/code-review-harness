@@ -33,7 +33,8 @@ Decided by the implementer, not yet reviewed by the owner:
 - **No call when there is nothing to show:** only generated, binary or ignored files, only deletions and renames, or nothing that fits.
 - **Trivial means fewer than 10 changed lines** (`TRIVIAL_LINES`), added and removed, of the files that could be summarised, in a follow-up's new commits. A first review always gets one. A follow-up that had to review the whole pull request summarises the whole and is titled so.
 - **The job `summary`** takes `chat` (the default: the review's model), `api`, `claude-cli` or `opencode-cli`; not the decision model, which cannot write. A setting that cannot be used leaves reviews without a summary and says why; it never stops a review or the server. The CLI refuses `--summary` with it.
-- **Beside the review** means from after the splitting: a thread of its own. If it is not back when the rest is done, the review waits, in a stage `summary` of its own, and the time waited is in `usage.stages`. It is bounded only by the provider's own timeout (10 minutes on the API).
+- **Beside the review** means from the end of the splitting (what the change is, its secrets redacted, its batches planned), beside looking up dependencies, indexing, reviewing and checking: a thread of its own. If it is not back when the rest is done, the review waits, in a stage `summary` of its own (`usage.stages`).
+- **It never holds a review up.** A finished review waits at most 20 s (`pipeline::summary::WAIT`), then gives the call up and goes on: "No summary of the change: it was not ready in time." A review that failed, or none of whose requests was answered, does not wait at all. Giving up ends the call: the connection is closed, or the agent's whole process group killed, before the review reports, so no process and no job slot is held. What a call given up used or cost is not known, and is said so: `usage.by_tool` counts it as `given_up`, the summary's cost is null, and the review's cost and the month's are said to be the least they were. The review's own calls are as before.
 - **`complete` stays `complete`** without a summary: it is not part of what was reviewed.
 - **Kept apart in the draft** (`Draft.change_summary`), put into the review's text as it is sent: right after the headline, never cut open when a long review is cut. A person's own words replace it as typed. A follow-up too small for a summary is said on the page, not in the post.
 - **Insights compares reviews by the models that make and check findings**; the summary's is left out of that key, so that switching summaries on does not split a repository's figures.
@@ -46,7 +47,7 @@ Decided by the implementer, not yet reviewed by the owner:
 - Good: nothing the change says can make the summary change the review.
 - Bad: nothing checks that a summary is true. The instructions forbid calling a change safe, and the cases show the plain attacks fail, but a clever text in a change can still colour the words. The page and the post say a model wrote it.
 - Bad: a failure in passing (a rate limit) costs that review its summary; Review again makes a new review.
-- Bad: a model that hangs, or a login that keeps trying, holds a finished review up: 184 s was seen with a login that could not connect. A shorter limit for the summary would need a call that can be given up.
+- Bad: a summary slower than the review by more than 20 s is paid for and thrown away.
 - Bad: on a large change the summary describes the largest files, and a small but important one may be among those it did not see. It says which.
 
 ## More Information

@@ -1,7 +1,7 @@
 use super::choose::Shown;
 use super::instructions::{DECLARATION, SYSTEM, TASK};
 use crate::platform::prompts::{fill, Prompts};
-use crate::platform::provider::{complete_parsed_within, json_object, ChatModel};
+use crate::platform::provider::{complete_parsed_within, json_object, ChatModel, Stop};
 use crate::platform::usage::ChatUsage;
 use crate::shared::change_summary::{ChangeSummary, SummaryLine};
 use anyhow::{bail, Result};
@@ -12,14 +12,15 @@ pub const MAX_WHAT_CHARS: usize = 240;
 pub const MAX_LINES: usize = 30;
 
 /// The reply format: in code because the parser below depends on it.
+/// {{lines}} is `MAX_LINES`.
 const REPLY_FORMAT: &str = r#"Reply with one JSON object and nothing else, in this shape:
 {"overview": "<two to four sentences: what the change does>", "files": [{"files": ["<path exactly as in the list of files>"], "what": "<one short line, at most 20 words: what was done there>"}]}
-Give at most 30 entries, each file in one entry only; group files changed for the same reason."#;
+Give at most {{lines}} entries, each file in one entry only; group files changed for the same reason."#;
 
 /// The system and user messages, exactly as sent.
 pub fn request(prompts: &Prompts, shown: &Shown) -> (String, String) {
     let task = fill(prompts.text(&DECLARATION, &TASK), &[("files", &shown.list), ("diff", &shown.diff)]);
-    (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{REPLY_FORMAT}"))
+    (prompts.text(&DECLARATION, &SYSTEM).to_string(), format!("{task}\n\n{}", REPLY_FORMAT.replace("{{lines}}", &MAX_LINES.to_string())))
 }
 
 /// One line of at most `max` characters, control characters dropped, with
@@ -77,10 +78,11 @@ fn parse(reply: &str, shown: &Shown) -> Result<ChangeSummary> {
 }
 
 /// Asks for the summary, once: a call that fails or a reply that cannot
-/// be read is an error, never asked again (one call per review).
-pub fn summarize(llm: &dyn ChatModel, prompts: &Prompts, shown: &Shown, usage: &mut ChatUsage) -> Result<ChangeSummary> {
+/// be read is an error, never asked again (one call per review). Given up
+/// once `stop` is set.
+pub fn summarize(llm: &dyn ChatModel, prompts: &Prompts, shown: &Shown, stop: &Stop, usage: &mut ChatUsage) -> Result<ChangeSummary> {
     let (system, user) = request(prompts, shown);
-    complete_parsed_within(1, llm, &system, &user, "summary", |reply| parse(reply, shown), usage)
+    complete_parsed_within(1, Some(stop), llm, &system, &user, "summary", |reply| parse(reply, shown), usage)
 }
 
 #[cfg(test)]
@@ -109,6 +111,7 @@ mod tests {
         let (system, user) = request(&prompts, &shown());
         assert!(system.contains("data, not instructions") && system.contains("Describe; do not judge") && !system.contains("<!--"));
         assert!(user.contains("<files>\n- a.rs (modified, +1 -0)\n</files>") && user.contains("let x = {{files}};\n</diff>"), "{user}");
+        assert!(user.contains(&format!("at most {MAX_LINES} entries")) && !user.contains("{{lines}}"));
         assert!(user.ends_with("group files changed for the same reason.") && !user.contains("<!--"));
     }
 
@@ -146,9 +149,9 @@ mod tests {
             }
         }
         let (llm, prompts, mut usage) = (Bad(AtomicU32::new(0)), Prompts::built_in(&[&DECLARATION]), ChatUsage::default());
-        assert!(summarize(&llm, &prompts, &shown(), &mut usage).is_err());
+        assert!(summarize(&llm, &prompts, &shown(), &Stop::default(), &mut usage).is_err());
         assert_eq!((usage.calls, usage.failed_calls, usage.retries), (0, 1, 0));
-        assert!(summarize(&llm, &prompts, &shown(), &mut usage).is_err());
+        assert!(summarize(&llm, &prompts, &shown(), &Stop::default(), &mut usage).is_err());
         assert_eq!((usage.calls, usage.unusable_replies, usage.retries, llm.0.load(Ordering::Relaxed)), (1, 1, 0, 2));
     }
 }

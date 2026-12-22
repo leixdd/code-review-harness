@@ -317,6 +317,7 @@ fn read(path: &PathBuf, what: &str) -> Result<String> {
 /// name this build does not know, no cost at all.
 fn spent(usage: &Usage) -> String {
     let u = usage.total();
+    let given_up = usage.given_up_note().map(|n| format!(" {n}")).unwrap_or_default();
     let d = usage.classifier_total();
     let tokens = format!("{} call(s), {} input and {} output tokens", u.calls, u.prompt_tokens, u.completion_tokens);
     // The decision model's calls, with their cost: said once, whatever the route.
@@ -331,7 +332,7 @@ fn spent(usage: &Usage) -> String {
     // A check or a summary on a chat model of its own, billed per call.
     let apart = pipeline::billed_apart(usage, 5);
     let other: String = apart.iter().map(|a| format!("; {a}, billed")).collect();
-    match Provider::from_stored(&usage.provider) {
+    let said = match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(p) => match p.tool() {
             Some(tool) => {
                 let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
@@ -346,7 +347,8 @@ fn spent(usage: &Usage) -> String {
             }
         },
         StoredProvider::Unknown(name) => format!("Provider not recognised ({name:?}): cost not shown ({tokens}{decisions})."),
-    }
+    };
+    said + &given_up
 }
 
 /// Runs the evaluation set, writes eval.json and eval.md, and prints the

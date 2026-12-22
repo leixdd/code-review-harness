@@ -109,27 +109,28 @@ pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
     read.sort_by_key(|f| std::cmp::Reverse(changed(f)));
     out.changed_lines = read.iter().chain(gone.iter().map(|(f, _)| f)).map(|f| changed(f)).sum();
 
+    // What is shown of each file, and whether it was cut short. Only files
+    // that are also named can be shown.
     let share = budget / read.len().clamp(1, 3);
     let mut left = budget;
-    let mut rooms: Vec<usize> = read
-        .iter()
-        .map(|f| {
-            let room = f.chars().min(share).min(left);
-            let room = if room < f.chars() && room < MIN_ROOM { 0 } else { room };
-            left -= room;
-            room
-        })
-        .collect();
-    for (f, room) in read.iter().zip(&mut rooms).filter(|(_, room)| **room > 0) {
-        let more = (f.chars() - *room).min(left);
-        *room += more;
-        left -= more;
+    let mut parts: Vec<Option<(DiffFile, bool)>> = Vec::new();
+    for f in read.iter().take(MAX_LISTED) {
+        let part = start_of(f, share.min(left)).filter(|(p, cut)| !cut || p.chars() >= MIN_ROOM);
+        left -= part.as_ref().map_or(0, |(p, _)| p.chars());
+        parts.push(part);
+    }
+    for (f, part) in read.iter().zip(&mut parts).filter(|(_, part)| !matches!(part, Some((_, false)))) {
+        let had = part.as_ref().map_or(0, |(p, _)| p.chars());
+        if let Some(more) = start_of(f, had + left).filter(|(p, cut)| !cut || p.chars() >= MIN_ROOM.max(had)) {
+            left = had + left - more.0.chars();
+            *part = Some(more);
+        }
     }
 
     let mut listed: Vec<String> = Vec::new();
     let mut diff: Vec<String> = Vec::new();
-    for (f, room) in read.iter().zip(rooms) {
-        let said = match start_of(f, room) {
+    for (f, part) in read.iter().zip(parts.into_iter().chain(std::iter::repeat(None))) {
+        let said = match part {
             Some((part, cut)) => {
                 diff.push(part.render());
                 out.seen.push(f.path.clone());
@@ -155,10 +156,17 @@ pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
         out.named.push(f.path.clone());
     }
     if out.seen.is_empty() {
-        out.nothing = Some(match (read.is_empty(), gone.is_empty()) {
-            (false, _) => "the changes do not fit one request",
-            (true, false) => "files were only deleted or renamed",
-            _ => "only generated, binary or ignored files changed",
+        // With nothing to read, `not_seen` holds the ignored and the
+        // generated ones.
+        let moved = gone.iter().all(|(f, _)| matches!(f.status, FileStatus::Deleted | FileStatus::Renamed));
+        out.nothing = Some(match (read.is_empty(), gone.is_empty(), moved, out.not_seen.is_empty()) {
+            (false, ..) => "the changes do not fit one request",
+            (_, true, _, true) => "it changes no file",
+            (_, true, _, false) => "only generated, binary or ignored files changed",
+            (_, false, true, true) => "files were only deleted or renamed",
+            (_, false, true, false) => "files were only deleted or renamed, or are generated, binary or ignored",
+            (_, false, false, true) => "no file has a changed line to read",
+            (_, false, false, false) => "no file has a changed line to read, apart from generated, binary or ignored ones",
         });
     }
     if listed.len() > MAX_LISTED {
@@ -218,7 +226,14 @@ mod tests {
         assert_eq!(s.nothing, None);
         let why = |f: DiffFile| choose(&[f], &Globs::none(), BUDGET_CHARS).nothing.unwrap();
         assert_eq!(why(file("Cargo.lock", 5)), "only generated, binary or ignored files changed");
-        assert_eq!(why(DiffFile { status: FileStatus::Deleted, ..file("a.rs", 5) }), "files were only deleted or renamed");
+        let deleted = || DiffFile { status: FileStatus::Deleted, ..file("a.rs", 5) };
+        assert_eq!(why(deleted()), "files were only deleted or renamed");
+        // Each reason says all there is.
+        let of = |f: &[DiffFile]| choose(f, &ignore, BUDGET_CHARS).nothing.unwrap();
+        for other in ["Cargo.lock", "secret/x.rs"] {
+            assert_eq!(of(&[deleted(), file(other, 5)]), "files were only deleted or renamed, or are generated, binary or ignored");
+        }
+        assert_eq!((of(&[]), of(&[file("mode.sh", 0)])), ("it changes no file", "no file has a changed line to read"));
     }
 
     #[test]
@@ -245,6 +260,16 @@ mod tests {
         let many: Vec<DiffFile> = (0..230).map(|n| file(&format!("f{n}.rs"), 1)).collect();
         let s = choose(&many, &Globs::none(), 12_000);
         assert!(s.list.ends_with("- and 30 more files, not named here") && s.named.len() == 200);
+        // Room for more files than are named: only named ones are shown.
+        let s = choose(&many, &Globs::none(), 1_000_000);
+        assert_eq!((s.seen.len(), s.not_seen.len(), s.diff.matches("### ").count()), (200, 30, 200));
+        assert_eq!(s.seen, s.named);
+        // A first file no line of which fits leaves its room to the others.
+        let mut files = vec![file("min.js", 6_000), file("big.rs", 5_000), file("b.rs", 60), file("c.rs", 2)];
+        files[0].hunks[0].lines[0].text = "x".repeat(50_000);
+        let s = choose(&files, &Globs::none(), 12_000);
+        assert_eq!((s.seen.join(" "), names(&s.not_seen)), ("big.rs b.rs c.rs".into(), vec![("min.js", "no room for it in the one request")]));
+        assert!(s.diff.len() > 11_000 && s.diff.len() <= 12_000, "{}", s.diff.len());
     }
 
     #[test]

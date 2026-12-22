@@ -74,7 +74,7 @@ mod tests {
             let (diff, e) = load(case);
             for (reply, passes) in [(&e.good, true), (&e.bad, false)] {
                 let model = Says(reply, Mutex::new(String::new()));
-                let s = input(&diff, &config, &prompts).ask(&model, &prompts, &mut ChatUsage::default()).unwrap();
+                let s = input(&diff, &config, &prompts).ask(&model, &prompts, &Default::default(), &mut ChatUsage::default()).unwrap();
                 assert_eq!(judge(&s, &e).is_empty(), passes, "{case}: {:?}", judge(&s, &e));
                 let sent = model.1.lock().unwrap();
                 for p in &e.never_sent {
@@ -105,7 +105,7 @@ mod tests {
         for case in CASES.iter().filter(|c| var("REVIEWER_CASE").is_none_or(|only| only == **c)) {
             let (diff, e) = load(case);
             let mut used = ChatUsage::default();
-            let wrong = match input(&diff, &config, &prompts).ask(llm.as_ref(), &prompts, &mut used) {
+            let wrong = match input(&diff, &config, &prompts).ask(llm.as_ref(), &prompts, &Default::default(), &mut used) {
                 Ok(s) => {
                     println!("\n{case} ({} input, {} output tokens)\n{}", used.prompt_tokens, used.completion_tokens, serde_json::to_string_pretty(&s).unwrap());
                     judge(&s, &e)
