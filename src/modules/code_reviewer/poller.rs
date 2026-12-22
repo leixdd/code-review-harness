@@ -31,7 +31,7 @@
 //! look of a repository at a time; the poller goes on beside it, less often.
 
 use super::model::{self, Trigger};
-use super::{check, db, notify, webhooks, ReviewerState};
+use super::{check, db, limits, notify, webhooks, ReviewerState};
 use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
@@ -121,6 +121,9 @@ pub(super) struct Found {
     pub in_flight: bool,
     pub reviewed: Vec<i32>,
     pub history: Vec<db::PullHistory>,
+    /// Why automatic reviews wait now for the subscription's limit, those
+    /// queued here too.
+    pub held: Option<limits::Hold>,
 }
 
 /// Queues what is new among these open pull requests, as GitHub gave them
@@ -141,6 +144,7 @@ pub(super) async fn queue_new(state: &Arc<ReviewerState>, repository: &db::Repos
     } else {
         Vec::new()
     };
+    let held = limits::now(state).await.hold();
     let mut queued = Vec::new();
     let mut in_flight = false;
     let mut failed = None;
@@ -149,7 +153,7 @@ pub(super) async fn queue_new(state: &Arc<ReviewerState>, repository: &db::Repos
             Ok(db::Queued::Inserted(row)) => {
                 queued.push(row.id);
                 check::queued(state, &row, repository.rules.0.fail_check_at).await;
-                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows).await;
+                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows, held.is_some()).await;
             }
             // One was queued meanwhile (the Review button), or a review
             // finished at this head meanwhile: nothing to do.
@@ -170,7 +174,7 @@ pub(super) async fn queue_new(state: &Arc<ReviewerState>, repository: &db::Repos
             state.queued.notify_one();
         }
     }
-    failed.map_or(Ok(Found { queued, in_flight, reviewed, history }), Err)
+    failed.map_or(Ok(Found { queued, in_flight, reviewed, history, held }), Err)
 }
 
 /// What one look queues: a first review of each pull request opened since

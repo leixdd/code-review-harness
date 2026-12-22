@@ -202,6 +202,13 @@ pub struct ReviewJson {
     /// For a queued review shown alone: how many were queued before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_ahead: Option<i64>,
+    /// A queued automatic review held for the subscription's limit: why,
+    /// and until when; else null.
+    pub waiting: Option<super::limits::Hold>,
+    /// In the answer to a review asked for near or past a limit: what to
+    /// know. The review runs all the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_warning: Option<String>,
     /// A follow-up: the earlier review it follows and the head that one
     /// covered (it reviews the commits since); null for a first review.
     pub follows: Option<Uuid>,
@@ -355,6 +362,8 @@ impl ReviewJson {
             posted_url: row.posted_url,
             post_error: row.post_error,
             queued_ahead: None,
+            waiting: None,
+            limit_warning: None,
             check: None,
             follows: row.follows,
             since_sha: row.since_sha.clone(),
@@ -667,12 +676,21 @@ pub struct QueuedPull {
     /// if there is one: chosen when it is queued, under the queue's lock
     /// (`db::insert_pull`, `follow_from`).
     pub follow: bool,
+    /// Takes the place of an automatic review of the same pull request
+    /// that waits for the subscription's limit.
+    pub over_held: bool,
 }
 
 impl QueuedPull {
     /// Queued as a follow-up of the newest finished review, if any.
     pub fn following(mut self) -> QueuedPull {
         self.follow = true;
+        self
+    }
+
+    /// Asked for by a person while automatic reviews wait (`held`).
+    pub fn over_held(mut self, held: bool) -> QueuedPull {
+        self.over_held = held;
         self
     }
 }
@@ -696,6 +714,7 @@ pub fn queue_pull(repository: &RepositoryRow, pull: &PullRequest, trigger: Trigg
         trigger,
         post: repository.auto_post,
         follow: false,
+        over_held: false,
     }
 }
 
@@ -953,6 +972,15 @@ pub struct NewSettings {
     /// back to the environment's values and the defaults. Checked by
     /// `check_job_models` against the server's environment.
     pub job_models: Option<serde_json::Value>,
+    /// Hold automatic reviews while a window of the subscription is this
+    /// full, in percent; `null`: off.
+    #[serde(default, deserialize_with = "any_or_null")]
+    pub hold_auto_at_percent: Option<serde_json::Value>,
+}
+
+/// A key given as `null` is told from one not given.
+fn any_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// What a change of the settings touches, in words for the audit log.
@@ -967,6 +995,10 @@ pub fn settings_changed(new: &NewSettings) -> String {
     if let Some(jobs) = new.job_models.as_ref().and_then(|v| v.as_object()) {
         parts.push(format!("models of {}", jobs.keys().cloned().collect::<Vec<_>>().join(", ")));
     }
+    // As stored: 80.0 was taken as 80.
+    if let Some(Ok(percent)) = new.hold_auto_at_percent.as_ref().map(check_hold) {
+        parts.push(percent.map_or_else(|| "automatic reviews not held for a limit".into(), |p| format!("automatic reviews held from {p}% used")));
+    }
     parts.join("; ")
 }
 
@@ -975,6 +1007,8 @@ pub fn settings_changed(new: &NewSettings) -> String {
 pub struct SettingsChange {
     pub max_concurrent_reviews: Option<i32>,
     pub vulnerability_sources: Option<Vec<String>>,
+    /// `Some(None)`: switched off.
+    pub hold_auto_at_percent: Option<Option<i32>>,
 }
 
 /// The stored models per job (`settings.job_models`) as the pipeline takes
@@ -1073,8 +1107,8 @@ pub fn check_vulnerability_sources(v: &serde_json::Value) -> Result<Vec<String>,
 
 /// A settings change: each key given is checked; at least one is needed.
 pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String> {
-    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() && new.job_models.is_none() {
-        return Err("Give max_concurrent_reviews, vulnerability_sources or job_models to change.".into());
+    if new.max_concurrent_reviews.is_none() && new.vulnerability_sources.is_none() && new.job_models.is_none() && new.hold_auto_at_percent.is_none() {
+        return Err("Give max_concurrent_reviews, vulnerability_sources, job_models or hold_auto_at_percent to change.".into());
     }
     // The models per job are checked against the server's environment and
     // the stored jobs (`check_job_models`, in the same transaction as the
@@ -1086,7 +1120,18 @@ pub fn check_settings_change(new: &NewSettings) -> Result<SettingsChange, String
     Ok(SettingsChange {
         max_concurrent_reviews: new.max_concurrent_reviews.as_ref().map(|_| check_concurrency(new)).transpose()?,
         vulnerability_sources: new.vulnerability_sources.as_ref().map(check_vulnerability_sources).transpose()?,
+        hold_auto_at_percent: new.hold_auto_at_percent.as_ref().map(check_hold).transpose()?,
     })
+}
+
+/// The share that holds automatic reviews: a whole number from 1 to 100,
+/// or null for off.
+fn check_hold(v: &serde_json::Value) -> Result<Option<i32>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let n = v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)).filter(|n| (1..=100).contains(n));
+    n.map(|n| Some(n as i32)).ok_or_else(|| "The share that holds automatic reviews must be a whole number from 1 to 100, or null for off.".into())
 }
 
 /// The limit asked for: a whole number from 1 to 16. Each error is a
@@ -1805,15 +1850,23 @@ mod tests {
     fn a_settings_change_checks_only_the_keys_given() {
         use serde_json::json;
         let change = |v: serde_json::Value| check_settings_change(&serde_json::from_value(v).unwrap());
-        assert_eq!(change(json!({"max_concurrent_reviews": 4})), Ok(SettingsChange { max_concurrent_reviews: Some(4), vulnerability_sources: None }));
-        assert_eq!(change(json!({"vulnerability_sources": ["kev", "osv"]})), Ok(SettingsChange { max_concurrent_reviews: None, vulnerability_sources: Some(vec!["osv".into(), "kev".into()]) }));
+        assert_eq!(change(json!({"max_concurrent_reviews": 4})), Ok(SettingsChange { max_concurrent_reviews: Some(4), ..SettingsChange::default() }));
+        assert_eq!(change(json!({"hold_auto_at_percent": 80})).unwrap().hold_auto_at_percent, Some(Some(80)));
+        assert_eq!(change(json!({"hold_auto_at_percent": null})).unwrap().hold_auto_at_percent, Some(None));
+        for bad in [json!(0), json!(101), json!("80"), json!(79.5), json!([])] {
+            assert!(change(json!({ "hold_auto_at_percent": bad })).unwrap_err().contains("from 1 to 100, or null"), "{bad}");
+        }
+        for (given, said) in [(json!(80), "automatic reviews held from 80% used"), (json!(80.0), "automatic reviews held from 80% used"), (json!(null), "automatic reviews not held for a limit")] {
+            assert_eq!(settings_changed(&serde_json::from_value(json!({ "hold_auto_at_percent": given })).unwrap()), said);
+        }
+        assert_eq!(change(json!({"vulnerability_sources": ["kev", "osv"]})), Ok(SettingsChange { vulnerability_sources: Some(vec!["osv".into(), "kev".into()]), ..SettingsChange::default() }));
         assert_eq!(change(json!({"vulnerability_sources": []})).unwrap().vulnerability_sources, Some(vec![]));
         assert_eq!(change(json!({"vulnerability_sources": ["osv", "nvd"]})).unwrap_err(), "\"nvd\" is not a known vulnerability source; the known ones are osv, kev.");
         for bad in [json!("osv,kev"), json!([1]), json!(true), json!({"osv": true})] {
             assert!(change(json!({ "vulnerability_sources": bad })).unwrap_err().starts_with("Vulnerability sources must be a list of source ids (osv, kev)"), "{bad}");
         }
         assert!(change(json!({"max_concurrent_reviews": 0, "vulnerability_sources": ["osv"]})).unwrap_err().contains("1 to 16"));
-        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews, vulnerability_sources or job_models to change.");
+        assert_eq!(change(json!({})).unwrap_err(), "Give max_concurrent_reviews, vulnerability_sources, job_models or hold_auto_at_percent to change.");
     }
 
     fn draft() -> Draft {

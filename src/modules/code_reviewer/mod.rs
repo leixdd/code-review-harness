@@ -8,7 +8,8 @@
 //! `GET /reviews/{id}/post-preview`, `POST /reviews/{id}/post`,
 //! `POST /reviews/{id}/check` and `/check/pass` (the merge check: `check.rs`),
 //! `GET|PUT /settings` (reviews running at once, the sources of known
-//! vulnerabilities, the models per job: `job_models.rs`); GitHub:
+//! vulnerabilities, the models per job: `job_models.rs`, the subscription's
+//! limits and what holds automatic reviews: `limits.rs`); GitHub:
 //! `GET /github`, `POST|GET /repositories`, `GET|PUT|DELETE
 //! /repositories/{id}`, `GET /repositories/{id}/pulls`,
 //! `GET|POST /repositories/{id}/pulls/{number}/reviews` (a pull request's
@@ -19,7 +20,8 @@
 //! `PUT /calibration/runs/{id}/points/{key}`; GitHub's webhooks
 //! (`webhooks.rs`): `POST /webhooks/github`, `GET /webhooks`. The whole API is in
 //! docs/api.md. Tables: `reviews`, `repositories`, `settings`,
-//! `decision_profiles`, `calibration_runs`, `merge_checks`, `webhook_deliveries`, `symbols` (each source file's
+//! `decision_profiles`, `calibration_runs`, `merge_checks`,
+//! `subscription_limits`, `webhook_deliveries`, `symbols` (each source file's
 //! names and definitions by content id, for the context beyond the diff)
 //! (migrations 1000-1999).
 //! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
@@ -40,6 +42,7 @@ mod calibration;
 mod check;
 mod db;
 mod job_models;
+mod limits;
 pub mod model;
 mod notify;
 mod poller;
@@ -157,6 +160,8 @@ pub struct ReviewerState {
     pub automatic: Automatic,
     /// One commit's status is sent by one task at a time.
     pub check_locks: check::Locks,
+    /// What of the subscription's limits cannot be read now.
+    pub limits_outages: limits::Outages,
     /// GitHub's webhooks: the secrets, and the looks they asked for.
     pub webhooks: webhooks::Webhooks,
 }
@@ -223,9 +228,10 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), webhooks: webhooks::Webhooks::new(webhooks) });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default(), webhooks: webhooks::Webhooks::new(webhooks) });
     webhooks::left_over(&state).await?;
     tokio::spawn(check::sweep(state.clone()));
+    tokio::spawn(limits::watch(state.clone()));
     for _ in 0..model::MAX_CONCURRENT {
         tokio::spawn(worker::run(state.clone()));
     }

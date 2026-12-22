@@ -37,6 +37,7 @@ fn everything(door: Door) -> Parts {
         auto_paused: Default::default(),
         automatic: Arc::new(|_, _, _| Box::pin(async {})),
         check_locks: Default::default(),
+        limits_outages: Default::default(),
         webhooks: Default::default(),
     };
     Parts {

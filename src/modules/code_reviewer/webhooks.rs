@@ -15,7 +15,7 @@
 //! start leaves no repository out.
 
 use super::signed::{self, Asks, Delivery, Secrets, Signature};
-use super::{api, db, model, notify, poller, ReviewerState};
+use super::{api, db, limits, model, notify, poller, ReviewerState};
 use crate::server::access::ClientAddress;
 use crate::server::http::{self, ApiError};
 use axum::body::Bytes;
@@ -262,8 +262,10 @@ pub async fn receive(State(state): State<Arc<ReviewerState>>, req: Request) -> R
 /// What came of a delivery.
 #[derive(Debug, Clone, PartialEq)]
 enum Outcome {
-    Queued(Uuid),
-    InFlight,
+    /// With why it is held, when automatic reviews wait for a limit.
+    Queued(Uuid, Option<String>),
+    /// With the same, when the review in flight is one that waits.
+    InFlight(Option<String>),
     /// With why, when it is no matter of commits.
     NothingNew(Option<&'static str>),
     Skipped(String),
@@ -277,8 +279,8 @@ enum Outcome {
 impl Outcome {
     fn name(&self) -> &'static str {
         match self {
-            Outcome::Queued(_) => "queued",
-            Outcome::InFlight => "in_flight",
+            Outcome::Queued(..) => "queued",
+            Outcome::InFlight(_) => "in_flight",
             Outcome::NothingNew(_) => "nothing_new",
             Outcome::Skipped(_) => "skipped",
             Outcome::NotOpen => "not_open",
@@ -291,6 +293,7 @@ impl Outcome {
 
     fn detail(&self) -> Option<&str> {
         match self {
+            Outcome::Queued(_, held) | Outcome::InFlight(held) => held.as_deref(),
             Outcome::NothingNew(why) => *why,
             Outcome::Skipped(why) | Outcome::Paused(why) | Outcome::Failed(why) => Some(why),
             _ => None,
@@ -300,7 +303,7 @@ impl Outcome {
     /// Something may be left to do, so the poller's next look is not left
     /// out. GitHub can also answer with the commits of a moment ago.
     fn look_again(&self) -> bool {
-        matches!(self, Outcome::InFlight | Outcome::NothingNew(None) | Outcome::Paused(_) | Outcome::Failed(_))
+        matches!(self, Outcome::InFlight(_) | Outcome::NothingNew(None) | Outcome::Paused(_) | Outcome::Failed(_))
     }
 }
 
@@ -362,6 +365,12 @@ async fn dealt_with(state: &Arc<ReviewerState>, delivery: Delivery) {
     drop(look);
 }
 
+/// Why a review the poller or a webhook queued does not run yet. A record
+/// of now: a later reading may move the time.
+fn held_for(hold: &limits::Hold) -> String {
+    format!("held until {}. {}", hold.until.format("%Y-%m-%d %H:%M UTC"), hold.why)
+}
+
 /// The poller's look, at one pull request.
 async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
     // As it is now: it was let wait.
@@ -398,9 +407,18 @@ async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
     if let Some(review) = found.queued.first() {
         eprintln!("webhook: queued #{number} of {}", repository.full_name);
         state.events.publish("repository.changed", notify::repository(repository.id));
-        return Outcome::Queued(*review);
+        return Outcome::Queued(*review, found.held.as_ref().map(held_for));
     }
-    why_not(&repository, &pulls, &found)
+    let outcome = why_not(&repository, &pulls, &found);
+    if let (Outcome::InFlight(_), Some(hold)) = (&outcome, &found.held) {
+        // Only one that waits in the queue is held: not a person's, nor one running.
+        match db::auto_queued(&state.pool, id, number).await {
+            Ok(true) => return Outcome::InFlight(Some(held_for(hold))),
+            Ok(false) => {}
+            Err(e) => eprintln!("webhook: reading the review in flight of #{number} failed: {e}"),
+        }
+    }
+    outcome
 }
 
 /// Why a look queued nothing.
@@ -410,7 +428,7 @@ fn why_not(repository: &db::RepositoryRow, pulls: &[crate::shared::types::PullRe
         return Outcome::Skipped(rules.iter().map(|r| r.why()).collect::<Vec<_>>().join(", "));
     }
     if found.in_flight || found.history.iter().any(|h| h.pr_number as u64 == number && h.in_flight) {
-        return Outcome::InFlight;
+        return Outcome::InFlight(None);
     }
     if !found.reviewed.iter().any(|n| *n as u64 == number) {
         return Outcome::NothingNew(Some("it was opened before automatic review was switched on"));
@@ -420,7 +438,7 @@ fn why_not(repository: &db::RepositoryRow, pulls: &[crate::shared::types::PullRe
 
 /// Writes what came of the deliveries one look was for.
 async fn settle(state: &ReviewerState, repository: Option<Uuid>, deliveries: &[Uuid], outcome: Outcome) {
-    let review = if let Outcome::Queued(id) = outcome { Some(id) } else { None };
+    let review = if let Outcome::Queued(id, _) = outcome { Some(id) } else { None };
     let written = sqlx::query("UPDATE webhook_deliveries SET outcome = $2, detail = $3, review_id = $4 WHERE id = ANY($1)")
         .bind(deliveries)
         .bind(outcome.name())
@@ -801,7 +819,7 @@ mod tests {
     fn a_head_reviewed_meanwhile_is_not_queued_again() {
         with_hooks(|state, _, repo| async move {
             let stored = model::StoredRequest { repo: None, base: None, head: None, diff_file: None, guidelines: None, checks: false, pull_repo: Some("o/r".into()), pull_number: Some(1), pull_url: None };
-            let q = |c: char, follow: bool, trigger: model::Trigger| model::QueuedPull { stored: stored.clone(), repository_id: repo, number: 1, head_sha: c.to_string().repeat(40), trigger, post: false, follow };
+            let q = |c: char, follow: bool, trigger: model::Trigger| model::QueuedPull { stored: stored.clone(), repository_id: repo, number: 1, head_sha: c.to_string().repeat(40), trigger, post: false, follow, over_held: false };
             let insert = |q: model::QueuedPull| { let pool = state.pool.clone(); async move { db::insert_pull(&pool, Uuid::new_v4(), &q).await.unwrap() } };
             assert!(matches!(insert(q('a', false, model::Trigger::Auto)).await, db::Queued::Inserted(_)));
             sqlx::query("UPDATE reviews SET status = 'failed', finished_at = now()").execute(&state.pool).await.unwrap();
@@ -810,6 +828,93 @@ mod tests {
             assert!(matches!(insert(q('a', true, model::Trigger::Auto)).await, db::Queued::NothingNew(_)));
             // By hand, as ever.
             assert!(matches!(insert(q('a', false, model::Trigger::Manual)).await, db::Queued::Inserted(_)));
+        });
+    }
+
+    /// The state with reviews on Claude Code, whose 5-hour limit was said to
+    /// be reached and resets in an hour.
+    async fn at_a_limit(state: Arc<ReviewerState>) -> Arc<ReviewerState> {
+        let mut state = Arc::try_unwrap(state).ok().unwrap();
+        state.config.jobs.globals.provider = Some(crate::platform::provider::Provider::ClaudeCli);
+        let now = Utc::now();
+        let line = json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": now.timestamp() + 3600}}).to_string();
+        let reading = crate::platform::limits::read_events(&line, now).unwrap();
+        db::save_limits(&state.pool, "claude-cli", reading, now, crate::platform::limits::merge).await.unwrap();
+        Arc::new(state)
+    }
+
+    fn is_held(detail: &Option<String>) -> bool {
+        detail.as_deref().is_some_and(|d| d.starts_with("held until ") && d.ends_with(" UTC. The Claude subscription's 5-hour limit is reached."))
+    }
+
+    #[test]
+    fn near_a_limit_a_delivery_is_held_as_a_poll_is_and_says_so() {
+        with_hooks(|state, hub, repo| async move {
+            let state = at_a_limit(state).await;
+            // Another one waiting before it, so the place in the queue tells.
+            let before = "INSERT INTO reviews (id, request, status, trigger, repository_id, pr_number, head_sha) SELECT gen_random_uuid(), '{}', 'queued', 'auto', id, 9, 'x' FROM repositories";
+            let mut events = state.events.subscribe();
+            let mut told = vec![];
+            for by_webhook in [false, true] {
+                sqlx::query("DELETE FROM reviews").execute(&state.pool).await.unwrap();
+                sqlx::query(before).execute(&state.pool).await.unwrap();
+                if by_webhook {
+                    let (outcome, detail) = came_of(&state, deliver(&state, "o/r", 1).await).await;
+                    assert!(outcome == "queued" && is_held(&detail), "{outcome} {detail:?}");
+                } else {
+                    poller::poll_once(&state).await;
+                }
+                assert!(db::claim(&state.pool, true).await.unwrap().is_none());
+                let mut event = loop {
+                    if let crate::server::events::Received::Event(e) = events.next().await {
+                        if e.kind == "review.queued" {
+                            break e.data;
+                        }
+                    }
+                };
+                event.as_object_mut().unwrap().remove("id");
+                told.push(event);
+            }
+            assert_eq!(told[0], told[1]);
+            // New commits while it waits: no second review, and the reason.
+            hub.head('b');
+            let (outcome, detail) = came_of(&state, deliver(&state, "o/r", 1).await).await;
+            assert!(outcome == "in_flight" && is_held(&detail), "{outcome} {detail:?}");
+            assert_eq!(count(&state, "SELECT count(*) FROM reviews WHERE pr_number = 1").await, 1);
+            let Json(v) = list(State(state.clone())).await.unwrap();
+            let says: Vec<&str> = v["deliveries"].as_array().unwrap().iter().map(|d| d["says"].as_str().unwrap()).collect();
+            assert!(says[1].starts_with("Review queued: held until ") && says[0].contains("reviewed after it: held until "), "{says:?}");
+            // A person's review in flight is not held, so nothing says it is.
+            sqlx::query("UPDATE reviews SET trigger = 'manual' WHERE pr_number = 1").execute(&state.pool).await.unwrap();
+            assert_eq!(came_of(&state, deliver(&state, "o/r", 1).await).await, ("in_flight".into(), None));
+            assert!(!db::auto_queued(&state.pool, repo, 1).await.unwrap() && db::auto_queued(&state.pool, repo, 9).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn a_review_put_back_on_a_limit_is_still_to_run_and_never_queued_twice() {
+        with_hooks(|state, _, repo| async move {
+            let state = at_a_limit(state).await;
+            // Claimed before the limit was known, refused, put back.
+            assert_eq!(came_of(&state, deliver(&state, "o/r", 1).await).await.0, "queued");
+            let id = db::claim(&state.pool, false).await.unwrap().unwrap().id;
+            assert!(db::requeue_auto(&state.pool, id).await.unwrap());
+            let (outcome, detail) = came_of(&state, deliver(&state, "o/r", 1).await).await;
+            assert!(outcome == "in_flight" && is_held(&detail), "{outcome} {detail:?}");
+            poller::poll_once(&state).await;
+            // What a look decided a moment before is told the same.
+            let stored = model::StoredRequest { repo: None, base: None, head: None, diff_file: None, guidelines: None, checks: false, pull_repo: Some("o/r".into()), pull_number: Some(1), pull_url: None };
+            for (c, follow) in [('a', false), ('a', true), ('b', true)] {
+                let q = model::QueuedPull { stored: stored.clone(), repository_id: repo, number: 1, head_sha: c.to_string().repeat(40), trigger: model::Trigger::Auto, post: false, follow, over_held: false };
+                assert!(matches!(db::insert_pull(&state.pool, Uuid::new_v4(), &q).await.unwrap(), db::Queued::InFlight));
+            }
+            assert_eq!(count(&state, REVIEWS).await, 1);
+            // Held, then run once: the same review, and its head is done.
+            assert!(db::claim(&state.pool, true).await.unwrap().is_none());
+            assert_eq!(db::claim(&state.pool, false).await.unwrap().map(|r| r.id), Some(id));
+            sqlx::query("UPDATE reviews SET status = 'done', finished_at = clock_timestamp()").execute(&state.pool).await.unwrap();
+            assert_eq!(came_of(&state, deliver(&state, "o/r", 1).await).await, ("nothing_new".into(), None));
+            assert_eq!(count(&state, REVIEWS).await, 1);
         });
     }
 

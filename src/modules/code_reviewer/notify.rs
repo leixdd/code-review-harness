@@ -63,6 +63,12 @@ pub fn queue(running: i64, queued: i64, limit: i32) -> Value {
     json!({ "running": running, "queued": queued, "max_concurrent_reviews": limit })
 }
 
+/// `limits.changed`: a new reading of the subscription's limits, a window
+/// that reset, or a wait that began or ended.
+pub fn limits(provider: &str) -> Value {
+    json!({ "provider": provider })
+}
+
 pub fn repository(id: Uuid) -> Value {
     json!({ "id": id })
 }
@@ -97,15 +103,16 @@ pub async fn queue_changed(pool: &PgPool, events: &Events) {
     }
 }
 
-/// `review.queued` alone, with how many wait before it.
-pub async fn queued_only(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str, follows: Option<Uuid>) {
-    let ahead = db::queued_ahead(pool, id).await.unwrap_or(0);
+/// `review.queued` alone, with how many wait before it (`held`: the
+/// poller's reviews wait for the subscription's limit).
+pub async fn queued_only(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str, follows: Option<Uuid>, held: bool) {
+    let ahead = db::queued_ahead(pool, id, held).await.unwrap_or(0);
     events.publish("review.queued", queued(id, stored, trigger, ahead, follows));
 }
 
 /// `review.queued` (with how many wait before it), then `queue.changed`.
-pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str, follows: Option<Uuid>) {
-    queued_only(pool, events, id, stored, trigger, follows).await;
+pub async fn review_queued(pool: &PgPool, events: &Events, id: Uuid, stored: &StoredRequest, trigger: &str, follows: Option<Uuid>, held: bool) {
+    queued_only(pool, events, id, stored, trigger, follows, held).await;
     queue_changed(pool, events).await;
 }
 
@@ -136,6 +143,7 @@ mod tests {
         assert_eq!(keys(&post_failed(id)), ["id"]);
         assert_eq!(keys(&queue(1, 2, 3)), ["max_concurrent_reviews", "queued", "running"]);
         assert_eq!(keys(&pulls(id)), ["repository_id"]);
+        assert_eq!(keys(&limits("claude-cli")), ["provider"]);
         assert_eq!(keys(&settings(3, &["osv".into()])), ["max_concurrent_reviews", "vulnerability_sources"]);
     }
 
