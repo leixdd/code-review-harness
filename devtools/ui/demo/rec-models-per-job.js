@@ -34,10 +34,13 @@ const CURSOR = () => {
 // left with the recording's choices.
 async function restore() {
   const api = await request.newContext();
-  await signIn({ request: api }, base);
-  const r = await api.put(base + "/api/settings", { data: { job_models: { review: null, check: null } } });
-  if (!r.ok()) throw new Error(`putting both jobs back to the defaults failed: ${r.status()} ${await r.text()}`);
-  await api.dispose();
+  try {
+    await signIn({ request: api }, base);
+    const r = await api.put(base + "/api/settings", { data: { job_models: { review: null, check: null } } });
+    if (!r.ok()) throw new Error(`putting both jobs back to the defaults failed: ${r.status()} ${await r.text()}`);
+  } finally {
+    await api.dispose();
+  }
 }
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });

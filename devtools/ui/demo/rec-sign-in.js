@@ -20,6 +20,7 @@ if (!admin || !password) {
   console.error("Set REC_NAME and REC_PASSWORD to an admin's of this server.");
   process.exit(2);
 }
+const TOKEN = "nightly report";
 const DEMO = "demo-viewer", DEMO_PASSWORD = "only for this recording";
 const CURSOR = () => {
   addEventListener("DOMContentLoaded", () => {
@@ -29,14 +30,19 @@ const CURSOR = () => {
     addEventListener("mousemove", (e) => { d.style.left = e.clientX + "px"; d.style.top = e.clientY + "px"; }, true);
   });
 };
-// The recording's account gone, whatever happened.
+// The recording's account and token gone, whatever happened; an error when
+// one could not be removed.
 async function putBack(browser) {
   const ctx = await browser.newContext();
+  const api = async (method, path) => {
+    const r = await ctx.request.fetch(base + "/api" + path, { method });
+    if (!r.ok()) throw new Error(`putting back: ${method} ${path} answered ${r.status()} ${await r.text()}`);
+    return method === "GET" ? r.json() : null;
+  };
   await signIn(ctx, base);
-  const { accounts } = await (await ctx.request.get(base + "/api/accounts")).json();
-  const demo = accounts.find((a) => a.name === DEMO);
-  if (demo) await ctx.request.delete(`${base}/api/accounts/${demo.id}`);
-  await ctx.request.delete(base + "/api/session");
+  for (const t of (await api("GET", "/account/tokens")).tokens) if (t.name === TOKEN) await api("DELETE", `/account/tokens/${t.id}`);
+  for (const a of (await api("GET", "/accounts")).accounts) if (a.name === DEMO) await api("DELETE", `/accounts/${a.id}`);
+  await api("DELETE", "/session");
   await ctx.close();
 }
 async function record(browser) {
@@ -105,13 +111,13 @@ async function record(browser) {
   await p.waitForSelector("#nav a");
 
   await click(p.locator(".who-name"));
-  await type(p.locator("#acc-token-name"), "nightly report");
+  await type(p.locator("#acc-token-name"), TOKEN);
   await click(p.getByRole("button", { name: "Make the token" }));
   await p.waitForSelector(".acc-token");
   // On screen for the recording: it is revoked right after.
   mark("a token, shown once");
   await pause(2200);
-  await click(p.getByRole("button", { name: "Revoke nightly report" }));
+  await click(p.getByRole("button", { name: `Revoke ${TOKEN}` }));
   await click(p.getByRole("button", { name: "Revoke now" }));
   await p.waitForSelector(".acc-token", { state: "detached" });
   mark("revoked");
@@ -159,12 +165,15 @@ async function record(browser) {
 }
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
+  // Both said when both fail: what went wrong first, and what is left behind.
+  const failed = [];
   try {
-    await record(browser);
+    await record(browser).catch((e) => failed.push(e));
+    await putBack(browser).catch((e) => failed.push(e));
   } finally {
-    await putBack(browser);
     await browser.close();
   }
+  if (failed.length) throw failed.length > 1 ? new AggregateError(failed, "the recording and putting back both failed") : failed[0];
 })().catch((e) => {
   console.error(e);
   process.exit(1);
