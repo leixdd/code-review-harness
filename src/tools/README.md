@@ -7,7 +7,7 @@ One job each, one folder each. A tool uses only `platform/` and `shared/`; it im
 | [`fetch_diff`](fetch_diff/README.md) | Get the diff from a git checkout. | no |
 | [`split_diff`](split_diff/README.md) | Parse the diff, leave out what is not reviewed, batch the rest. | no |
 | [`detect_stack`](detect_stack/README.md) | Say which stacks the change is built on. | no |
-| [`scan_secrets`](scan_secrets/README.md) | Find and redact secrets on added lines. | no |
+| [`scan_secrets`](scan_secrets/README.md) | Redact secrets on every line, and report the added ones. | no |
 | [`scan_dependencies`](scan_dependencies/README.md) | Report known vulnerabilities (OSV.dev, CISA KEV) in the packages a change adds. | no |
 | [`index_repository`](index_repository/README.md) | Index a repository's names and definitions by plain line rules. | no |
 | [`read_context`](read_context/README.md) | Choose the unchanged code a batch (or a finding) needs, within a budget. | no |
