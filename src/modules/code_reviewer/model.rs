@@ -9,7 +9,8 @@ use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
 use crate::shared::globs::{self, Globs};
-use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, HeldFinding, PointLabel, PullRequest, Review, ReviewRules, Severity};
+use crate::shared::merge_check;
+use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, HeldFinding, PointLabel, PullRequest, Review, ReviewRules, Severity, Status, StillOpen};
 use crate::tools::calibrate_checks;
 use crate::tools::score_review::EvalReport;
 use crate::shared::vulns;
@@ -194,6 +195,9 @@ pub struct ReviewJson {
     /// covered (it reviews the commits since); null for a first review.
     pub follows: Option<Uuid>,
     pub since_sha: Option<String>,
+    /// The merge check of the commit reviewed (`check::json`): one review
+    /// alone; null in the list, and when the check was off.
+    pub check: Option<serde_json::Value>,
 }
 
 /// A finding a rule of the repository held back from posting.
@@ -307,6 +311,7 @@ impl ReviewJson {
             posted_url: row.posted_url,
             post_error: row.post_error,
             queued_ahead: None,
+            check: None,
             follows: row.follows,
             since_sha: row.since_sha.clone(),
             headline: review.as_ref().map(Review::headline),
@@ -361,6 +366,9 @@ pub struct RulesChange {
     /// Absent: kept; `null`: none (every finding is posted); else a severity's name.
     #[serde(deserialize_with = "given_or_null")]
     pub min_severity: Option<Option<String>>,
+    /// The merge check: absent: kept; `null`: off; else the severity it fails at.
+    #[serde(deserialize_with = "given_or_null")]
+    pub fail_check_at: Option<Option<String>>,
 }
 
 fn given_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -376,6 +384,7 @@ pub struct CheckedRules {
     pub skip_bots: Option<bool>,
     pub ignore_paths: Option<Vec<String>>,
     pub min_severity: Option<Option<Severity>>,
+    pub fail_check_at: Option<Option<Severity>>,
 }
 
 /// The rules given, checked whole before anything is written. Each error
@@ -391,15 +400,25 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
             Some(Some(known.ok_or_else(|| format!("\"{}\" is not a severity: give {names}, or null to post every finding.", s.chars().take(40).collect::<String>()))?))
         }
     };
+    let fail_check_at = match &c.fail_check_at {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => {
+            let known = merge_check::LINES.into_iter().find(|x| x.name() == s.trim());
+            let names = merge_check::LINES.map(Severity::name).join(", ");
+            Some(Some(known.ok_or_else(|| format!("The merge check cannot fail at \"{}\": give {names}, or null to switch it off.", s.chars().take(40).collect::<String>()))?))
+        }
+    };
     let checked = CheckedRules {
         base_branches: list(&c.base_branches, globs::Kind::Branch, "base branch")?,
         skip_drafts: c.skip_drafts,
         skip_bots: c.skip_bots,
         ignore_paths: list(&c.ignore_paths, globs::Kind::Path, "path to ignore")?,
         min_severity,
+        fail_check_at,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at.".into());
     }
     Ok(checked)
 }
@@ -702,13 +721,17 @@ pub fn to_follow_up<'a>(pulls: &'a [PullRequest], history: &[PullHistory]) -> Ve
 /// not reject and no rule held back from posting (the author was never
 /// told of those, so they are not "already reported"; one a person posted
 /// by hand is) (one found again keeps the review and id it was first
-/// reported under), and the earlier ones it carried.
+/// reported under), and the earlier ones it carried. One found again on
+/// unchanged lines but judged less seriously keeps its earlier judgement
+/// (`StillOpen`), so the merge check does not lose it over two follow-ups.
 pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
         .findings
         .iter()
-        .filter(|f| !f.rejected() && review.held(&f.id).is_none())
+        .filter(|f| reported(review, f))
         .map(|f| {
+            let graver = still_open_as(review, f);
+            let f = &Finding { severity: graver.map_or(f.severity, |o| o.finding.severity), check: graver.map_or(&f.check, |o| &o.finding.check).clone(), ..f.clone() };
             let first = review.follow_up.as_ref().and_then(|u| u.already_reported.iter().find(|s| s.finding_id == f.id));
             match first {
                 Some(s) => EarlierFinding { review_id: s.review_id.clone(), finding: Finding { id: s.earlier_id.clone(), ..f.clone() } },
@@ -720,6 +743,59 @@ pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
         out.extend(u.carried.iter().cloned());
     }
     out
+}
+
+/// The earlier judgement of a finding found again, when it still stands.
+fn still_open_as<'a>(review: &'a Review, f: &Finding) -> Option<&'a StillOpen> {
+    review.follow_up.as_ref()?.still_open.iter().find(|o| o.same_as.as_deref() == Some(f.id.as_str()))
+}
+
+/// Whether the author was told of this finding: posted, or reported by an
+/// earlier review whose judgement still stands.
+fn reported(review: &Review, f: &Finding) -> bool {
+    still_open_as(review, f).is_some_and(|o| !o.unposted) || (!f.rejected() && review.held(&f.id).is_none())
+}
+
+/// The findings the author was never told of that a follow-up keeps for the
+/// merge check (`Since.unposted`): this review's held back for a reason
+/// that counts, and the earlier ones it kept.
+pub fn unposted_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
+    let mut out: Vec<EarlierFinding> = review
+        .findings
+        .iter()
+        .filter(|f| !f.rejected() && review.held(&f.id).is_some_and(|h| h.counts_for_check()) && still_open_as(review, f).is_none())
+        .map(|f| EarlierFinding { review_id: id.to_string(), finding: f.clone() })
+        .collect();
+    let told = |o: &StillOpen| review.findings.iter().any(|f| o.same_as.as_deref() == Some(f.id.as_str()) && reported(review, f));
+    out.extend(review.follow_up.iter().flat_map(|u| &u.still_open).filter(|o| o.unposted && !told(o)).map(|o| EarlierFinding { review_id: o.review_id.clone(), finding: o.finding.clone() }));
+    out
+}
+
+/// Whether part of the pull request was still not reviewed after `review`:
+/// it was incomplete, or followed one that was without reviewing it whole.
+pub fn left_unreviewed(review: &Review) -> bool {
+    review.status == Status::Incomplete || review.follow_up.as_ref().is_some_and(|u| u.earlier_incomplete)
+}
+
+/// The longest reason for passing a check by hand.
+pub const MAX_PASS_REASON: usize = 300;
+
+/// What `POST /api/reviews/{id}/check/pass` takes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewPass {
+    pub reason: Option<String>,
+}
+
+/// The reason, on one line. Each error is a sentence.
+pub fn check_pass(new: &NewPass) -> Result<String, String> {
+    let reason = new.reason.as_deref().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    if !reason.chars().any(char::is_alphanumeric) {
+        return Err("Say why this check is passed: the reason is kept with it.".into());
+    }
+    if reason.chars().count() > MAX_PASS_REASON {
+        return Err(format!("The reason is longer than {MAX_PASS_REASON} characters."));
+    }
+    Ok(reason)
 }
 
 /// The sentence a queued review gets when its repository is removed.
@@ -1461,6 +1537,7 @@ mod tests {
                 lines_changed: Vec::new(),
                 earlier: 2,
                 carried: vec![carried.clone()],
+                ..FollowUp::default()
             }),
             rules: None,
             held_back: Vec::new(),
@@ -1473,6 +1550,20 @@ mod tests {
         let held = |posted_by_hand| Review { held_back: vec![HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::BelowSeverity { minimum: Severity::Critical }, posted_by_hand }], ..review.clone() };
         let ids = |r: &Review| earlier_findings(id, r).into_iter().map(|e| e.finding.id).collect::<Vec<_>>();
         assert_eq!((ids(&held(false)), ids(&held(true))), (vec!["f-9".to_string(), "f-4".into()], vec!["f-1".to_string(), "f-9".into(), "f-4".into()]));
+        // The merge check keeps the one never told, and whether something was missed.
+        let kept = |r: &Review| unposted_findings(id, r).into_iter().map(|e| e.finding.id).collect::<Vec<_>>();
+        assert_eq!((kept(&held(false)), kept(&held(true))), (vec!["f-1".to_string()], vec![]));
+        assert!(!left_unreviewed(&review) && left_unreviewed(&Review { status: Status::Incomplete, ..review.clone() }));
+        // Found again, doubted or graded lower on unchanged lines: the
+        // earlier judgement goes on to the next follow-up, told or not.
+        let open = |same_as: &str, unposted| StillOpen { review_id: "first".into(), finding: Finding { id: "f-9".into(), severity: Severity::Critical, ..f("f-9", None) }, unposted, same_as: Some(same_as.into()) };
+        let with = |o: StillOpen, earlier_incomplete| Review { follow_up: Some(FollowUp { still_open: vec![o], already_reported: Vec::new(), carried: Vec::new(), earlier_incomplete, ..review.follow_up.clone().unwrap() }), ..review.clone() };
+        let told = earlier_findings(id, &with(open("f-2", false), true));
+        assert_eq!(told.iter().map(|e| (e.finding.id.as_str(), e.finding.severity, e.finding.rejected())).collect::<Vec<_>>(), [("f-1", Severity::Major, false), ("f-2", Severity::Critical, false), ("f-3", Severity::Major, false)]);
+        assert!(kept(&with(open("f-2", false), false)).is_empty() && left_unreviewed(&with(open("f-2", false), true)));
+        assert_eq!(kept(&with(open("f-2", true), false)), ["f-9"]);
+        // Never told before, posted by this review: told now, once.
+        assert!(kept(&with(open("f-1", true), false)).is_empty());
         // Posting marks exactly the ones among the comments sent.
         let mut sent = draft();
         sent.comments.truncate(1);
@@ -1767,6 +1858,11 @@ mod tests {
         let c = rules(serde_json::json!({"base_branches": [" main ", "", "release/*", "main"], "ignore_paths": ["dist/**"], "min_severity": "major"})).unwrap();
         assert_eq!(c, CheckedRules { base_branches: Some(vec!["main".into(), "release/*".into()]), ignore_paths: Some(vec!["dist/**".into()]), min_severity: Some(Some(Severity::Major)), ..CheckedRules::default() });
         assert_eq!(rules(serde_json::json!({"min_severity": null})).unwrap().min_severity, Some(None));
+        assert_eq!(rules(serde_json::json!({"fail_check_at": "minor"})).unwrap(), CheckedRules { fail_check_at: Some(Some(Severity::Minor)), ..CheckedRules::default() });
+        assert_eq!(rules(serde_json::json!({"fail_check_at": null})).unwrap().fail_check_at, Some(None));
+        let pass = |r: &str| check_pass(&NewPass { reason: Some(r.into()) });
+        assert_eq!(pass(" a false\nalarm ").unwrap(), "a false alarm");
+        assert!(pass(" . ").is_err() && check_pass(&NewPass::default()).is_err() && pass(&"x".repeat(301)).is_err());
         assert_eq!(rules(serde_json::json!({"skip_drafts": false})).unwrap(), CheckedRules { skip_drafts: Some(false), ..CheckedRules::default() });
         for (v, says) in [
             (serde_json::json!({}), "Say which rule to change"),
@@ -1774,6 +1870,7 @@ mod tests {
             (serde_json::json!({"skip_bots": true, "ignore_paths": ["dist/"]}), "The path to ignore \"dist/\" ends with /"),
             (serde_json::json!({"min_severity": "blocker"}), "\"blocker\" is not a severity: give critical, major, minor, trivial, info, or null"),
             (serde_json::json!({"min_severty": "major"}), "unknown field"),
+            (serde_json::json!({"fail_check_at": "info"}), "The merge check cannot fail at \"info\": give critical, major, minor, or null"),
         ] {
             let e = rules(v).unwrap_err();
             assert!(e.contains(says), "{e}");

@@ -2172,7 +2172,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         let json = r#"{"source": {"kind": "pull", "repo": "ann/shop", "number": 12, "since": {"head": "main", "earlier": []}}, "guidelines": null, "checks": true}"#;
         let req: Request = serde_json::from_str(json).unwrap();
         assert_eq!(req.source, Source::Pull { repo: "ann/shop".into(), number: 12, since: None });
-        let set = Request { source: Source::Pull { repo: "a/b".into(), number: 1, since: Some(Since { head: "f".repeat(40), earlier: Vec::new() }) }, guidelines: None, checks: true };
+        let set = Request { source: Source::Pull { repo: "a/b".into(), number: 1, since: Some(Since { head: "f".repeat(40), earlier: Vec::new(), ..Since::default() }) }, guidelines: None, checks: true };
         assert!(!serde_json::to_string(&set).unwrap().contains("since"));
     }
 

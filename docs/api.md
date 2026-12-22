@@ -259,7 +259,7 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
  "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
- "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null}}
+ "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null}}
 ```
 
 `rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
@@ -276,6 +276,33 @@ Errors: 400 for an address that is not a GitHub repository, GitHub not connected
 
 One repository. 404 when there is none.
 
+### The merge check
+
+With `rules.fail_check_at` set (decision 0037), the server sets a commit status named `reviewer` on the head of each pull request it reviews: `pending` when the review is queued; then, on the head it covered, `success` (complete, nothing at or above the line), `failure` (something is) or `error` (the review failed, was incomplete, or followed an incomplete one without reviewing the whole again). Its link is the posted review, when there is one.
+
+- **Counted:** findings the second look did not reject, also those held back from posting; secrets and known vulnerabilities always. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines counts at its earlier severity.
+- `check` on `GET /api/reviews/{id}`, null when there is none (the check off, no pull request) and always null in the list:
+
+  ```json
+  {"state": "failure", "description": "1 finding at or above major (1 from earlier commits)", "context": "reviewer",
+   "fail_at": "major", "sha": "c2bb…", "set_at": "…", "send_error": null, "shown_for": null,
+   "passed": null, "can_pass": true, "later_review": false,
+   "earlier": [{"review_id": "…", "severity": "major", "file": "app/db.ts", "line": 12, "title": "…"}]}
+  ```
+
+  `set_at`: when GitHub took it; `send_error`: why it did not (a token that may not write statuses, say). `shown_for`: another pull request with the same commit whose worse check GitHub shows instead. `passed`: `{"at", "reason"}` when a person passed it. `later_review`: a later review of the same commit decides it now. `earlier`: the counted findings of earlier reviews. For a review that ended before the check was switched on: only `state` (null), `context`, `fail_at` and `sha`; it can be set with the request below.
+- `check` on a pull request's newest review in `GET /api/repositories/{id}/pulls`: `{state, description, send_error, shown_for, passed}` or null.
+- Failing to set it never fails a review. A refusal is not tried again by itself; no answer or a 5xx is, twice more within 35 seconds.
+- `follow_up` may have, for this: `still_open` (`{review_id, finding, unposted?, same_as?}`: earlier findings that still stand though the other lists do not show them so), `unposted_changed` (severities of held-back earlier findings whose lines changed) and `earlier_incomplete`; each absent when empty.
+
+#### `POST /api/reviews/{id}/check`
+
+Works the check out again at the repository's `fail_check_at` now and sends it, one try. Answers the review; `check.send_error` says when GitHub refused again. Errors: 404; 400 when the review is of no pull request or the check is off; 409 while it is queued or running, or when a later review is of the same commit.
+
+#### `POST /api/reviews/{id}/check/pass`
+
+`{"reason": "a false alarm: the query is parameterised"}`: a person passes the failing check. The status becomes `success`, "Passed by hand. It was: …"; the reason (required, at most 300 characters) is kept in `check.passed` and not sent to GitHub. For this review's commit only: new commits, or another review of the same one, are judged anew. Answers the review. Errors: 404; 400 for no reason or a long one; 409 when nothing is failing, while the review runs, or when a later review is of the same commit.
+
 ### `PUT /api/repositories/{id}`
 
 Changes its settings; only the keys given change.
@@ -283,7 +310,7 @@ Changes its settings; only the keys given change.
 ```json
 {"auto_review": true, "auto_post": false, "review_new_commits": true,
  "rules": {"base_branches": ["main", "release/*"], "skip_drafts": true, "skip_bots": true,
-           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major"}}
+           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical"}}
 ```
 
 - `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
@@ -294,8 +321,9 @@ Changes its settings; only the keys given change.
   - `skip_drafts` (on by default), `skip_bots` (off by default; GitHub's user type `Bot`, not the name): automatic review leaves those. A draft that becomes ready is taken on the next look.
   - `ignore_paths`: files not sent to the model, in every review, manual ones too. They are in `review.skipped` with `by_design: true` and the reason "ignored by this repository's review rules (dist/**)"; secrets and known vulnerabilities in them are still reported.
   - `min_severity`: `critical`, `major`, `minor`, `trivial`, `info` or `null` (post everything). Findings below it are held back from posting (`held_back` on the review), in every review; secrets and known vulnerabilities never are.
+  - `fail_check_at`: `critical`, `major`, `minor` or `null` (off, the default). The merge check: a commit status named `reviewer` on the reviewed head that fails when a finding is at that severity or above ([below](#the-merge-check)). Set whether or not reviews are posted.
   - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
-  - `ignore_paths` and `min_severity` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
+  - `ignore_paths`, `min_severity` and `fail_check_at` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
 
 Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
@@ -314,7 +342,7 @@ Its open pull requests from GitHub now, drafts included (`draft: true`), newest 
  "pulls": [{"number": 12, "title": "Add search", "author": "ann", "author_is_bot": false, "draft": false, "head_sha": "9f2c…", "base_ref": "main", "head_ref": "feature/search",
             "html_url": "https://github.com/ann/shop/pull/12", "created_at": "…", "updated_at": "…",
             "review": {"id": "…", "status": "done", "headline": "…", "head_sha": "9f2c…", "trigger": "auto", "post": true,
-                       "posted_at": "…", "posted_url": "…", "post_error": null, "error": null, "stale": false},
+                       "posted_at": "…", "posted_url": "…", "post_error": null, "error": null, "stale": false, "check": null},
             "reviews": [PullReview], "auto_skipped": []}]}
 ```
 
@@ -662,7 +690,7 @@ Every frame from the server is one JSON text message:
 | `review.post_failed` | `{id}` | Posting failed; the review stays done, and the sentence is its `post_error`. |
 | `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
-| `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued). |
+| `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued), or a merge check of one was set on GitHub or refused. |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |

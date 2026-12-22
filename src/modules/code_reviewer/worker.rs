@@ -7,7 +7,7 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{db, model, notify, ReviewerState};
+use super::{check, db, model, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use crate::shared::types::Since;
 use std::sync::Arc;
@@ -25,7 +25,10 @@ pub async fn run(state: Arc<ReviewerState>) {
             Ok(Some(row)) => {
                 state.events.publish("review.started", notify::id(row.id));
                 notify::queue_changed(&state.pool, &state.events).await;
+                let id = row.id;
                 one(&state, row).await;
+                // However it ended, its commit's check is settled.
+                check::ended(&state, id).await;
             }
             Ok(None) => {
                 // Woken when a review is queued; the timeout covers a wake
@@ -54,7 +57,7 @@ async fn since_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Option<S
     let found = found.ok_or_else(|| unreadable.clone())?;
     model::check_followed(row, &found).map_err(str::to_string)?;
     let review = found.result.ok_or(unreadable)?;
-    Ok(Some(Since { head: head.to_string(), earlier: model::earlier_findings(earlier, &review.0) }))
+    Ok(Some(Since { head: head.to_string(), earlier: model::earlier_findings(earlier, &review.0), unposted: model::unposted_findings(earlier, &review.0), incomplete: model::left_unreviewed(&review.0) }))
 }
 
 /// The pipeline's request for a stored one, read when the review starts.
@@ -126,7 +129,10 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
         // Its repository's rules as they are now. Rules that cannot be read
         // fail the review: without them it could post what a rule holds back.
         Ok(c) => match db::rules_of_review(&state.pool, id).await {
-            Ok(rules) => Ok(pipeline::Config { rules, ..c }),
+            Ok(rules) => {
+                check::started(state, id, rules.as_ref().and_then(|r| r.fail_check_at)).await;
+                Ok(pipeline::Config { rules, ..c })
+            }
             Err(e) => {
                 eprintln!("review {id}: reading its repository's review rules failed: {e}");
                 Err("This repository's review rules could not be read, so the review did not run.".to_string())

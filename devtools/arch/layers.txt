@@ -24,6 +24,7 @@ shared/vulns 1         # known vulnerabilities: the VulnSource trait, OSV.dev an
 shared/sources 1       # a repository's files: SourceFiles, a checkout, a host's tree, a folder
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
 shared/globs 1         # name patterns for branches and paths: Globs
+shared/merge_check 1   # what a commit status says of a review: which findings count, the state, the words
 
 # 2. Tools (src/tools/<tool>/): one job each.
 closed 2

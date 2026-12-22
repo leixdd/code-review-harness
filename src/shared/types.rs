@@ -574,11 +574,15 @@ pub struct ReviewRules {
     pub ignore_paths: Vec<String>,
     /// Findings below this are held back from posting; `None`: none are.
     pub min_severity: Option<Severity>,
+    /// The merge check (`shared::merge_check`, decision 0037): a commit
+    /// status that fails when a finding is at this severity or above;
+    /// `None`: no status is set.
+    pub fail_check_at: Option<Severity>,
 }
 
 impl Default for ReviewRules {
     fn default() -> ReviewRules {
-        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None }
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None }
     }
 }
 
@@ -608,6 +612,9 @@ impl ReviewRules {
         if let Some(s) = self.min_severity {
             parts.push(format!("findings below {} not posted", s.name()));
         }
+        if let Some(s) = self.fail_check_at {
+            parts.push(format!("the merge check fails at or above {}", s.name()));
+        }
         Some(format!("Review rules: {}.", parts.join("; ")))
     }
 }
@@ -626,6 +633,16 @@ impl HeldBack {
     pub fn why(&self) -> String {
         match self {
             HeldBack::BelowSeverity { minimum } => format!("below this repository's minimum severity to post, {}", minimum.name()),
+        }
+    }
+
+    /// Whether a finding held back for this reason still counts for the
+    /// merge check. Below the minimum to post it does: nobody said it is
+    /// wrong, and the check's line is the repository's own choice. A reason
+    /// that says the team does not want the finding would not.
+    pub fn counts_for_check(&self) -> bool {
+        match self {
+            HeldBack::BelowSeverity { .. } => true,
         }
     }
 }
@@ -652,12 +669,39 @@ pub struct EarlierFinding {
 /// What a follow-up review is asked to do: review the commits since
 /// `head` (the head an earlier review covered), and say which of its
 /// findings the earlier ones already reported.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Since {
     /// The head the earlier review covered (a commit id).
     pub head: String,
     /// The earlier findings, at that head, the check did not reject.
     pub earlier: Vec<EarlierFinding>,
+    /// Earlier findings the author was never told of (held back from
+    /// posting) that still count for the merge check, at that head. Never
+    /// "already reported": only kept so the check does not lose them.
+    #[serde(default)]
+    pub unposted: Vec<EarlierFinding>,
+    /// Part of the pull request was not reviewed by the earlier review, or
+    /// by one before it, and nothing has reviewed it whole since.
+    #[serde(default)]
+    pub incomplete: bool,
+}
+
+/// An earlier finding that still stands though a follow-up's own lists do
+/// not show it at its weight, for the merge check: one never posted whose
+/// lines the new commits left as they were, or one found again on such
+/// lines that this time was graded lower or doubted by the second look
+/// (looking at less of the pull request again is no reason to pass it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StillOpen {
+    pub review_id: String,
+    /// As it was judged earlier, at the head reviewed now.
+    pub finding: Finding,
+    /// It was held back from posting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unposted: bool,
+    /// This review's finding that is the same one, when it was found again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<String>,
 }
 
 /// A finding of this review that an earlier one already reported.
@@ -682,7 +726,7 @@ pub struct LinesChanged {
 
 /// What a follow-up review covered and how its findings relate to the
 /// earlier ones (`match_findings`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FollowUp {
     /// The head the earlier review covered.
     pub since: String,
@@ -703,6 +747,18 @@ pub struct FollowUp {
     /// follow-up to compare against (none after a whole review).
     #[serde(default)]
     pub carried: Vec<EarlierFinding>,
+    /// What else of the earlier findings still counts for the merge check
+    /// (none after a whole review).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_open: Vec<StillOpen>,
+    /// The severities of earlier findings never posted whose lines the new
+    /// commits changed: they no longer count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unposted_changed: Vec<Severity>,
+    /// Part of the pull request was never reviewed: an earlier review was
+    /// incomplete and this one covered only the commits since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_incomplete: bool,
 }
 
 /// A short commit id for a sentence.

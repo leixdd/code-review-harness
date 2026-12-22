@@ -47,6 +47,8 @@ Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`). The ser
    - **Post reviews to the pull request automatically** (on by default): each review, asked for or automatic, is posted when it finishes. Off: a finished review waits, and **Post to pull request** opens a preview of the summary and each line comment, to edit or leave out, before posting.
 
    Its **Review rules** (all optional) say which base branches are reviewed automatically, whether drafts and bots are, which paths no review sends to the model, and the least severe finding to post. What a rule leaves out is always said: a skipped pull request in the list, an ignored file under "Not reviewed", the findings held back in the summary's count and in the review. Secrets and known vulnerabilities are reported and posted whatever the rules, and a review you start yourself always runs.
+
+   **Merge check** (off by default, in the same rules) sets a status named `reviewer` on the reviewed commit that fails at a severity you choose, so branch protection can require it. The token needs to write commit statuses; the steps are in the [code reviewer's README](src/modules/code_reviewer/README.md#requiring-the-merge-check-on-github).
 4. A posted review is one GitHub review that only comments: a summary (how the review ended, what was not reviewed, the likely false positives) and one comment on the line of each finding, at most 30. Mentions and HTML in the model's or repository's text are neutralised. A review is posted at most once.
 
 Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.

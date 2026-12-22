@@ -1,4 +1,5 @@
 use crate::shared::types::{by_owasp, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity, DEPENDENCY_SOURCE, SECRET_SOURCE};
+use crate::shared::merge_check;
 use serde::{Deserialize, Serialize};
 
 /// Line comments posted at most; the rest are listed in the summary.
@@ -365,6 +366,13 @@ fn footer(body: &mut String) {
     body.push_str(" the in-house reviewer. It only comments: it never approves or requests changes.</sub>\n");
 }
 
+/// With the repository's merge check on: what it says of this review.
+fn merge_check_line(review: &Review, body: &mut String) {
+    if let Some(line) = review.rules.as_ref().and_then(|r| r.fail_check_at) {
+        body.push_str(&format!("\n{}\n", merge_check::summary(review, line)));
+    }
+}
+
 /// A follow-up with nothing new to post: the summary alone (how it ended,
 /// the follow-up's counts, and what could not be reviewed, so an
 /// incomplete review never reads as clean), no line comments.
@@ -372,6 +380,7 @@ fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment
     if !held_back.is_empty() {
         body.push_str(&format!("\n{}\n", held_back_line(&held_back)));
     }
+    merge_check_line(review, &mut body);
     let missed: Vec<_> = review.skipped.iter().filter(|s| !s.by_design).collect();
     if !missed.is_empty() {
         body.push_str("\n### Not reviewed\n\n");
@@ -447,6 +456,7 @@ pub fn draft(review: &Review) -> Draft {
     if !held_back.is_empty() {
         body.push_str(&format!("\n{}\n", held_back_line(&held_back)));
     }
+    merge_check_line(review, &mut body);
     let security = by_owasp(kept.iter().copied());
     if !security.is_empty() {
         body.push_str("\nSecurity findings by OWASP category:\n\n");
@@ -571,8 +581,24 @@ mod tests {
             already_reported: already.iter().map(|id| SameAs { finding_id: id.to_string(), review_id: "r1".into(), earlier_id: "f-9".into() }).collect(),
             lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-7", Severity::Major, None) }],
             earlier: 3,
-            carried: Vec::new(),
+            ..FollowUp::default()
         }
+    }
+
+    #[test]
+    fn the_summary_explains_the_merge_check_only_when_it_is_on() {
+        let mut r = review(vec![finding("f-1", Severity::Minor, None)]);
+        held(&mut r, Severity::Major);
+        assert!(!draft(&r).body.contains("Merge check"));
+        r.rules.as_mut().unwrap().fail_check_at = Some(Severity::Minor);
+        let d = draft(&r);
+        assert!(d.body.contains("Merge check `reviewer` fails: 1 finding at or above minor. Findings held back from posting count too"), "{}", d.body);
+        // A follow-up with nothing new posts the summary alone: the check is in it.
+        let mut r = review(vec![]);
+        r.rules = Some(ReviewRules { fail_check_at: Some(Severity::Major), ..ReviewRules::default() });
+        r.follow_up = Some(follow_up(&[]));
+        let body = draft(&r).body;
+        assert!(body.contains("Merge check `reviewer` passes: No findings at or above major. 1 earlier finding at or above major no longer counts: its lines were changed"), "{body}");
     }
 
     #[test]

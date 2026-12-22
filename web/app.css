@@ -188,6 +188,10 @@ table.cal-table { border-collapse: collapse; margin: 8px 0; width: 100%; max-wid
 .rules-severity .field { margin-bottom: 0; }
 .rules-card .actions { align-items: center; margin-top: 14px; }
 .rules-status { margin: 0; }
+.check-card { margin-bottom: 16px; }
+.check-card h2 { margin-top: 0; }
+.check-card li, .check-card q, .check-short { overflow-wrap: anywhere; }
+.pass-panel { margin-top: 12px; }
 .badge.label-held { color: var(--minor); margin-left: 4px; }
 .auto-skipped { margin-top: 2px; }
 /* Insights: the mark buttons on a finding, and the Insights page. */

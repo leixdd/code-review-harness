@@ -5,9 +5,9 @@
 //! `Pending::new` when it fetches, `Pending::keep` once the diff is parsed,
 //! and `Pending::finish` when the review is put together.
 
-use crate::shared::types::{DiffFile, EarlierFinding, Finding, FollowUp, LinesChanged, SameAs, Since};
+use crate::shared::types::{DiffFile, EarlierFinding, Finding, FollowUp, Severity, LinesChanged, SameAs, Since, StillOpen};
 use crate::tools::fetch_pull_request::Covered;
-use crate::tools::match_findings::{self, Changes};
+use crate::tools::match_findings::{self, Changes, Matched};
 
 /// What a follow-up needs between fetching and reporting.
 #[derive(Debug)]
@@ -75,8 +75,49 @@ impl Pending {
                 })
                 .collect()
         };
-        FollowUp { since: self.since.head, head: self.head, whole: self.whole, already_reported, lines_changed, earlier: earlier.len() as u32, carried }
+        // For the merge check: what the lists above lose. Nothing after a
+        // whole review, whose own judgement of every line stands.
+        let (still_open, unposted_changed) = if self.whole.is_some() { (Vec::new(), Vec::new()) } else { still_open(findings, &self.since, &m, changes) };
+        let earlier_incomplete = self.since.incomplete && self.whole.is_none();
+        FollowUp { since: self.since.head, head: self.head, whole: self.whole, already_reported, lines_changed, earlier: earlier.len() as u32, carried, still_open, unposted_changed, earlier_incomplete }
     }
+}
+
+/// The earlier findings that still stand though the follow-up's findings,
+/// `already_reported` and `carried` do not show it (`StillOpen`), and the
+/// severities of those never posted whose lines changed. A finding found
+/// again is taken at this review's judgement only when its line changed or
+/// it is judged no less serious.
+fn still_open(findings: &[Finding], since: &Since, reported: &Matched, changes: Changes) -> (Vec<StillOpen>, Vec<Severity>) {
+    let mut open = Vec::new();
+    let mut changed = Vec::new();
+    let less = |now: &Finding, before: &Finding| now.rejected() || now.severity > before.severity;
+    let again = |e: &EarlierFinding, now: &Finding, unposted| StillOpen {
+        review_id: e.review_id.clone(),
+        finding: Finding { file: now.file.clone(), line: now.line, ..e.finding.clone() },
+        unposted,
+        same_as: Some(now.id.clone()),
+    };
+    for &(i, j) in &reported.same {
+        let e = &since.earlier[j];
+        if !reported.moved[j].changed && less(&findings[i], &e.finding) {
+            open.push(again(e, &findings[i], false));
+        }
+    }
+    let unposted: Vec<Finding> = since.unposted.iter().map(|e| e.finding.clone()).collect();
+    let m = match_findings::match_findings(findings, &unposted, changes);
+    for (j, (e, moved)) in since.unposted.iter().zip(&m.moved).enumerate() {
+        match (m.same.iter().find(|&&(_, b)| b == j), &moved.path) {
+            (Some(&(i, _)), _) if !moved.changed && less(&findings[i], &e.finding) => open.push(again(e, &findings[i], true)),
+            // Among this review's findings, as it judges it.
+            (Some(_), _) => {}
+            (None, Some(path)) if !moved.changed => {
+                open.push(StillOpen { review_id: e.review_id.clone(), finding: Finding { file: path.clone(), line: moved.line, ..e.finding.clone() }, unposted: true, same_as: None })
+            }
+            (None, _) => changed.push(e.finding.severity),
+        }
+    }
+    (open, changed)
 }
 
 #[cfg(test)]
@@ -157,7 +198,7 @@ mod tests {
     }
 
     fn request(head: &str) -> Request {
-        let since = Since { head: head.into(), earlier: vec![earlier("f-7", "app/page.tsx", 2, "XSS via raw HTML"), earlier("f-8", "app/other.ts", 9, "Unused import")] };
+        let since = Since { head: head.into(), earlier: vec![earlier("f-7", "app/page.tsx", 2, "XSS via raw HTML"), earlier("f-8", "app/other.ts", 9, "Unused import")], ..Since::default() };
         Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: Some(since) }, guidelines: None, checks: false }
     }
 
@@ -192,10 +233,46 @@ mod tests {
         let line = |kind, old: Option<u32>, new: Option<u32>| DiffLine { kind, old, new, text: "x".into() };
         let hunk = Hunk { old_start: 1, new_start: 1, header: String::new(), lines: vec![line(LineKind::Context, Some(1), Some(1)), line(LineKind::Removed, Some(2), None), line(LineKind::Added, None, Some(2))] };
         let files = vec![DiffFile { path: "app/page.tsx".into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![hunk] }];
-        let since = Since { head: HEAD1.into(), earlier: vec![earlier("f-3", "app/page.tsx", 2, "XSS via raw HTML"), earlier("f-4", "app/page.tsx", 9, "Slow loop")] };
+        let since = Since { head: HEAD1.into(), earlier: vec![earlier("f-3", "app/page.tsx", 2, "XSS via raw HTML"), earlier("f-4", "app/page.tsx", 9, "Slow loop")], ..Since::default() };
         let u = super::Pending { since, head: HEAD2.into(), whole: None, files }.finish(&[]);
         assert_eq!(u.lines_changed.iter().map(|c| c.finding.id.as_str()).collect::<Vec<_>>(), ["f-3"]);
         assert_eq!(u.carried.iter().map(|c| c.finding.id.as_str()).collect::<Vec<_>>(), ["f-4"]);
+    }
+
+    /// The merge check on a follow-up: what the earlier review knew is kept
+    /// unless its lines changed (a follow-up looks at the new commits only).
+    #[test]
+    fn what_still_stands_is_kept_for_the_merge_check_until_its_lines_change() {
+        use crate::shared::types::{Check, CheckedBy, DiffFile, DiffLine, FileStatus, Hunk, LineKind, Verdict};
+        let line = |kind, old: Option<u32>, new: Option<u32>| DiffLine { kind, old, new, text: "x".into() };
+        // Line 1 put above; line 2 (old) replaced.
+        let hunk = Hunk { old_start: 1, new_start: 1, header: String::new(), lines: vec![line(LineKind::Added, None, Some(1)), line(LineKind::Context, Some(1), Some(2)), line(LineKind::Removed, Some(2), None), line(LineKind::Added, None, Some(3))] };
+        let files = vec![DiffFile { path: "app/page.tsx".into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![hunk] }];
+        let since = Since {
+            head: HEAD1.into(),
+            earlier: vec![earlier("f-1", "app/page.tsx", 40, "SQL injection in the search query"), earlier("f-2", "app/page.tsx", 60, "Eval of user input")],
+            unposted: vec![earlier("f-3", "app/page.tsx", 2, "Debug flag left on"), earlier("f-4", "app/page.tsx", 90, "Unused import")],
+            incomplete: true,
+        };
+        let now = |id: &str, line: u32, title: &str, severity, verdict| {
+            let mut f = Finding { id: id.into(), severity, line, ..earlier("x", "app/page.tsx", line, title).finding };
+            f.check = Some(Check { verdict, confidence: None, reason: String::new(), probability: None, by: CheckedBy::Chat });
+            f
+        };
+        // f-1 found again as minor, f-2 found again and doubted.
+        let found = [now("n-1", 41, "SQL injection in the search query", Severity::Minor, Verdict::Confirmed), now("n-2", 61, "Eval of user input", Severity::Critical, Verdict::Rejected)];
+        let pending = |since: &Since, whole: Option<String>| super::Pending { since: since.clone(), head: HEAD2.into(), whole, files: files.clone() };
+        let u = pending(&since, None).finish(&found);
+        let got: Vec<(&str, u32, bool, Option<&str>)> = u.still_open.iter().map(|o| (o.finding.id.as_str(), o.finding.line, o.unposted, o.same_as.as_deref())).collect();
+        assert_eq!(got, [("f-1", 41, false, Some("n-1")), ("f-2", 61, false, Some("n-2")), ("f-4", 91, true, None)]);
+        assert!(u.still_open.iter().all(|o| o.finding.severity == Severity::Critical));
+        // The one never posted whose line changed is gone, and said.
+        assert_eq!((u.unposted_changed.as_slice(), u.earlier_incomplete), ([Severity::Critical].as_slice(), true));
+        // It is never said to be reported before.
+        assert_eq!((u.already_reported.len(), u.earlier), (2, 2));
+        // A whole review looked at every line: its own judgement stands.
+        let u = pending(&since, Some("its history was rewritten".into())).finish(&found);
+        assert!(u.still_open.is_empty() && u.unposted_changed.is_empty() && !u.earlier_incomplete);
     }
 
     #[test]

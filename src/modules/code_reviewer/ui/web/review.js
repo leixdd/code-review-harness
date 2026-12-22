@@ -12,6 +12,7 @@ import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
+import { checkCard } from "./merge-check.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
@@ -221,8 +222,9 @@ export function drawReview(main, id) {
   const marks = feedbackFor ? feedbackFor(id) : null;
   let card = null;
   const under = () => r && (r.status === "queued" || r.status === "running");
-  // The post preview is open: what the person is writing stays.
-  const editing = () => body.querySelector(".post-panel") !== null;
+  // The post preview or the merge check's reason is open: what the person
+  // is writing stays.
+  const editing = () => body.querySelector(".post-panel, .pass-panel") !== null;
   // The fallback keeps an open preview too: it waits and asks again.
   const poll = fallback(() => (editing() ? poll.arm() : load()), 2000, under);
   async function load() {
@@ -234,6 +236,8 @@ export function drawReview(main, id) {
       clear(body);
       const pull = pullCard(r, load);
       if (pull) body.append(pull);
+      const check = checkCard(r, load);
+      if (check) body.append(check);
       if (r.status === "done") body.append(...done(r, marks));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
@@ -272,6 +276,8 @@ export function drawReview(main, id) {
     [REVIEW_STATUS, mine(refresh)],
     // A queued review says how many are ahead of it.
     ["queue.changed", () => r && r.status === "queued" && refresh()],
+    // The merge check of its commit was set, or refused.
+    ["pulls.changed", (d) => r && r.check && d.repository_id === r.repository_id && refresh()],
     ["live.resync", refresh],
     ["live.state", poll.state],
   ]);

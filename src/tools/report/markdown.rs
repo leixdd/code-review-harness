@@ -190,7 +190,7 @@ mod tests {
             already_reported: vec![SameAs { finding_id: "f-2".into(), review_id: "r1".into(), earlier_id: "f-5".into() }],
             lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-9", Severity::Critical, Verdict::Confirmed) }],
             earlier: 4,
-            carried: Vec::new(),
+            ..FollowUp::default()
         });
         let md = markdown(&r);
         assert!(md.contains("\nFollow-up of the commits since 1111111 (now 2222222): 1 new finding, 1 already reported (not repeated), 1 earlier finding whose lines were changed.\n"), "{md}");

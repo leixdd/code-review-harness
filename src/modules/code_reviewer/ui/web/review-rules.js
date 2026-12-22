@@ -9,7 +9,7 @@ import { field } from "./parts.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
-const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r) });
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at });
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));
@@ -61,6 +61,9 @@ export function rulesCard(id, first, saved) {
     h("option", { value: "" }, "Post every finding"),
     // "Info" is the least: the same as every finding.
     SEVERITIES.slice(0, 4).map((s) => h("option", { value: s }, s === "critical" ? "critical only" : `${s} and above`)));
+  const check_at = h("select", { id: "rules-check", "aria-describedby": "rules-check-help" },
+    h("option", { value: "" }, "Off"),
+    SEVERITIES.slice(0, 3).map((s) => h("option", { value: s }, s === "critical" ? "Fail at critical" : `Fail at ${s} and above`)));
   // Never disabled: that would take the keyboard focus away.
   const save = h("button", { type: "submit", class: "primary" }, "Save rules");
   const undo = h("button", { type: "button", class: "secondary", hidden: true }, "Undo changes");
@@ -74,7 +77,18 @@ export function rulesCard(id, first, saved) {
     skip_bots: bots.checked,
     ignore_paths: lines(paths.value),
     min_severity: severity.value || null,
+    fail_check_at: check_at.value || null,
   });
+  // A check stricter than what is posted fails for findings the author
+  // does not see on the pull request.
+  const stricter = h("p", { class: "notice small", role: "status", hidden: true });
+  function sayStricter() {
+    const { min_severity: posted, fail_check_at: line } = here();
+    const on = Boolean(posted && line) && SEVERITIES.indexOf(line) > SEVERITIES.indexOf(posted);
+    const text = on ? `The check is stricter than what is posted: a finding below ${posted} fails it and is held back from the pull request. The posted summary says so, and the review here lists it.` : "";
+    if (stricter.textContent !== text) stricter.textContent = text;
+    stricter.hidden = !on;
+  }
   // Says what saving would start; the same words are not said twice.
   const cost = h("p", { class: "notice small rules-cost", role: "status", hidden: true });
   function sayCost() {
@@ -91,11 +105,13 @@ export function rulesCard(id, first, saved) {
     drafts.checked = server.skip_drafts;
     bots.checked = server.skip_bots;
     severity.value = minimum(server) || "";
+    check_at.value = server.fail_check_at || "";
     elsewhere.hidden = true;
     changed();
   }
   function changed() {
     const unsaved = dirty();
+    sayStricter();
     sayCost();
     undo.hidden = !unsaved || saving;
     if (unsaved) status.textContent = saving ? "Saving…" : "Not saved.";
@@ -157,6 +173,11 @@ export function rulesCard(id, first, saved) {
       text(paths, "Paths to ignore", "One per line: dist/** for a folder, *.snap for a file name anywhere. Ignored files are listed as not reviewed; secrets and known vulnerabilities in them are still reported."),
       h("div", { class: "rules-severity" }, field("rules-severity", "Findings to post", severity)),
       h("p", { class: "help", id: "rules-severity-help" }, "Findings below this stay in the review and are held back from the pull request. Secrets and known vulnerabilities are always posted.")),
+    h("fieldset", { class: "plain" },
+      h("legend", { class: "rules-legend" }, "Merge check"),
+      h("div", { class: "rules-severity" }, field("rules-check", "Set a status on the reviewed commit", check_at)),
+      stricter,
+      h("p", { class: "help", id: "rules-check-help" }, "A commit status named \"reviewer\" that GitHub's branch protection can require. It fails on a finding at that severity, also one held back from posting or still open from earlier commits, and is an error when a review failed or was incomplete. The token needs to write commit statuses. A commit nobody reviews (a skipped draft or bot, another base branch, automatic review off or paused) gets no status, so a required check keeps waiting there until you press Review.")),
     elsewhere,
     cost,
     error,
