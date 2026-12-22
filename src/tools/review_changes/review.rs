@@ -67,6 +67,9 @@ pub fn request_with_context(prompts: &Prompts, batch: &[DiffFile], guidelines: &
 /// What ends a text that was cut, so a reader knows it was.
 pub const CUT_MARKER: &str = " […cut: the reviewer wrote more]";
 
+/// A reply's text, trimmed. No control character but the line break and the
+/// tab gets past `cleared`, nor one that cannot be seen: this is the only
+/// place a reply's words come in, beside an exact fix put into words.
 fn clean(v: &serde_json::Value) -> String {
     cleared(v.as_str().unwrap_or("")).trim().to_string()
 }
@@ -244,11 +247,13 @@ mod tests {
             item(serde_json::json!("a();"), Some("Use a.")),
             item(serde_json::json!({"first_line": 12, "last_line": 12, "replacement": "a(\u{202e}b\u{3000}c\u{200b});"}), None),
             item(serde_json::Value::Null, Some("Use \u{2066}a\u{3000}b.")),
+            item(serde_json::json!({"first_line": 12, "last_line": 12, "replacement": "\u{1b}[2Ja\u{85}b\u{0}"}), None),
+            item(serde_json::Value::Null, Some("\u{1b}]0;x\u{7}Use a\rb.\u{0}")),
         ]});
         let r = parse(&reply.to_string(), &batch(), 1).unwrap();
         let fix = |first, last, text: &str| Some(ProposedFix { first, last, replacement: text.into() });
-        assert_eq!(r.fixes, [(1, fix(12, 13, "  a();\n")), (2, fix(12, 13, "")), (3, fix(12, 12, "b\u{202e}")), (4, None), (5, fix(12, 12, "a(\u{202e}b\u{3000}c\u{200b});"))]);
-        assert_eq!(r.findings.iter().map(|f| f.suggestion.as_deref()).collect::<Vec<_>>(), [None, Some("  a();"), Some("Delete lines 12 to 13."), Some("Use b."), Some("Use a."), Some("a(b c);"), Some("Use a b.")]);
+        assert_eq!(r.fixes, [(1, fix(12, 13, "  a();\n")), (2, fix(12, 13, "")), (3, fix(12, 12, "b\u{202e}")), (4, None), (5, fix(12, 12, "a(\u{202e}b\u{3000}c\u{200b});")), (7, fix(12, 12, "\u{1b}[2Ja\u{85}b\u{0}"))]);
+        assert_eq!(r.findings.iter().map(|f| f.suggestion.as_deref()).collect::<Vec<_>>(), [None, Some("  a();"), Some("Delete lines 12 to 13."), Some("Use b."), Some("Use a."), Some("a(b c);"), Some("Use a b."), Some("[2Ja b"), Some("]0;xUse a b.")]);
     }
 
     #[test]

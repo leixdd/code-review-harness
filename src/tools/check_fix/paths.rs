@@ -26,14 +26,14 @@ const NAMES: [&str; 57] = [
     "claude.md", "claude.local.md", "agents.md", "gemini.md", "skill.md", "launch.json", "settings.json", "gitconfig", "owners.yml",
 ];
 
-/// The same with more after a dot or a dash (`Dockerfile.prod`,
+/// The same with more after a dot, a dash or an underscore (`Dockerfile.prod`,
 /// `docker-compose-dev.yml`).
-const STARTS: [&str; 13] = [
-    "dockerfile", "containerfile", "docker-compose", "makefile", "gnumakefile", "jenkinsfile", "azure-pipelines", "gulpfile", "gruntfile", "rakefile", "justfile", "vagrantfile", "tiltfile",
+const STARTS: [&str; 11] = [
+    "dockerfile", "containerfile", "docker-compose", "makefile", "gnumakefile", "gulpfile", "gruntfile", "rakefile", "justfile", "vagrantfile", "tiltfile",
 ];
 
 /// And by its end: scripts and settings that run on building, or grant.
-const ENDS: [&str; 14] = [".gitlab-ci.yml", ".gitlab-ci.yaml", ".dockerfile", ".mk", ".mak", ".cmake", ".bzl", ".tf", ".tfvars", ".hcl", ".service", ".timer", ".rules", ".plist"];
+const ENDS: [&str; 12] = [".dockerfile", ".mk", ".mak", ".cmake", ".bzl", ".tf", ".tfvars", ".hcl", ".service", ".timer", ".rules", ".plist"];
 
 /// A script with one of these names sets a machine or a project up. (A name
 /// with more after it counts too: `install-deps.sh`.)
@@ -79,11 +79,15 @@ pub fn refused(path: &str) -> Option<FixDropped> {
         return Some(FixDropped::GeneratedFile);
     }
     let (stem, kind) = name.split_once('.').unwrap_or((name, ""));
-    let setup = SCRIPTS.contains(&kind) && SETUP.iter().any(|s| stem.strip_prefix(s).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_'])));
+    // `install.local.sh`: what it is run by is its last part.
+    let run_by = name.rsplit('.').next().unwrap_or("");
+    let setup = SCRIPTS.contains(&run_by) && SETUP.iter().any(|s| stem.strip_prefix(s).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_'])));
     // `vite.config.ts`, `next.config.js`: they run on building.
     let tool = name.contains(".config.") || name.contains(".setup.");
     let compose = stem == "compose" && (kind.ends_with("yml") || kind.ends_with("yaml"));
-    let protected = kind.is_empty() || NAMES.contains(&name) || STARTS.iter().any(|s| name.strip_prefix(s).is_some_and(|rest| rest.starts_with(['.', '-']))) || compose || ENDS.iter().any(|e| name.ends_with(e)) || setup || tool;
+    // Whatever is around these: a pipeline takes in files by any name.
+    let pipeline = name.contains("gitlab-ci") || name.starts_with("jenkinsfile") || name.starts_with("azure-pipelines");
+    let protected = pipeline || kind.is_empty() || NAMES.contains(&name) || STARTS.iter().any(|s| name.strip_prefix(s).is_some_and(|rest| rest.starts_with(['.', '-', '_']))) || compose || ENDS.iter().any(|e| name.ends_with(e)) || setup || tool;
     protected.then_some(FixDropped::ProtectedFile)
 }
 
@@ -102,13 +106,52 @@ mod tests {
             "Makefile", "makefile", "GNUmakefile", "Makefile.am", "make/rules.mk", "justfile", "Taskfile.yml", "Rakefile", "gulpfile.mjs", "Gruntfile.js", "build.rs", "CMakeLists.txt", "defs.bzl", "BUILD", "vite.config.ts",
             "Dockerfile", "Dockerfile.prod", "web/api.Dockerfile", "Containerfile", "docker-compose.yml", "docker-compose.override.yaml", "compose.yaml", "compose.dev.yml", "Procfile", "Vagrantfile",
             // Shells, set-up, git, editors, package managers, agents.
-            ".bashrc", ".zprofile", ".profile", "home/.bash_profile", ".envrc", ".env.example", "setup.sh", "scripts/install.sh", "scripts/install-deps.sh", "bootstrap.ps1", "docker-entrypoint.sh", "Deploy.sh", "bin/run", "configure",
+            ".bashrc", ".zprofile", ".profile", "home/.bash_profile", ".envrc", ".env.example", "setup.sh", "scripts/install.sh", "scripts/install-deps.sh", "bootstrap.ps1", "install.local.sh", "setup.dev.py", "deploy_all.prod.sh", "docker-entrypoint.sh", "Deploy.sh", "bin/run", "configure",
             ".gitattributes", ".gitconfig", ".gitmodules", ".husky/pre-commit", ".githooks/pre-push", "lefthook.yml", "lefthook-local.yml", ".lefthook.yaml", ".pre-commit-config.yaml", ".npmrc", ".yarnrc.yml", ".pnpmfile.cjs",
             ".cargo/config.toml", ".vscode/tasks.json", ".idea/workspace.xml", ".devcontainer/devcontainer.json", ".reviewer/guidelines.md", ".claude/settings.json", "CLAUDE.md", "docs/AGENTS.md", ".cursorrules", ".mcp.json",
             // Not a path inside the repository.
             "a/../.github/x.yml", "a\\b.ts", "",
         ] {
             assert_eq!(refused(path), Some(ProtectedFile), "{path}");
+        }
+    }
+
+    /// The lists as they were first (commit e71e917), kept to compare with:
+    /// what they refused is refused still.
+    #[test]
+    fn every_file_the_first_lists_protected_is_protected_still() {
+        const FOLDERS: &str = ".github .gitlab .gitea .forgejo .circleci .buildkite .woodpecker .semaphore .teamcity .azuredevops .azure-pipelines .tekton .drone .git .husky .githooks .vscode .idea .devcontainer .reviewer .claude .cursor .codex .opencode .aws";
+        const NAMES: &str = "codeowners owners owners_aliases .travis.yml bitbucket-pipelines.yml .drone.yml appveyor.yml .appveyor.yml cloudbuild.yaml cloudbuild.yml buildspec.yml buildspec.yaml action.yml action.yaml .pre-commit-config.yaml lefthook.yml lefthook.yaml .gitattributes .gitmodules .gitconfig .npmrc .yarnrc .yarnrc.yml .pypirc .netrc .envrc .htaccess .htpasswd sudoers authorized_keys renovate.json .renovaterc claude.md agents.md gemini.md .cursorrules .mcp.json .bashrc .profile .zshrc crontab vercel.json";
+        const PACKAGES: &str = "package.json cargo.toml pyproject.toml setup.py setup.cfg pipfile gemfile go.mod composer.json pom.xml build.gradle build.gradle.kts settings.gradle settings.gradle.kts packages.config deno.json deno.jsonc pubspec.yaml";
+        let list = |s: &'static str| s.split(' ').collect::<Vec<_>>();
+        let (folders, names, packages) = (list(FOLDERS), list(NAMES), list(PACKAGES));
+        let first = |path: &str| {
+            let lower = path.to_lowercase();
+            let mut parts: Vec<&str> = lower.split('/').collect();
+            let name = parts.pop().unwrap();
+            parts.iter().any(|p| folders.contains(p)) || folders.contains(&name) || names.contains(&name) || packages.contains(&name)
+                || name.contains("gitlab-ci") || name.starts_with("jenkinsfile") || name.starts_with("azure-pipelines")
+                || (name.starts_with("requirements") && (name.ends_with(".txt") || name.ends_with(".in"))) || name.ends_with(".gemspec") || name.ends_with(".csproj") || skip_reason(path).is_some()
+        };
+        let mut stems: Vec<String> = [folders.clone(), names.clone(), packages.clone()].concat().into_iter().map(str::to_string).collect();
+        stems.extend(folders.iter().map(|f| format!("{f}/x.ts")));
+        stems.extend(["gitlab-ci", "jenkinsfile", "azure-pipelines", "requirements", "x.gemspec", "x.csproj", "yarn.lock", "app.min.js", "dist/x.js", "makefile", "x"].map(str::to_string));
+        let mut compared = 0;
+        for stem in &stems {
+            for before in ["", "a/", "src/Deep/", "my-", "my_", "my."] {
+                for after in ["", ".yml", "_release.groovy", "-nightly.yml", "_nightly.yml", "-deploy.yml", "release.ts", ".txt", "-dev.txt", "_dev.in", ".prod.in", "/x.ts"] {
+                    for path in [format!("{before}{stem}{after}"), format!("{before}{stem}{after}").to_uppercase()] {
+                        if first(&path) {
+                            compared += 1;
+                            assert!(refused(&path).is_some(), "{path}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 1_000, "{compared}");
+        for path in ["jenkinsfile_release.groovy", "azure-pipelines_nightly.yml", "ci/gitlab-ci-deploy.yml"] {
+            assert!(first(path) && refused(path) == Some(ProtectedFile), "{path}");
         }
     }
 
@@ -125,7 +168,7 @@ mod tests {
         }
         for path in [
             "src/github/api.ts", "src/owners.ts", "src/main.rs", "src/deployment.ts", "src/setup/index.ts", "src/installer.py", "src/config.ts", "app/page.tsx", "docs/usage.md", "scripts/report.sh", "config/app.yml", "src/composer.ts", "src/compose.ts",
-            "src/requirements.ts", "styles/site.css", "db/001_init.sql", "tests/makefile_test.py",
+            "src/requirements.ts", "styles/site.css", "db/001_init.sql", "tests/makefiles.py",
         ] {
             assert_eq!(refused(path), None, "{path}");
         }

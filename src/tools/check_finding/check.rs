@@ -120,7 +120,7 @@ fn parse(reply: &str) -> Result<Check> {
         other => bail!("the reply's verdict is {other:?}, not one of the three"),
     };
     let confidence = v["confidence"].as_f64().filter(|c| (0.0..=1.0).contains(c));
-    let reason: String = cleared(v["reason"].as_str().unwrap_or("")).trim().chars().filter(|c| !c.is_control()).take(1_000).collect();
+    let reason: String = cleared(v["reason"].as_str().unwrap_or("")).trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(1_000).collect();
     Ok(Check { verdict, confidence, reason, probability: None, by: CheckedBy::Chat })
 }
 

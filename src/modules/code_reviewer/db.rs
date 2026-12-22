@@ -1066,7 +1066,10 @@ mod tests {
             let held = [HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::BelowSeverity { minimum: Severity::Critical }, posted_by_hand: true }];
             assert!(set_posted(&pool, review.id, "https://x/1", Some("Said."), Some(&held)).await.unwrap());
             assert!(!set_posted(&pool, review.id, "https://x/2", None, None).await.unwrap());
-            assert_eq!(get(&pool, review.id).await.unwrap().unwrap().result.unwrap().0.held_back, held);
+            let stored = get(&pool, review.id).await.unwrap().unwrap();
+            // The second post changed nothing.
+            assert_eq!((stored.post_note.as_deref(), stored.posted_url.as_deref()), (Some("Said."), Some("https://x/1")));
+            assert_eq!(stored.result.unwrap().0.held_back, held);
             // Of no connected repository: no rules.
             sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&pool).await.unwrap();
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), None);

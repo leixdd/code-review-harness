@@ -182,6 +182,24 @@ mod tests {
         }
     }
 
+    /// Reviews as they lie in the database: one from before exact fixes, and
+    /// one written while a record had the fields `fix` and `dropped`.
+    #[test]
+    fn a_review_stored_earlier_loads_with_its_fixes() {
+        let mut stored = serde_json::json!({"status": "complete", "scope": "s", "files_reviewed": ["a.rs"], "dropped": 0, "checked": true, "skipped": [],
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": "S", "source": "review-changes", "check": null}]});
+        let read = |v: &serde_json::Value| serde_json::from_value::<crate::shared::types::Review>(v.clone()).unwrap();
+        assert!(read(&stored).exact_fixes.is_empty());
+        let fixes = serde_json::json!([{"finding_id": "f-1", "fix": {"first": 1, "last": 1, "before": ["a"], "after": ["b"]}}, {"finding_id": "f-2", "dropped": "too_long"}]);
+        stored["exact_fixes"] = fixes.clone();
+        let review = read(&stored);
+        assert_eq!(review.exact_fix("f-1").unwrap().fix().unwrap().after, ["b"]);
+        assert_eq!(review.exact_fix("f-2").unwrap().dropped(), Some(FixDropped::TooLong));
+        // And it is written as it was.
+        assert_eq!(serde_json::to_value(&review).unwrap()["exact_fixes"], fixes);
+    }
+
     #[test]
     fn the_line_counts_each_reason_and_the_stored_names_are_the_ones_counted() {
         assert_eq!(line(&[]), None);

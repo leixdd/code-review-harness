@@ -16,14 +16,18 @@ pub fn unseen(c: char) -> bool {
             | 0x2800 | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
 }
 
-/// Prose without them: another kind of space becomes a space, the rest go;
-/// line breaks and tabs stay.
+/// Prose without them: every other kind of space becomes a space, the
+/// control characters that are one (a lone carriage return, a form feed,
+/// U+0085) included, so no two words are joined; the rest go, an escape
+/// character among them. Line breaks and tabs stay, a Windows line break
+/// is a line break.
 pub fn cleared(text: &str) -> String {
-    text.chars()
+    text.replace("\r\n", "\n")
+        .chars()
         .filter_map(|c| match c {
             '\n' => Some(c),
             _ if !unseen(c) => Some(c),
-            _ if c.is_whitespace() && !c.is_control() => Some(' '),
+            _ if c.is_whitespace() => Some(' '),
             _ => None,
         })
         .collect()
@@ -40,5 +44,7 @@ mod tests {
         }
         assert!("a b\té、日本 — \u{1F600}\"".chars().all(|c| !unseen(c)));
         assert_eq!(cleared("a\u{3000}b\u{A0}c\n\td\r\n\u{202E}e\u{200B}f\u{7}"), "a b c\n\td\nef");
+        assert_eq!(cleared("a\u{85}b\rc\u{b}d\u{c}e\r\nf"), "a b c d e\nf");
+        assert_eq!(cleared("\u{1b}[31mred\u{0}\u{7}\u{9b}"), "[31mred");
     }
 }

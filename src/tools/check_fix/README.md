@@ -20,7 +20,7 @@ All must hold, else the fix is dropped and its finding keeps it in words:
 
 The original lines are never the proposal's own.
 
-**What counts as an address**, in any letter case: what follows `://` or `:\\`, and `http:` and the like with fewer slashes; what follows `//` at the start of a string, and `//name.tld/` anywhere; a name that starts with `www.`; an IP address; `user@host:` and `user@name.com`; and a dotted name followed by `/` or a port, or with a well-known last part (`evil.com`), **only where text stands as text**: inside a string on its line, or in a file whose words need no quotes (shell, YAML, Markdown, HTML and the like). So `user.name`, `a.b/c` and `total.count/page.size` in code are not addresses, and `"evil.example/x"` is. A string that only looks like one (`"lodash.debounce/fp"`, a new Kubernetes label) loses its button, never its words.
+**What counts as an address**, in any letter case: what follows `://` or `:\\`, and `http:` and the like with fewer slashes; what follows `//` at the start of a string, and `//name.tld/` anywhere; a name that starts with `www.`; an IP address; `user@host:` and `user@name.com`; and a dotted name followed by `/` or a port, or with a well-known last part (`evil.com`), **only where text stands as text**: inside a string on its line, anywhere on a line whose strings cannot be told for sure (a raw string, a quote left open), or in a file whose words need no quotes (shell, YAML, Markdown, HTML and the like). So `user.name`, `a.b/c` and `total.count/page.size` in code are not addresses, and `"evil.example/x"` is. A string that only looks like one (`"lodash.debounce/fp"`, a new Kubernetes label) loses its button, never its words.
 
 ## Files
 

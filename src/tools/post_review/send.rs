@@ -15,8 +15,9 @@ pub struct Posted {
     /// False when the host refused the line comments and they went into
     /// the summary instead.
     pub inline: bool,
-    /// Fixes posted as blocks the author applies with one click. (Absent
-    /// in a record written before there were any.)
+    /// Fixes the host took as blocks the author applies with one click: 0
+    /// when it refused them. (Absent in a record written before there were
+    /// any.)
     #[serde(default)]
     pub one_click: u32,
     /// The host refused the review with them, so each fix is in words only.
@@ -26,7 +27,8 @@ pub struct Posted {
 
 impl Posted {
     /// What the host would not take and how it was posted instead, in a
-    /// sentence; `None` when it took the review as drafted.
+    /// sentence; `None` when it took the review as drafted. It names GitHub,
+    /// the only host there is.
     pub fn note(&self) -> Option<&'static str> {
         match (self.inline, self.one_click_refused) {
             (true, false) => None,
