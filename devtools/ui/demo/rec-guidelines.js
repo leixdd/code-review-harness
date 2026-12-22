@@ -13,6 +13,7 @@
 // changes is put back at the end, also when it fails part-way: the React
 // override and the repository's stored guidelines are as they were.
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const [base = "http://127.0.0.1:8090", out = "rec-guidelines", given] = process.argv.slice(2);
 const CURSOR = () => {
   addEventListener("DOMContentLoaded", () => {
@@ -25,6 +26,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

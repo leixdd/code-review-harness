@@ -13,6 +13,7 @@
 // The repository must not be connected on this server yet. The script
 // counts page loads and fails if anything reloaded.
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const { exec } = require("child_process");
 // Runs the command without blocking the event loop, so the browser keeps
 // being watched and recorded while it runs; gives up after a minute.
@@ -33,6 +34,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

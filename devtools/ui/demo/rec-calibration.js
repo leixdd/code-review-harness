@@ -14,6 +14,7 @@
 // provider (paid on the API; free against stand-in models). The saved
 // lines stay on the server: press "Back to the default" afterwards to undo.
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const fs = require("fs");
 const [base = "http://127.0.0.1:8090", out = "rec-calibration", evalJson, diffFile] = process.argv.slice(2);
 if (!evalJson || !diffFile) {
@@ -31,6 +32,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

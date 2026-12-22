@@ -92,4 +92,4 @@ Views update from events, never on a timer while the page's live connection is u
 - GitHub only; one token for the whole server (the environment's, or the server machine's `gh` login), read at startup.
 - Automatic review polls: a new pull request is seen within `REVIEWER_POLL_SECS`. At most 1,000 open pull requests per repository are read.
 - Line comments are capped at 30 per review; the rest go in the summary.
-- Local use: no sign-in, one server process per database (posting by hand is guarded against a double post within the process: the guard for the review is taken before its row is read and checked, and let go after the result is written; the post runs in a task of its own, so a client that disconnects mid-post does not let the guard go early).
+- One server process per database (posting by hand is guarded against a double post within the process: the guard for the review is taken before its row is read and checked, and let go after the result is written; the post runs in a task of its own, so a client that disconnects mid-post does not let the guard go early).

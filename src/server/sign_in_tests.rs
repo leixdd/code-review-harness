@@ -126,6 +126,22 @@ fn only_signing_in_and_the_health_check_are_open_and_every_write_is_logged_or_sa
     assert_eq!(accounts::model::ACTIONS.iter().copied().collect::<BTreeSet<_>>(), actions);
 }
 
+/// docs/api.md has every route, with the role it needs.
+#[test]
+fn the_api_document_says_the_role_of_every_route() {
+    let doc = include_str!("../../docs/api.md");
+    for r in declared(&Enabled::parse(DEFAULT_MODULES).unwrap()) {
+        let start = format!("### `{} /api{}", r.method, r.path);
+        let section = doc.split("\n### ").map(|s| format!("### {s}")).find(|s| s.strip_prefix(&start).is_some_and(|rest| rest.starts_with(['`', '?'])));
+        let section = section.unwrap_or_else(|| panic!("docs/api.md has no {} {}", r.method, r.path));
+        let says = match r.need {
+            Need::Open => "\n\nOpen.".to_string(),
+            Need::Role(role) => format!("\n\nRole: {}.\n", role.name()),
+        };
+        assert!(section.contains(&says), "docs/api.md does not say who may {} {}: {says:?}", r.method, r.path);
+    }
+}
+
 /// Every route as each role and as nobody, through the guard, with the
 /// handlers replaced by a 299 so nothing runs.
 #[tokio::test]

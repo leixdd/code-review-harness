@@ -44,9 +44,9 @@ Worked out each time it is asked (decided by the implementer): a later follow-up
 
 Reactions are marks of their own (source `github`), never merged into the page's marks (source `page`): both are answered and shown.
 
-**Who marks.** Nobody is signed in: the server has no sign-in (backlog B-11, parked), so a mark is anonymous. Anyone who can reach the API can set, change or take back any mark, and no author or history is kept, only the last mark per finding. Until B-11, the marks are as trustworthy as the network the server is on.
+**Who marks.** A reviewer or an admin (decision 0036). The mark keeps their name (`marked_by`, migration 2003; null, "not recorded", for older marks and on a server without accounts). There is one mark per finding, the last given: another person's replaces it, and the audit log keeps both acts.
 
-**On by default.** `REVIEWER_MODULES` defaults to every module (`code_reviewer,insights,costs,guidelines`), so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off, leave it out of the list (for example `REVIEWER_MODULES=code_reviewer,costs,guidelines`); its table, if made, is kept.
+**On by default.** `REVIEWER_MODULES` defaults to every module (`code_reviewer,insights,costs,guidelines,accounts`), so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off, leave it out of the list (for example `REVIEWER_MODULES=code_reviewer,costs,guidelines`); its table, if made, is kept.
 
 ## Tables (migrations 2000-2999)
 
@@ -71,4 +71,4 @@ In the page it offers the code reviewer's finding cards their mark buttons, outc
 
 ## Not built yet
 
-A finding dismissed, structured logs, and Prometheus-format metrics. Calibrating the decision model on real pull requests (the data is at `GET /insights/findings`). Who gave a mark (needs sign-in, B-11).
+A finding dismissed, structured logs, and Prometheus-format metrics. Calibrating the decision model on real pull requests (the data is at `GET /insights/findings`).

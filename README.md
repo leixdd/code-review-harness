@@ -38,6 +38,8 @@ DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer ./target/release/re
 
 Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`). The server is a REST API first ([docs/api.md](docs/api.md)); the page is one front end of it. `REVIEWER_WEB_DIR=none` serves only `/api`, for a front end deployed on its own (another web page, a desktop app).
 
+On `127.0.0.1` with no account it asks for no sign-in. To let others reach it, make an admin (`reviewer-server account add <name> --role admin`) and put TLS in front: [docs/deploying.md](docs/deploying.md).
+
 ## GitHub pull requests (server)
 
 1. Give the server a GitHub token: on its machine, `gh auth login` is enough (the server asks `gh auth token` at startup); or set `REVIEWER_GITHUB_TOKEN` (or `GITHUB_TOKEN`, `GH_TOKEN`). The token needs read access to the repository's contents and pull requests, and write access to pull requests to post. The startup log says where the token came from, never the token.
@@ -228,9 +230,11 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |
 | `REVIEWER_REASONING_EFFORT` | low | How hard a reasoning model thinks before answering: `minimal`, `low`, `medium`, `high`, or `default` to send no setting (environment only). Higher costs much more and takes much longer; left to the model's own default, large batches never got an answer. |
 | `DATABASE_URL` | none (server) | Postgres. |
-| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines` | The modules switched on. |
+| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines,accounts` | The modules switched on. |
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
 | `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
+| `REVIEWER_PUBLIC_URL` | none | The address people open when a proxy is in front, `https://reviews.example.com` ([docs/deploying.md](docs/deploying.md)) (server). |
+| `REVIEWER_BEHIND_PROXY` | `off` | `on`: your proxy adds the caller's address as the last of `X-Forwarded-For` (server). |
 | `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
@@ -271,7 +275,7 @@ On the first real run with the decision model (Claude Code with Sonnet reviewing
 
 ## Status and limits
 
-Tested with unit tests, the architecture check, and real reviews through Novita from both the CLI and the server on a small Next.js change. GitHub pull requests (connect, list, review, automatic review, posting with a preview) are tested with unit tests and end to end against a stand-in GitHub API and model; not yet against GitHub itself. Context beyond the diff is a simple index of names (no parser, no callers yet). Not built yet: a page for editing guidelines. The server is for local use: no sign-in; it reviews checkouts already in its repos folder and pull requests of the repositories connected to it.
+Tested with unit tests, the architecture check, and real reviews through Novita from both the CLI and the server on a small Next.js change. GitHub pull requests (connect, list, review, automatic review, posting with a preview) are tested with unit tests and end to end against a stand-in GitHub API and model; not yet against GitHub itself. Context beyond the diff is a simple index of names (no parser, no callers yet). The server needs no sign-in on its own machine until an account is made; before others can reach it, see [docs/deploying.md](docs/deploying.md). It reviews checkouts already in its repos folder and pull requests of the repositories connected to it.
 
 ## Decisions
 

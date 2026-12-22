@@ -14,7 +14,8 @@
 // stand-in `claude`) on its PATH. The review at the end is one review on
 // Claude Code's login (against a stand-in, free); nothing else calls a
 // model. Both jobs are put back to the defaults at the end.
-const { chromium } = require("playwright");
+const { chromium, request } = require("playwright");
+const signIn = require("./sign-in.js");
 const fs = require("fs");
 const [base = "http://127.0.0.1:8090", out = "rec-models-per-job", diffFile] = process.argv.slice(2);
 if (!diffFile) {
@@ -32,8 +33,11 @@ const CURSOR = () => {
 // Both jobs back to the defaults, whatever happened: the server is never
 // left with the recording's choices.
 async function restore() {
-  const r = await fetch(base + "/api/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ job_models: { review: null, check: null } }) });
-  if (!r.ok) throw new Error(`putting both jobs back to the defaults failed: ${r.status} ${await r.text()}`);
+  const api = await request.newContext();
+  await signIn({ request: api }, base);
+  const r = await api.put(base + "/api/settings", { data: { job_models: { review: null, check: null } } });
+  if (!r.ok()) throw new Error(`putting both jobs back to the defaults failed: ${r.status()} ${await r.text()}`);
+  await api.dispose();
 }
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
@@ -50,6 +54,7 @@ async function restore() {
 
 async function record(browser) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

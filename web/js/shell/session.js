@@ -64,7 +64,7 @@ function form(done, hint) {
       done();
     } catch (e) {
       error.textContent = e.message;
-      password.select();
+      password.value = "";
       password.focus();
     }
     button.disabled = false;

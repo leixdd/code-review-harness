@@ -37,15 +37,17 @@ src/
   pipeline/jobs.rs 3      a model choice per job (provider, model, effort, base URL) in layers; keys by where they are sent
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge
+  server/access.rs 4  who asks and what a route needs: Role, Route, Actor, Note
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
     code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
     insights/         mod.rs api.rs model.rs outcomes.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)
-  server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), migrate.rs, pages.rs,
+    accounts/         mod.rs api.rs model.rs db.rs secrets.rs cookies.rs throttle.rs command.rs migrations/ ui/web/ README.md (accounts, sessions, tokens, the audit log)
+  server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), guard.rs (who may, around every route), migrate.rs, pages.rs,
                       live.rs (the bus as a WebSocket at GET /api/events)
-web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom, live)
+web/                  the web shell: index.html, app.css, js/shell/ (app, registry, api, dom, live, session)
 ```
 
 ## The rules
@@ -81,6 +83,8 @@ After the run, and never inside it: `pipeline::draft` turns a finished review of
 The server is a REST API (`/api`, [api.md](api.md)); every behaviour is there. The page is one front end: plain files that show answers and send requests, with no logic of their own. `REVIEWER_WEB_DIR=none` serves the API alone, for a front end deployed elsewhere or a desktop app. What the background jobs do reaches every front end the same way, as events over a WebSocket (`GET /api/events`, decision 0021). A module keeps each front end in `ui/<platform>/`.
 
 ## What is trusted
+
+Every `/api` route is behind one guard in the shell (`server/guard.rs`, decision 0036): it finds who asks (a session cookie or an API token, through the accounts module), compares their role with the one the route declares, refuses a route nobody declared, refuses writes from other sites' pages, and enters successful writes in the audit log. Handlers get only an `Actor` (a name and an id). With no account the server answers its own machine only. What the page hides from a role is a courtesy; the server decides.
 
 GitHub is reached with one token held by the server (from the environment, else the machine's `gh` login); it is sent only in a request's header and never logged or answered. A pull request's title and the repository's files are untrusted like the diff. Text posted to a pull request is neutralised: mentions are broken and `<` escaped, so nothing the model or repository wrote notifies anyone or becomes HTML; a review only ever comments.
 
