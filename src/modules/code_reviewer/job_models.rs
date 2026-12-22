@@ -8,32 +8,32 @@
 use super::{db, model, ReviewerState};
 use crate::pipeline::jobs::{self, JobModel, Layer};
 use crate::pipeline::{self, Config, Job, JobSettings};
-use crate::platform::log;
+use crate::platform::log::{self, Reason, Told};
 use crate::platform::provider::{program_found, JobProvider, Provider, DEFAULT_CLASSIFIER_URL};
 use serde_json::{json, Value};
 
 /// The stored models per job, read now; a sentence when they cannot be.
-async fn stored_now(state: &ReviewerState) -> Result<Value, String> {
+async fn stored_now(state: &ReviewerState) -> Result<Value, Told> {
     db::job_models(&state.pool).await.map_err(|e| {
         log::error("settings.read_failed", "the models per job could not be read").reason(e).write();
-        "The models per job could not be read from the settings, so the review was not started on models it was not set to use.".to_string()
+        Told::ours("The models per job could not be read from the settings, so the review was not started on models it was not set to use.", &[])
     })
 }
 
 /// `base` with `stored` (`settings.job_models`) as its stored layer.
-fn jobs_with(base: &JobSettings, stored: &Value) -> Result<JobSettings, String> {
+fn jobs_with(base: &JobSettings, stored: &Value) -> Result<JobSettings, Told> {
     let mut s = base.clone();
-    s.saved = model::saved_jobs(stored).map_err(|e| format!("The models per job could not be read: {e}."))?;
+    s.saved = model::saved_jobs(stored).map_err(|e| Told::instead("the stored models per job are not in the form expected", &[], format!("The models per job could not be read: {e}.")))?;
     Ok(s)
 }
 
 /// The server's settings with `stored` under its environment, resolved
 /// (`pipeline::apply_jobs`); with `need_keys`, a job a run cannot do
 /// without a key for is refused with its sentence.
-pub fn config_from(base: &Config, stored: &Value, need_keys: bool) -> Result<Config, String> {
+pub fn config_from(base: &Config, stored: &Value, need_keys: bool) -> Result<Config, Told> {
     let mut config = base.clone();
     config.jobs = jobs_with(&base.jobs, stored)?;
-    pipeline::apply_jobs(&mut config, need_keys).map_err(|e| capitalise(&format!("{e:#}.")))?;
+    pipeline::apply_jobs(&mut config, need_keys).map_err(|e| Told::instead("{}", &[&e.why()], capitalise(&format!("{e:#}."))))?;
     Ok(config)
 }
 
@@ -43,13 +43,13 @@ pub fn config_from(base: &Config, stored: &Value, need_keys: bool) -> Result<Con
 /// flag, else its profile, else the instruction file's). A sentence when a
 /// job cannot run (no key for its base URL, the stored choice unreadable):
 /// the review fails with it rather than run on other models than set.
-pub async fn config_for_review(state: &ReviewerState) -> Result<Config, String> {
+pub async fn config_for_review(state: &ReviewerState) -> Result<Config, Told> {
     config_with_saved(state, true).await
 }
 
 /// `config_for_review`; without `need_keys`, a job with no key is not
 /// refused (what the Calibration page shows).
-pub async fn config_with_saved(state: &ReviewerState, need_keys: bool) -> Result<Config, String> {
+pub async fn config_with_saved(state: &ReviewerState, need_keys: bool) -> Result<Config, Told> {
     let mut config = config_from(&state.config, &stored_now(state).await?, need_keys)?;
     config.check_lines = super::calibration::lines_for(state, &config.classifier.model).await;
     Ok(config)
@@ -186,11 +186,11 @@ mod tests {
         assert_eq!((c.provider.name(), c.model.as_str()), ("api", "deepseek/deepseek-v4.1-flash"));
         // No key for the review's API: refused when a run needs it, shown otherwise.
         let keyless = base(&[], Globals::default());
-        assert!(config_from(&keyless, &json!({}), true).unwrap_err().starts_with("No API key for api.novita.ai:443 (the review job)"));
+        assert!(config_from(&keyless, &json!({}), true).unwrap_err().to_string().starts_with("No API key for api.novita.ai:443 (the review job)"));
         assert!(config_from(&keyless, &json!({}), false).unwrap().jobs.get(Job::Review).unwrap().problem.is_some());
         assert!(config_from(&keyless, &json!({"review": {"provider": "claude-cli"}}), true).is_ok());
         // A stored value that cannot be read: a sentence, never the defaults.
-        assert!(config_from(&b, &json!([1]), true).unwrap_err().starts_with("The models per job could not be read"));
+        assert!(config_from(&b, &json!([1]), true).unwrap_err().to_string().starts_with("The models per job could not be read"));
         // A stored null is no choice.
         assert!(config_from(&b, &json!({"review": null}), true).is_ok());
     }

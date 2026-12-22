@@ -1,5 +1,6 @@
 use crate::shared::git;
-use anyhow::{bail, Result};
+use crate::platform::log::{instead, ours};
+use anyhow::Result;
 use std::path::Path;
 
 /// A diff larger than this is refused: review a smaller range.
@@ -14,7 +15,7 @@ pub struct Fetched {
 
 pub fn fetch(repo: &Path, base: &str, head: Option<&str>) -> Result<Fetched> {
     if !repo.is_dir() || !git::is_work_tree(repo) {
-        bail!("{} is not inside a git working tree", repo.display());
+        return Err(instead("the checkout is not inside a git working tree", &[], format!("{} is not inside a git working tree", repo.display())));
     }
     git::check_revision(base)?;
     let name = repo.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
@@ -27,7 +28,7 @@ pub fn fetch(repo: &Path, base: &str, head: Option<&str>) -> Result<Fetched> {
         None => {
             let fork = git::run(repo, &["merge-base", base, "HEAD"]).map_err(|e| no_such_revision(repo, e, &[base]))?.trim().to_string();
             if fork.is_empty() {
-                bail!("{base} and HEAD share no history");
+                return Err(instead("the base and HEAD share no history", &[], format!("{base} and HEAD share no history")));
             }
             (fork, format!("the working tree against {base} in {name}"))
         }
@@ -37,7 +38,7 @@ pub fn fetch(repo: &Path, base: &str, head: Option<&str>) -> Result<Fetched> {
     args.push("--");
     let diff = git::run(repo, &args).map_err(|e| no_such_revision(repo, e, &[base, head.unwrap_or(base)]))?;
     if diff.len() > MAX_DIFF_BYTES {
-        bail!("the diff is {} MB, over the {} MB this tool takes: review a smaller range", diff.len() / 1_048_576, MAX_DIFF_BYTES / 1_048_576);
+        return Err(ours("the diff is {} MB, over the {} MB this tool takes: review a smaller range", &[&(diff.len() / 1_048_576), &(MAX_DIFF_BYTES / 1_048_576)]));
     }
     Ok(Fetched { diff, scope })
 }
@@ -52,7 +53,7 @@ fn no_such_revision(repo: &Path, e: anyhow::Error, revs: &[&str]) -> anyhow::Err
     }
     // Each was checked by `check_revision`, so none can be read as an option.
     let missing = revs.iter().find(|r| git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]).is_err()).unwrap_or(&revs[0]);
-    anyhow::anyhow!("\"{missing}\" is not a branch, tag or commit in this checkout.")
+    instead("the base or the head is not a branch, tag or commit in this checkout", &[], format!("\"{missing}\" is not a branch, tag or commit in this checkout."))
 }
 
 #[cfg(test)]

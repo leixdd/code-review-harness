@@ -169,7 +169,7 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
             let j = super::job_models::json(&c.jobs, &c);
             (c, j)
         }
-        Err(why) => (state.config.clone(), json!({ "error": why })),
+        Err(why) => (state.config.clone(), json!({ "error": why.to_string() })),
     };
     let subscription = limits::now(state).await;
     let (provider, model) = (shown.provider, &shown.model);
@@ -222,7 +222,7 @@ pub async fn update_settings(State(state): AppState, note: Note, ApiJson(new): A
                 // Unreadable: only a change that replaces every job can be checked.
                 Err(_) if model::names_every_job(v) => Default::default(),
                 Err(why) => {
-                    log::error("settings.unreadable", "the stored models per job cannot be read").reason(&why).write();
+                    log::error("settings.unreadable", "the stored models per job cannot be read").reason("not in the form expected").write();
                     return Err(ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("The stored models per job cannot be read ({why}). Give every job (null for the defaults) to replace them."),
@@ -543,7 +543,10 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
                 log::warn("review.not_posted", "a review could not be posted").review(row.id).reason(&e).write();
                 Err(format!("Posting to the pull request failed: {e:#}"))
             }
-            Err(e) => return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("Posting to the pull request stopped unexpectedly: {e}"))),
+            Err(e) => {
+                log::error("review.not_posted", "posting a review stopped unexpectedly").review(row.id).reason(&e).write();
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, format!("Posting to the pull request stopped unexpectedly: {e}")));
+            }
         };
         // Written while the guard is still held: the review is free to be
         // posted again only once this is stored.
@@ -577,8 +580,8 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
     // It is posted: that is the answer, also when reading it again fails.
     let row = match (find(&state, &id).await, kept) {
         (Ok(row), _) => row,
-        (Err(_), Some(row)) => {
-            log::warn("review.read_failed", "it was posted, but reading it again failed").review(row.id).write();
+        (Err(e), Some(row)) => {
+            log::warn("review.read_failed", "it was posted, but reading it again failed").review(row.id).reason(&e).write();
             row
         }
         (Err(e), None) => return Err(e),

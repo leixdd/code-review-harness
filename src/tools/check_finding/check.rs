@@ -1,13 +1,14 @@
 use super::decide::decide_one;
 use super::instructions::{CONTEXT, DECLARATION, FIX, SYSTEM, TASK};
 use super::settings::{settings, DecisionSettings};
+use crate::platform::log;
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed, json_object, ChatModel, Classifier};
 use crate::platform::usage::{ChatUsage, ClassifierUsage};
 use crate::shared::exact_fix::ExactFix;
 use crate::shared::types::{neutralise_tag, render_hunks, Check, CheckedBy, DiffFile, Finding, Hunk, Verdict};
 use crate::shared::unseen::cleared;
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 /// Which model takes the second look, as the pipeline chose it.
 #[derive(Clone, Copy)]
@@ -117,7 +118,7 @@ fn parse(reply: &str) -> Result<Check> {
         Some("confirmed") => Verdict::Confirmed,
         Some("rejected") => Verdict::Rejected,
         Some("unsure") => Verdict::Unsure,
-        other => bail!("the reply's verdict is {other:?}, not one of the three"),
+        other => return Err(log::instead(if other.is_some() { "the reply's verdict is not one of the three" } else { "the reply has no verdict" }, &[], format!("the reply's verdict is {other:?}, not one of the three"))),
     };
     let confidence = v["confidence"].as_f64().filter(|c| (0.0..=1.0).contains(c));
     let reason: String = cleared(v["reason"].as_str().unwrap_or("")).trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(1_000).collect();
@@ -194,6 +195,7 @@ pub fn check_all_beside(
     let total = todo.len();
     let mut done = 0;
     let mut todo = todo;
+    let review = log::about_now();
     for group in todo.chunks_mut(AT_ONCE) {
         let results: Vec<(Check, CheckUsage)> = std::thread::scope(|s| {
             let handles: Vec<_> = group
@@ -202,6 +204,7 @@ pub fn check_all_beside(
                     let finding: &Finding = f;
                     let decision = &decision;
                     s.spawn(move || {
+                        let _review = review.here();
                         let mut used = CheckUsage::default();
                         let beside = Beside { context: contexts.get(&finding.id).map(String::as_str), fix: fixes.get(&finding.id) };
                         let check = one(with, prompts, decision, finding, files, beside, &mut used);
@@ -247,6 +250,21 @@ pub(super) mod tests {
             self.0.lock().unwrap().push(user.to_string());
             let content = if user.contains("Line: 51") { "not json".to_string() } else { r#"{"verdict": "Rejected", "confidence": 0.9, "reason": "handled above"}"#.to_string() };
             Ok(ChatReply { content: Some(content), usage: None, cost_usd: None })
+        }
+    }
+
+    /// The log says which rule a reply broke, and none of the reply.
+    #[test]
+    fn a_reply_that_cannot_be_used_says_which_rule_it_broke() {
+        use crate::platform::log::Reason;
+        for (reply, said) in [
+            (r#"{"verdict": "PLANTED"}"#, "the reply's verdict is not one of the three"),
+            (r#"{"reason": "PLANTED"}"#, "the reply has no verdict"),
+            ("PLANTED", "the reply holds no JSON object"),
+            (r#"{"a": "PLANTED"} {"b": 1}"#, "the reply holds two different JSON objects"),
+            (r#"{"a": PLANTED}"#, "the reply's JSON could not be read: not the JSON expected (line 1, column 7)"),
+        ] {
+            assert_eq!(format!("{:?}", parse(reply).unwrap_err().why()), format!("Why({said:?})"));
         }
     }
 

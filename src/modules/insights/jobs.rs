@@ -108,7 +108,7 @@ pub fn spawn(state: Arc<InsightsState>) {
         loop {
             for (job, mins) in [("pull_states", reads.states_mins), ("reactions", reads.reactions_mins)] {
                 if let Err(e) = maybe_run(&state, &reads, job, mins).await {
-                    log::error("insights.read_failed", "reading from GitHub failed").word("job", job).reason(e).write();
+                    log::error("insights.round_failed", "a round of reading pull requests or reactions did not finish").word("job", job).reason(e).write();
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -264,7 +264,7 @@ pub async fn read_reactions(state: &InsightsState, reads: &GitHubReads) -> anyho
             match db::set_reaction(&state.pool, r.id, &finding, up, down).await {
                 Ok(true) => changed += 1,
                 Ok(false) => {}
-                Err(e) => log::error("insights.write_failed", "a finding's reactions could not be stored").review(r.id).reason(e).write(),
+                Err(e) => log::error("insights.write_failed", "a finding's reactions could not be stored").review(r.id).finding(&finding).reason(e).write(),
             }
         }
         if changed > 0 {

@@ -753,9 +753,9 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3,
             "reactions": {"read": 2, "useful": 1, "wrong": 0, "even": 0, "none": 1, "up": 2, "down": 1},
             "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 1, "known": 2},
-            "outcomes_by_verdict": {"confirmed": {"addressed": 1, "still_there": 0, "left_as_is": 0, "unknown": 0, "known": 1},
-                                    "unsure": {"addressed": 0, "still_there": 0, "left_as_is": 0, "unknown": 0, "known": 0},
-                                    "rejected": {"addressed": 0, "still_there": 0, "left_as_is": 1, "unknown": 0, "known": 1}},
+            "outcomes_by_verdict": {"confirmed": {"addressed": 1, "still_there": 0, "left_as_is": 0, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 0, "known": 1},
+                                    "unsure": {"addressed": 0, "still_there": 0, "left_as_is": 0, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 0, "known": 0},
+                                    "rejected": {"addressed": 0, "still_there": 0, "left_as_is": 1, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 0, "known": 1}},
             "cost_per_addressed_usd": 0.03},
  "by": {"repository": [{"key": "o/a", ...}, {"key": null, ...}], "stack": [...], "severity": [...], "tool": [...], "model": [...], "instructions": [...]},
  "daily": [{"day": "2026-12-15", "reviews": 0, "cost_usd": null, "cost_known": 0}, {"day": "2026-12-16", "reviews": 2, "cost_usd": 0.01, "cost_known": 2}, ...],
@@ -865,7 +865,7 @@ Role: viewer.
 The server's health now, as JSON; there in API-only mode too. The same figures as `/api/metrics/prometheus`.
 
 ```json
-{"at": "2026-12-21T12:00:00Z", "reviews_available": true,
+{"at": "2026-12-21T12:00:00Z", "reviews_available": true, "database_reads_failed": [],
  "queue": {"queued": 2, "running": 3, "limit": 3, "oldest_wait_secs": 41.2},
  "last_hour": {"done": 4, "failed": 0, "incomplete": 1, "requests": 20, "no_answer": 2, "out_of_tokens": 0, "unusable": 1, "retries": 3, "decision_requests": 9, "decision_no_answer": 0},
  "last_day": {...}, "truncated": false,
@@ -878,7 +878,7 @@ The server's health now, as JSON; there in API-only mode too. The same figures a
                  "webhook_deliveries": {"queued": 12, "refused": 0, "...": 0}, "polls": {"queued": 3, "nothing_new": 900, "failed": 1, "paused": 0}}}
 ```
 
-`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask; **500** when the database did not give them.
+`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery.
 
 ### `GET /api/metrics/prometheus`
 
@@ -892,6 +892,7 @@ The same figures in Prometheus's text format (version 0.0.4), there in API-only 
 | `start_time_seconds` | gauge | | memory |
 | `queue_reviews` | gauge | `state` (`queued`, `running`) | database |
 | `queue_running_limit`, `queue_oldest_wait_seconds` | gauge | | database |
+| `metrics_read_failed` | gauge | `read` (`queue`, `last_day`) | 1 when the last read of the database for these metrics failed: its gauges are then missing, the counters are not |
 | `reviews_last_day` | gauge | `outcome` | database; falls as reviews age |
 | `reviews_finished_total` | counter | `outcome` (`complete`, `incomplete`, `nothing_to_review`, `failed`) | memory |
 | `repository_reviews_finished_total` | counter | `repository`, `outcome` | memory; only with `REVIEWER_METRICS_REPOSITORIES` |

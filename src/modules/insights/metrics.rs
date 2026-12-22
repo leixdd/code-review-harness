@@ -25,7 +25,9 @@ use tokio::sync::Mutex;
 const QUEUE_FOR: Wait = Wait::from_secs(5);
 const DAY_FOR: Wait = Wait::from_secs(60);
 /// The longest a reading may take.
-const READ_WITHIN: Wait = Wait::from_secs(10);
+/// Less than a scrape waits (10 s by default): with the database away it
+/// still gets the rest.
+const READ_WITHIN: Wait = Wait::from_secs(5);
 /// The longest a model's name is as a label.
 const MODEL_CHARS: usize = 100;
 
@@ -86,18 +88,25 @@ pub struct Readings {
     recent: Shared<Recent>,
 }
 
+/// What the database gave; `None`: that read failed.
+struct Read {
+    now: Option<Now>,
+    recent: Option<Recent>,
+}
+
 /// Everything both answers are made from.
 pub struct Figures {
     at: DateTime<Utc>,
     started: DateTime<Utc>,
     /// `None`: no module that runs reviews is on.
-    reviews: Option<(Now, Recent)>,
+    reviews: Option<Read>,
     counted: Option<Counted>,
     rate_limit: Option<RateLimit>,
 }
 
-/// The figures now; `None` when the database did not give them.
-pub async fn figures(state: &InsightsState) -> Option<Figures> {
+/// The figures now. What the database does not give is left out and said to
+/// be; what is counted in memory is always there.
+pub async fn figures(state: &InsightsState) -> Figures {
     let reviews = match &state.reviews {
         None => None,
         Some(r) => {
@@ -113,11 +122,12 @@ pub async fn figures(state: &InsightsState) -> Option<Figures> {
                 let (records, truncated) = (r.finished_since)(now - Duration::days(1)).await?;
                 Ok(Recent { hour: model::window(&records, now - Duration::hours(1)), day: model::window(&records, now - Duration::days(1)), truncated })
             });
-            Some((now.await?, recent.await?))
+            let (now, recent) = tokio::join!(now, recent);
+            Some(Read { now, recent })
         }
     };
     let counters = state.handed.counters.as_ref();
-    Some(Figures { at: Utc::now(), started: counters.map_or(state.started, Counters::started), reviews, counted: counters.map(Counters::snapshot), rate_limit: last_rate_limit() })
+    Figures { at: Utc::now(), started: counters.map_or(state.started, Counters::started), reviews, counted: counters.map(Counters::snapshot), rate_limit: last_rate_limit() }
 }
 
 fn used_json(u: &Used, job: &str, provider: &str) -> Value {
@@ -127,12 +137,20 @@ fn used_json(u: &Used, job: &str, provider: &str) -> Value {
     v
 }
 
+impl Read {
+    /// Each read by a fixed name, and whether it gave its figures.
+    fn each(&self) -> [(&'static str, bool); 2] {
+        [("queue", self.now.is_some()), ("last_day", self.recent.is_some())]
+    }
+}
+
 impl Figures {
     pub fn json(&self) -> Value {
-        let (now, recent) = (self.reviews.as_ref().map(|r| &r.0), self.reviews.as_ref().map(|r| &r.1));
+        let (now, recent) = (self.reviews.as_ref().and_then(|r| r.now.as_ref()), self.reviews.as_ref().and_then(|r| r.recent.as_ref()));
         json!({
             "at": self.at,
             "reviews_available": self.reviews.is_some(),
+            "database_reads_failed": self.reviews.iter().flat_map(Read::each).filter(|(_, ok)| !ok).map(|(name, _)| name).collect::<Vec<_>>(),
             "queue": now.map(|n| &n.queue),
             "last_hour": recent.map(|r| &r.hour),
             "last_day": recent.map(|r| &r.day),
@@ -162,8 +180,16 @@ impl Figures {
         t.line("", &[("version", env!("CARGO_PKG_VERSION"))], 1.0);
         t.gauge("reviewer_start_time_seconds", "When the server started, in Unix time: the counters below begin at 0 then.");
         t.line("", &[], seconds(self.started));
-        if let Some((now, recent)) = &self.reviews {
+        if let Some(read) = &self.reviews {
+            t.gauge("reviewer_metrics_read_failed", "1 when the last read of the database for these metrics failed, by what was read: queue (the queue, and why automatic reviews are held) or last_day (reviewer_reviews_last_day). The gauges read there are then missing; the counters are not from the database.");
+            for (name, ok) in read.each() {
+                t.line("", &[("read", name)], u8::from(!ok).into());
+            }
+        }
+        if let Some(now) = self.reviews.as_ref().and_then(|r| r.now.as_ref()) {
             now_lines(&mut t, now);
+        }
+        if let Some(recent) = self.reviews.as_ref().and_then(|r| r.recent.as_ref()) {
             t.gauge("reviewer_reviews_last_day", "Reviews that ended in the last 24 hours, by outcome, read from the database (every minute at most). It falls as they age.");
             let d = &recent.day;
             for (outcome, n) in [("complete", d.done.saturating_sub(d.incomplete)), ("incomplete", d.incomplete), ("failed", d.failed)] {
@@ -211,7 +237,7 @@ fn now_lines(t: &mut Text, now: &Now) {
 }
 
 fn counted_lines(t: &mut Text, c: &Counted) {
-    t.counter("reviewer_reviews_finished_total", "Reviews that ended since the server started, by outcome.");
+    t.counter("reviewer_reviews_finished_total", "Reviews that ended since the server started, by outcome: one for each review, also when saving how it ended failed. One put back in the queue has not ended.");
     for (outcome, n) in &c.reviews {
         t.line("", &[("outcome", outcome)], *n as f64);
     }
@@ -264,11 +290,11 @@ fn counted_lines(t: &mut Text, c: &Counted) {
     for ((severity, verdict), n) in &c.findings {
         t.line("", &[("severity", severity), ("verdict", verdict)], *n as f64);
     }
-    t.counter("reviewer_webhook_deliveries_total", "GitHub's webhook deliveries since the server started, by what came of them (refused: the signature was not right).");
+    t.counter("reviewer_webhook_deliveries_total", "GitHub's webhook deliveries since the server started, one for each delivery, by what came of it (refused: the signature was not right; not_written: the database did not take it; repeated: it came before).");
     for (result, n) in &c.webhooks {
         t.line("", &[("result", result)], *n as f64);
     }
-    t.counter("reviewer_polls_total", "Looks for new pull requests since the server started, one for each repository, by result (paused: a whole round left out for the budget).");
+    t.counter("reviewer_polls_total", "Looks for new pull requests by the poller since the server started: one for each repository in each round, by result (queued: at least one review was; paused: left out for the budget).");
     for (result, n) in &c.polls {
         t.line("", &[("result", result)], *n as f64);
     }
@@ -411,7 +437,7 @@ mod tests {
         let now = Now { queue: QueueNow { queued: 2, running: 1, limit: 3, oldest_wait_secs: Some(12.5) }, subscription: Some(Subscription { windows: vec![("five_hour", 0.25)], held: true, paused: false }) };
         let recent = Recent { hour: Window::default(), day: Window { done: 5, incomplete: 2, failed: 1, ..Window::default() }, truncated: false };
         let rate = RateLimit { remaining: 4999, limit: Some(5000), resets_at: Some(Utc::now()), seen_at: Utc::now() };
-        let f = Figures { at: Utc::now(), started: counters.started(), reviews: Some((now, recent)), counted: Some(counters.snapshot()), rate_limit: Some(rate) };
+        let f = Figures { at: Utc::now(), started: counters.started(), reviews: Some(Read { now: Some(now), recent: Some(recent) }), counted: Some(counters.snapshot()), rate_limit: Some(rate) };
         (counters, f)
     }
 
@@ -431,6 +457,51 @@ mod tests {
         assert_eq!((v["queue"]["queued"].as_u64(), v["last_day"]["done"].as_u64(), v["since_start"]["reviews"]["failed"].as_u64(), v["since_start"]["models"][0]["input_tokens"].as_u64()), (Some(2), Some(5), Some(1), Some(1200)));
         // A counter is there from the start, at 0: a first one is an increase.
         assert_eq!((of("reviews_finished_total", "outcome", "incomplete"), of("polls_total", "result", "failed")), (Some(0.0), Some(0.0)));
+    }
+
+    #[test]
+    fn a_failed_read_leaves_out_its_gauges_and_is_said() {
+        let (_, mut f) = full("m");
+        let said = |f: &Figures| read(&f.prometheus()).unwrap()["reviewer_metrics_read_failed"].1.iter().map(|s| (s.1["read"].clone(), s.2)).collect::<BTreeMap<_, _>>();
+        assert_eq!((said(&f)["queue"], said(&f)["last_day"], f.json()["database_reads_failed"].clone()), (0.0, 0.0, json!([])));
+        f.reviews.as_mut().unwrap().now = None;
+        assert_eq!((said(&f)["queue"], said(&f)["last_day"]), (1.0, 0.0));
+        let families = read(&f.prometheus()).unwrap();
+        assert!(!families.contains_key("reviewer_queue_reviews") && families.contains_key("reviewer_reviews_last_day") && families.contains_key("reviewer_reviews_finished_total"));
+        f.reviews.as_mut().unwrap().recent = None;
+        let (families, v) = (read(&f.prometheus()).unwrap(), f.json());
+        assert!(!families.contains_key("reviewer_reviews_last_day") && families.contains_key("reviewer_model_tokens_total"));
+        assert_eq!((v["database_reads_failed"].clone(), v["queue"].clone(), v["reviews_available"].clone(), v["since_start"]["reviews"]["complete"].clone()), (json!(["queue", "last_day"]), Value::Null, json!(true), json!(1)));
+    }
+
+    /// Through the routes: a database that gives nothing still leaves a 200
+    /// with what was counted in memory.
+    #[tokio::test]
+    async fn with_the_database_away_both_routes_answer_the_counters() {
+        use tower::ServiceExt;
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let reviews = super::super::Reviews {
+            finished_since: std::sync::Arc::new(|_| Box::pin(async { anyhow::bail!("away") })),
+            finished_one: std::sync::Arc::new(|_| Box::pin(async { Ok(None) })),
+            of_pulls: std::sync::Arc::new(|_| Box::pin(async { Ok((Vec::new(), false)) })),
+            queue_now: std::sync::Arc::new(|| Box::pin(async { anyhow::bail!("away") })),
+        };
+        let handed = super::super::Handed { counters: Some(full("m").0), ..Default::default() };
+        let state = super::super::start(pool, crate::server::events::Events::new(), Some(reviews), None, handed);
+        let get = |path: &'static str| {
+            let app = super::super::router(state.clone());
+            async move {
+                let res = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                (res.status().as_u16(), String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+            }
+        };
+        let (status, text) = get("/metrics/prometheus").await;
+        let families = read(&text).unwrap();
+        assert_eq!((status, families["reviewer_metrics_read_failed"].1.iter().map(|s| s.2).collect::<Vec<_>>()), (200, vec![1.0, 1.0]));
+        assert!(families["reviewer_reviews_finished_total"].1.iter().any(|s| s.2 == 1.0));
+        let (status, json) = get("/metrics").await;
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((status, v["database_reads_failed"].clone(), v["since_start"]["reviews"]["failed"].clone()), (200, json!(["queue", "last_day"]), json!(1)));
     }
 
     #[test]

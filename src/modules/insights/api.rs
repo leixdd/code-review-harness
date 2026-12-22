@@ -3,7 +3,7 @@
 //! answers what `model` works out. A mark, once written, is published as
 //! `insights.feedback` (ids and the mark only).
 
-use super::metrics::{self, Figures};
+use super::metrics;
 use super::model::{self, Feedback, Mark, NewMark, Reaction};
 use super::outcomes::{self, pull_key, FindingOutcome, Outcomes, PullKey, PullState};
 use super::{db, InsightsState};
@@ -313,18 +313,14 @@ pub async fn unmark(State(state): AppState, note: Note, Path((id, finding)): Pat
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn figures(state: &InsightsState) -> Result<Figures, ApiError> {
-    metrics::figures(state).await.ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "The database did not give the figures: see the server's log."))
-}
-
 /// `GET /api/metrics`: the server's health now, as JSON.
-pub async fn metrics(State(state): AppState) -> Result<Json<Value>, ApiError> {
-    Ok(Json(figures(&state).await?.json()))
+pub async fn metrics(State(state): AppState) -> Json<Value> {
+    Json(metrics::figures(&state).await.json())
 }
 
 /// `GET /api/metrics/prometheus`: the same figures as Prometheus reads them.
-pub async fn prometheus(State(state): AppState) -> Result<impl IntoResponse, ApiError> {
-    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], figures(&state).await?.prometheus()))
+pub async fn prometheus(State(state): AppState) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], metrics::figures(&state).await.prometheus())
 }
 
 #[cfg(test)]

@@ -48,7 +48,7 @@ pub async fn lines_for(state: &ReviewerState, decision_model: &str) -> Option<Ch
 /// models per job saved on the Settings page, the lines); a job with no
 /// key is refused only with `need_keys`.
 async fn config_now(state: &ReviewerState, need_keys: bool) -> Result<Config, ApiError> {
-    super::job_models::config_with_saved(state, need_keys).await.map_err(ApiError::bad_request)
+    super::job_models::config_with_saved(state, need_keys).await.map_err(|why| ApiError::bad_request(why.to_string()))
 }
 
 fn run_json(row: &db::CalibrationRow) -> Value {

@@ -255,7 +255,10 @@ pub async fn receive(State(state): State<Arc<ReviewerState>>, req: Request) -> R
         match new {
             Ok(true) => dealt_with(&work, delivery).await,
             Ok(false) => work.counters.webhook("repeated"),
-            Err(e) => log::error("webhook.write_failed", "a delivery could not be written down").id("delivery", delivery.id).reason(e).write(),
+            Err(e) => {
+                work.counters.webhook("not_written");
+                log::error("webhook.write_failed", "a delivery could not be written down").id("delivery", delivery.id).reason(e).write()
+            }
         }
     });
     if answer.await.unwrap_or(false) {
@@ -409,7 +412,10 @@ async fn looked_at(state: &Arc<ReviewerState>, (id, number): Key) -> Outcome {
             log::warn("webhook.github_failed", "a pull request could not be read").repository(&repository.full_name).pull(number as u64).reason(&e).write();
             return Outcome::Failed(format!("{e:#}"));
         }
-        Err(e) => return Outcome::Failed(format!("asking GitHub stopped unexpectedly: {e}")),
+        Err(e) => {
+            log::error("webhook.stopped", "asking GitHub stopped unexpectedly").repository(&repository.full_name).pull(number as u64).reason(&e).write();
+            return Outcome::Failed(format!("asking GitHub stopped unexpectedly: {e}"));
+        }
     };
     let pulls = [pull];
     let found = match poller::queue_new(state, &repository, &pulls).await {
@@ -1036,6 +1042,55 @@ mod tests {
             assert_eq!(v["deliveries"].as_array().unwrap().len(), 1, "{v}");
             assert_eq!((v["deliveries"][0]["outcome"].as_str(), v["address"].as_str(), v["secret_set"].as_bool()), (Some("left_to_poll"), Some("https://reviews.example/api/webhooks/github"), Some(true)));
             assert!(!v.to_string().contains(KEY));
+        });
+    }
+
+    /// What the metrics say of webhooks and polls: one for each delivery,
+    /// and one for each repository in a round, the paused ones too.
+    #[test]
+    fn each_delivery_and_each_look_is_counted_once_by_what_came_of_it() {
+        with_hooks(|state, _, _| async move {
+            let hooks = |state: &ReviewerState| state.counters.snapshot().webhooks.into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>();
+            let polls = |state: &ReviewerState| state.counters.snapshot().polls.into_iter().filter(|(_, n)| *n > 0).collect::<std::collections::BTreeMap<_, _>>();
+            // Three of one pull request wait together: one look, three counts.
+            let burst = futures_util::future::join_all((0..3).map(|_| deliver(&state, "o/r", 1))).await;
+            for id in &burst {
+                assert_eq!(came_of(&state, *id).await.0, "queued");
+            }
+            assert_eq!(hooks(&state), [("queued", 3)].into());
+            // The same one again, a wrong signature, one of a repository not connected.
+            let body = opened("o/r", 1);
+            assert_eq!(send(&state, burst[0], Some(&signed::sign(KEY, body.as_bytes())), body.clone()).await.0, 202);
+            assert_eq!(send(&state, Uuid::new_v4(), Some("sha256=00"), body.clone()).await.0, 401);
+            let elsewhere = deliver(&state, "o/elsewhere", 1).await;
+            assert_eq!(came_of(&state, elsewhere).await.0, "not_connected");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(hooks(&state), [("not_connected", 1), ("queued", 3), ("refused", 1), ("repeated", 1)].into());
+            // One the database does not take: GitHub is told, and it is counted.
+            sqlx::query("ALTER TABLE webhook_deliveries RENAME TO webhook_deliveries_away").execute(&state.pool).await.unwrap();
+            assert_eq!(send(&state, Uuid::new_v4(), Some(&signed::sign(KEY, body.as_bytes())), body.clone()).await.0, 500);
+            sqlx::query("ALTER TABLE webhook_deliveries_away RENAME TO webhook_deliveries").execute(&state.pool).await.unwrap();
+            assert_eq!(hooks(&state).get("not_written"), Some(&1));
+            assert!(polls(&state).is_empty(), "a webhook's look is no poll");
+        });
+    }
+
+    #[test]
+    fn a_paused_round_is_counted_for_each_repository_as_a_look_is() {
+        with_hooks(|state, _, _| async move {
+            let other = Uuid::new_v4();
+            db::insert_repository(&state.pool, other, "o/second").await.unwrap().unwrap();
+            let on = model::RepositorySettings { auto_review: Some(true), ..Default::default() };
+            db::update_settings(&state.pool, other, &on, None).await.unwrap();
+            poller::poll_once(&state).await;
+            let looked: u64 = state.counters.snapshot().polls.values().sum();
+            assert_eq!(looked, 2);
+            let mut paused = Arc::try_unwrap(state).ok().unwrap();
+            paused.auto_gate = Some(Arc::new(|| Box::pin(async { Some("over the budget".to_string()) })));
+            let paused = Arc::new(paused);
+            poller::poll_once(&paused).await;
+            let polls = paused.counters.snapshot().polls;
+            assert_eq!((polls["paused"], polls.values().sum::<u64>()), (2, 4));
         });
     }
 }

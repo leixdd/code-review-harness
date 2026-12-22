@@ -30,7 +30,7 @@ pub fn tests_config() -> Config {
 pub use jobs::{CheckChoice, Globals, Job, JobChoice, JobModel, JobSettings, KeySources};
 
 use crate::config::{guidelines, run_prompts};
-use crate::platform::log;
+use crate::platform::log::{self, instead, ours, Reason, Told, Why};
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};
 use crate::platform::provider::{
     host_of, origin_of, reasoning_effort, ChatModel, Classifier, CliChat, CliSettings, JobProvider, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL,
@@ -221,7 +221,7 @@ impl CheckLines {
 pub fn decision_settings(config: &Config, prompts: &Prompts) -> Result<(check_finding::DecisionSettings, LinesSource)> {
     let file = check_finding::settings(prompts);
     match &config.check_lines {
-        Some(l) => Ok((check_finding::with_lines(file, l.confirm_at, l.reject_at).map_err(|e| anyhow!("{e}"))?, l.source)),
+        Some(l) => Ok((check_finding::with_lines(file, l.confirm_at, l.reject_at).map_err(|e| instead("the second look's lines cannot be used", &[], e.to_string()))?, l.source)),
         None => Ok((file, LinesSource::File)),
     }
 }
@@ -404,13 +404,13 @@ impl<'a> Models<'a> {
 /// again whenever a layer changes (the server, when each review starts):
 /// it reads only the layers.
 pub fn apply_jobs(config: &mut Config, need_keys: bool) -> Result<()> {
-    let resolved = config.jobs.resolve().map_err(|e| anyhow!("{e}"))?;
-    let find = |job: Job| resolved.iter().find(|m| m.job == job).ok_or_else(|| anyhow!("the {} job was not resolved", job.name()));
+    let resolved = config.jobs.resolve().map_err(|e| instead("the models set per job cannot be used", &[], e.to_string()))?;
+    let find = |job: Job| resolved.iter().find(|m| m.job == job).ok_or_else(|| ours("the {} job was not resolved", &[&job.name()]));
     let (review, check) = (find(Job::Review)?, find(Job::Check)?);
     let provider = review.chat().ok_or_else(|| anyhow!("the review job needs a chat model"))?;
     if need_keys {
         if let Some(p) = &review.problem {
-            bail!("{p}");
+            return Err(cannot_run("review", p));
         }
     }
     config.provider = provider;
@@ -427,7 +427,7 @@ pub fn apply_jobs(config: &mut Config, need_keys: bool) -> Result<()> {
         JobProvider::Decision => {
             if need_keys && asked != "auto" {
                 if let Some(p) = &check.problem {
-                    bail!("{p}");
+                    return Err(cannot_run("check", p));
                 }
             }
             config.classifier.check_with = if asked == "auto" { CheckChoice::Auto } else { CheckChoice::Decision };
@@ -438,7 +438,7 @@ pub fn apply_jobs(config: &mut Config, need_keys: bool) -> Result<()> {
         JobProvider::Chat(_) => {
             if need_keys {
                 if let (Some(p), false) = (&check.problem, check_follows_review(check)) {
-                    bail!("{p}");
+                    return Err(cannot_run("check", p));
                 }
             }
             config.classifier.check_with = if asked == "auto" { CheckChoice::Auto } else { CheckChoice::Chat };
@@ -505,12 +505,17 @@ fn summary_chat(config: &Config) -> Option<Box<dyn ChatModel>> {
     chat_model_for(job, config)
 }
 
+/// A job that cannot run, with its sentence (it can quote the settings).
+fn cannot_run(job: &'static str, problem: &str) -> anyhow::Error {
+    instead("the {} job cannot run on the model set for it: a key or its program is missing, or a setting is refused (the Settings page says which)", &[&job], problem)
+}
+
 /// The check job's own chat model, when it has one; an error (its
 /// sentence) when it has no key.
 pub fn check_chat(config: &Config) -> Result<Option<Box<dyn ChatModel>>> {
     match own_check_chat(config) {
         Some(c) => match &c.problem {
-            Some(p) => bail!("{p}"),
+            Some(p) => Err(cannot_run("check", p)),
             None => Ok(chat_model_for(c, config)),
         },
         None => Ok(None),
@@ -645,6 +650,8 @@ pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, Draft
 #[derive(Debug)]
 pub struct RunFailure {
     pub error: String,
+    /// The same, as the log may say it.
+    pub why: Why,
     pub usage: Box<Usage>,
     pub prompts: Box<PromptsUsed>,
 }
@@ -714,10 +721,10 @@ fn manifests(repo: &Path, paths: &[&str]) -> Manifests {
 /// code reviewer's `POST /reviews` both use it, so they refuse alike.
 pub fn check_pasted(text: &str) -> Result<()> {
     if text.len() > fetch_diff::MAX_DIFF_BYTES {
-        bail!("the diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
+        return Err(ours("the diff is over the {} MB this tool takes: review a smaller change", &[&(fetch_diff::MAX_DIFF_BYTES / 1_048_576)]));
     }
     if !text.trim().is_empty() && split_diff::parse(text).is_empty() {
-        bail!("the text given is not a unified diff (no file changes could be read from it)");
+        return Err(ours("the text given is not a unified diff (no file changes could be read from it)", &[]));
     }
     Ok(())
 }
@@ -736,7 +743,7 @@ fn repository_of(req: &Request) -> Option<&str> {
 /// read fail the run: the built-in ones could say what the owner replaced.
 fn instructions(config: &Config, repository: Option<&str>) -> Result<(Prompts, Option<String>)> {
     let stored = match &config.guidelines {
-        Some(store) => store.read(repository).map_err(|e| anyhow!("The guidelines stored on this server could not be read, so nothing was sent to a model: {e:#}"))?,
+        Some(store) => store.read(repository).map_err(|e| instead("the guidelines stored on this server could not be read, so nothing was sent to a model: {}", &[&e.why()], format!("The guidelines stored on this server could not be read, so nothing was sent to a model: {e:#}")))?,
         None => guidelines::Overrides::default(),
     };
     Ok((run_prompts::load_with(&config.prompts_dir, &stored.defaults), stored.repository))
@@ -810,7 +817,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
             let fetched = fetch_pull_request::fetch(host, repo, *number, guidelines::REPO_FILE, since.as_ref().map(|s| s.head.as_str()))?;
             follow = follow_up::Pending::new(since.as_ref(), &fetched.covered, &fetched.head_sha);
             if fetched.diff.len() > fetch_diff::MAX_DIFF_BYTES {
-                bail!("the pull request's diff is over the {} MB this tool takes: review a smaller change", fetch_diff::MAX_DIFF_BYTES / 1_048_576);
+                return Err(ours("the pull request's diff is over the {} MB this tool takes: review a smaller change", &[&(fetch_diff::MAX_DIFF_BYTES / 1_048_576)]));
             }
             has_repo = true;
             from_repo = fetched.guidelines;
@@ -1093,7 +1100,7 @@ pub fn run_with_host(
 ) -> Result<RunResult, RunFailure> {
     let (decision, check) = match classifier(config).and_then(|d| Ok((d, check_chat(config)?))) {
         Ok(d) => d,
-        Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
+        Err(e) => return Err(RunFailure { error: format!("{e:#}"), why: e.why(), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
     run_with_models(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref(), summary_chat: summary_chat(config).as_deref() }, host, on_stage, on_progress)
 }
@@ -1102,7 +1109,7 @@ pub fn run_with_host(
 /// failure (an unknown name).
 fn sources_of(config: &Config) -> Result<Vec<Box<dyn VulnSource>>, RunFailure> {
     vulns::build_sources(&config.vuln_sources, &config.osv_url, &config.kev_url)
-        .map_err(|e| RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) })
+        .map_err(|e| RunFailure { error: format!("{e:#}"), why: e.why(), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) })
 }
 
 /// A whole review with the models and the git host given; the sources of
@@ -1134,7 +1141,7 @@ pub fn run_with_sources(
 ) -> Result<RunResult, RunFailure> {
     let (decision, check) = match classifier(config).and_then(|d| Ok((d, check_chat(config)?))) {
         Ok(d) => d,
-        Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
+        Err(e) => return Err(RunFailure { error: format!("{e:#}"), why: e.why(), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
     run_with_models_and_sources(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref(), summary_chat: summary_chat(config).as_deref() }, host, sources, on_stage, on_progress)
 }
@@ -1172,7 +1179,7 @@ pub fn run_with_files(
     let started = Instant::now();
     let (prompts, stored) = match instructions(config, repository_of(req)) {
         Ok(read) => read,
-        Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
+        Err(e) => return Err(RunFailure { error: format!("{e:#}"), why: e.why(), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
     for problem in &prompts.used.problems {
         log::warn("instructions.problem", "an instruction file could not be used as it is").reason(problem).say(|| format!("Instructions: {problem}"));
@@ -1191,7 +1198,7 @@ pub fn run_with_files(
                 Some(g) => instructions_fingerprint(&prompts.used, g),
                 None => prompts.used,
             };
-            Err(RunFailure { error: format!("{e:#}"), usage: Box::new(usage), prompts: Box::new(used) })
+            Err(RunFailure { error: format!("{e:#}"), why: e.why(), usage: Box::new(usage), prompts: Box::new(used) })
         }
     }
 }
@@ -1220,7 +1227,7 @@ fn stages(
         clock = Instant::now();
         on_stage(Stage::Splitting);
     };
-    let mut prepared = prepare(req, config, prompts, stored, host, &mut fetched).context("reading the change")?;
+    let mut prepared = prepare(req, config, prompts, stored, host, &mut fetched).context(Told::ours("reading the change", &[]))?;
     *chosen = Some(prepared.guidelines_used.clone());
     on_progress(Progress::Guidelines(prepared.guidelines_used.clone()));
     usage.stages.insert(Stage::Splitting.name().to_string(), clock.elapsed().as_secs_f64());
@@ -1338,8 +1345,10 @@ fn review_prepared<'s>(
                 .map(|(k, batch)| {
                     let guidelines = guidelines.as_str();
                     let n = g * BATCHES_AT_ONCE + k;
+                    let review = log::about_now();
                     let batch_context = context.as_ref().and_then(|c| c.per_batch.get(n)).and_then(|c| c.as_deref());
                     s.spawn(move || {
+                        let _review = review.here();
                         let mut used = ChatUsage::default();
                         let r = review_changes::review_with_context(llm, prompts, batch, guidelines, batch_context, ask_fixes, 0, &mut used);
                         (r, used)

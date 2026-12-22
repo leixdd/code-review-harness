@@ -57,6 +57,12 @@ fn too_many(secs: i64) -> Response {
     res
 }
 
+/// Someone may be guessing: a warning, without the name, which can be a
+/// password typed in the wrong field.
+fn refused(message: &'static str, address: std::net::IpAddr) -> log::Line {
+    log::warn("sign_in.refused", message).address(address)
+}
+
 /// `POST /api/session` `{name, password}`, open to anyone: signs in and
 /// sets the session cookie (a new id every time). An unknown name, a
 /// disabled account and a wrong password get the same answer after the
@@ -93,7 +99,7 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
                 if *key != keys[0] {
                     throttle::forgive(&state.pool, &keys[0], own[0]).await?;
                 }
-                log::info("sign_in.refused", "a sign-in was refused: too many failed before it").address(address).count("wait_secs", secs).write();
+                refused("a sign-in was refused: too many failed before it", address).count("wait_secs", secs).write();
                 return Ok(too_many(secs));
             }
         }
@@ -110,7 +116,7 @@ pub async fn sign_in(State(state): AppState, Extension(ClientAddress(address)): 
         let target = account.map(|a| a.name).unwrap_or_else(|| model::NO_ACCOUNTS_NAME.into());
         let detail = own.iter().flatten().max().map(|t| format!("the next try has to wait {}", wait_words(throttle::secs_until(*t)))).unwrap_or_default();
         super::record(&state, NewEntry { target, detail, ..entry("sign_in.failed") }).await;
-        log::info("sign_in.refused", "a sign-in was refused: the name or the password is not right").address(address).write();
+        refused("a sign-in was refused: the name or the password is not right", address).write();
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, model::NOT_RIGHT));
     };
     for (key, own) in keys.iter().zip(own) {
@@ -428,4 +434,15 @@ pub async fn set_retention(State(state): AppState, note: Note, ApiJson(new): Api
         note.detail(format!("{changed}; {n} older entries removed"));
     }
     Ok(Json(json!({"keep_days": days, "removed": removed})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_sign_in_is_a_warning() {
+        let setup = log::Setup { level: log::Level::Warn, format: log::Format::Text, redact: |_| 0, describe: |_| None };
+        assert!(refused("m", "198.51.100.7".parse().unwrap()).as_written(&setup).contains(" WARN  sign_in.refused m address=198.51.100.7"));
+    }
 }

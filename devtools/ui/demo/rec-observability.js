@@ -51,13 +51,22 @@ const CURSOR = () => {
 
   const json = async (path) => {
     const r = await p.request.get(base + "/api" + path);
-    return r.ok() ? r.json() : null;
+    // A review that is not there is passed over; anything else ends the
+    // recording with what was asked and what came back.
+    if (r.status() === 404) return null;
+    if (!r.ok()) throw new Error(`GET /api${path} answered ${r.status()}: is this account allowed to, and are the insights and learnings modules on?`);
+    return r.json();
   };
-  const learnings = async (id) => (await json(`/learnings?review_id=${id}`)).learnings;
+  const need = async (path) => {
+    const v = await json(path);
+    if (!v) throw new Error(`GET /api${path} is not there: is its module on?`);
+    return v;
+  };
+  const learnings = async (id) => (await need(`/learnings?review_id=${id}`)).learnings;
   // A finding of a review of a pull request that can be dismissed and is not.
   let review = null;
   let finding = null;
-  const list = given ? [{ id: given }] : (await json("/insights/reviews?days=7")).reviews.filter((r) => r.status === "done" && r.source === "pull");
+  const list = given ? [{ id: given }] : (await need("/insights/reviews?days=7")).reviews.filter((r) => r.status === "done" && r.source === "pull");
   for (const { id } of list) {
     const [r, o] = [await json(`/reviews/${id}`), await json(`/insights/reviews/${id}/outcomes`)];
     if (!r || !r.review || !o) continue;

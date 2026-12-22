@@ -9,7 +9,8 @@
 
 use super::merge_check::{CommitStatus, MAX_DESCRIPTION};
 use super::types::{InlineComment, short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::platform::log::{instead, ours, Named, Reason, Told};
+use anyhow::{Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -32,7 +33,7 @@ pub trait GitHost: Sync {
     /// once it is closed or merged.
     fn open_pull(&self, full_name: &str, number: u64) -> Result<Option<PullRequest>> {
         let _ = (full_name, number);
-        bail!("this git host cannot say whether one pull request is open")
+        Err(ours("this git host cannot say whether one pull request is open", &[]))
     }
     /// The pull request's unified diff (its base's merge base against its head).
     fn pull_diff(&self, full_name: &str, number: u64) -> Result<String>;
@@ -46,27 +47,27 @@ pub trait GitHost: Sync {
     /// them. A host that cannot list files says so as an error.
     fn tree(&self, full_name: &str, sha: &str) -> Result<Tree> {
         let _ = (full_name, sha);
-        bail!("this git host cannot list a repository's files")
+        Err(ours("this git host cannot list a repository's files", &[]))
     }
     /// How `head` compares with `base` (two commit ids), and, when `head`
     /// descends from `base` (`ahead`), the unified diff between them. A
     /// host that cannot compare says so as an error.
     fn compare(&self, full_name: &str, base: &str, head: &str) -> Result<Comparison> {
         let _ = (full_name, base, head);
-        bail!("this git host cannot compare two commits")
+        Err(ours("this git host cannot compare two commits", &[]))
     }
     /// The merge base of `base` (a branch or commit) and `head` (a commit):
     /// the commit id where they last met. A host that cannot say so
     /// answers an error.
     fn merge_base(&self, full_name: &str, base: &str, head: &str) -> Result<String> {
         let _ = (full_name, base, head);
-        bail!("this git host cannot find a merge base")
+        Err(ours("this git host cannot find a merge base", &[]))
     }
     /// Whether a pull request is open, closed or merged, and its head. A
     /// host that cannot say answers an error.
     fn pull_state(&self, full_name: &str, number: u64) -> Result<PullState> {
         let _ = (full_name, number);
-        bail!("this git host cannot say whether a pull request is open")
+        Err(ours("this git host cannot say whether a pull request is open", &[]))
     }
     /// The line comments of one posted review (`review_id`: the host's id
     /// of the review), each with its reaction counts. One request for up
@@ -74,14 +75,14 @@ pub trait GitHost: Sync {
     /// them answers an error.
     fn review_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<CommentReactions>> {
         let _ = (full_name, number, review_id);
-        bail!("this git host cannot list a review's comments")
+        Err(ours("this git host cannot list a review's comments", &[]))
     }
     /// Sets a commit's status (the merge check), replacing the one of the
     /// same context. An error the host answered carries its status as a
     /// `HostError`. A host that has no commit statuses answers an error.
     fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
         let _ = (full_name, sha, status);
-        bail!("this git host cannot set a commit's status")
+        Err(ours("this git host cannot set a commit's status", &[]))
     }
 }
 
@@ -208,7 +209,7 @@ pub fn parse_repo(input: &str) -> Result<String> {
     let parts: Vec<&str> = rest.split('/').collect();
     let part_ok = |p: &str| !p.is_empty() && p.len() <= 100 && !p.contains("..") && p != "." && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     if parts.len() != 2 || !parts.iter().all(|p| part_ok(p)) {
-        bail!("\"{}\" is not a GitHub repository: give owner/name or https://github.com/owner/name.", s.chars().take(200).collect::<String>());
+        return Err(instead("not a GitHub repository: give owner/name or https://github.com/owner/name", &[], format!("\"{}\" is not a GitHub repository: give owner/name or https://github.com/owner/name.", s.chars().take(200).collect::<String>())));
     }
     Ok(format!("{}/{}", parts[0], parts[1]))
 }
@@ -218,7 +219,7 @@ pub fn parse_repo(input: &str) -> Result<String> {
 /// such as `/files`, is ignored).
 pub fn parse_pull(input: &str) -> Result<(String, u64)> {
     let s = input.trim();
-    let bad = || anyhow!("\"{}\" is not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12.", s.chars().take(200).collect::<String>());
+    let bad = || instead("not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12", &[], format!("\"{}\" is not a pull request: give owner/name#12 or https://github.com/owner/name/pull/12.", s.chars().take(200).collect::<String>()));
     let (repo, number) = if let Some(rest) = s.strip_prefix("https://github.com/") {
         let (repo, after) = rest.split_once("/pull/").ok_or_else(bad)?;
         (repo, after.split(['/', '?', '#']).next().unwrap_or(""))
@@ -241,15 +242,15 @@ fn str_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
 }
 
-fn time_of(v: &Value, key: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    let s = v[key].as_str().ok_or_else(|| anyhow!("GitHub's answer had no {key}"))?;
-    Ok(chrono::DateTime::parse_from_rfc3339(s).with_context(|| format!("GitHub's {key} \"{s}\" is not a time"))?.with_timezone(&chrono::Utc))
+fn time_of(v: &Value, key: &'static str) -> Result<chrono::DateTime<chrono::Utc>> {
+    let s = v[key].as_str().ok_or_else(|| ours("GitHub's answer had no {}", &[&key]))?;
+    Ok(chrono::DateTime::parse_from_rfc3339(s).with_context(|| Told::instead("GitHub's {} is not a time", &[&key], format!("GitHub's {key} \"{s}\" is not a time")))?.with_timezone(&chrono::Utc))
 }
 
 /// A pull request from GitHub's JSON.
 fn pull_of(v: &Value) -> Result<PullRequest> {
     Ok(PullRequest {
-        number: v["number"].as_u64().ok_or_else(|| anyhow!("GitHub's answer is not a pull request"))?,
+        number: v["number"].as_u64().ok_or_else(|| ours("GitHub's answer is not a pull request", &[]))?,
         title: str_of(v, "title"),
         author: v["user"]["login"].as_str().unwrap_or("someone").to_string(),
         author_is_bot: v["user"]["type"].as_str() == Some("Bot"),
@@ -274,7 +275,7 @@ fn open_pull_of(v: &Value) -> Result<Option<PullRequest>> {
 /// a blob whose size is not given (its size limit could not be applied)
 /// are left out.
 fn tree_of(v: &Value) -> Result<Tree> {
-    let items = v["tree"].as_array().ok_or_else(|| anyhow!("GitHub's answer is not a tree of files"))?;
+    let items = v["tree"].as_array().ok_or_else(|| ours("GitHub's answer is not a tree of files", &[]))?;
     let files = items
         .iter()
         .filter(|i| i["type"].as_str() == Some("blob") && i["mode"].as_str() != Some("120000"))
@@ -287,7 +288,7 @@ fn tree_of(v: &Value) -> Result<Tree> {
 fn comparison_status(v: &Value) -> Result<String> {
     match v["status"].as_str() {
         Some(s @ ("ahead" | "behind" | "diverged" | "identical")) => Ok(s.to_string()),
-        _ => bail!("GitHub's answer is not a comparison of two commits"),
+        _ => Err(ours("GitHub's answer is not a comparison of two commits", &[])),
     }
 }
 
@@ -295,7 +296,7 @@ fn comparison_status(v: &Value) -> Result<String> {
 fn merge_base_of(v: &Value) -> Result<String> {
     match v["merge_base_commit"]["sha"].as_str() {
         Some(s) if !s.is_empty() => Ok(s.to_string()),
-        _ => bail!("GitHub's comparison did not say where the two met (no merge base)"),
+        _ => Err(ours("GitHub's comparison did not say where the two met (no merge base)", &[])),
     }
 }
 
@@ -307,11 +308,11 @@ fn pull_state_of(v: &Value) -> Result<PullState> {
         Some("closed") if merged => PullStatus::Merged,
         Some("closed") => PullStatus::Closed,
         Some("open") => PullStatus::Open,
-        _ => bail!("GitHub's answer did not say whether the pull request is open"),
+        _ => return Err(ours("GitHub's answer did not say whether the pull request is open", &[])),
     };
     let head_sha = str_of(&v["head"], "sha");
     if head_sha.is_empty() {
-        bail!("GitHub's answer did not say the pull request's head");
+        return Err(ours("GitHub's answer did not say the pull request's head", &[]));
     }
     let closed_at = match state {
         PullStatus::Open => None,
@@ -324,11 +325,11 @@ fn pull_state_of(v: &Value) -> Result<PullState> {
 /// counts; nothing else of them is kept (no author, no text). A comment
 /// without a `reactions` summary is an error: no counts is not zero.
 fn review_comments_of(v: &Value) -> Result<Vec<CommentReactions>> {
-    let items = v.as_array().ok_or_else(|| anyhow!("GitHub's list of review comments could not be read"))?;
+    let items = v.as_array().ok_or_else(|| ours("GitHub's list of review comments could not be read", &[]))?;
     items
         .iter()
         .map(|c| {
-            let r = c["reactions"].as_object().ok_or_else(|| anyhow!("GitHub's review comments carried no reaction counts"))?;
+            let r = c["reactions"].as_object().ok_or_else(|| ours("GitHub's review comments carried no reaction counts", &[]))?;
             let count = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let line = c["original_line"].as_u64().or(c["line"].as_u64()).and_then(|n| u32::try_from(n).ok());
             Ok(CommentReactions { review_id: c["pull_request_review_id"].as_u64(), path: str_of(c, "path"), line, up: count("+1"), down: count("-1") })
@@ -435,7 +436,7 @@ impl GitHubApi {
     /// Sends and turns a failure into a sentence; `what` names the thing
     /// asked for ("owner/name", "pull request #3 of owner/name").
     fn send(&self, builder: RequestBuilder, accept: &str, what: &str) -> Result<Response> {
-        let resp = self.request(builder, accept).send().map_err(|e| anyhow!("GitHub could not be reached ({}): {}", self.api_url, e.without_url()))?;
+        let resp = self.request(builder, accept).send().map_err(|e| instead("GitHub could not be reached ({}): {}", &[&Named(&self.api_url), &e.why()], format!("GitHub could not be reached ({}): {}", self.api_url, e.without_url())))?;
         if let (Some(seen), Ok(mut last)) = (rate_limit_of(resp.headers()), LAST_RATE_LIMIT.lock()) {
             if replaces(last.as_ref(), &seen) {
                 *last = Some(seen);
@@ -488,7 +489,7 @@ impl GitHost for GitHubApi {
         let mut out = Vec::new();
         for page in 1..=MAX_PAGES {
             let v = self.json(&format!("/repos/{full_name}/pulls?state=open&per_page=100&page={page}"), &format!("repository {full_name}"))?;
-            let items = v.as_array().ok_or_else(|| anyhow!("GitHub's list of pull requests could not be read"))?;
+            let items = v.as_array().ok_or_else(|| ours("GitHub's list of pull requests could not be read", &[]))?;
             for item in items {
                 out.push(pull_of(item)?);
             }
@@ -562,7 +563,7 @@ impl GitHost for GitHubApi {
 
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
         if self.token.is_none() {
-            bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+            return Err(ours("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).", &[]));
         }
         let comments: Vec<Value> = review.comments.iter().map(comment_body).collect();
         let body = json!({"commit_id": review.commit_id, "body": review.body, "event": "COMMENT", "comments": comments});
@@ -574,10 +575,10 @@ impl GitHost for GitHubApi {
 
     fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
         if !crate::shared::git::is_commit_id(sha) {
-            bail!("\"{}\" is not a full commit id, so no status can be set on it.", sha.chars().take(80).collect::<String>());
+            return Err(instead("not a full commit id, so no status can be set on it", &[], format!("\"{}\" is not a full commit id, so no status can be set on it.", sha.chars().take(80).collect::<String>())));
         }
         if self.token.is_none() {
-            bail!("No GitHub token is set, so no commit status can be set: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+            return Err(ours("No GitHub token is set, so no commit status can be set: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).", &[]));
         }
         let what = format!("the status of commit {} of {full_name}", short_sha(sha));
         let url = self.url(&format!("/repos/{full_name}/statuses/{sha}"));

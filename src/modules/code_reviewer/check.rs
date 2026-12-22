@@ -15,7 +15,7 @@
 
 use super::model::{self, NewPass, ReviewJson};
 use super::{api, db, notify, ReviewerState};
-use crate::platform::log::{self, Reason};
+use crate::platform::log::{self, Reason, Told, Why};
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
 use crate::shared::github::{GitHost, HostError};
@@ -288,7 +288,7 @@ async fn tell_once(state: &Arc<ReviewerState>, commit: &Commit, usual: Option<u6
         let status = CommitStatus { state: shown.state(), context: CONTEXT.into(), description, target_url: shown.target_url.clone() };
         let (host, c) = (state.config.github(), commit.clone());
         let sent = tokio::task::spawn_blocking(move || host.set_status(&c.0, &c.1, &status)).await;
-        let mut why = "setting it stopped unexpectedly".why();
+        let mut why = Why::default();
         let error = match sent {
             Ok(Ok(())) => None,
             Ok(Err(e)) => {
@@ -299,7 +299,10 @@ async fn tell_once(state: &Arc<ReviewerState>, commit: &Commit, usual: Option<u6
                 why = e.why();
                 Some(format!("{e:#}"))
             }
-            Err(e) => Some(format!("Setting the status stopped unexpectedly: {e}")),
+            Err(e) => {
+                why = Told::ours("setting it stopped unexpectedly: {}", &[&e.why()]).why();
+                Some(format!("Setting the status stopped unexpectedly: {e}"))
+            }
         };
         if error.is_some() {
             log::warn("check.not_set", "a merge check was not set: its repository's page says why").repository(&commit.0).commit(&commit.1).reason(&why).write();

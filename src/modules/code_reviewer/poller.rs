@@ -73,7 +73,8 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
         }
     }
     if paused.is_some() {
-        state.counters.poll("paused");
+        // One for each repository, as every other look is counted.
+        repositories.iter().for_each(|_| state.counters.poll("paused"));
         return;
     }
     let quiet = webhooks::left_out(state).await;
@@ -116,7 +117,10 @@ pub(super) async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryR
     let (host, name) = (state.config.github(), repository.full_name.clone());
     let pulls = tokio::task::spawn_blocking(move || list_pull_requests::list(&host, &name))
         .await
-        .map_err(|e| format!("Listing the pull requests stopped unexpectedly: {e}"))?
+        .map_err(|e| {
+            log::error("poll.stopped", "listing the pull requests stopped unexpectedly").repository(&repository.full_name).reason(&e).write();
+            format!("Listing the pull requests stopped unexpectedly: {e}")
+        })?
         .map_err(|e| {
             let why = format!("{e:#}");
             // Once for each reason: GitHub may be away for hours.

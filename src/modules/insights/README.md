@@ -67,7 +67,7 @@ Outcomes are not stored. Nothing about a review is copied here: the records are 
 
 ## Metrics (`metrics.rs`, decision 0044)
 
-`GET /metrics` and `GET /metrics/prometheus` are two writings of one `Figures`. Counted since the start (`server/counters`, in memory, `_total`): reviews by outcome and duration, model requests, tokens and cost, findings, webhook deliveries, polls. Read (gauges): the queue (at most every 5 s), the last day's reviews (every minute), the subscription's windows and what holds automatic reviews, GitHub's rate limit as last seen. However many scrape at once, one reads and the others wait for it; a failed reading is kept 5 s too. The tests read the text back with a strict parser; `promtool check metrics` had no complaint on a real scrape.
+`GET /metrics` and `GET /metrics/prometheus` are two writings of one `Figures`. Counted since the start (`server/counters`, in memory, `_total`): reviews by outcome and duration, model requests, tokens and cost, findings, webhook deliveries, polls. Read (gauges): the queue (at most every 5 s), the last day's reviews (every minute), the subscription's windows and what holds automatic reviews, GitHub's rate limit as last seen. However many scrape at once, one reads and the others wait for it; a failed reading is kept 5 s too, leaves out its own gauges and is said (`reviewer_metrics_read_failed`, `database_reads_failed`); the rest is answered all the same. The tests read the text back with a strict parser; `promtool check metrics` had no complaint on a real scrape.
 
 ## With other modules
 

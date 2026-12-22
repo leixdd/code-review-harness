@@ -6,29 +6,34 @@
 //! call. The event, the message and every field name are `&'static str`.
 //! A field is a number, an id, a fixed word, a checked repository name, or
 //! an error's `Why`, which only this file can make: it holds sentences of
-//! our own, statuses and codes, and of anything else (a git host's or a
-//! model's answer, a program's output, a text built elsewhere) only how
-//! long it was. What is left goes through the redaction handed over at the
+//! our own (`ours`), statuses and codes in full, and of anything else (a git
+//! host's or a model's answer, a program's output, a text built elsewhere)
+//! only what kind of failure it reads like, out of a list fixed here
+//! (`KINDS`), and how long it was. What is left goes through the redaction handed over at the
 //! start (`Setup::redact`: the secret scanner's), loses its control and
 //! unseen characters, and is cut. So no code, prompt, answer, title or
 //! comment is ever logged, and no value can begin a second line or field.
 //!
 //! A line never fails or holds up what it tells of: it goes to a thread of
 //! its own through a bounded queue, is left out (and counted) when that is
-//! full, and an error writing it is ignored.
+//! full, and an error writing it is ignored. Only when that thread could
+//! not start, and for a panic that ends the program, is a line written
+//! where it is told.
 //!
 //! The pipeline and the tools also run in the CLI, which has no log: there
 //! `say` prints the sentence for people instead, exactly as given.
 
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,11 +120,14 @@ const TEXT_CHARS: usize = 300;
 /// Starts the log, once; from then on `say` logs too, and a panic is a line
 /// that says where, never with what text.
 pub fn install(setup: Setup) {
-    let (to, from) = sync_channel(WAITING);
-    if LOGGER.set(Logger { setup, to }).is_err() {
+    let mut first = false;
+    let logger = LOGGER.get_or_init(|| {
+        first = true;
+        started(setup, |writing| std::thread::Builder::new().name(THREAD.into()).spawn(writing).map(|_| ()))
+    });
+    if !first {
         return;
     }
-    let _ = std::thread::Builder::new().name("log".into()).spawn(move || write_all(from, setup, &mut std::io::stderr()));
     std::panic::set_hook(Box::new(|info| {
         // Only a literal's text is ours: a built one may quote what was read.
         let said = info.payload().downcast_ref::<&'static str>().copied();
@@ -127,19 +135,81 @@ pub fn install(setup: Setup) {
         if let Some(at) = info.location() {
             line = line.text("at", format!("{}:{}", at.file(), at.line()));
         }
-        line.reason(said.unwrap_or("its text is not logged")).write();
+        let line = line.reason(said.unwrap_or("its text is not logged"));
+        match std::thread::current().name() {
+            // The program ends with this thread, and may do so before the
+            // log's own has written: this line is written here. So is one
+            // of the log's thread, which nothing reads after it.
+            Some("main") => logger.last_words(line, FLUSH_WITHIN, &mut std::io::stderr()),
+            Some(THREAD) => logger.last_words(line, Duration::ZERO, &mut std::io::stderr()),
+            _ => line.write(),
+        }
     }));
+}
+
+const THREAD: &str = "log";
+/// The longest the end of the program waits for the lines before it.
+const FLUSH_WITHIN: Duration = Duration::from_secs(2);
+
+/// The log with its thread, which `spawn` starts. When it cannot, the queue
+/// has no reader and each line is written where it is told (`Logger::send`).
+fn started(setup: Setup, spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) -> Logger {
+    let (to, from) = sync_channel(WAITING);
+    let logger = Logger { setup, to };
+    if let Err(e) = spawn(Box::new(move || write_all(from, setup, &mut std::io::stderr()))) {
+        logger.send(error("log.no_thread", "the log's thread could not start: lines are written where they are told").reason(e), &mut std::io::stderr());
+    }
+    logger
+}
+
+impl Logger {
+    /// Hands a line to the log's thread; `straight` takes it when there is none.
+    fn send(&self, line: Line, straight: &mut dyn std::io::Write) {
+        match self.to.try_send(Sent::Line(line.render(&self.setup, chrono::Utc::now()))) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(Sent::Line(line))) => {
+                let _ = straight.write_all(line.as_bytes());
+            }
+            Err(TrySendError::Disconnected(Sent::Flush(_))) => {}
+        }
+    }
+
+    /// Waits until the lines so far are written, also when the queue is
+    /// full now, but no longer than `within`: whether they were.
+    fn flush(&self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        let (done, wait) = sync_channel(1);
+        let mut asked = Sent::Flush(done);
+        loop {
+            match self.to.try_send(asked) {
+                Ok(()) => return wait.recv_timeout(until.saturating_duration_since(Instant::now())).is_ok(),
+                Err(TrySendError::Full(back)) if Instant::now() < until => asked = back,
+                Err(_) => return false,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The last line of the program: after those before it, written here.
+    fn last_words(&self, line: Line, within: Duration, out: &mut dyn std::io::Write) {
+        self.flush(within);
+        let _ = out.write_all(line.render(&self.setup, chrono::Utc::now()).as_bytes());
+        let _ = out.flush();
+    }
 }
 
 fn write_all(from: Receiver<Sent>, setup: Setup, out: &mut dyn std::io::Write) {
     while let Ok(sent) = from.recv() {
+        let missed = LEFT_OUT.swap(0, Ordering::Relaxed);
+        if missed > 0 {
+            let line = warn("log.left_out", "lines were left out: the log was not read fast enough").count("lines", missed);
+            let _ = out.write_all(line.render(&setup, chrono::Utc::now()).as_bytes());
+        }
         match sent {
             Sent::Line(line) => {
-                let missed = LEFT_OUT.swap(0, Ordering::Relaxed);
-                if missed > 0 {
-                    let line = warn("log.left_out", "lines were left out: the log was not read fast enough").count("lines", missed);
-                    let _ = out.write_all(line.render(&setup, chrono::Utc::now()).as_bytes());
-                }
                 let _ = out.write_all(line.as_bytes());
             }
             Sent::Flush(done) => {
@@ -152,10 +222,43 @@ fn write_all(from: Receiver<Sent>, setup: Setup, out: &mut dyn std::io::Write) {
 
 /// Waits a moment for the lines so far, before the program ends.
 pub fn flush() {
-    let Some(logger) = LOGGER.get() else { return };
-    let (done, wait) = sync_channel(1);
-    if logger.to.try_send(Sent::Flush(done)).is_ok() {
-        let _ = wait.recv_timeout(Duration::from_secs(1));
+    if let Some(logger) = LOGGER.get() {
+        logger.flush(FLUSH_WITHIN);
+    }
+}
+
+thread_local! {
+    static ABOUT: Cell<Option<Uuid>> = const { Cell::new(None) };
+}
+
+/// The review a thread works on: each line it writes carries its id, those
+/// of the model calls and tools that know of no review too. A thread it
+/// starts is told of it: `let review = log::about_now();` before, and
+/// `let _review = review.here();` in it.
+#[derive(Debug, Clone, Copy)]
+pub struct About(Option<Uuid>);
+
+pub fn about(review: Uuid) -> About {
+    About(Some(review))
+}
+pub fn about_now() -> About {
+    About(ABOUT.get())
+}
+
+impl About {
+    /// From now on in this thread, until what it answers is dropped.
+    #[must_use = "it holds only while this is kept"]
+    pub fn here(self) -> AboutHere {
+        AboutHere(ABOUT.replace(self.0), PhantomData)
+    }
+}
+
+/// Puts back what the thread was about before. Stays in its thread.
+pub struct AboutHere(Option<Uuid>, PhantomData<*const ()>);
+
+impl Drop for AboutHere {
+    fn drop(&mut self) {
+        ABOUT.set(self.0);
     }
 }
 
@@ -223,6 +326,10 @@ impl Line {
     pub fn repository(self, name: &str) -> Line {
         self.with("repository", checked(name, 200, |c| c.is_ascii_alphanumeric() || "._-/".contains(c)))
     }
+    /// A finding's id in its review (`f-12`).
+    pub fn finding(self, id: &str) -> Line {
+        self.with("finding", checked(id, 40, |c| c.is_ascii_alphanumeric() || "._-".contains(c)))
+    }
     /// A commit, short.
     pub fn commit(self, sha: &str) -> Line {
         self.with("commit", checked(&sha.chars().take(12).collect::<String>(), 12, |c| c.is_ascii_hexdigit()))
@@ -288,19 +395,24 @@ impl Line {
 
     /// Writes it to the server's log.
     pub fn write(self) {
+        let line = self.of_its_review();
         match LOGGER.get() {
-            Some(l) if self.level <= l.setup.level => {
-                if l.to.try_send(Sent::Line(self.render(&l.setup, chrono::Utc::now()))).is_err() {
-                    LEFT_OUT.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            Some(l) if line.level <= l.setup.level => l.send(line, &mut std::io::stderr()),
             Some(_) => {}
             // Tests, and the account commands: no redaction, so no text either.
-            None if self.level <= Level::Info => {
-                let line = self.render(&Setup { level: Level::Info, format: Format::Text, redact: withhold, describe: |_| None }, chrono::Utc::now());
+            None if line.level <= Level::Info => {
+                let line = line.render(&Setup { level: Level::Info, format: Format::Text, redact: withhold, describe: |_| None }, chrono::Utc::now());
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }
             None => {}
+        }
+    }
+
+    /// With the review its thread works on, unless it names one.
+    fn of_its_review(self) -> Line {
+        match ABOUT.get() {
+            Some(id) if !self.fields.iter().any(|(name, _)| *name == "review") => self.review(id),
+            _ => self,
         }
     }
 
@@ -402,8 +514,8 @@ fn clean(text: &str, redact: Redact) -> String {
     let start: String = text.chars().take(20 * TEXT_CHARS).filter(|c| !unseen(*c)).collect();
     let mut lines: Vec<String> = start.lines().map(str::to_string).collect();
     redact(&mut lines);
-    let words: Vec<String> = lines.join(" ").split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).map(plain_address).collect();
-    let mut one = [words.join(" ")];
+    let joined = lines.join(" ");
+    let mut one = [plain_addresses(joined.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect())];
     redact(&mut one);
     let [one] = one;
     if one.chars().count() > TEXT_CHARS {
@@ -413,17 +525,51 @@ fn clean(text: &str, redact: Redact) -> String {
     }
 }
 
-/// An address in a word without its user, password, query and fragment.
-fn plain_address(word: &str) -> String {
-    let Some(at) = word.find("://") else { return word.to_string() };
-    let (before, rest) = word.split_at(at + 3);
+/// The words with every address in them without its user, password, query
+/// and fragment. A password that was not escaped can hold any character, a
+/// blank, `/` or `@` too, so when it is not plain where the address begins,
+/// nothing of it is shown.
+fn plain_addresses(words: Vec<&str>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut left = words.as_slice();
+    while let Some((word, after)) = left.split_first() {
+        left = after;
+        let Some(at) = word.find("://") else {
+            out.push(word.to_string());
+            continue;
+        };
+        let (before, rest) = word.split_at(at + 3);
+        // An `@` in the words up to the next address may still end its password.
+        let next = after.iter().position(|w| w.contains("://")).unwrap_or(after.len());
+        let hidden = after[..next].iter().rposition(|w| w.contains('@'));
+        left = &after[hidden.map_or(0, |i| i + 1)..];
+        match plain_address(rest).filter(|_| hidden.is_none()) {
+            Some(address) => out.push(format!("{before}{address}")),
+            None => out.push(format!("{before}(address not shown)")),
+        }
+    }
+    out.join(" ")
+}
+
+/// What follows `://` in a word; `None`: not plainly an address with at
+/// most a user and a password whose special characters are escaped.
+fn plain_address(rest: &str) -> Option<String> {
+    let rest = match rest.rsplit_once('@') {
+        Some((user, _)) if user.contains(['/', '?', '#', '@', '\\']) => return None,
+        Some((_, rest)) => rest,
+        None => rest,
+    };
+    const CLOSING: &str = ")\"'`:,.;";
+    let host = rest[..rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len())].trim_end_matches(|c| CLOSING.contains(c));
+    // What is no port may be a password whose rest is missing.
+    let port = host.rsplit_once(':').map(|(_, port)| port).filter(|_| !host.ends_with(']'));
+    if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     // A bracket or quote that closed the address stays readable.
-    let closing: String = if end < rest.len() { rest.chars().rev().take_while(|c| ")\"'`:,.;".contains(*c)).collect::<Vec<_>>().into_iter().rev().collect() } else { String::new() };
-    let kept = &rest[..end];
-    let host_end = kept.find('/').unwrap_or(kept.len());
-    let from = kept[..host_end].rfind('@').map_or(0, |i| i + 1);
-    format!("{before}{}{closing}", &kept[from..])
+    let closing = if end < rest.len() { &rest[rest.trim_end_matches(|c| CLOSING.contains(c)).len()..] } else { "" };
+    Some(format!("{}{closing}", &rest[..end]))
 }
 
 /// What a line says of an error. Only this file makes one.
@@ -431,13 +577,40 @@ fn plain_address(word: &str) -> String {
 pub struct Why(String);
 
 /// An error as the log may show it. A `String` is a text whose origin is
-/// not known, so only its length is said: hand over the error itself.
+/// not known, so only its kind is said: hand over the error itself.
 pub trait Reason {
     fn why(&self) -> Why;
 }
 
+/// What a failure told in others' words may be of, by what it reads like:
+/// the first line with a phrase in the text, in small letters. Only our
+/// words on the left are ever logged.
+const KINDS: [(&str, &[&str]); 12] = [
+    ("not logged in", &["not logged in", "/login", "log in", "login required", "oauth token", "session expired"]),
+    ("out of credit", &["credit balance", "insufficient balance", "insufficient_quota", "insufficient credit", "payment required", "billing"]),
+    ("a limit was reached", &["rate limit", "rate_limit", "usage limit", "limit reached", "hit your limit", "too many requests", "quota"]),
+    ("the key was refused", &["api key", "api_key", "unauthorized", "authentication", "invalid token", "bad credentials"]),
+    ("the request was too long", &["prompt is too long", "context length", "context window", "maximum context", "context_length"]),
+    ("the model is not known there", &["model not found", "model_not_found", "unknown model", "invalid model", "model does not exist"]),
+    ("not allowed", &["permission denied", "permission_denied", "forbidden", "not allowed"]),
+    ("timed out", &["timed out", "timeout", "time-out", "deadline exceeded"]),
+    ("connection refused", &["connection refused", "econnrefused"]),
+    ("no connection", &["connection reset", "econnreset", "connection error", "connection closed", "network error", "enotfound", "eai_again", "dns error", "name resolution", "could not resolve"]),
+    ("overloaded or not available", &["overloaded", "service unavailable", "temporarily unavailable", "bad gateway", "internal server error"]),
+    ("not found", &["no such file", "command not found", "not found"]),
+];
+
+/// What the log says of a text that is not ours: its kind and its length.
 fn not_logged(text: &str) -> String {
-    format!("(a text of {} characters, not logged)", text.chars().count())
+    let start = text.chars().take(20 * TEXT_CHARS).collect::<String>().to_lowercase();
+    if start.trim().is_empty() {
+        return "it said nothing".into();
+    }
+    let of = format!("a text of {} characters, not logged", text.chars().count());
+    match KINDS.iter().find(|(_, said)| said.iter().any(|s| start.contains(s))) {
+        Some((kind, _)) => format!("it reads like: {kind} ({of})"),
+        None => format!("of no kind known here ({of})"),
+    }
 }
 
 impl Reason for &'static str {
@@ -485,58 +658,144 @@ impl Reason for tokio::task::JoinError {
         Why(known(self).unwrap_or_default())
     }
 }
+impl Reason for reqwest::Error {
+    fn why(&self) -> Why {
+        of_chain(None, None, std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |e| e.source()))
+    }
+}
 impl Reason for anyhow::Error {
     fn why(&self) -> Why {
-        // A sentence with nothing in it is a literal of ours, also as the
-        // outermost context.
-        let mut said: Vec<String> = self.downcast_ref::<&'static str>().map(|s| s.to_string()).into_iter().collect();
-        for e in self.chain() {
-            match known(e) {
-                Some(text) if !said.contains(&text) => said.push(text),
-                Some(_) => {}
-                // The literal above is this link's own text.
-                None if said.len() == 1 && said[0] == e.to_string() => {}
-                None => {
-                    let text = not_logged(&e.to_string());
-                    // One such note is enough.
-                    if !said.iter().any(|s| s.starts_with("(a text of")) {
-                        said.push(text);
-                    }
-                }
-            }
-        }
-        Why(said.join(": "))
+        // Also as a context, where the chain does not give their type.
+        of_chain(self.downcast_ref::<&'static str>().copied(), self.downcast_ref::<Told>(), self.chain())
     }
 }
 
-/// An error whose words are ours (`ours`) up to where another program's
-/// begin (`theirs`: a model's answer, an agent's output). It reads as both
-/// together everywhere but in the log, which gets the first.
+/// An error and those behind it: our words and what is known of each. Of
+/// one that is neither, its kind, and only when it is the last and nothing
+/// before it was of a type known here, which says more.
+fn of_chain<'a>(literal: Option<&'static str>, told: Option<&Told>, chain: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>) -> Why {
+    let (mut said, mut typed, mut unknown) = (Vec::<String>::new(), false, None);
+    for e in chain {
+        let shown = || e.to_string();
+        unknown = None;
+        let text = if let Some(t) = e.downcast_ref::<Told>() {
+            t.said()
+        } else if let Some(t) = known(e) {
+            typed = true;
+            t
+        } else if let Some(text) = literal.filter(|l| **l == shown()) {
+            text.to_string()
+        } else if let Some(t) = told.filter(|t| t.to_string() == shown()) {
+            t.said()
+        } else {
+            unknown = Some(not_logged(&shown()));
+            continue;
+        };
+        if !said.contains(&text) {
+            said.push(text);
+        }
+    }
+    said.extend(unknown.filter(|_| !typed));
+    Why(said.join(": "))
+}
+
+/// What a sentence of ours may name in its gaps: numbers, words fixed in
+/// the code, and names (`Named`). Never any other text.
+pub trait Plain {
+    fn plain(&self) -> String;
+}
+macro_rules! plain {
+    ($($t:ty)*) => { $(impl Plain for $t { fn plain(&self) -> String { self.to_string() } })* };
+}
+plain!(u16 u32 u64 usize i32 i64 &'static str reqwest::StatusCode);
+
+/// A name of ours or one the operator set (a program, an address, a
+/// folder, a git command): never one from a diff, a model or a request.
+pub struct Named<T: std::fmt::Display>(pub T);
+impl<T: std::fmt::Display> Plain for Named<T> {
+    fn plain(&self) -> String {
+        self.0.to_string()
+    }
+}
+/// The failure behind it, as the log may show it.
+impl Plain for Why {
+    fn plain(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// `text` with each `{}` filled.
+fn filled(text: &'static str, with: &[&dyn Plain]) -> String {
+    let mut parts = text.split("{}");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for (i, part) in parts.enumerate() {
+        out += &with.get(i).map(|p| p.plain()).unwrap_or_default();
+        out += part;
+    }
+    out
+}
+
+/// An error of ours. It reads as `shown` everywhere but in the log, which
+/// gets `ours` in full and of `theirs` (a model's answer, an agent's
+/// output) only the kind.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Told {
-    pub ours: String,
-    pub theirs: String,
+    ours: String,
+    theirs: Option<String>,
+    shown: String,
+}
+
+impl Told {
+    /// A sentence of ours, logged in full.
+    pub fn ours(text: &'static str, with: &[&dyn Plain]) -> Told {
+        let ours = filled(text, with);
+        Told { shown: ours.clone(), theirs: None, ours }
+    }
+    /// A sentence of ours up to where another's words begin.
+    pub fn and(text: &'static str, with: &[&dyn Plain], theirs: impl Into<String>) -> Told {
+        let (ours, theirs) = (filled(text, with), theirs.into());
+        Told { shown: format!("{ours}{theirs}"), theirs: Some(theirs), ours }
+    }
+    /// One that quotes what was given, so the log has a sentence of its own.
+    pub fn instead(text: &'static str, with: &[&dyn Plain], shown: impl Into<String>) -> Told {
+        Told { ours: filled(text, with), theirs: None, shown: shown.into() }
+    }
+
+    fn said(&self) -> String {
+        match &self.theirs {
+            None => self.ours.clone(),
+            Some(t) => format!("{}: {}", self.ours.trim_end().trim_end_matches(':'), not_logged(t)),
+        }
+    }
 }
 
 impl std::fmt::Display for Told {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{}", self.ours, self.theirs)
+        f.write_str(&self.shown)
     }
 }
 impl std::error::Error for Told {}
 
-/// `Told` as an error to return.
-pub fn told(ours: impl Into<String>, theirs: impl Into<String>) -> anyhow::Error {
-    Told { ours: ours.into(), theirs: theirs.into() }.into()
+impl Reason for Told {
+    fn why(&self) -> Why {
+        Why(self.said())
+    }
+}
+
+/// `Told::ours`, `Told::and` and `Told::instead` as errors to return.
+pub fn ours(text: &'static str, with: &[&dyn Plain]) -> anyhow::Error {
+    Told::ours(text, with).into()
+}
+pub fn told(text: &'static str, with: &[&dyn Plain], theirs: impl Into<String>) -> anyhow::Error {
+    Told::and(text, with, theirs).into()
+}
+pub fn instead(text: &'static str, with: &[&dyn Plain], shown: impl Into<String>) -> anyhow::Error {
+    Told::instead(text, with, shown).into()
 }
 
 /// What may be said of an error of a type we know, without a text it took
 /// from elsewhere; `None`: not known.
 fn known(e: &(dyn std::error::Error + 'static)) -> Option<String> {
-    if let Some(t) = e.downcast_ref::<Told>() {
-        let ours = t.ours.trim_end().trim_end_matches(':');
-        return Some(if t.theirs.is_empty() { ours.to_string() } else { format!("{ours} {}", not_logged(&t.theirs)) });
-    }
     if let Some(e) = e.downcast_ref::<sqlx::Error>() {
         return Some(match e {
             sqlx::Error::Database(d) => {
@@ -610,7 +869,7 @@ mod tests {
     #[test]
     fn no_value_begins_a_line_or_a_field() {
         let forged = "x\" level=error\n2026-12-22T00:00:00.000Z ERROR forged.event a line\r\u{2028}\u{85}\u{1b}[31m\u{202e}\",\"level\":\"error\"}\n{\"event\":\"forged\"}";
-        for l in [warn("a.b", "m").setting("model", forged), warn("a.b", "m").repository(forged), warn("a.b", "m").one_of("job", forged, &["review"]), warn("a.b", "m").reason(told(forged, forged))] {
+        for l in [warn("a.b", "m").setting("model", forged), warn("a.b", "m").repository(forged), warn("a.b", "m").one_of("job", forged, &["review"]), warn("a.b", "m").reason(told("ours: ", &[], forged))] {
             let text = written(&l, Format::Text);
             assert_eq!((text.lines().count(), text.matches('\n').count()), (1, 1), "{text}");
             assert!(!text.trim_end().contains(|c: char| c.is_control() || unseen(c)), "{text}");
@@ -641,8 +900,14 @@ mod tests {
         let planted = "PLANTED";
         let of = |e: anyhow::Error| e.why().0;
         assert_eq!(of(anyhow!("the thread panicked")), "the thread panicked");
-        assert_eq!(of(told("chat request failed (500): ", planted)), "chat request failed (500) (a text of 7 characters, not logged)");
-        assert_eq!(told("a: ", planted).to_string(), "a: PLANTED");
+        assert_eq!(of(told("chat request failed ({}): ", &[&500u16], planted)), "chat request failed (500): of no kind known here (a text of 7 characters, not logged)");
+        assert_eq!(told("a: ", &[], planted).to_string(), "a: PLANTED");
+        // Ours is logged in full, also behind a context or as one; the rest is not.
+        assert_eq!(of(ours("over {} MB, at {}", &[&5usize, &Named("host:1")])), "over 5 MB, at host:1");
+        assert_eq!(of(ours("no list", &[]).context("reading the reply")), "reading the reply: no list");
+        assert_eq!(of(ours("no list", &[]).context(Told::ours("reading {}", &[&"it"]))), "reading it: no list");
+        assert_eq!(of(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)).context(Told::ours("starting git", &[])).context("reading the change")), "reading the change: starting git: entity not found");
+        assert_eq!((of(instead("not a revision", &[], planted)), instead("not a revision", &[], planted).to_string()), ("not a revision".into(), planted.into()));
         let quoted = serde_json::from_str::<u32>("\"PLANTED\"").unwrap_err();
         let all = [
             of(anyhow!("title {planted}")),
@@ -656,8 +921,167 @@ mod tests {
         for text in &all {
             assert!(!text.contains(planted) && !text.is_empty(), "{text}");
         }
-        assert_eq!(all[1], "reading the reply: (a text of 13 characters, not logged)");
+        assert_eq!(all[1], "reading the reply: of no kind known here (a text of 13 characters, not logged)");
         assert!(all[2].contains("not the JSON expected (line 1"), "{}", all[2]);
+    }
+
+    /// What someone at night gets of a failure told in others' words: its
+    /// kind, never the words.
+    #[test]
+    fn a_text_of_others_is_said_by_its_kind() {
+        for (text, kind) in [
+            ("Invalid API key PLANTED · Please run /login", "not logged in"),
+            ("PLANTED: Your credit balance is too low", "out of credit"),
+            ("{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"PLANTED\"}}", "a limit was reached"),
+            ("401 Unauthorized PLANTED", "the key was refused"),
+            ("Prompt is too long: PLANTED", "the request was too long"),
+            ("Request timed out. PLANTED", "timed out"),
+            ("connect ECONNREFUSED 127.0.0.1:443 PLANTED", "connection refused"),
+            ("getaddrinfo ENOTFOUND PLANTED", "no connection"),
+            ("Overloaded PLANTED", "overloaded or not available"),
+        ] {
+            let said = told("`claude` failed (exit code 1): ", &[], text).why().0;
+            assert_eq!(said, format!("`claude` failed (exit code 1): it reads like: {kind} (a text of {} characters, not logged)", text.chars().count()));
+            assert!(text.to_string().why().0.starts_with(&format!("it reads like: {kind}")));
+        }
+        assert_eq!(told("a: ", &[], " \n").why().0, "a: it said nothing");
+    }
+
+    #[test]
+    fn a_failed_request_says_what_kind_it_was() {
+        let to = |url: String| reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_millis(300)).build().unwrap().get(url).send();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let e = to(format!("http://{closed}/PLANTED")).unwrap_err();
+        assert_eq!(e.why().0, "no connection: connection refused");
+        let e: anyhow::Error = Err::<(), _>(e).with_context(|| Told::ours("calling {}", &[&Named(closed)])).unwrap_err();
+        assert_eq!(e.why().0, format!("calling {closed}: no connection: connection refused"));
+        // It takes the connection and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let e = to(format!("http://{}/PLANTED", silent.local_addr().unwrap())).unwrap_err();
+        assert!(e.why().0.starts_with("no answer in time") && !e.why().0.contains("PLANTED"), "{}", e.why().0);
+    }
+
+    #[test]
+    fn a_line_carries_the_review_its_thread_works_on() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let of = || written(&warn("a.b", "m").of_its_review(), Format::Text);
+        let outer = about(a).here();
+        assert!(of().trim_end().ends_with(&format!("review={a}")));
+        assert_eq!(written(&warn("a.b", "m").review(b).of_its_review(), Format::Text).matches("review=").count(), 1);
+        let review = about_now();
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(!of().contains("review=")));
+            s.spawn(move || {
+                let _review = review.here();
+                assert!(written(&warn("a.b", "m").of_its_review(), Format::Text).contains(&a.to_string()));
+            });
+        });
+        {
+            let _inner = about(b).here();
+            assert!(of().contains(&b.to_string()));
+        }
+        assert!(of().contains(&a.to_string()));
+        drop(outer);
+        assert!(!of().contains("review="));
+    }
+
+    /// Every character a password may hold, escaped or not: none of it, nor
+    /// the user, is left, and what is no password stays readable.
+    #[test]
+    fn an_address_never_shows_its_user_or_password() {
+        let odd = "/?#@:%\\ \t\n\r&=+;,.'\"()[]{}<>|^~`!$*_-é漢\u{200b}\u{2028}";
+        let mut passwords: Vec<String> = odd.chars().flat_map(|c| [format!("PLANT{c}ED"), format!("{c}PLANTED"), format!("PLANTED{c}"), format!("PLANT{c}{c}8080{c}ED")]).collect();
+        passwords.extend(["PLANTED".into(), "PLANT://ED".into(), "12@PLANTED/x y@z".into(), odd.replace('\t', "PLANTED")]);
+        for p in &passwords {
+            for user in ["PLANTEDuser", ""] {
+                for (before, after) in [("calling ", "/v1/chat: no connection"), ("(", ")"), ("", "?q=PLANTED#PLANTED and http://plain.example/v2 too")] {
+                    let said = clean(&format!("{before}https://{user}:{p}@host.example:1{after}"), redact);
+                    assert!(!said.contains("PLANT") && !said.contains("ED"), "{p:?}: {said}");
+                }
+            }
+        }
+        // The same with the end cut off, as in a text that was shortened.
+        assert_eq!(clean("at https://ann:PLANTED", redact), "at https://(address not shown)");
+        for (given, said) in [("https://ann:p%40ss@host:1/v1", "https://host:1/v1"), ("http://[::1]:80/v1?k=1", "http://[::1]:80/v1"), ("http://[::1]", "http://[::1]"), ("see https://h.example: gone", "see https://h.example: gone"), ("(http://h:1/a)", "(http://h:1/a)"), ("at 127.0.0.1:9 a@b", "at 127.0.0.1:9 a@b")] {
+            assert_eq!(clean(given, redact), said);
+        }
+    }
+
+    fn plain_setup() -> Setup {
+        Setup { level: Level::Info, format: Format::Text, redact, describe: |_| None }
+    }
+
+    #[test]
+    fn a_line_is_written_where_it_is_told_when_the_thread_cannot_start() {
+        let logger = started(plain_setup(), |_| Err(std::io::ErrorKind::WouldBlock.into()));
+        let mut out = Vec::new();
+        logger.send(info("a.b", "first"), &mut out);
+        logger.send(info("a.b", "second"), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.lines().count() == 2 && text.contains("first") && text.contains("second"), "{text}");
+        assert!(!logger.flush(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_flush_waits_for_room_and_for_the_lines_before_it_and_not_for_ever() {
+        // The reader starts late, with the queue full.
+        let (to, from) = sync_channel(2);
+        let logger = Logger { setup: plain_setup(), to };
+        for _ in 0..2 {
+            logger.send(info("a.b", "waiting"), &mut std::io::sink());
+        }
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut out = Vec::new();
+            write_all(from, plain_setup(), &mut out);
+            String::from_utf8(out).unwrap()
+        });
+        assert!(logger.flush(Duration::from_secs(10)));
+        // The last words come after the lines before them.
+        let mut last = Vec::new();
+        logger.last_words(error("panic", "the end"), Duration::from_secs(10), &mut last);
+        assert!(String::from_utf8(last).unwrap().contains(" ERROR panic the end"));
+        drop(logger);
+        assert_eq!(reader.join().unwrap().matches("waiting").count(), 2);
+        // Nobody ever reads: it gives up in time, and says so.
+        let (to, _from) = sync_channel(1);
+        let stuck = Logger { setup: plain_setup(), to };
+        stuck.send(info("a.b", "waiting"), &mut std::io::sink());
+        let began = Instant::now();
+        assert!(!stuck.flush(Duration::from_millis(100)));
+        assert!(began.elapsed() >= Duration::from_millis(100) && began.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Run alone in a program of its own by the test below: a panic on the
+    /// thread named `main`, and the program ends with it.
+    #[test]
+    #[ignore = "ends its program: run by a_panic_on_the_main_thread_reaches_standard_error"]
+    fn ends_with_a_panic_on_the_main_thread() {
+        if std::env::var_os("REVIEWER_LOG_TEST_PANIC").is_none() {
+            return;
+        }
+        let ended = std::thread::Builder::new().name("main".into()).spawn(|| {
+            install(plain_setup());
+            info("a.b", "the line before").write();
+            panic!("a literal of ours");
+        });
+        let _ = ended.unwrap().join();
+        std::process::exit(101);
+    }
+
+    #[test]
+    fn a_panic_on_the_main_thread_reaches_standard_error() {
+        for _ in 0..5 {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "platform::log::tests::ends_with_a_panic_on_the_main_thread", "--ignored", "--nocapture"])
+                .env("REVIEWER_LOG_TEST_PANIC", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(101), "{text}");
+            let (before, panic) = (text.find("the line before"), text.find(" ERROR panic a task stopped unexpectedly at="));
+            assert!(before.is_some() && before < panic && text.contains("error=\"a literal of ours\""), "{text}");
+        }
     }
 
     #[test]

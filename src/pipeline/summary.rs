@@ -109,8 +109,9 @@ impl<'s> Running<'s> {
         let stop = Stop::default();
         let (open, done) = channel();
         let answer = scope.spawn({
-            let stop = stop.clone();
+            let (stop, review) = (stop.clone(), log::about_now());
             move || {
+                let _review = review.here();
                 let _open = open;
                 let mut used = ChatUsage::default();
                 let r = input.ask(llm, prompts, &stop, &mut used);

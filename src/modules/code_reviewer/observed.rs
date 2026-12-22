@@ -2,11 +2,11 @@
 //! server's log when it starts and when it ends, with its stages' times and
 //! what it used, and the server's counters (decision 0044). Ids, counts and
 //! words of ours only: why a review failed can quote a model or GitHub, so
-//! it is on the review's page and not in the log.
+//! the whole sentence is on its page and only its kind in the log.
 
 use super::db;
 use crate::pipeline::{RunResult, Stage};
-use crate::platform::log::{self, Line};
+use crate::platform::log::{self, Line, Reason, Why};
 use crate::platform::usage::Usage;
 use crate::server::counters::Counters;
 use crate::shared::types::{Review, Status};
@@ -22,9 +22,10 @@ pub struct Began {
     at: Instant,
 }
 
-/// How it ended: told once that is written.
+/// How it ended.
 pub struct End {
     outcome: &'static str,
+    why: Option<Why>,
     review: Option<Review>,
     usage: Option<Usage>,
 }
@@ -53,14 +54,14 @@ impl Began {
             Status::Incomplete => "incomplete",
             Status::NothingToReview => "nothing_to_review",
         };
-        End { outcome, review: Some(run.review.clone()), usage: Some(run.usage.clone()) }
+        End { outcome, why: None, review: Some(run.review.clone()), usage: Some(run.usage.clone()) }
     }
 
-    pub fn failed(&self, usage: Option<&Usage>) -> End {
-        End { outcome: "failed", review: None, usage: usage.cloned() }
+    pub fn failed(&self, usage: Option<&Usage>, why: impl Reason) -> End {
+        End { outcome: "failed", why: Some(why.why()), review: None, usage: usage.cloned() }
     }
 
-    /// Its end was written.
+    /// It ended: once for each, also when that could not be saved.
     pub fn ended(&self, counters: &Counters, end: End) {
         let secs = end.usage.as_ref().map(|u| u.run_secs).filter(|s| *s > 0.0).unwrap_or_else(|| self.at.elapsed().as_secs_f64());
         counters.review(end.outcome, secs, self.repository.as_deref(), end.review.as_ref());
@@ -68,10 +69,13 @@ impl Began {
             counters.used(u);
         }
         let mut line = match end.outcome {
-            "failed" => log::error("review.failed", "a review failed: its page says why"),
+            "failed" => log::error("review.failed", "a review failed: its page has the whole sentence"),
             _ => log::info("review.finished", "a review finished"),
         };
         line = self.on(line).word("status", end.outcome).secs(secs);
+        if let Some(why) = &end.why {
+            line = line.reason(why);
+        }
         if let Some(r) = &end.review {
             line = line.count("findings", r.findings.len() as u64);
         }

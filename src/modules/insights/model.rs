@@ -689,6 +689,27 @@ mod tests {
         assert_eq!(d.by["repository"][0].outcomes.addressed, 1);
     }
 
+    /// A finding turned down and marked wrong is one finding, counted once
+    /// in each of the two figures the page shows apart.
+    #[test]
+    fn a_dismissed_finding_marked_wrong_is_counted_as_both_and_once() {
+        use super::super::outcomes::{FindingOutcome, Outcome};
+        use crate::pipeline::record::EarlierRef;
+        let all = || ["f-1", "f-2", "f-3", "f-4"].map(|id| finding(id, "major", "review-changes", Some("confirmed"))).to_vec();
+        let records = vec![rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), None, None, all()), rec(2, "2026-12-21T11:00:00Z", "done", Some("complete"), Some("o/a"), None, None, all())];
+        let o = |n: u128, id: &str, outcome, first| ((Uuid::from_u128(n), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, dismissed: None, held_back: false, first });
+        let again = Some(EarlierRef { review_id: Uuid::from_u128(1).to_string(), finding_id: "f-1".into() });
+        // Turned down and marked wrong; turned down, marked useful; turned
+        // down, no mark; marked wrong only; and the first found again.
+        let outcomes: Outcomes = [o(1, "f-1", Outcome::Dismissed, None), o(1, "f-2", Outcome::Dismissed, None), o(1, "f-3", Outcome::Dismissed, None), o(1, "f-4", Outcome::StillThere, None), o(2, "f-1", Outcome::Dismissed, again)].into_iter().collect();
+        let feedback = [marked(1, "f-1", Mark::Wrong), marked(1, "f-2", Mark::Useful), marked(1, "f-4", Mark::Wrong), marked(2, "f-1", Mark::Wrong)];
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &[], outcomes: &outcomes }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let got = &d.totals.outcomes;
+        assert_eq!((got.dismissed, got.dismissed_marked_wrong, got.still_there, got.known), (3, 1, 1, 4));
+        assert_eq!(d.totals.outcomes_by_verdict["confirmed"].dismissed, 3);
+        assert_eq!(d.totals.feedback.wrong, 3);
+    }
+
     #[test]
     fn what_was_held_back_is_counted_apart_from_the_marks() {
         let mut held = finding("f-1", "minor", "review-changes", Some("confirmed"));

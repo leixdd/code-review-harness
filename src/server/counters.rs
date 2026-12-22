@@ -25,7 +25,7 @@ pub const OUTCOMES: [&str; 4] = ["complete", "incomplete", "nothing_to_review", 
 /// What a finding's second look may say; `unchecked`: it had none.
 const VERDICTS: [&str; 5] = ["confirmed", "unsure", "rejected", "not_checked", "unchecked"];
 /// What may come of a webhook delivery, and of a look for pull requests.
-const WEBHOOKS: [&str; 14] = ["queued", "in_flight", "nothing_new", "skipped", "not_open", "auto_off", "not_connected", "paused", "failed", "ping", "ignored", "repeated", "unreadable", "refused"];
+const WEBHOOKS: [&str; 15] = ["queued", "in_flight", "nothing_new", "skipped", "not_open", "auto_off", "not_connected", "paused", "failed", "ping", "ignored", "repeated", "unreadable", "not_written", "refused"];
 const POLLS: [&str; 4] = ["queued", "nothing_new", "failed", "paused"];
 /// The most repositories the setting may ask for.
 pub const MAX_REPOSITORIES: usize = 200;
@@ -134,7 +134,7 @@ impl Counters {
         self.lock().clone()
     }
 
-    /// A review ended: once for each, when its end is written.
+    /// A review ended: once for each, also when that could not be saved.
     pub fn review(&self, outcome: &'static str, secs: f64, repository: Option<&str>, review: Option<&Review>) {
         let mut c = self.lock();
         *c.reviews.entry(outcome).or_default() += 1;
@@ -154,10 +154,11 @@ impl Counters {
     /// The name counted under: the first so many seen keep theirs.
     fn repository(&self, c: &Counted, name: Option<&str>) -> String {
         let Some(name) = name.map(str::to_lowercase) else { return "none".into() };
-        // A connected repository is `owner/name`, so these two words are no one's.
+        // A connected repository is `owner/name`, so `none` and `other` are
+        // no one's, and any other name gets no place of its own.
         let mut seen: Vec<&str> = c.by_repository.keys().map(|(n, _)| n.as_str()).filter(|n| n.contains('/')).collect();
         seen.dedup();
-        if seen.contains(&name.as_str()) || seen.len() < self.0.repositories {
+        if seen.contains(&name.as_str()) || (name.contains('/') && seen.len() < self.0.repositories) {
             name
         } else {
             "other".into()
@@ -250,6 +251,20 @@ mod tests {
         c.used(&odd);
         let s = c.snapshot();
         assert!(s.used.contains_key(&Calls { job: "other", provider: "unknown" }) && s.cost_unknown == 1);
+    }
+
+    #[test]
+    fn the_cap_on_repositories_holds_for_every_name() {
+        let two = Counters::new(2);
+        for i in 0..300 {
+            for name in [format!("plain{i}"), "none".into(), "other".into(), String::new(), format!("a/{i}"), format!("a\n{i}")] {
+                two.review("failed", 1.0, Some(&name), None);
+            }
+        }
+        let s = two.snapshot();
+        let names: Vec<&str> = s.by_repository.keys().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a/0", "a/1", "other"]);
+        assert_eq!(s.by_repository.values().sum::<u64>(), 1800);
     }
 
     #[test]

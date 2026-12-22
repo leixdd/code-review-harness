@@ -141,6 +141,10 @@ groups:
         expr: reviewer_queue_oldest_wait_seconds > 1800 and on(instance, job) max by (instance, job) (reviewer_automatic_reviews_held) == 0
         for: 10m
         annotations: {summary: "A review has waited over 30 minutes and nothing holds it"}
+      - alert: ReviewerDatabaseNotRead
+        expr: max by (instance, job) (reviewer_metrics_read_failed) == 1
+        for: 5m
+        annotations: {summary: "The metrics cannot be read from the database: the server's log says why"}
       - alert: ReviewerReviewsFailing
         expr: increase(reviewer_reviews_finished_total{outcome="failed"}[1h]) >= 3
         annotations: {summary: "3 or more reviews failed in an hour: each one's page says why"}
@@ -159,7 +163,7 @@ groups:
 
 Which job a model did is the label `model_job` (`job` is Prometheus's own): `sum by (model_job) (rate(reviewer_model_tokens_total[1h]))`. `REVIEWER_METRICS_REPOSITORIES=20` also counts reviews by repository, the first 20 by name and the rest as `other`; repository names are then readable to whoever reads your Prometheus.
 
-**Logs** go to standard error. `REVIEWER_LOG_FORMAT=json` writes one JSON object per line (`time`, `level`, `event`, `message` and fields such as `review`, `repository`, `pull`, `secs`), which Promtail, Vector, Fluent Bit or `journalctl -o cat` pass on as they are; `REVIEWER_LOG_LEVEL` is `error`, `warn`, `info` (the default) or `debug`, which has a line for each request. Filter on `event`: `review.failed`, `sign_in.refused`, `stop.failed`. A line never holds code, a prompt or an answer, a title, a comment or a secret; why a review failed is on its page. Two things still come out as plain text: a wrong argument or variable refused before the log starts, and what the `account` commands print.
+**Logs** go to standard error. `REVIEWER_LOG_FORMAT=json` writes one JSON object per line (`time`, `level`, `event`, `message` and fields such as `review`, `repository`, `pull`, `secs`), which Promtail, Vector, Fluent Bit or `journalctl -o cat` pass on as they are; `REVIEWER_LOG_LEVEL` is `error`, `warn`, `info` (the default) or `debug`, which has a line for each request. Filter on `event`: `review.failed`, `model.request_failed`, `sign_in.refused` (a warning), `stop.failed`. The field `error` says what kind of failure it was: our own sentence in full, the HTTP status or the database's code, `no connection: connection refused`, `no answer in time`, which rule a model's reply broke; of a text GitHub, a provider or an agent wrote, only what it reads like (`not logged in`, `out of credit`, `a limit was reached`) and its length. Lines about a model's requests carry the `review` they were for. A line never holds code, a prompt or an answer, a title, a comment or a secret; the whole sentence of a failed review is on its page. Two things still come out as plain text: a wrong argument or variable refused before the log starts, and what the `account` commands print.
 
 ## On the server's machine
 
