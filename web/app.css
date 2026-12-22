@@ -328,6 +328,40 @@ table.cost-wide { min-width: 680px; }
 .gl-builtin-box summary, .gl-preview-out details summary { cursor: pointer; color: var(--accent); }
 .gl-preview-out { margin-top: 12px; overflow-wrap: anywhere; }
 
+/* Signing in: the view, the form over the page, who is signed in, and what a
+   role may not use. */
+.sign-in-card { max-width: 380px; margin: 40px auto 0; }
+dialog.sign-in-dialog { width: min(380px, calc(100vw - 32px)); background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; }
+dialog.sign-in-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+.sign-in-dialog h2 { margin-top: 0; }
+.who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.who-name { color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+.who-name:hover { text-decoration: underline; }
+button.link { font: inherit; border: 0; background: transparent; color: var(--accent); padding: 0; cursor: pointer; white-space: nowrap; }
+button.link:hover { text-decoration: underline; }
+fieldset.gate { margin: 0; }
+.gate-why { margin: 0 0 10px; }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+fieldset:disabled { cursor: not-allowed; }
+.acc-list { display: grid; gap: 10px; }
+.acc-head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.acc-name { font-weight: 700; overflow-wrap: anywhere; }
+.acc-row p { margin: 4px 0; }
+.acc-row .actions { margin-top: 10px; align-items: center; }
+.acc-row .actions select { width: auto; }
+.acc-extra { margin-top: 12px; }
+.acc-extra:empty, .live:empty { display: none; }
+.acc-page .card + .card, .acc-list + .card { margin-top: 16px; }
+.acc-token { display: block; padding: 8px 10px; overflow-wrap: anywhere; user-select: all; margin: 6px 0; }
+.aud-list { list-style: none; padding: 0; margin: 12px 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.aud-entry { display: grid; grid-template-columns: 150px minmax(90px, 1fr) 2.2fr; gap: 4px 14px; padding: 8px 12px; margin: 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.aud-entry:last-child { border-bottom: 0; }
+.aud-entry p { margin: 0; }
+@media (max-width: 600px) {
+  .aud-entry { grid-template-columns: 1fr; }
+  .top-status { flex-wrap: wrap; row-gap: 4px; }
+}
+
 /* Learnings: what a repository's team dismissed (src/modules/learnings), and
    the label on a finding like it. */
 .badge.label-dismissed { color: var(--major); white-space: normal; }

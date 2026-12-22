@@ -81,7 +81,7 @@ Through the shell only (decision 0028): `finished_since(pool, since)`, `finished
 
 Then a pull request merges only when its newest commit has a passing check. A commit nobody reviews gets no status, and GitHub keeps waiting for it: a draft or a bot's pull request the rules skip, another base branch, automatic review or "Review new commits" off, the month's budget spent, the server down. Press Review, or do not require the check on such branches. Anyone with a token that may write statuses can set `reviewer` too; to stop that, choose the expected source in the protection rule.
 
-**Until there is sign-in (B-11), anyone who can reach this server can pass a check**, so a required one holds back only people who cannot: do not let those whose pull requests it gates reach the server. Each pass is in the server's log and on the review's page, without a name.
+**Only an admin can pass a check** (decision 0036), since it opens a merge. Who did is kept (`merge_checks.passed_by`), shown on the review's page and in the audit log (there without the reason). On a server without accounts it is "not recorded". A reviewer who dismisses a kind of finding also takes it out of later checks.
 
 ## The page (`ui/web/`)
 
@@ -111,6 +111,6 @@ Views update from events, never on a timer while the page's live connection is u
 - A pasted diff is kept in a file only until its review ends; guidelines given with a request are stored with it.
 - GitHub only; one token for the whole server (the environment's, or the server machine's `gh` login), read at startup.
 - Automatic review polls: a new pull request is seen within `REVIEWER_POLL_SECS`. At most 1,000 open pull requests per repository are read.
-- The merge check: a finding marked wrong (the insights module) does not pass it, only Pass this check does; who pressed it is not recorded, as there is no sign-in.
+- The merge check: a finding marked wrong (the insights module) does not pass it, only Pass this check does.
 - Line comments are capped at 30 per review; the rest go in the summary.
-- Local use: no sign-in, one server process per database (posting by hand is guarded against a double post within the process: the guard for the review is taken before its row is read and checked, and let go after the result is written; the post runs in a task of its own, so a client that disconnects mid-post does not let the guard go early).
+- One server process per database (posting by hand is guarded against a double post within the process: the guard for the review is taken before its row is read and checked, and let go after the result is written; the post runs in a task of its own, so a client that disconnects mid-post does not let the guard go early).

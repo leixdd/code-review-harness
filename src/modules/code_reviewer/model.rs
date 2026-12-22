@@ -364,6 +364,24 @@ pub struct RepositorySettings {
     pub rules: Option<RulesChange>,
 }
 
+impl RepositorySettings {
+    /// What it changes, in words for the audit log: switches with their new
+    /// value, rules by name.
+    pub fn changed(&self) -> String {
+        let on = |v: bool| if v { "on" } else { "off" };
+        let mut parts: Vec<String> = [("automatic review", self.auto_review), ("automatic posting", self.auto_post), ("review of new commits", self.review_new_commits)]
+            .into_iter()
+            .filter_map(|(what, v)| v.map(|v| format!("{what} {}", on(v))))
+            .collect();
+        if let Some(r) = &self.rules {
+            let given = [("base_branches", r.base_branches.is_some()), ("skip_drafts", r.skip_drafts.is_some()), ("skip_bots", r.skip_bots.is_some()), ("ignore_paths", r.ignore_paths.is_some()), ("min_severity", r.min_severity.is_some()), ("fail_check_at", r.fail_check_at.is_some())];
+            let names: Vec<&str> = given.into_iter().filter(|(_, g)| *g).map(|(n, _)| n).collect();
+            parts.push(format!("rules: {}", names.join(", ")));
+        }
+        parts.join("; ")
+    }
+}
+
 /// The review rules to change (decision 0034): only the keys given.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -897,6 +915,24 @@ pub struct NewSettings {
 /// A key given as `null` is told from one not given.
 fn any_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
     serde_json::Value::deserialize(d).map(Some)
+}
+
+/// What a change of the settings touches, in words for the audit log.
+pub fn settings_changed(new: &NewSettings) -> String {
+    let mut parts = Vec::new();
+    if let Some(n) = &new.max_concurrent_reviews {
+        parts.push(format!("reviews at a time: {n}"));
+    }
+    if new.vulnerability_sources.is_some() {
+        parts.push("sources of known vulnerabilities".into());
+    }
+    if let Some(jobs) = new.job_models.as_ref().and_then(|v| v.as_object()) {
+        parts.push(format!("models of {}", jobs.keys().cloned().collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(percent) = &new.hold_auto_at_percent {
+        parts.push(if percent.is_null() { "automatic reviews not held for a limit".into() } else { format!("automatic reviews held from {percent}% used") });
+    }
+    parts.join("; ")
 }
 
 /// What a `PUT /api/settings` changes: only the keys given.

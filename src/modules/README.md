@@ -7,9 +7,12 @@ The features people use. Each module is one folder you can carry: its routes (`a
 | [`code_reviewer`](code_reviewer/README.md) | Ask for a review, watch it run, read its findings. |
 | [`insights`](insights/README.md) | See how the reviewer is doing: review records added up, marks on findings, the server's health. |
 | [`costs`](costs/README.md) | What the reviews cost per review, repository and month, and a monthly budget that warns and can pause automatic review. |
+| [`guidelines`](guidelines/README.md) | Edit the review guidelines in the page. |
+| [`accounts`](accounts/README.md) | Sign in, roles, API tokens, and the audit log. Always on. |
 
 ## Rules
 
+- Every route declares the role it needs in the module's `ROUTES` (`mod.rs`); one that does not is refused.
 - A module never imports another module. Where one needs another's function, it declares the plain function it wants and the server shell hands it over when both are on.
 - A module is switched on or off with `REVIEWER_MODULES`. Off means no routes, no migrations run and no page; its tables are never dropped.
 - Logic stays behind the API; the page stays thin.

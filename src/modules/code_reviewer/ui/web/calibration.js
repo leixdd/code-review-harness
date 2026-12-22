@@ -18,6 +18,7 @@
 
 import { get, post, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { may, needs, why } from "../../shell/session.js";
 import { debounced, fallback, listen } from "./live.js";
 import { when } from "./parts.js";
 
@@ -336,7 +337,7 @@ export function drawCalibration(main) {
     const list = h("ol", { class: "cal-point-list" });
     for (const p of cal.points) {
       const id = "cal-label-" + rows.size;
-      const select = h("select", { id, "aria-label": `Label for ${p.case}: ${p.title}` },
+      const select = h("select", { id, disabled: !may("admin"), title: may("admin") ? null : why("admin"), "aria-label": `Label for ${p.case}: ${p.title}` },
         h("option", { value: "real" }, "Real"), h("option", { value: "false" }, "False alarm"), h("option", { value: "unlabelled" }, "Not labelled"));
       select.value = p.label;
       const error = h("span", { class: "error small", role: "alert" });
@@ -500,22 +501,22 @@ export function drawCalibration(main) {
     legend,
     recommendation,
     linesError,
-    h("div", { class: "actions" },
+    needs("admin", h("div", { class: "actions" },
       useRecommended,
       h("button", { type: "submit", class: "primary" }, "Save"),
       h("button", { type: "button", class: "secondary", onclick: backToDefault }, "Back to the default"),
-      saved));
+      saved)));
   const evidence = h("section", { class: "card" },
     h("h2", {}, "Evidence"),
     evidenceNote,
     runStatus,
     h("p", { class: "help" }, "A run reviews every case of the evaluation set and records the chance the decision model gave each finding and whether the case says it is real."),
     costNotice,
-    h("div", { class: "actions" }, runButton, startButton, cancelButton),
+    needs("admin", h("div", { class: "actions" }, runButton, startButton, cancelButton),
     h("div", { class: "field cal-import" },
       h("label", { for: "cal-import" }, "Import a stored run"),
       file,
-      h("p", { id: "cal-import-help", class: "help" }, "The eval.json an evaluation run wrote with the decision model (reviewer --eval). No model is called.")),
+      h("p", { id: "cal-import-help", class: "help" }, "The eval.json an evaluation run wrote with the decision model (reviewer --eval). No model is called."))),
     importStatus,
     runError);
   const pointsCard = h("section", { class: "card" }, pointsTitle,

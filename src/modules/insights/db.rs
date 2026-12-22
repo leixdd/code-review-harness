@@ -14,31 +14,33 @@ struct Row {
     finding_id: String,
     mark: String,
     marked_at: DateTime<Utc>,
+    marked_by: Option<String>,
 }
 
 fn to_feedback(r: Row) -> Option<Feedback> {
-    Some(Feedback { review_id: r.review_id, finding_id: r.finding_id, mark: Mark::parse(&r.mark)?, marked_at: r.marked_at })
+    Some(Feedback { review_id: r.review_id, finding_id: r.finding_id, mark: Mark::parse(&r.mark)?, marked_at: r.marked_at, marked_by: r.marked_by })
 }
 
 /// The marks on the findings of these reviews.
 pub async fn for_reviews(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<Feedback>> {
-    let rows: Vec<Row> = sqlx::query_as("SELECT review_id, finding_id, mark, marked_at FROM finding_feedback WHERE review_id = ANY($1)").bind(ids).fetch_all(pool).await?;
+    let rows: Vec<Row> = sqlx::query_as("SELECT review_id, finding_id, mark, marked_at, marked_by FROM finding_feedback WHERE review_id = ANY($1)").bind(ids).fetch_all(pool).await?;
     Ok(rows.into_iter().filter_map(to_feedback).collect())
 }
 
 /// Marks a finding (the mark replaces one given before).
-pub async fn set(pool: &PgPool, review_id: Uuid, finding_id: &str, mark: Mark) -> sqlx::Result<Feedback> {
+pub async fn set(pool: &PgPool, review_id: Uuid, finding_id: &str, mark: Mark, by: Option<&str>) -> sqlx::Result<Feedback> {
     let row: Row = sqlx::query_as(
-        "INSERT INTO finding_feedback (review_id, finding_id, mark) VALUES ($1, $2, $3)
-         ON CONFLICT (review_id, finding_id) DO UPDATE SET mark = EXCLUDED.mark, marked_at = now()
-         RETURNING review_id, finding_id, mark, marked_at",
+        "INSERT INTO finding_feedback (review_id, finding_id, mark, marked_by) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (review_id, finding_id) DO UPDATE SET mark = EXCLUDED.mark, marked_at = now(), marked_by = EXCLUDED.marked_by
+         RETURNING review_id, finding_id, mark, marked_at, marked_by",
     )
     .bind(review_id)
     .bind(finding_id)
     .bind(mark.name())
+    .bind(by)
     .fetch_one(pool)
     .await?;
-    Ok(Feedback { review_id: row.review_id, finding_id: row.finding_id, mark, marked_at: row.marked_at })
+    Ok(Feedback { review_id: row.review_id, finding_id: row.finding_id, mark, marked_at: row.marked_at, marked_by: row.marked_by })
 }
 
 /// Takes a mark back; whether there was one.
@@ -169,22 +171,25 @@ mod tests {
             migrator.set_ignore_missing(true);
             migrator.run(&pool).await.unwrap();
             let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-            let first = set(&pool, a, "f-1", Mark::Useful).await.unwrap();
-            assert_eq!((first.mark, first.finding_id.as_str()), (Mark::Useful, "f-1"));
+            let first = set(&pool, a, "f-1", Mark::Useful, None).await.unwrap();
+            assert_eq!((first.mark, first.finding_id.as_str(), first.marked_by), (Mark::Useful, "f-1", None));
             // Marked again: the mark is replaced, still one row.
-            let again = set(&pool, a, "f-1", Mark::Wrong).await.unwrap();
+            let again = set(&pool, a, "f-1", Mark::Wrong, Some("ann")).await.unwrap();
             assert!(again.mark == Mark::Wrong && again.marked_at >= first.marked_at);
-            set(&pool, a, "f-2", Mark::Useful).await.unwrap();
-            set(&pool, b, "f-1", Mark::Useful).await.unwrap();
+            assert_eq!(again.marked_by.as_deref(), Some("ann"));
+            set(&pool, a, "f-2", Mark::Useful, None).await.unwrap();
+            set(&pool, b, "f-1", Mark::Useful, None).await.unwrap();
             let mut got = for_reviews(&pool, &[a]).await.unwrap();
             got.sort_by(|x, y| x.finding_id.cmp(&y.finding_id));
-            assert_eq!(got.iter().map(|f| (f.finding_id.as_str(), f.mark)).collect::<Vec<_>>(), [("f-1", Mark::Wrong), ("f-2", Mark::Useful)]);
+            assert_eq!(got.iter().map(|f| (f.finding_id.as_str(), f.mark, f.marked_by.as_deref())).collect::<Vec<_>>(), [("f-1", Mark::Wrong, Some("ann")), ("f-2", Mark::Useful, None)]);
+            // Whoever marked it last, also when that is not recorded.
+            assert_eq!(set(&pool, a, "f-1", Mark::Wrong, None).await.unwrap().marked_by, None);
             assert_eq!(for_reviews(&pool, &[a, b]).await.unwrap().len(), 3);
             assert!(for_reviews(&pool, &[]).await.unwrap().is_empty());
             // Taken back: true once, then false; a bad id is refused by the table.
             assert!(delete(&pool, a, "f-1").await.unwrap());
             assert!(!delete(&pool, a, "f-1").await.unwrap());
-            assert!(set(&pool, a, "x-1", Mark::Useful).await.is_err());
+            assert!(set(&pool, a, "x-1", Mark::Useful, None).await.is_err());
             sqlx::query("DELETE FROM finding_feedback WHERE review_id = ANY($1)").bind(vec![a, b]).execute(&pool).await.unwrap();
         });
     }

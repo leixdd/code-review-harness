@@ -22,7 +22,7 @@ What the reviews cost, and one monthly budget that warns, so automatic review ca
 - **Projection:** the spend so far divided by the share of the month gone. It is a straight-line estimate and is said to be; none in the first 3 days.
 - **Over the budget:** `warn` (reviews go on) or `pause_auto`: automatic reviews and follow-ups are not queued while over; manual reviews still run, with the warning shown. The code reviewer's poller asks the shell's gate before each look; the shell builds it on this module's `auto_paused`. A pull request not queued for it is not marked: it is queued at the first look once the budget allows (raised, or a new month). The repository pages say why automatic review is paused. If the budget cannot be read, the gate answers "may queue": a broken budget never stops reviews.
 
-**Who can change it.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and with a low budget and `pause_auto` stop automatic review on every repository. No author or history is kept.
+**Who can change it.** An admin; each change is in the audit log (decision 0036).
 
 ## API (under `/api`)
 
@@ -51,4 +51,4 @@ It imports none. It declares in `mod.rs` the plain function it wants (`FinishedB
 
 ## Not built yet
 
-A budget per repository; holding back a manual review that would go over; the estimate of reviews still queued counted against the budget (the marketing harness counts it); a guard on who may change the budget (B-11).
+A budget per repository; holding back a manual review that would go over; the estimate of reviews still queued counted against the budget (the marketing harness counts it).

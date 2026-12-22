@@ -6,6 +6,7 @@ use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostE
 use super::{check, db, limits, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source};
 use crate::platform::provider::Provider;
+use crate::server::access::Note;
 use crate::server::http::{self, ApiError, ApiJson};
 use crate::shared::github::GitHost;
 use crate::shared::vulns;
@@ -71,7 +72,7 @@ pub async fn estimate(State(state): AppState, ApiJson(new): ApiJson<NewReview>) 
 
 /// `POST /api/reviews`: queues a review. A pasted diff waits in a file of
 /// the module's own until its review ends; it is never put in the database.
-pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) -> Result<impl IntoResponse, ApiError> {
+pub async fn create(State(state): AppState, note: Note, ApiJson(new): ApiJson<NewReview>) -> Result<impl IntoResponse, ApiError> {
     let (checked, guidelines, checks) = model::check(&new).map_err(ApiError::bad_request)?;
     let id = Uuid::new_v4();
     let stored = match checked {
@@ -91,6 +92,8 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
         }
     };
     let row = db::insert(&state.pool, id, &stored).await?;
+    note.target(format!("review {id}"));
+    note.detail(stored.repo.as_ref().map(|r| format!("checkout {r}")).unwrap_or_else(|| "a pasted diff".into()));
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
     let now = limits::now(&state).await;
@@ -201,7 +204,7 @@ pub async fn settings(State(state): AppState) -> Result<Json<serde_json::Value>,
 /// only the keys given change, and all are checked before any is written.
 /// The limit applies to the next review claimed (running reviews are never
 /// stopped); the sources to the next review that starts.
-pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model::NewSettings>) -> Result<Json<serde_json::Value>, ApiError> {
+pub async fn update_settings(State(state): AppState, note: Note, ApiJson(new): ApiJson<model::NewSettings>) -> Result<Json<serde_json::Value>, ApiError> {
     let change = model::check_settings_change(&new).map_err(ApiError::bad_request)?;
     // One transaction: the models per job are checked against the stored
     // ones read under a lock, and everything is written in one statement,
@@ -234,6 +237,9 @@ pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model
         db::set_hold_auto_at(&mut tx, percent).await?;
     }
     tx.commit().await?;
+    note.happened();
+    note.target("settings");
+    note.detail(model::settings_changed(&new));
     if change.max_concurrent_reviews.is_some() || change.hold_auto_at_percent.is_some() || jobs.is_some() {
         // Idle workers look again now, in case more may start.
         state.queued.notify_waiters();
@@ -279,7 +285,7 @@ async fn find_repository(state: &ReviewerState, id: &str) -> Result<db::Reposito
 
 /// `POST /api/repositories`: connects a GitHub repository after checking
 /// the token can see it.
-pub async fn connect(State(state): AppState, ApiJson(new): ApiJson<NewRepository>) -> Result<impl IntoResponse, ApiError> {
+pub async fn connect(State(state): AppState, note: Note, ApiJson(new): ApiJson<NewRepository>) -> Result<impl IntoResponse, ApiError> {
     let name = model::check_repository(&new).map_err(ApiError::bad_request)?;
     if state.config.github_token.is_none() {
         return Err(ApiError::bad_request(NOT_CONNECTED));
@@ -292,6 +298,7 @@ pub async fn connect(State(state): AppState, ApiJson(new): ApiJson<NewRepository
     let Some(row) = db::insert_repository(&state.pool, Uuid::new_v4(), &info.full_name).await? else {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("{} is already connected.", info.full_name)));
     };
+    note.target(&row.full_name);
     state.events.publish("repository.changed", notify::repository(row.id));
     Ok((StatusCode::CREATED, Json(RepositoryJson::from(row))))
 }
@@ -313,10 +320,13 @@ pub async fn repository(State(state): AppState, Path(id): Path<String>) -> Resul
 /// review_new_commits?, rules?}`; only the keys given change, each of
 /// `rules` too; all are checked before any is written, and all are written
 /// or none. Switching automatic review on starts it from now.
-pub async fn update_repository(State(state): AppState, Path(id): Path<String>, ApiJson(settings): ApiJson<RepositorySettings>) -> Result<Json<RepositoryJson>, ApiError> {
+pub async fn update_repository(State(state): AppState, note: Note, Path(id): Path<String>, ApiJson(settings): ApiJson<RepositorySettings>) -> Result<Json<RepositoryJson>, ApiError> {
     let rules = model::check_settings(&settings).map_err(ApiError::bad_request)?;
     let row = find_repository(&state, &id).await?;
     db::update_settings(&state.pool, row.id, &settings, rules.as_ref()).await?;
+    note.happened();
+    note.target(&row.full_name);
+    note.detail(settings.changed());
     state.events.publish("repository.changed", notify::repository(row.id));
     let row = find_repository(&state, &id).await?;
     Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))
@@ -324,9 +334,10 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
 
 /// `DELETE /api/repositories/{id}`: its reviews are kept; those still
 /// queued fail, so nothing is reviewed or posted for it once it is gone.
-pub async fn remove_repository(State(state): AppState, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+pub async fn remove_repository(State(state): AppState, note: Note, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let row = find_repository(&state, &id).await?;
     let failed = db::delete_repository(&state.pool, row.id, model::REMOVED_BEFORE_RUN).await?;
+    note.target(&row.full_name);
     state.events.publish("repository.changed", notify::repository(row.id));
     for id in &failed {
         state.events.publish("review.failed", notify::failed(*id));
@@ -395,9 +406,9 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
 /// earlier review of it finished, only the commits since its head are
 /// reviewed (a follow-up), unless `full` is true; 409 when there are none,
 /// or when a review of it is queued or running (an automatic one that
-/// waits for the subscription's limit gives way to this one). Whether it is posted when
-/// it finishes is the repository's `auto_post`.
-pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(String, String)>, ApiJson(new): ApiJson<NewPullReview>) -> Result<impl IntoResponse, ApiError> {
+/// waits for the subscription's limit gives way to this one). Whether it
+/// is posted when it finishes is the repository's `auto_post`.
+pub async fn review_pull(State(state): AppState, note: Note, Path((id, number)): Path<(String, String)>, ApiJson(new): ApiJson<NewPullReview>) -> Result<impl IntoResponse, ApiError> {
     let row = find_repository(&state, &id).await?;
     let number: u64 = number.parse().ok().filter(|n| *n > 0).ok_or_else(|| ApiError::not_found("pull request"))?;
     let (guidelines, checks) = model::check_pull_review(&new).map_err(ApiError::bad_request)?;
@@ -414,6 +425,8 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
         db::Queued::InFlight => return Err(ApiError::new(StatusCode::CONFLICT, model::IN_FLIGHT)),
         db::Queued::NothingNew(why) => return Err(ApiError::new(StatusCode::CONFLICT, why)),
     };
+    note.target(format!("review {}", review.id));
+    note.detail(format!("{} #{number}", row.full_name));
     check::queued(&state, &review, row.rules.0.fail_check_at).await;
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
@@ -493,8 +506,8 @@ where
 /// then the row is read and checked (`posted_at`), posted, and written, so
 /// two requests can never both pass the check. The post runs in a task the
 /// request cannot cancel (`post_once`).
-pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<ReviewJson>, ApiError> {
-    let body = body.map_err(http::bytes_rejection)?;
+pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Json<ReviewJson>, ApiError> {
+    let body = body.map_err(|e| http::bytes_rejection(e, model::MAX_BODY_BYTES))?;
     let edit: Option<PostEdit> = if body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
@@ -517,6 +530,10 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
                 if !posted.inline {
                     eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
                 }
+                // It is on GitHub now, whatever comes after.
+                note.target(format!("review {}", row.id));
+                note.detail(&posted.html_url);
+                note.happened();
                 Ok(posted.html_url)
             }
             Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),

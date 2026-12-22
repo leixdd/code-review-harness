@@ -27,6 +27,7 @@ pub mod model;
 
 use crate::config::guidelines::{Overrides, Store};
 use crate::pipeline::Config;
+use crate::server::access::{Log, Role, Route};
 use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::types::Material;
@@ -46,9 +47,22 @@ pub static MODULE: Module = Module {
     order: 4,
     name: "Guidelines",
     pages: &["/guidelines", "/guidelines/{*rest}"],
+    routes: ROUTES,
     migrations: &MIGRATIONS,
     bridges: &[],
 };
+
+/// What each route needs, and its name in the audit log.
+const ROUTES: &[Route] = &[
+    Route::get("/guidelines", Role::Viewer),
+    Route::get("/guidelines/preview", Role::Viewer),
+    Route::get("/guidelines/defaults/{name}", Role::Viewer),
+    Route::put("/guidelines/defaults/{name}", Role::Admin, Log::As("guidelines.changed")),
+    Route::delete("/guidelines/defaults/{name}", Role::Admin, Log::As("guidelines.removed")),
+    Route::get("/guidelines/repositories/{owner}/{name}", Role::Viewer),
+    Route::put("/guidelines/repositories/{owner}/{name}", Role::Admin, Log::As("guidelines.changed")),
+    Route::delete("/guidelines/repositories/{owner}/{name}", Role::Admin, Log::As("guidelines.removed")),
+];
 
 /// Its tables: `migrations/*.sql`, versions 4000-4999.
 static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/guidelines/migrations");
@@ -124,6 +138,7 @@ pub fn router(state: Arc<GuidelinesState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::access::Actor;
     use tower::ServiceExt;
 
     fn config() -> Config {
@@ -154,7 +169,7 @@ mod tests {
                 let events = Events::new();
                 let mut heard = events.subscribe();
                 let connected: Connected = Arc::new(|| Box::pin(async { Ok(vec!["Ann/Shop".to_string()]) }));
-                let app = router(start(pool.clone(), events, config(), Some(connected)));
+                let app = router(start(pool.clone(), events, config(), Some(connected))).layer(axum::Extension(Actor::local()));
                 let call = |method: &'static str, path: &'static str, body: Option<String>| {
                     let app = app.clone();
                     async move {
@@ -218,7 +233,7 @@ mod tests {
                 assert_eq!(gone["stored"].as_bool(), Some(false));
                 assert_eq!(call("GET", "/guidelines/repositories/ann/..", None).await.0, 404);
                 // Which repositories are connected not known: nothing is stored for any.
-                let blind = router(start(pool.clone(), Events::new(), config(), None));
+                let blind = router(start(pool.clone(), Events::new(), config(), None)).layer(axum::Extension(Actor::local()));
                 let req = axum::http::Request::put("/guidelines/repositories/ann/shop").header("content-type", "application/json").body(axum::body::Body::from(r#"{"text":"x"}"#)).unwrap();
                 assert_eq!(blind.oneshot(req).await.unwrap().status().as_u16(), 409);
                 assert!(db::repository_one(&pool, "ann/shop").await.unwrap().is_none());

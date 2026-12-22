@@ -15,6 +15,7 @@
 // part-way; while the recording runs, automatic review on that server is
 // paused (that is what it shows).
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const [base = "http://127.0.0.1:8095", out = "rec-costs", given] = process.argv.slice(2);
 const CURSOR = () => {
   addEventListener("DOMContentLoaded", () => {
@@ -27,6 +28,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

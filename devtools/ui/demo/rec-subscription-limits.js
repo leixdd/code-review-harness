@@ -12,6 +12,7 @@
 // reviews on that server wait; the setting is put back at the end, also on
 // failure.
 const { chromium, request } = require("playwright");
+const signIn = require("./sign-in.js");
 const [base = "http://127.0.0.1:8090", out = "rec-subscription-limits"] = process.argv.slice(2);
 const CURSOR = () => {
   addEventListener("DOMContentLoaded", () => {
@@ -28,6 +29,7 @@ const answer = async (r, what) => {
 
 (async () => {
   const api = await request.newContext();
+  await signIn({ request: api }, base);
   const before = await answer(await api.get(base + "/api/settings"), "reading the settings");
   const shares = before.limits.windows.map((w) => w.used_percent).filter((p) => p >= 1);
   if (!before.limits.applies || !shares.length) throw new Error("no share used is known: the server's reviews must run on Claude Code, and one must have reported the limits");
@@ -47,6 +49,7 @@ const answer = async (r, what) => {
 
 async function record(browser, share, was) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

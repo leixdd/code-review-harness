@@ -10,6 +10,7 @@
 import { get } from "../../shell/api.js";
 import { hook } from "../../shell/registry.js";
 import { h, clear } from "../../shell/dom.js";
+import { may, needs } from "../../shell/session.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
@@ -93,7 +94,7 @@ function finding(f, marks, dismiss) {
 function running(r) {
   const p = r.progress || {};
   const waiting = r.waiting
-    ? `${waitingWords(r.waiting)} It then starts by itself. To run it now, press Review now on its repository's page.`
+    ? `${waitingWords(r.waiting)} It then starts by itself.${may("reviewer") ? " To run it now, press Review now on its repository's page." : ""}`
     : r.queued_ahead === undefined || r.queued_ahead === null
     ? "Waiting for a free slot…"
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;
@@ -132,7 +133,7 @@ function pullCard(r, reload) {
         open.focus();
       }));
     });
-    lines.push(h("div", { class: "actions" }, open));
+    lines.push(needs("reviewer", h("div", { class: "actions" }, open)));
   } else if (r.status === "failed") {
     lines.push(h("p", { class: "muted" }, "Not posted: the review failed."));
   } else {

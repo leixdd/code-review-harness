@@ -2,7 +2,7 @@
 
 The review guidelines kept on the server, edited in the page, so changing what the reviewer is told needs no access to the server's files (decision 0031).
 
-> **Anyone who can reach the API can change what the reviewer is told.** There is no sign-in (B-11, parked) and no access check on these routes: a caller can replace `general` or `owasp` with text that switches off whole classes of findings for every later review, and no author or history is kept. Until B-11, the server must not be reachable by anyone you would not let edit the reviewer's rules. The module is on by default; leave `guidelines` out of `REVIEWER_MODULES` to switch it off, and reviews use the files only. Each review records the default files overridden, a fingerprint of every guideline text sent, and an instructions fingerprint that changes with any override, so a change shows in its record and in Insights.
+> **Only an admin can change what the reviewer is told** (decision 0036), and it matters who is one: a changed `general` or `owasp` can switch off whole classes of findings for every later review. Each change is in the audit log by file name, and the file says who saved it last. Leave `guidelines` out of `REVIEWER_MODULES` to switch the module off; reviews then use the files only. Each review records the default files overridden, a fingerprint of every guideline text sent, and an instructions fingerprint that changes with any override, so a change shows in its record and in Insights.
 
 - **What you give it:** for any default file (`general`, `owasp`, `typescript`, `react`, `nextjs`, `rust`, `python`), a text that replaces that file for reviews started afterwards; for a connected repository, guidelines used when it has no `.reviewer/guidelines.md` of its own.
 - **What you get:** each file's built-in text beside the override, whether they differ, a way back to the built-in; the repositories with what is stored for them; a preview of what the reviewer will be told for chosen stacks and repository, built by the run's own code with no model call. Every review records what it used (below).
@@ -17,7 +17,7 @@ A run reads the stored texts once, when it starts (`config::guidelines::Store`, 
 
 ## Safety
 
-Guideline text is the owner's, but it goes to a model. It is placed where the built-in guidelines go (before the diff's block), never inside the diff block; every opening and closing tag of the blocks in it (`<diff`, `</diff`, `<context`, `</context`, any case, spaces allowed) is written with `&lt;`, so it cannot open or close a block. It is at most 20,000 characters per file (a longer one is refused with a sentence), `<!-- comments -->` are left out as in the files, and an empty text is refused: `general` and `owasp` can be replaced but never switched off. A stored text is never executed or interpreted beyond being sent; the page sets it only as a textarea's value or a `<pre>`'s text. There is no sign-in (see the warning above).
+Guideline text is the owner's, but it goes to a model. It is placed where the built-in guidelines go (before the diff's block), never inside the diff block; every opening and closing tag of the blocks in it (`<diff`, `</diff`, `<context`, `</context`, any case, spaces allowed) is written with `&lt;`, so it cannot open or close a block. It is at most 20,000 characters per file (a longer one is refused with a sentence), `<!-- comments -->` are left out as in the files, and an empty text is refused: `general` and `owasp` can be replaced but never switched off. A stored text is never executed or interpreted beyond being sent; the page sets it only as a textarea's value or a `<pre>`'s text. Who may change one: see the note above.
 
 ## API (under `/api`)
 
@@ -48,4 +48,4 @@ It imports none. The shell hands it the code reviewer's connected repositories (
 
 ## Not built yet
 
-A history of earlier texts and who changed them (needs sign-in, B-11), a diff view between the override and the built-in, overrides per repository of a single default file, and the CLI reading the server's texts.
+A history of earlier texts (who changed them, and when, is in the audit log), a diff view between the override and the built-in, overrides per repository of a single default file, and the CLI reading the server's texts.

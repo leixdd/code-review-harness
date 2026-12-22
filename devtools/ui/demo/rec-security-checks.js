@@ -5,6 +5,7 @@
 //   node rec-security-checks.js <base> <outdir> <diff file>   (samples/security-change.diff)
 // One real review (the server's provider) and free OSV/CISA lookups.
 const { chromium } = require("playwright");
+const signIn = require("./sign-in.js");
 const fs = require("fs");
 const [base, out, diffFile] = process.argv.slice(2);
 if (!base || !out || !diffFile) {
@@ -22,6 +23,7 @@ const CURSOR = () => {
 (async () => {
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
+  await signIn(ctx, base);
   await ctx.addInitScript(CURSOR);
   const p = await ctx.newPage();
   const errors = [];

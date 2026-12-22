@@ -7,6 +7,7 @@
 
 import { put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { needs } from "../../shell/session.js";
 
 // "14:30" today, else with the day.
 export function clock(iso) {
@@ -129,12 +130,12 @@ export function limitsCard(saved) {
   const el = h("form", { class: "card", id: "subscription-limits", novalidate: true, onsubmit: save },
     h("h2", {}, "Subscription limits"),
     info,
-    h("div", { class: "field narrow" },
+    needs("admin", h("div", { class: "field narrow" },
       h("label", { for: "hold-auto" }, "Hold automatic reviews from (% used)"),
       input,
       unsaved,
       h("p", { id: "hold-auto-help", class: "help" }, "Empty: off. While a window of the Claude subscription is this full, automatic reviews stay in the queue until it resets; none is dropped, and reviews started by hand always run. When Claude Code says a limit is reached, automatic reviews wait for its reset in any case."),
       error),
-    h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), done));
+    h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), done)));
   return { el, show, stop: ticking(draw) };
 }

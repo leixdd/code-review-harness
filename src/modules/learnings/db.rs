@@ -21,13 +21,14 @@ pub struct Row {
     pub enabled: bool,
     pub review_id: Option<Uuid>,
     pub finding_id: Option<String>,
+    pub made_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 macro_rules! columns {
     () => {
-        "id, repository, title, comment, file, severity, tool, owasp, cwe, reason, scope, enabled, review_id, finding_id, created_at, updated_at"
+        "id, repository, title, comment, file, severity, tool, owasp, cwe, reason, scope, enabled, review_id, finding_id, made_by, created_at, updated_at"
     };
 }
 
@@ -68,7 +69,7 @@ pub enum Added {
 /// Adds one, unless the repository is full. Adding to one repository is one
 /// at a time (a lock on its name for the transaction), so the limit holds
 /// for requests that arrive together.
-pub async fn add(pool: &PgPool, n: &New) -> sqlx::Result<Added> {
+pub async fn add(pool: &PgPool, n: &New, by: Option<&str>) -> sqlx::Result<Added> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('learnings:' || lower($1), 0))").bind(&n.repository).execute(&mut *tx).await?;
     if let Some((review, finding)) = &n.from {
@@ -82,8 +83,8 @@ pub async fn add(pool: &PgPool, n: &New) -> sqlx::Result<Added> {
         return Ok(Added::Full);
     }
     let sql = concat!(
-        "INSERT INTO learnings (id, repository, title, comment, file, severity, tool, owasp, cwe, reason, scope, review_id, finding_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        "INSERT INTO learnings (id, repository, title, comment, file, severity, tool, owasp, cwe, reason, scope, review_id, finding_id, made_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (review_id, finding_id) DO NOTHING RETURNING ",
         columns!()
     );
@@ -101,6 +102,7 @@ pub async fn add(pool: &PgPool, n: &New) -> sqlx::Result<Added> {
         .bind(&n.scope)
         .bind(n.from.as_ref().map(|f| f.0))
         .bind(n.from.as_ref().map(|f| &f.1))
+        .bind(by)
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;

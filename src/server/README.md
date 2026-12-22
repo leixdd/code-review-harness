@@ -8,6 +8,7 @@ The shell is in two parts because the code needs it that way.
 |---|---|
 | `http.rs` | `ApiError` (every error is `{"error": "sentence"}` with a status) and `ApiJson` (a body extractor whose rejections are answered in that shape, in plain words: 400 "The request body is not the JSON this route expects: …", 413 for a body over the limit; `json_error` and `bytes_rejection` say the same for a body read by hand). |
 | `module.rs` | `Module`: what a module says about itself (id, category, nav order, name, page paths, migrations, bridges). |
+| `access.rs` | `Role`, `Route` (what a module declares per route: the role, and the audit log's action), `Actor` (who asks, for handlers), `Note` (what a handler adds to the log). |
 | `events.rs` | `Events`: the in-process event bus. `publish(kind, data)` never blocks or fails (no listener is fine); `subscribe()` gives a listener, told to resync when it fell behind (more than 1024 events). It knows no module. One server process per database: several would need Postgres LISTEN/NOTIFY behind the same `publish` (backlog B-25). |
 
 **Above the modules (layer 6):** what starts and joins them.
@@ -15,6 +16,8 @@ The shell is in two parts because the code needs it that way.
 | File | What |
 |---|---|
 | `mod.rs` | `MODULES`, `Enabled` (parsing `REVIEWER_MODULES`), `GET /api/modules`, the router put together from the modules that are on, `serve`. |
+| `guard.rs` | The guard around every `/api` route: who asks, whether they may, other sites' pages refused, the audit entry of a write (decision 0036). |
+| `sign_in_tests.rs` | Its tests: every registered route declared, documented and closed to lower roles; the attacks. |
 | `migrate.rs` | Runs the migrations of the modules that are on, then the bridges whose two modules are both on. |
 | `live.rs` | `GET /api/events`: the bus over a WebSocket, in normal and API-only mode. A `hello` frame, then each event as one JSON text frame, a ping every 25 s, `resync` when the listener fell behind; a plain GET is a 426 in the API's error shape. |
 | `pages.rs` | Serves `index.html` for the modules' page paths, each module's web folder at `/js/modules/<id>/`, and the static files of `web/`. With `REVIEWER_WEB_DIR=none` none of this is mounted: only `/api` is served. |

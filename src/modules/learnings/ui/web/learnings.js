@@ -9,6 +9,7 @@
 import { get, post, put, del } from "../../shell/api.js";
 import { clear, h } from "../../shell/dom.js";
 import { on, off } from "../../shell/registry.js";
+import { may, needs } from "../../shell/session.js";
 import { reasonAndScope } from "./fields.js";
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -135,10 +136,10 @@ function card(l, ctx) {
       h("p", {}, h("strong", {}, "Why: "), l.reason || h("span", { class: "muted" }, "no reason given")),
       h("p", {}, h("strong", {}, "Applies to: "), l.scope ? h("code", {}, l.scope) : "the whole repository"),
       h("p", {}, used(l)),
-      h("p", { class: "muted small" }, `Added ${when(l.created_at)}`,
-        l.review_id ? [" from ", l.finding_id, " of ", reviewLink(l.review_id, "a review"), l.file ? [", in ", h("code", {}, l.file)] : null] : " by hand", "."),
+      h("p", { class: "muted small" }, `Added ${when(l.created_at)} by ${l.made_by || "somebody not recorded"}`,
+        l.review_id ? [" from ", l.finding_id, " of ", reviewLink(l.review_id, "a review"), l.file ? [", in ", h("code", {}, l.file)] : null] : ", typed by hand", "."),
       error,
-      h("div", { class: "actions" }, toggle, edit, remove)));
+      may("admin") ? h("div", { class: "actions" }, toggle, edit, remove) : null));
   }
 
   function ask(button) {
@@ -209,7 +210,7 @@ function drawAll(main) {
     h("h1", {}, "Learnings"),
     h("section", { class: "card" },
       h("p", { class: "lrn-lead" }, "What each repository's team decided is not to be flagged there. When a review finds the same kind again, the finding stays in the review with a label and is not posted; the summary says how many were held back."),
-      h("p", { class: "help" }, "Add one from a finding, with \"Don't flag this here\" on a pull request's review, or by hand below. A critical finding, a secret and a known vulnerability are never held back. This server has no sign-in: anyone who can open it can add, change or remove a learning.")),
+      h("p", { class: "help" }, "Add one from a finding, with \"Don't flag this here\" on a pull request's review, or by hand below. A critical finding, a secret and a known vulnerability are never held back. A reviewer dismisses a finding; an admin adds one by hand, changes or removes one.")),
     h("div", { class: "lrn-bar" }, h("div", { class: "field" }, h("label", { for: "lrn-repo" }, "Repository"), select)),
     list,
     adding);
@@ -292,7 +293,7 @@ function addForm(added) {
     save.disabled = false;
   });
   return {
-    node: h("details", { class: "card lrn-add" }, h("summary", {}, "Add one by hand"), off, form),
+    node: h("details", { class: "card lrn-add" }, h("summary", {}, "Add one by hand"), off, needs("admin", form)),
     repositories(names, known, chosen) {
       const before = repo.value || chosen;
       clear(repo).append(...names.map((n) => h("option", { value: n }, n)));

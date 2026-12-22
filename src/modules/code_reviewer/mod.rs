@@ -51,6 +51,7 @@ mod worker;
 pub use records::{finding_of, finished_between, finished_of_pulls, finished_one, finished_since, learnings_applied, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;
+use crate::server::access::{Automatic, Log, Role, Route};
 use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::github::TokenSource;
@@ -74,9 +75,42 @@ pub static MODULE: Module = Module {
     order: 1,
     name: "Code reviewer",
     pages: &["/reviews", "/reviews/{*rest}", "/repositories", "/repositories/{*rest}", "/settings", "/calibration"],
+    routes: ROUTES,
     migrations: &MIGRATIONS,
     bridges: &[],
 };
+
+/// What each route needs, and its name in the audit log.
+const ROUTES: &[Route] = &[
+    Route::get("/repos", Role::Viewer),
+    Route::post("/estimates", Role::Reviewer, Log::No("nothing is stored or sent")),
+    Route::get("/reviews", Role::Viewer),
+    Route::post("/reviews", Role::Reviewer, Log::As("review.started")),
+    Route::get("/reviews/{id}", Role::Viewer),
+    Route::get("/reviews/{id}/report", Role::Viewer),
+    Route::get("/reviews/{id}/post-preview", Role::Viewer),
+    Route::post("/reviews/{id}/post", Role::Reviewer, Log::As("review.posted")),
+    Route::post("/reviews/{id}/check", Role::Reviewer, Log::As("check.sent_again")),
+    // It opens a merge the check holds back.
+    Route::post("/reviews/{id}/check/pass", Role::Admin, Log::As("check.passed")),
+    Route::get("/settings", Role::Viewer),
+    Route::put("/settings", Role::Admin, Log::As("settings.changed")),
+    Route::get("/github", Role::Viewer),
+    Route::get("/repositories", Role::Viewer),
+    Route::post("/repositories", Role::Admin, Log::As("repository.connected")),
+    Route::get("/repositories/{id}", Role::Viewer),
+    Route::put("/repositories/{id}", Role::Admin, Log::As("repository.changed")),
+    Route::delete("/repositories/{id}", Role::Admin, Log::As("repository.removed")),
+    Route::get("/repositories/{id}/pulls", Role::Viewer),
+    Route::get("/repositories/{id}/pulls/{number}/reviews", Role::Viewer),
+    Route::post("/repositories/{id}/pulls/{number}/reviews", Role::Reviewer, Log::As("review.started")),
+    Route::get("/calibration", Role::Viewer),
+    Route::post("/calibration/runs", Role::Admin, Log::As("calibration.run_started")),
+    Route::post("/calibration/runs/import", Role::Admin, Log::As("calibration.run_imported")),
+    Route::put("/calibration/lines", Role::Admin, Log::As("calibration.lines_changed")),
+    Route::delete("/calibration/lines", Role::Admin, Log::As("calibration.lines_reset")),
+    Route::put("/calibration/runs/{id}/points/{key}", Role::Admin, Log::As("calibration.labelled")),
+];
 
 /// Its tables: `migrations/*.sql`, versions 1000-1999.
 static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/code_reviewer/migrations");
@@ -111,6 +145,8 @@ pub struct ReviewerState {
     pub auto_gate: Option<AutoGate>,
     /// The poller's last answer from `auto_gate`, so a change is published.
     pub auto_paused: Mutex<Option<String>>,
+    /// Enters in the audit log what the server posts by itself.
+    pub automatic: Automatic,
     /// One commit's status is sent by one task at a time.
     pub check_locks: check::Locks,
 }
@@ -126,7 +162,7 @@ impl ReviewerState {
 }
 
 pub fn router(state: Arc<ReviewerState>) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route("/repos", get(api::list_repos))
         .route("/estimates", post(api::estimate))
         .route("/reviews", post(api::create).get(api::list))
@@ -146,9 +182,8 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/calibration/runs", post(calibration::start_run))
         .route("/calibration/runs/import", post(calibration::import))
         .route("/calibration/lines", put(calibration::put_lines).delete(calibration::delete_lines))
-        .route("/calibration/runs/{id}/points/{key}", put(calibration::label_point))
-        .layer(axum::extract::DefaultBodyLimit::max(model::MAX_BODY_BYTES))
-        .with_state(state)
+        .route("/calibration/runs/{id}/points/{key}", put(calibration::label_point));
+    crate::server::http::with_body_limit(routes, model::MAX_BODY_BYTES).with_state(state)
 }
 
 /// Makes the module's folders, requeues what a previous process left
@@ -159,7 +194,7 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
 /// at once is the `settings` table's limit, checked where a review is
 /// claimed (`db::claim`), so it can change while the server runs.
 #[allow(clippy::too_many_arguments)]
-pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>) -> Result<Arc<ReviewerState>> {
+pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSource>, data_dir: &Path, repos_dir: &Path, poll_secs: u64, events: Events, eval_dir: &Path, auto_gate: Option<AutoGate>, automatic: Automatic) -> Result<Arc<ReviewerState>> {
     let diffs_dir = data_dir.join("diffs");
     tokio::fs::create_dir_all(&diffs_dir).await.with_context(|| format!("creating {}", diffs_dir.display()))?;
     tokio::fs::create_dir_all(repos_dir).await.with_context(|| format!("creating {}", repos_dir.display()))?;
@@ -176,7 +211,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), check_locks: Default::default() });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default() });
     tokio::spawn(check::sweep(state.clone()));
     tokio::spawn(limits::watch(state.clone()));
     for _ in 0..model::MAX_CONCURRENT {

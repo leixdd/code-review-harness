@@ -73,6 +73,8 @@ pub struct View {
     pub enabled: bool,
     pub review_id: Option<Uuid>,
     pub finding_id: Option<String>,
+    /// Who added it; `null`: not recorded.
+    pub made_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Findings it held back in the finished reviews, and critical ones it
@@ -104,6 +106,7 @@ pub fn view(r: Row, applied: Option<&[Applied]>) -> View {
         enabled: r.enabled,
         review_id: r.review_id,
         finding_id: r.finding_id,
+        made_by: r.made_by,
         created_at: r.created_at,
         updated_at: r.updated_at,
         held_back: count(did.map(|a| a.held_back)),

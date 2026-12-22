@@ -45,6 +45,7 @@ pub mod outcomes;
 pub use jobs::GitHubReads;
 
 use crate::pipeline::record::ReviewRecord;
+use crate::server::access::{Log, Role, Route};
 use crate::server::events::Events;
 use crate::server::module::Module;
 use crate::shared::types::Material;
@@ -65,9 +66,23 @@ pub static MODULE: Module = Module {
     order: 2,
     name: "Insights",
     pages: &["/insights"],
+    routes: ROUTES,
     migrations: &MIGRATIONS,
     bridges: &[],
 };
+
+/// What each route needs, and its name in the audit log.
+const ROUTES: &[Route] = &[
+    Route::get("/insights", Role::Viewer),
+    Route::get("/insights/reviews", Role::Viewer),
+    Route::get("/insights/reviews/{id}", Role::Viewer),
+    Route::get("/insights/reviews/{id}/feedback", Role::Viewer),
+    Route::get("/insights/reviews/{id}/outcomes", Role::Viewer),
+    Route::get("/insights/findings", Role::Viewer),
+    Route::put("/insights/reviews/{id}/findings/{finding}/feedback", Role::Reviewer, Log::As("finding.marked")),
+    Route::delete("/insights/reviews/{id}/findings/{finding}/feedback", Role::Reviewer, Log::As("finding.mark_removed")),
+    Route::get("/metrics", Role::Viewer),
+];
 
 /// Its tables: `migrations/*.sql`, versions 2000-2999.
 static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/insights/migrations");

@@ -11,6 +11,7 @@
 
 import { put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { needs } from "../../shell/session.js";
 
 const TITLES = { review: "Review", check: "Second look (check)" };
 const FROM = { env: "environment", saved: "saved here", default: "default" };
@@ -175,7 +176,7 @@ export function modelsPerJob(onSaved) {
       h("p", { class: "help" }, job.about),
       inForce,
       problem,
-      h("div", { class: "fields" },
+      needs("admin", h("div", { class: "fields" },
         h("div", { class: "field" }, h("label", { for: id("provider") }, "Provider"), select, help.provider),
         fieldOf.model,
         fieldOf.effort),
@@ -183,7 +184,7 @@ export function modelsPerJob(onSaved) {
       followsNote,
       unsaved,
       error,
-      h("div", { class: "actions" }, save, reset, saved));
+      h("div", { class: "actions" }, save, reset, saved)));
     r.fill = fill;
     return r;
   }

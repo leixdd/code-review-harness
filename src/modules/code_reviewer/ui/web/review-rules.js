@@ -4,6 +4,7 @@
 // what is being typed. The checks and their sentences are the server's.
 
 import { put } from "../../shell/api.js";
+import { needs } from "../../shell/session.js";
 import { h } from "../../shell/dom.js";
 import { field } from "./parts.js";
 
@@ -162,7 +163,7 @@ export function rulesCard(id, first, saved) {
 
   const form = h("form", { class: "card rules-card", onsubmit: submit, "aria-label": "Review rules" },
     h("h2", {}, "Review rules"),
-    h("fieldset", { class: "plain" },
+    needs("admin", h("fieldset", { class: "plain" },
       h("legend", { class: "rules-legend" }, "Automatic reviews"),
       h("p", { class: "help" }, "Which pull requests the server reviews by itself, first reviews and follow-ups. A review you start is never held to these."),
       text(branches, "Base branches to review", "One per line; empty means all. The whole name of the branch the pull request merges into: main, release/*."),
@@ -181,7 +182,7 @@ export function rulesCard(id, first, saved) {
     elsewhere,
     cost,
     error,
-    h("div", { class: "actions" }, save, undo, status));
+    h("div", { class: "actions" }, save, undo, status)));
   form.addEventListener("input", changed);
   form.addEventListener("change", changed);
   fill();

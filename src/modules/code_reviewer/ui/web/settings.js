@@ -13,6 +13,7 @@
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { needs } from "../../shell/session.js";
 import { fallback, listen } from "./live.js";
 import { modelsPerJob } from "./models-per-job.js";
 import { limitsCard } from "./limits.js";
@@ -172,21 +173,21 @@ export function drawSettings(main) {
     h("h1", {}, "Settings"),
     h("form", { class: "card", onsubmit: save },
       h("h2", {}, "Reviews"),
-      h("div", { class: "field narrow" },
+      needs("admin", h("div", { class: "field narrow" },
         h("label", { for: "max-concurrent" }, "Reviews running at the same time"),
         input,
         unsaved,
         h("p", { id: "max-concurrent-help", class: "help" }, "From 1 to 16. More than this wait in the queue and start as others finish."),
         error),
-      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), saved),
+      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), saved)),
       queue),
     h("form", { class: "card", onsubmit: saveSources },
       h("h2", {}, "Known vulnerabilities"),
       h("p", { class: "help" }, "When a change adds or updates a package in Cargo.lock, package-lock.json or requirements.txt, it is looked up in these sources; no model is used. A source that cannot be reached makes the review incomplete."),
-      h("fieldset", { class: "plain" }, h("legend", { class: "sr-only" }, "Sources of known vulnerabilities"), sourcesBox),
+      needs("admin", h("fieldset", { class: "plain" }, h("legend", { class: "sr-only" }, "Sources of known vulnerabilities"), sourcesBox),
       sourcesUnsaved,
       sourcesError,
-      h("div", { class: "actions" }, sourcesSave, sourcesSaved)),
+      h("div", { class: "actions" }, sourcesSave, sourcesSaved))),
     h("section", { class: "card" },
       h("h2", {}, "Model"),
       model,
