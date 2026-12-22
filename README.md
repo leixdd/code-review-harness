@@ -53,7 +53,7 @@ On `127.0.0.1` with no account it asks for no sign-in. To let others reach it, m
    **Merge check** (off by default, in the same rules) sets a status named `reviewer` on the reviewed commit that fails at a severity you choose, so branch protection can require it. The token needs to write commit statuses; the steps are in the [code reviewer's README](src/modules/code_reviewer/README.md#requiring-the-merge-check-on-github).
 4. A posted review is one GitHub review that only comments: a summary (how the review ended, what was not reviewed, the likely false positives) and one comment on the line of each finding, at most 30. Mentions and HTML in the model's or repository's text are neutralised. A review is posted at most once.
 
-Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.
+Automatic review polls, so the server needs no public address. Where GitHub can reach it, a webhook makes the review start seconds after a push instead ([docs/deploying.md](docs/deploying.md#webhooks)); polling goes on beside it, less often. One server process per database.
 
 ## Live updates
 
@@ -248,6 +248,8 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
+| `REVIEWER_WEBHOOK_SECRET` | none (webhooks off) | What GitHub signs its webhook deliveries with, at least 32 characters; environment only ([docs/deploying.md](docs/deploying.md#webhooks)) (server). |
+| `REVIEWER_WEBHOOK_SECRET_PREVIOUS` | none | The secret before it, accepted too while it is being changed (server). |
 | `REVIEWER_REACTIONS_MINS` | 60 (0: never) | How often the insights module reads the +1/-1 reactions on posted review comments (one list per posted review) (server). |
 | `REVIEWER_REACTIONS_DAYS` | 14 (1 to 90) | Reviews posted in the last this many days have their reactions read (server). |
 | `REVIEWER_PULL_STATES_MINS` | 60 (0: never) | How often the insights module reads whether reviewed pull requests are open, merged or closed, for what happened to their findings (server). |

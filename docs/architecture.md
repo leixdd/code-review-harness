@@ -41,7 +41,7 @@ src/
   server/access.rs 4  who asks and what a route needs: Role, Route, Actor, Note
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs webhooks.rs signed.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
     insights/         mod.rs api.rs model.rs outcomes.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)
@@ -87,7 +87,7 @@ The server is a REST API (`/api`, [api.md](api.md)); every behaviour is there. T
 
 ## What is trusted
 
-Every `/api` route is behind one guard in the shell (`server/guard.rs`, decision 0036): it finds who asks (a session cookie or an API token, through the accounts module), compares their role with the one the route declares, refuses a route nobody declared, refuses writes from other sites' pages, and enters successful writes in the audit log. Handlers get only an `Actor` (a name and an id). With no account the server answers its own machine only. What the page hides from a role is a courtesy; the server decides.
+Every `/api` route is behind one guard in the shell (`server/guard.rs`, decision 0036): it finds who asks (a session cookie or an API token, through the accounts module), compares their role with the one the route declares, refuses a route nobody declared, refuses writes from other sites' pages, and enters successful writes in the audit log. Handlers get only an `Actor` (a name and an id). With no account the server answers its own machine only. What the page hides from a role is a courtesy; the server decides. One route is let through without sign-in to be opened by a signature instead, GitHub's webhook (`Need::Signed`, decision 0040): its payload is believed only as to which pull request to look at, and everything else is asked of GitHub.
 
 GitHub is reached with one token held by the server (from the environment, else the machine's `gh` login); it is sent only in a request's header and never logged or answered. A pull request's title and the repository's files are untrusted like the diff. Text posted to a pull request is neutralised: mentions are broken and `<` escaped, so nothing the model or repository wrote notifies anyone or becomes HTML; a review only ever comments. With a repository's merge check on (decision 0037) the token also sets a commit status on the reviewed head; its words are the harness's own.
 

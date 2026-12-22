@@ -36,6 +36,56 @@ Out of the box the server listens on `127.0.0.1:8090`, has no account, and does 
 
 The server warns at startup when it is reachable over plain http, or behind https without `REVIEWER_BEHIND_PROXY`.
 
+## Webhooks
+
+With polling (the default) nothing needs to reach the server. Where GitHub can reach it, a pull request is reviewed seconds after it opens or changes (decision 0040):
+
+1. Make a secret of at least 32 characters, `openssl rand -hex 32`, set it as `REVIEWER_WEBHOOK_SECRET` in the server's environment and restart the server. It comes from the environment only and is never shown.
+2. On GitHub, in the repository's **Settings, Webhooks, Add webhook**: the Payload URL from the server's Settings page (`https://reviews.example.com/api/webhooks/github`), content type `application/json`, the same secret, SSL verification enabled, and under "Let me select individual events" only **Pull requests**. GitHub sends a ping, which the Settings page then lists.
+3. Connect the repository on the Repositories page, with automatic review on. The webhook changes when a pull request is looked at, not which ones are reviewed.
+
+The server never makes the webhook itself. Polling goes on beside it, at least every 15 minutes, and catches what was missed.
+
+**To change the secret without a gap:** put the old one in `REVIEWER_WEBHOOK_SECRET_PREVIOUS` and the new one in `REVIEWER_WEBHOOK_SECRET`, restart, change it on GitHub, then remove the old one and restart.
+
+**To expose only this path:** publish `POST /api/webhooks/github` and nothing else, and keep the page and the rest of the API on the private network. Caddy:
+
+```
+hooks.example.com {
+    @github {
+        method POST
+        path /api/webhooks/github
+    }
+    handle @github {
+        request_body {
+            max_size 1MB
+        }
+        reverse_proxy 127.0.0.1:8090
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+nginx, in the public `server` block:
+
+```
+location = /api/webhooks/github {
+    limit_except POST { deny all; }
+    client_max_body_size 1m;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_pass http://127.0.0.1:8090;
+}
+location / { return 404; }
+```
+
+The Settings page shows the address made from `REVIEWER_PUBLIC_URL`; when the public name is another one, as here, give GitHub that one. Make the first admin before the proxy all the same: a rule mistyped there would otherwise open the whole server. The path itself needs no account and no sign-in, only the signature.
+
+GitHub's addresses change and are listed at `https://api.github.com/meta` (`hooks`); letting only those through is a further limit, not a replacement for the secret.
+
+If GitHub shows **401** for its deliveries, the secrets differ; **404**, no secret is set on the server; **400**, the content type is not `application/json`; **413**, the event was over 1 MB, and polling takes the pull request.
+
 ## On the server's machine
 
 ```bash
