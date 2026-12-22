@@ -1,5 +1,5 @@
 // The Settings page's "Models per job" card (B-04, decision 0032): one row
-// per model job (the review, the second look) with its provider, model,
+// per model job (the review, the second look, the summary of the change) with its provider, model,
 // effort and, where the provider is reached at one, base URL. It shows what
 // is in force and where each value comes from (the environment, the saved
 // setting, the default); a value the server's environment fixes is shown
@@ -12,7 +12,7 @@
 import { put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 
-const TITLES = { review: "Review", check: "Second look (check)" };
+const TITLES = { review: "Review", check: "Second look (check)", summary: "Summary of the change" };
 const FROM = { env: "environment", saved: "saved here", default: "default" };
 const FIELDS = { provider: "provider", model: "model", effort: "effort", base_url: "base URL" };
 // The older variables that still set a job's value where its own is unset.

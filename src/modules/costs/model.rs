@@ -97,6 +97,8 @@ pub struct Sums {
     /// Billed, chat and decision together, over the reviews whose bill is known.
     pub billed_usd: f64,
     pub chat_usd: f64,
+    /// Of `chat_usd`, the summaries of the change.
+    pub summary_usd: f64,
     pub decision_usd: f64,
     /// Reviews whose bill is known (in the sums above).
     pub known: u32,
@@ -131,6 +133,7 @@ impl Sums {
             (Some(chat), Some(decision)) => {
                 self.known += 1;
                 self.chat_usd += chat;
+                self.summary_usd += c.summary_usd.unwrap_or(0.0);
                 self.decision_usd += decision;
                 self.billed_usd += chat + decision;
             }
@@ -161,6 +164,7 @@ pub struct ReviewCost {
     pub billing: String,
     pub billed_usd: f64,
     pub chat_usd: f64,
+    pub summary_usd: f64,
     pub decision_usd: f64,
     /// Not a charge.
     pub reported_usd: Option<f64>,
@@ -204,6 +208,7 @@ pub fn month_costs(records: &[ReviewRecord], month: Month, reviews_available: bo
                     billing: r.charges.billing.clone(),
                     billed_usd: billed,
                     chat_usd: chat,
+                    summary_usd: r.charges.summary_usd.unwrap_or(0.0),
                     decision_usd: decision,
                     reported_usd: r.charges.reported_usd,
                 });
@@ -544,15 +549,15 @@ mod tests {
     }
 
     fn api(chat: f64, decision: f64) -> Charges {
-        Charges { billing: "api".into(), chat_usd: Some(chat), decision_usd: Some(decision), reported_usd: None }
+        Charges { billing: "api".into(), chat_usd: Some(chat), summary_usd: Some(chat / 2.0), decision_usd: Some(decision), reported_usd: None }
     }
 
     fn login(decision: Option<f64>, reported: Option<f64>) -> Charges {
-        Charges { billing: "login".into(), chat_usd: Some(0.0), decision_usd: decision, reported_usd: reported }
+        Charges { billing: "login".into(), chat_usd: Some(0.0), summary_usd: Some(0.0), decision_usd: decision, reported_usd: reported }
     }
 
     fn unknown() -> Charges {
-        Charges { billing: "unknown".into(), chat_usd: None, decision_usd: None, reported_usd: None }
+        Charges { billing: "unknown".into(), chat_usd: None, summary_usd: None, decision_usd: None, reported_usd: None }
     }
 
     #[test]
@@ -583,7 +588,7 @@ mod tests {
         let m = month_costs(&records, Month { year: 2026, month: 12 }, true, false);
         let s = &m.totals;
         assert_eq!((s.reviews, s.known, s.unknown, s.api, s.login, s.reported), (5, 3, 2, 2, 2, 2));
-        assert!((s.billed_usd - 0.38).abs() < 1e-9 && (s.chat_usd - 0.35).abs() < 1e-9 && (s.decision_usd - 0.03).abs() < 1e-9, "{s:?}");
+        assert!((s.billed_usd - 0.38).abs() < 1e-9 && (s.chat_usd - 0.35).abs() < 1e-9 && (s.summary_usd - 0.175).abs() < 1e-9 && (s.decision_usd - 0.03).abs() < 1e-9, "{s:?}");
         // The tool's figure is apart, never in the bill.
         assert!((s.reported_usd - 1.30).abs() < 1e-9);
         assert_eq!(m.by_repository.iter().map(|r| r.repository.as_deref()).collect::<Vec<_>>(), [Some("o/a"), None, Some("o/b")]);

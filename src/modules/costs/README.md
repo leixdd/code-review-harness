@@ -3,7 +3,7 @@
 What the reviews cost, and one monthly budget that warns, so automatic review cannot spend money unseen.
 
 - **What you give it:** a monthly budget in US dollars (none by default), a warning threshold (80% by default) and what happens over the budget (`warn`, the default, or `pause_auto`), on the Costs page or over the API.
-- **What you get:** per review, per repository and per calendar month (UTC): the billed cost, split into the chat model and the decision model; this month against the budget with a straight-line projection; a notice in the page header on every page from the threshold on; a `costs.budget` event once per crossing; and, with `pause_auto`, automatic reviews held back while over.
+- **What you get:** per review, per repository and per calendar month (UTC): the billed cost, split into the chat model (and what of it summaries of changes cost) and the decision model; this month against the budget with a straight-line projection; a notice in the page header on every page from the threshold on; a `costs.budget` event once per crossing; and, with `pause_auto`, automatic reviews held back while over.
 
 ## What is counted
 

@@ -192,7 +192,7 @@ function totals(m) {
   const tile = (label, value, sub) => h("div", { class: "cost-tile" }, h("p", { class: "cost-tile-label" }, label), h("p", { class: "cost-tile-value" }, value), sub ? h("p", { class: "cost-tile-sub" }, sub) : null);
   return h("div", { class: "cost-tiles" },
     tile("Billed", money(s.billed_usd), `over ${plural(s.known, "review", "reviews")} with a known cost`),
-    tile("Chat model", money(s.chat_usd), `${plural(s.api, "review", "reviews")} on the API`),
+    tile("Chat model", money(s.chat_usd), `${plural(s.api, "review", "reviews")} on the API` + (s.summary_usd ? `; of it, summaries of changes ${money(s.summary_usd)}` : "")),
     tile("Decision model", money(s.decision_usd), "the second look, billed per call"),
     tile("Reviews", String(s.reviews), s.unknown ? `${s.unknown} with an unknown cost, not in the sums` : "every cost known"),
     tile("On a login", String(s.login), s.reported ? `${money(s.reported_usd)} ${REPORTED}` : "no charge for the chat model"));
@@ -224,7 +224,7 @@ function topList(m) {
       h("a", { href: "/reviews/" + r.id, class: "cost-top-what" }, what),
       h("span", { class: "cost-top-money" }, money(r.billed_usd)),
       h("span", { class: "muted small cost-top-sub" },
-        `chat ${money(r.chat_usd)}, decision ${money(r.decision_usd)}`,
+        `chat ${money(r.chat_usd)}${r.summary_usd ? ` (its summary ${money(r.summary_usd)})` : ""}, decision ${money(r.decision_usd)}`,
         r.billing === "login" ? " · on a login" : "",
         r.reported_usd !== null ? ` · ${money(r.reported_usd)} ${REPORTED}` : "",
         ` · ${r.trigger}${r.status === "failed" ? " · failed" : ""} · ${when}`));

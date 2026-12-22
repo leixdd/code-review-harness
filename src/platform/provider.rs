@@ -114,6 +114,19 @@ pub fn complete_parsed<T>(
     parse: impl Fn(&str) -> Result<T>,
     usage: &mut ChatUsage,
 ) -> Result<T> {
+    complete_parsed_within(ATTEMPTS, llm, system, user, what, parse, usage)
+}
+
+/// `complete_parsed` with at most `attempts` attempts in all.
+pub fn complete_parsed_within<T>(
+    attempts: u32,
+    llm: &dyn ChatModel,
+    system: &str,
+    user: &str,
+    what: &str,
+    parse: impl Fn(&str) -> Result<T>,
+    usage: &mut ChatUsage,
+) -> Result<T> {
     let mut attempt = 1;
     loop {
         let answer = match llm.complete_json(system, user) {
@@ -147,7 +160,7 @@ pub fn complete_parsed<T>(
         };
         match answer {
             Ok(v) => return Ok(v),
-            Err(e) if attempt < ATTEMPTS => {
+            Err(e) if attempt < attempts => {
                 eprintln!("  {what} request failed (attempt {attempt}), retrying: {e:#}");
                 usage.retries += 1;
                 attempt += 1;

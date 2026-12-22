@@ -52,7 +52,8 @@ pub struct ReviewRecord {
     pub chat_model: Option<String>,
     /// The decision model, when the second look used it.
     pub decision_model: Option<String>,
-    /// The models of each job in one line, efforts and base URLs included
+    /// The models of each job that bears on the findings (not the
+    /// summary's) in one line, efforts and base URLs included
     /// (`Usage::combination`), so two combinations never read as one; `None`
     /// for a review stored before they were recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,10 +160,12 @@ pub struct Charges {
     /// nothing was called; `unknown`: nothing stored though it ran, or a
     /// provider this build does not know.
     pub billing: String,
-    /// The chat model's calls billed: on a login only a second look on a
-    /// chat model of its own on the API (0 with none); 0 with no call;
+    /// The chat model's calls billed: on a login only a second look or
+    /// a summary on a chat model of its own on the API (0 with none); 0 with no call;
     /// `None` when not known (no price).
     pub chat_usd: Option<f64>,
+    /// Of `chat_usd`, the summary of the change.
+    pub summary_usd: Option<f64>,
     /// The decision model's calls billed (on a login too): 0 with no call;
     /// `None` when it was called and has no price.
     pub decision_usd: Option<f64>,
@@ -181,12 +184,13 @@ impl Charges {
 /// The charges of a review from its stored usage; `ran` is whether it
 /// started at all.
 pub fn charges(usage: Option<&Usage>, ran: bool) -> Charges {
-    let unknown = |billing: &str| Charges { billing: billing.into(), chat_usd: None, decision_usd: None, reported_usd: None };
+    let unknown = |billing: &str| Charges { billing: billing.into(), chat_usd: None, summary_usd: None, decision_usd: None, reported_usd: None };
     let Some(u) = usage else {
-        return if ran { unknown("unknown") } else { Charges { billing: "none".into(), chat_usd: Some(0.0), decision_usd: Some(0.0), reported_usd: None } };
+        return if ran { unknown("unknown") } else { Charges { billing: "none".into(), chat_usd: Some(0.0), summary_usd: Some(0.0), decision_usd: Some(0.0), reported_usd: None } };
     };
     // Only calls that got a reply are counted in tokens and priced.
     let decision = if u.classifier_total().calls == 0 { Some(0.0) } else { u.classifier_cost_usd };
+    let summary_usd = u.billed_for(super::summary::TOOL);
     match Provider::from_stored(&u.provider) {
         StoredProvider::Known(Provider::Api) => {
             // `cost_usd` is the chat calls plus the decision model's cost when priced.
@@ -195,11 +199,12 @@ pub fn charges(usage: Option<&Usage>, ran: bool) -> Charges {
                 None if u.total().calls == 0 => Some(0.0),
                 None => None,
             };
-            Charges { billing: "api".into(), chat_usd: chat, decision_usd: decision, reported_usd: None }
+            Charges { billing: "api".into(), chat_usd: chat, summary_usd, decision_usd: decision, reported_usd: None }
         }
-        // On a login the chat calls are not charged, except a second look on
-        // a chat model of its own on the API (decision 0032), billed per call.
-        StoredProvider::Known(_) => Charges { billing: "login".into(), chat_usd: Some(u.other_billed_usd.unwrap_or(0.0)), decision_usd: decision, reported_usd: u.reported_cost_usd },
+        // On a login the chat calls are not charged, except a second look or
+        // a summary on a chat model of its own on the API (decisions 0032 and
+        // 0038), billed per call.
+        StoredProvider::Known(_) => Charges { billing: "login".into(), chat_usd: Some(u.other_billed_usd.unwrap_or(0.0)), summary_usd, decision_usd: decision, reported_usd: u.reported_cost_usd },
         StoredProvider::Unknown(_) => unknown("unknown"),
     }
 }
@@ -415,7 +420,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
         provider: usage.map(|u| u.provider.clone()),
         chat_model: usage.and_then(|u| some(&u.chat_model)),
         decision_model: usage.and_then(|u| some(&u.classifier_model)),
-        models: usage.and_then(super::usage_combination),
+        models: usage.and_then(super::finding_models),
         instructions: prompts.and_then(|p| some(&p.fingerprint)),
         guidelines: review.and_then(|r| serde_json::to_value(r.guidelines.source).ok()).and_then(|v| v.as_str().map(str::to_owned)),
         guideline_files: review.map(|r| r.guidelines.defaults.clone()).unwrap_or_default(),

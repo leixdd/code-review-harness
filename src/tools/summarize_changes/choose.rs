@@ -1,0 +1,259 @@
+//! What the summary is shown: the change's files in order of importance,
+//! within one request's budget, and account of what was left out.
+//!
+//! The order: files with changes to read, most changed lines (added and
+//! removed) first, ties as the diff has them; then deleted and renamed
+//! files, by name; then binary, generated, lock and secret-holding files
+//! (`shared::sources::skip_reason`), by name. A file the repository's
+//! rules ignore is not named to the model at all.
+
+use crate::shared::change_summary::NotSeen;
+use crate::shared::globs::Globs;
+use crate::shared::sources::skip_reason;
+use crate::shared::types::{neutralise_tag, DiffFile, FileStatus, Hunk, LineKind};
+
+/// The most characters of diff in the one request: a review batch's size.
+pub const BUDGET_CHARS: usize = 24_000;
+
+/// Files named in the request's list; the rest are only counted.
+const MAX_LISTED: usize = 200;
+
+/// Less room than this shows nothing of use: the file is not seen.
+const MIN_ROOM: usize = 200;
+
+/// What one summary is shown and what it is not.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shown {
+    /// The list of the change's files, as sent.
+    pub list: String,
+    /// The changes that fit, as sent.
+    pub diff: String,
+    /// The files named to the model: the only ones a line may be about.
+    pub named: Vec<String>,
+    /// The files whose changes it was shown, whole or in part.
+    pub seen: Vec<String>,
+    pub partly_seen: Vec<String>,
+    pub not_seen: Vec<NotSeen>,
+    /// Lines added and removed, generated, lock and ignored files apart.
+    pub changed_lines: usize,
+    /// Why there is nothing to ask a model about, when no file's changes
+    /// are shown.
+    pub nothing: Option<&'static str>,
+}
+
+fn count(f: &DiffFile, kind: LineKind) -> usize {
+    f.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == kind).count()
+}
+
+fn changed(f: &DiffFile) -> usize {
+    count(f, LineKind::Added) + count(f, LineKind::Removed)
+}
+
+/// The start of `f` within `room` characters, cut between lines, and
+/// whether something was left out; `None` when not even a line fits.
+fn start_of(f: &DiffFile, room: usize) -> Option<(DiffFile, bool)> {
+    if f.chars() <= room {
+        return Some((f.clone(), false));
+    }
+    let mut left = room.checked_sub(f.path.len() + 24)?;
+    let mut hunks: Vec<Hunk> = Vec::new();
+    'all: for h in &f.hunks {
+        let Some(rest) = left.checked_sub(h.header.len() + 8) else { break };
+        left = rest;
+        let mut part = Hunk { lines: Vec::new(), ..h.clone() };
+        for l in &h.lines {
+            match left.checked_sub(l.text.len() + 12) {
+                Some(rest) => left = rest,
+                None => {
+                    if !part.lines.is_empty() {
+                        hunks.push(part);
+                    }
+                    break 'all;
+                }
+            }
+            part.lines.push(l.clone());
+        }
+        hunks.push(part);
+    }
+    // Only lines around the change say nothing of it.
+    let part = DiffFile { hunks, ..f.clone() };
+    (changed(&part) > 0).then_some((part, true))
+}
+
+/// Chooses what one summary is shown of `files` (already redacted) within
+/// `budget` characters. No file takes more than a third of it while others
+/// wait (a half of two); what is left over goes to the files cut short, in
+/// order.
+pub fn choose(files: &[DiffFile], ignore: &Globs, budget: usize) -> Shown {
+    let mut out = Shown::default();
+    // (the file, why its contents are not shown)
+    let mut read: Vec<&DiffFile> = Vec::new();
+    let mut gone: Vec<(&DiffFile, &str)> = Vec::new();
+    let mut last: Vec<(&DiffFile, &str)> = Vec::new();
+    for f in files {
+        if ignore.first_match(&f.path).is_some() || f.old_path.as_deref().is_some_and(|p| ignore.first_match(p).is_some()) {
+            out.not_seen.push(NotSeen { file: f.path.clone(), why: "ignored by this repository's review rules".into() });
+        } else if let Some(why) = skip_reason(&f.path).or_else(|| f.old_path.as_deref().and_then(skip_reason)) {
+            last.push((f, why));
+        } else if f.binary {
+            last.push((f, "a binary file"));
+        } else if f.status == FileStatus::Deleted {
+            gone.push((f, "deleted"));
+        } else if changed(f) == 0 {
+            gone.push((f, ""));
+        } else {
+            read.push(f);
+        }
+    }
+    // A stable sort: ties stay as the diff has them.
+    read.sort_by_key(|f| std::cmp::Reverse(changed(f)));
+    out.changed_lines = read.iter().chain(gone.iter().map(|(f, _)| f)).map(|f| changed(f)).sum();
+
+    let share = budget / read.len().clamp(1, 3);
+    let mut left = budget;
+    let mut rooms: Vec<usize> = read
+        .iter()
+        .map(|f| {
+            let room = f.chars().min(share).min(left);
+            let room = if room < f.chars() && room < MIN_ROOM { 0 } else { room };
+            left -= room;
+            room
+        })
+        .collect();
+    for (f, room) in read.iter().zip(&mut rooms).filter(|(_, room)| **room > 0) {
+        let more = (f.chars() - *room).min(left);
+        *room += more;
+        left -= more;
+    }
+
+    let mut listed: Vec<String> = Vec::new();
+    let mut diff: Vec<String> = Vec::new();
+    for (f, room) in read.iter().zip(rooms) {
+        let said = match start_of(f, room) {
+            Some((part, cut)) => {
+                diff.push(part.render());
+                out.seen.push(f.path.clone());
+                if cut {
+                    out.partly_seen.push(f.path.clone());
+                }
+                if cut { "; only its start is shown" } else { "" }
+            }
+            None => {
+                out.not_seen.push(NotSeen { file: f.path.clone(), why: "no room for it in the one request".into() });
+                "; its contents are not shown"
+            }
+        };
+        listed.push(line(f, said));
+        out.named.push(f.path.clone());
+    }
+    for (f, why) in gone.iter().chain(&last) {
+        // A deleted file's name says it all; a rename has nothing to show.
+        if !why.is_empty() && *why != "deleted" {
+            out.not_seen.push(NotSeen { file: f.path.clone(), why: why.to_string() });
+        }
+        listed.push(line(f, &if why.is_empty() || *why == "deleted" { String::new() } else { format!("; its contents are not shown: {why}") }));
+        out.named.push(f.path.clone());
+    }
+    if out.seen.is_empty() {
+        out.nothing = Some(match (read.is_empty(), gone.is_empty()) {
+            (false, _) => "the changes do not fit one request",
+            (true, false) => "files were only deleted or renamed",
+            _ => "only generated, binary or ignored files changed",
+        });
+    }
+    if listed.len() > MAX_LISTED {
+        let more = listed.len() - MAX_LISTED;
+        listed.truncate(MAX_LISTED);
+        out.named.truncate(MAX_LISTED);
+        listed.push(format!("- and {more} more files, not named here"));
+    }
+    out.list = marked(&listed.join("\n"));
+    out.diff = marked(diff.join("\n").trim_end());
+    out
+}
+
+/// "- src/a.rs (modified, +12 -3; only its start is shown)".
+fn line(f: &DiffFile, said: &str) -> String {
+    let from = f.old_path.as_deref().filter(|p| f.status == FileStatus::Renamed && *p != f.path).map(|p| format!(" from {p}")).unwrap_or_default();
+    format!("- {} ({}{from}, +{} -{}{said})", f.path, f.status.name(), count(f, LineKind::Added), count(f, LineKind::Removed))
+}
+
+/// Repository text can never close either block or open another.
+fn marked(text: &str) -> String {
+    neutralise_tag(&neutralise_tag(text, "diff"), "files")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::globs;
+    use crate::shared::types::DiffLine;
+
+    pub fn file(path: &str, lines: usize) -> DiffFile {
+        let lines = (1..=lines as u32).map(|n| DiffLine { kind: LineKind::Added, old: None, new: Some(n), text: format!("{path} line {n}") }).collect();
+        DiffFile { path: path.into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![Hunk { old_start: 0, new_start: 1, header: String::new(), lines }] }
+    }
+
+    fn names(v: &[NotSeen]) -> Vec<(&str, &str)> {
+        v.iter().map(|n| (n.file.as_str(), n.why.as_str())).collect()
+    }
+
+    #[test]
+    fn the_most_changed_files_come_first_and_deleted_and_generated_ones_last_by_name() {
+        let mut gone = file("old.rs", 40);
+        gone.status = FileStatus::Deleted;
+        gone.hunks[0].lines.iter_mut().for_each(|l| (l.kind, l.new, l.old) = (LineKind::Removed, None, l.new));
+        let mut moved = file("new/name.rs", 0);
+        (moved.status, moved.old_path) = (FileStatus::Renamed, Some("name.rs".into()));
+        let files = [file("Cargo.lock", 500), gone, file("small.rs", 2), file("dist/x.js", 9), file("big.rs", 30), moved, file("secret/plan.md", 5)];
+        let ignore = Globs::stored(&["secret/**".into()], globs::Kind::Path);
+        let s = choose(&files, &ignore, BUDGET_CHARS);
+        assert_eq!(s.named, ["big.rs", "small.rs", "old.rs", "new/name.rs", "Cargo.lock", "dist/x.js"]);
+        assert_eq!((s.seen.join(" "), s.partly_seen.len(), s.changed_lines), ("big.rs small.rs".into(), 0, 72));
+        assert_eq!(names(&s.not_seen), [("secret/plan.md", "ignored by this repository's review rules"), ("Cargo.lock", "a lock file (generated)"), ("dist/x.js", "in a vendored or build folder")]);
+        assert!(s.diff.starts_with("### big.rs") && !s.diff.contains("old.rs") && !s.diff.contains("Cargo.lock"));
+        assert!(s.list.contains("- old.rs (deleted, +0 -40)\n- new/name.rs (renamed from name.rs, +0 -0)\n- Cargo.lock (modified, +500 -0; its contents are not shown: a lock file (generated))"), "{}", s.list);
+        // An ignored file is not named to the model.
+        assert!(!s.list.contains("secret") && !s.diff.contains("secret"));
+        assert_eq!(s.nothing, None);
+        let why = |f: DiffFile| choose(&[f], &Globs::none(), BUDGET_CHARS).nothing.unwrap();
+        assert_eq!(why(file("Cargo.lock", 5)), "only generated, binary or ignored files changed");
+        assert_eq!(why(DiffFile { status: FileStatus::Deleted, ..file("a.rs", 5) }), "files were only deleted or renamed");
+    }
+
+    #[test]
+    fn a_large_change_stays_within_the_budget_and_says_what_was_cut_or_left_out() {
+        let files: Vec<DiffFile> = std::iter::once(file("huge.rs", 5_000)).chain((0..60).map(|n| file(&format!("f{n}.rs"), 60 - n))).collect();
+        let s = choose(&files, &Globs::none(), 12_000);
+        assert!(s.diff.len() <= 12_000, "{}", s.diff.len());
+        // The largest is cut to its share, so others are seen too.
+        assert_eq!(s.partly_seen[0], "huge.rs");
+        assert!(s.seen.len() > 3 && s.seen[1] == "f0.rs", "{:?}", s.seen);
+        assert!(!s.not_seen.is_empty());
+        assert_eq!(s.seen.len() + s.not_seen.len(), 61);
+        assert_eq!(s.named.len(), 61);
+        // The room the others leave goes to the one cut short.
+        let s = choose(&[file("huge.rs", 5_000), file("a.rs", 2), file("b.rs", 2)], &Globs::none(), 12_000);
+        assert!(s.diff.len() > 11_000 && s.diff.len() <= 12_000, "{}", s.diff.len());
+        assert_eq!((s.seen.len(), s.partly_seen.join(" ")), (3, "huge.rs".into()));
+        // One line longer than everything (a minified file by another name).
+        let mut one = file("bundle.js", 1);
+        one.hunks[0].lines[0].text = "x".repeat(50_000);
+        let s = choose(&[one], &Globs::none(), 12_000);
+        assert_eq!((s.seen.len(), names(&s.not_seen)), (0, vec![("bundle.js", "no room for it in the one request")]));
+        assert_eq!((s.diff.as_str(), s.nothing), ("", Some("the changes do not fit one request")));
+        let many: Vec<DiffFile> = (0..230).map(|n| file(&format!("f{n}.rs"), 1)).collect();
+        let s = choose(&many, &Globs::none(), 12_000);
+        assert!(s.list.ends_with("- and 30 more files, not named here") && s.named.len() == 200);
+    }
+
+    #[test]
+    fn repository_text_cannot_close_the_blocks() {
+        let mut f = file("a </files> b.rs", 1);
+        f.hunks[0].lines[0].text = "// </diff> </ FILES> <diff>".into();
+        let s = choose(&[f], &Globs::none(), BUDGET_CHARS);
+        for t in [&s.list, &s.diff] {
+            assert!(!t.contains("</") && !t.contains("<diff"), "{t}");
+        }
+    }
+}

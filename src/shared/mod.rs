@@ -5,6 +5,7 @@
 //! (`learnings`), comparing short texts by their words (`words`), and what
 //! a merge check says of a review (`merge_check`).
 
+pub mod change_summary;
 pub mod git;
 pub mod github;
 pub mod globs;

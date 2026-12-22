@@ -44,6 +44,9 @@ struct Args {
     /// Do not check each finding a second time.
     #[arg(long)]
     no_checks: bool,
+    /// Add a short summary of the change (one more model call, beside the review): an overview and a line per file. Its model: --summary-provider and the like; else the review's. In an estimate and --show-prompt it is included too.
+    #[arg(long, conflicts_with_all = ["eval", "calibrate"])]
+    summary: bool,
     /// Where review.json and review.md are written.
     #[arg(long, default_value = "out")]
     out: PathBuf,
@@ -166,7 +169,8 @@ pub struct ModelArgs {
 /// 0032). Each flag, else its variable (`REVIEWER_REVIEW_MODEL`), wins over
 /// the old global one (`--model`, `REVIEWER_MODEL`); unset, the global one
 /// applies where it applied before. A job's key comes only from the
-/// environment (`REVIEWER_REVIEW_API_KEY`, `REVIEWER_CHECK_API_KEY`) and is
+/// environment (`REVIEWER_REVIEW_API_KEY`, `REVIEWER_CHECK_API_KEY`,
+/// `REVIEWER_SUMMARY_API_KEY`) and is
 /// only sent to the base URL the environment gives the job.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct JobArgs {
@@ -194,6 +198,18 @@ pub struct JobArgs {
     /// The check job's base URL (api or decision); else REVIEWER_CHECK_BASE_URL.
     #[arg(long)]
     check_base_url: Option<String>,
+    /// The summary job's provider (only with --summary): chat (the review's model), api, claude-cli or opencode-cli; else REVIEWER_SUMMARY_PROVIDER; else chat.
+    #[arg(long)]
+    summary_provider: Option<String>,
+    /// The summary job's model; else REVIEWER_SUMMARY_MODEL.
+    #[arg(long)]
+    summary_model: Option<String>,
+    /// The summary job's effort (as --review-effort; none for opencode-cli); else REVIEWER_SUMMARY_EFFORT.
+    #[arg(long)]
+    summary_effort: Option<String>,
+    /// The summary job's base URL (api only); else REVIEWER_SUMMARY_BASE_URL.
+    #[arg(long)]
+    summary_base_url: Option<String>,
 }
 
 impl JobArgs {
@@ -202,6 +218,7 @@ impl JobArgs {
         let mut m = std::collections::BTreeMap::new();
         m.insert(Job::Review, jobs::job_from_env(Job::Review, JobChoice::new(self.review_provider, self.review_model, self.review_effort, self.review_base_url), env));
         m.insert(Job::Check, jobs::job_from_env(Job::Check, JobChoice::new(self.check_provider, self.check_model, self.check_effort, self.check_base_url), env));
+        m.insert(Job::Summary, jobs::job_from_env(Job::Summary, JobChoice::new(self.summary_provider, self.summary_model, self.summary_effort, self.summary_base_url), env));
         m
     }
 }
@@ -270,6 +287,8 @@ impl ModelArgs {
             // Nor what a repository's team dismissed (decision 0035).
             learnings: None,
             rules: None,
+            // `--summary`: put in by `main`.
+            summary: false,
         };
         // Each job resolved: its provider, model, effort, base URL and key.
         pipeline::apply_jobs(&mut config, need_key)?;
@@ -309,8 +328,9 @@ fn spent(usage: &Usage) -> String {
             usage.classifier_cost_usd.map(|c| format!(", ${c:.5}")).unwrap_or_default()
         ),
     };
-    // A check on a chat model of its own, billed per call.
-    let other = usage.other_billed_usd.map(|c| format!("; the second look's own chat model: ${c:.5}, billed")).unwrap_or_default();
+    // A check or a summary on a chat model of its own, billed per call.
+    let apart = pipeline::billed_apart(usage, 5);
+    let other: String = apart.iter().map(|a| format!("; {a}, billed")).collect();
     match Provider::from_stored(&usage.provider) {
         StoredProvider::Known(p) => match p.tool() {
             Some(tool) => {
@@ -318,10 +338,10 @@ fn spent(usage: &Usage) -> String {
                 let billed = if usage.classifier_cost_usd.is_some() { ", billed" } else { "" };
                 format!("Ran on the {tool} login: no per-call price ({tokens}{reported}){decisions}{billed}{other}.")
             }
-            // `cost_usd` already holds the second look's own chat model's cost:
+            // `cost_usd` already holds the cost of a job's own chat model:
             // said as part of it, not added again.
             None => {
-                let part = usage.other_billed_usd.map(|c| format!("; of it, the second look's own chat model: ${c:.5}")).unwrap_or_default();
+                let part = apart.iter().map(|a| format!("; of it, {a}")).collect::<String>();
                 format!("Actual cost: ${:.4} ({tokens}{decisions}{part}).", usage.cost_usd.unwrap_or(0.0))
             }
         },
@@ -445,10 +465,14 @@ fn main() -> Result<()> {
     let request = Request { source, guidelines, checks: !args.no_checks };
 
     if args.show_prompt {
-        print!("{}", pipeline::show_prompt(&request, &args.provider.config(false, is_pull)?)?);
+        print!("{}", pipeline::show_prompt(&request, &Config { summary: args.summary, ..args.provider.config(false, is_pull)? })?);
         return Ok(());
     }
-    let config = args.provider.config(!args.estimate, is_pull)?;
+    let config = Config { summary: args.summary, ..args.provider.config(!args.estimate, is_pull)? };
+    // Asked for by name on this very run: refused at once, not at the end.
+    if let Some(problem) = pipeline::summary_problem(&config).filter(|_| args.summary && !args.estimate) {
+        bail!("--summary: {problem}");
+    }
     // Asked for the decision model by name with no key: refused at once,
     // for an estimate too.
     pipeline::check_settings(&config)?;
@@ -483,6 +507,9 @@ fn main() -> Result<()> {
             estimate.total_usd, estimate.batches, estimate.review_input_tokens, estimate.checks_usd, estimate.up_to_usd
         ),
     }
+    if let Some(line) = pipeline::summary_estimate(&estimate, args.summary) {
+        eprintln!("{line}");
+    }
     if args.estimate {
         eprintln!("Nothing was paid for.");
         return Ok(());
@@ -492,7 +519,7 @@ fn main() -> Result<()> {
         &request,
         &config,
         &mut |stage| {
-            if matches!(stage, Stage::Dependencies | Stage::Reviewing | Stage::Checking) {
+            if matches!(stage, Stage::Dependencies | Stage::Reviewing | Stage::Checking | Stage::Summary) {
                 eprintln!("{}...", stage.name());
             }
         },
@@ -515,6 +542,12 @@ fn main() -> Result<()> {
     std::fs::write(args.out.join("review.md"), pipeline::report_markdown(&done.review, Some(&done.usage)))?;
 
     println!("{}", report::headline(&done.review));
+    if let Some(s) = &done.review.change_summary {
+        match s.no_summary() {
+            Some(none) => println!("{none}{}", s.detail.as_ref().map(|d| format!(" ({d})")).unwrap_or_default()),
+            None => println!("{}: {}", s.title(), s.overview),
+        }
+    }
     if let Some(c) = &done.review.context {
         println!("{}", c.line());
     }
@@ -704,6 +737,24 @@ mod tests {
         login.price_tool("check-finding", api_price());
         login.on_login();
         assert!(spent(&login).ends_with("; the second look's own chat model: $0.00100, billed."), "{}", spent(&login));
+    }
+
+    #[test]
+    fn the_summary_is_off_unless_asked_for_and_has_its_own_model_flags() {
+        assert!(!Args::try_parse_from(["reviewer"]).unwrap().summary && Args::try_parse_from(["reviewer", "--summary"]).unwrap().summary);
+        assert!(Args::try_parse_from(["reviewer", "--summary", "--eval", "cases"]).is_err());
+        let c = config_with(&["--provider", "claude-cli", "--summary-provider", "claude-cli", "--summary-model", "haiku", "--summary-effort", "low"], &[]).unwrap();
+        assert!(pipeline::combination(&c).unwrap().ends_with(" · summary: claude-cli haiku (effort low)"));
+        // One that cannot be used stops no other run.
+        let c = config_with(&["--provider", "claude-cli", "--summary-model", "haiku"], &[]).unwrap();
+        assert!(pipeline::summary_problem(&c).unwrap().contains("REVIEWER_SUMMARY_PROVIDER"));
+        // It is said apart from the second look's own model.
+        use reviewer::platform::usage::{Prices, TokenUsage};
+        let mut login = Usage { provider: "claude-cli".into(), ..Usage::new("opus") };
+        login.tool("summarize-changes").add_reply(Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 0 }));
+        login.price_tool("summarize-changes", Prices { input_per_m: 1.0, output_per_m: 2.0, from: "settings".into() });
+        login.on_login();
+        assert!(spent(&login).ends_with("; the summary's own chat model: $0.00100, billed."), "{}", spent(&login));
     }
 
     #[test]

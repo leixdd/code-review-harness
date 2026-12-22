@@ -368,6 +368,14 @@ impl Usage {
         self.work_out_costs();
     }
 
+    /// What one tool's chat calls were billed, part of the costs above: at
+    /// its own prices or the review's; 0 with no call or on a login, `None`
+    /// when no price is known.
+    pub fn billed_for(&self, tool: &str) -> Option<f64> {
+        let Some(u) = self.by_tool.get(tool).filter(|u| u.calls > 0) else { return Some(0.0) };
+        self.tool_prices.get(tool).or(self.prices.as_ref()).map(|p| p.cost(u.prompt_tokens, u.completion_tokens))
+    }
+
     /// The chat calls of the tools priced with the review's prices.
     fn review_priced(&self) -> ChatUsage {
         let mut all = ChatUsage::default();

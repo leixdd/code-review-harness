@@ -20,7 +20,10 @@ pub const FINDINGS_PER_BATCH: f64 = 4.0;
 /// no output billed (backlog B-28: calibrate on real decision checks).
 pub const CHECK_INPUT_TOKENS: f64 = 650.0;
 pub const CHECK_OUTPUT_TOKENS: f64 = 350.0;
-/// Every request is asked at most this many times.
+/// Output tokens of the summary of the change, thinking included.
+/// PROVISIONAL: five real calls wrote 190 to 1,351 (decision 0038).
+pub const SUMMARY_OUTPUT_TOKENS: f64 = 1_000.0;
+/// Every request is asked at most this many times (the summary's once).
 pub const MAX_ATTEMPTS: f64 = 3.0;
 /// A decision check is asked at most this many times.
 pub const MAX_DECISION_ATTEMPTS: f64 = 2.0;
@@ -72,6 +75,33 @@ pub struct Estimate {
     /// set even when `priced` is false and the other dollar figures are 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_billed_usd: Option<f64>,
+    /// The summary of the change, when the run is asked for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SummaryEstimate>,
+}
+
+/// The summary's one request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryEstimate {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// What it is billed, on whatever route its own job takes; `None` on a
+    /// login. Part of `total_usd` only when `priced`.
+    pub billed_usd: Option<f64>,
+}
+
+impl Estimate {
+    /// Adds the summary's request, of `request_chars` characters, at its
+    /// job's prices (`None`: on a login). It is asked once at most.
+    pub fn add_summary(&mut self, request_chars: usize, prices: Option<(f64, f64)>) {
+        let input = request_chars as f64 / CHARS_PER_TOKEN;
+        let billed_usd = prices.map(|(i, o)| (input * i + SUMMARY_OUTPUT_TOKENS * o) / 1_000_000.0);
+        if let (true, Some(usd)) = (self.priced, billed_usd) {
+            self.total_usd += usd;
+            self.up_to_usd += usd;
+        }
+        self.summary = Some(SummaryEstimate { input_tokens: input.round() as u64, output_tokens: SUMMARY_OUTPUT_TOKENS as u64, billed_usd });
+    }
 }
 
 fn priced() -> bool {
@@ -116,6 +146,7 @@ pub fn estimate_with(request_chars: &[usize], checks: bool, prices: (f64, f64), 
         no_price: None,
         checks_by: if decision_price.is_some() { "decision" } else { "chat" }.to_string(),
         checks_billed_usd: decision_price.map(|_| checks_usd),
+        summary: None,
     }
 }
 
@@ -133,6 +164,24 @@ mod tests {
         let none = estimate(&[], true, (0.3, 1.2));
         assert_eq!((none.batches, none.total_usd), (0, 0.0));
         assert_eq!(estimate(&[33_000], false, (0.3, 1.2)).check_calls, 0);
+    }
+
+    #[test]
+    fn the_summary_is_one_request_at_its_own_prices() {
+        let mut e = estimate(&[40_000], true, (0.3, 1.2));
+        let before = e.clone();
+        e.add_summary(8_000, Some((1.0, 2.0)));
+        let usd = (2_000.0 + 2.0 * SUMMARY_OUTPUT_TOKENS) / 1e6;
+        assert!((e.total_usd - before.total_usd - usd).abs() < 1e-12 && (e.up_to_usd - before.up_to_usd - usd).abs() < 1e-12);
+        assert_eq!((e.batches, e.summary.as_ref().unwrap().input_tokens), (1, 2_000));
+        // Its job on a login: nothing billed; the review's on one: said apart.
+        let mut login = before.clone();
+        login.add_summary(8_000, None);
+        assert_eq!((login.total_usd, login.summary.unwrap().billed_usd), (before.total_usd, None));
+        let mut unpriced = Estimate { priced: false, total_usd: 0.0, up_to_usd: 0.0, ..before };
+        unpriced.add_summary(8_000, Some((1.0, 2.0)));
+        assert_eq!(unpriced.total_usd, 0.0);
+        assert!((unpriced.summary.unwrap().billed_usd.unwrap() - usd).abs() < 1e-12);
     }
 
     #[test]

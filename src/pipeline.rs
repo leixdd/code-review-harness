@@ -14,6 +14,9 @@ pub mod evaluate;
 mod follow_up;
 pub mod jobs;
 pub mod record;
+mod summary;
+#[cfg(test)]
+mod summary_cases;
 
 /// The tests' settings: no keys, nothing resolved (for other modules' tests).
 #[cfg(test)]
@@ -44,6 +47,7 @@ use crate::tools::split_diff::{self, Plan};
 use crate::tools::post_review;
 use crate::tools::check_finding::{CheckUsage, CheckWith, Contexts};
 use crate::tools::{check_finding, fetch_diff, fetch_pull_request, index_repository, match_learnings, read_context, review_changes, scan_dependencies, scan_secrets};
+pub use summary::TRIVIAL_LINES;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -117,6 +121,9 @@ pub struct Config {
     /// when the review starts (decision 0034); `None`: no rules (the CLI,
     /// a checkout, a pasted diff).
     pub rules: Option<ReviewRules>,
+    /// Whether a summary of the change is added (`--summary`; decision
+    /// 0038); a repository's rules ask for one with their own switch.
+    pub summary: bool,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -373,12 +380,14 @@ pub struct Models<'a> {
     /// effort than the review's), used when `classifier` is `None`;
     /// `None`: the checks use `chat`.
     pub check_chat: Option<&'a dyn ChatModel>,
+    /// The same for the summary of the change.
+    pub summary_chat: Option<&'a dyn ChatModel>,
 }
 
 impl<'a> Models<'a> {
     /// The chat model and the decision model, the checks on either.
     pub fn new(chat: &'a dyn ChatModel, classifier: Option<&'a dyn Classifier>) -> Models<'a> {
-        Models { chat, classifier, check_chat: None }
+        Models { chat, classifier, check_chat: None, summary_chat: None }
     }
 }
 
@@ -466,6 +475,32 @@ pub fn chat_model_for(job: &JobModel, config: &Config) -> Option<Box<dyn ChatMod
     })
 }
 
+/// Whether the settings or the repository's rules ask for a summary of the
+/// change (decision 0038).
+fn wants_summary(config: &Config) -> bool {
+    config.summary || config.rules.as_ref().is_some_and(|r| r.summary)
+}
+
+/// The summary's job when it has a chat model of its own; `None`: the
+/// review's.
+fn own_summary_chat(config: &Config) -> Option<&JobModel> {
+    config.jobs.get(Job::Summary).filter(|j| j.asked.value != "chat")
+}
+
+/// Why the summary's job cannot run, in words; a problem it only shares
+/// with the review, whose model it follows, is the review's to say.
+pub fn summary_problem(config: &Config) -> Option<String> {
+    let shared = config.jobs.get(Job::Review).and_then(|r| r.problem.clone());
+    config.jobs.get(Job::Summary)?.problem.clone().filter(|p| own_summary_chat(config).is_some() || Some(p) != shared.as_ref())
+}
+
+/// The summary's own chat model, when one is wanted and it has one that
+/// can run.
+fn summary_chat(config: &Config) -> Option<Box<dyn ChatModel>> {
+    let job = own_summary_chat(config).filter(|j| wants_summary(config) && j.problem.is_none())?;
+    chat_model_for(job, config)
+}
+
 /// The check job's own chat model, when it has one; an error (its
 /// sentence) when it has no key.
 pub fn check_chat(config: &Config) -> Result<Option<Box<dyn ChatModel>>> {
@@ -549,6 +584,9 @@ pub enum Stage {
     /// Asking the decision model whether findings are the same kind as
     /// something the repository's team dismissed; reported only when it asks.
     Learnings,
+    /// Waiting for the summary of the change, which is written beside the
+    /// stages above; reported only when they were done first.
+    Summary,
     Reporting,
 }
 
@@ -562,6 +600,7 @@ impl Stage {
             Stage::Reviewing => "reviewing",
             Stage::Checking => "checking",
             Stage::Learnings => "learnings",
+            Stage::Summary => "summary",
             Stage::Reporting => "reporting",
         }
     }
@@ -595,7 +634,7 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, HeldComment, Posted};
+pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, HeldComment, Posted, Section, MAX_SECTION_CHARS};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]
@@ -619,6 +658,8 @@ struct Prepared {
     files: Option<FilesFrom>,
     /// A follow-up review's earlier findings and the diff between the heads.
     follow: Option<follow_up::Pending>,
+    /// What a summary of the change is written from, when one is asked for.
+    summary: Option<summary::Input>,
 }
 
 /// Where a review's files come from, for its context beyond the diff.
@@ -795,8 +836,9 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
     // After the scans above: a secret or a vulnerable package in an
     // ignored file is still reported.
     let ignore = config.rules.as_ref().map_or_else(Globs::none, |r| Globs::stored(&r.ignore_paths, globs::Kind::Path));
+    let summary = wants_summary(config).then(|| summary::Input::new(&files, &ignore, follow.as_ref().and_then(follow_up::Pending::since)));
     let plan = split_diff::plan(files, config.batch_chars, &ignore);
-    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow })
+    Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary })
 }
 
 /// The files a review's context is read from: the ones given (the tests'
@@ -894,20 +936,22 @@ pub fn model(config: &Config) -> Box<dyn ChatModel> {
 /// Labels the run's usage with its provider and works out its cost, both
 /// from the same route the model was chosen by: priced per call on the
 /// API, no cost on a login.
-fn settle(usage: &mut Usage, llm: &dyn ChatModel, check_llm: Option<&dyn ChatModel>, config: &Config) {
+fn settle(usage: &mut Usage, models: Models, config: &Config) {
+    let llm = models.chat;
     usage.provider = config.provider.name().to_string();
     // What each job used and where each value came from.
     for j in &config.jobs.resolved {
+        // No summary was asked of a model: its job is not one of the run's.
+        if j.job == Job::Summary && !usage.by_tool.contains_key(summary::TOOL) {
+            continue;
+        }
         usage.jobs.insert(j.job.name().to_string(), j.used());
     }
-    // A check on a chat model of its own is priced as its own provider is.
-    if let (Some(c), Some(check)) = (own_check_chat(config), check_llm) {
-        if usage.by_tool.contains_key("check-finding") {
-            let p = match c.chat().map(Provider::route) {
-                Some(Route::Api) => prices(check, config),
-                _ => Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() },
-            };
-            usage.price_tool("check-finding", p);
+    // A check or a summary on a chat model of its own is priced as its own
+    // provider is.
+    for (job, own, tool) in [(own_check_chat(config), models.check_chat, "check-finding"), (own_summary_chat(config), models.summary_chat, summary::TOOL)] {
+        if let (Some(j), Some(own), true) = (job, own, usage.by_tool.contains_key(tool)) {
+            usage.price_tool(tool, job_prices(j, own, config));
         }
     }
     match config.provider.route() {
@@ -924,6 +968,14 @@ fn prices(llm: &dyn ChatModel, config: &Config) -> Prices {
     match llm.token_prices() {
         Some((i, o)) => Prices { input_per_m: i, output_per_m: o, from: "provider".into() },
         None => Prices { input_per_m: config.input_price, output_per_m: config.output_price, from: "settings".into() },
+    }
+}
+
+/// The prices of a job on a chat model of its own: none on a login.
+fn job_prices(job: &JobModel, llm: &dyn ChatModel, config: &Config) -> Prices {
+    match job.chat().map(Provider::route) {
+        Some(Route::Api) => prices(llm, config),
+        _ => Prices { input_per_m: 0.0, output_per_m: 0.0, from: "subscription".into() },
     }
 }
 
@@ -952,7 +1004,7 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
         })
         .collect();
     let decision = checker(config) == Checker::Decision;
-    let e = match config.provider.route() {
+    let mut e = match config.provider.route() {
         Route::Api => {
             let price = prices(model(config).as_ref(), config);
             estimate::estimate_with(&chars, req.checks, (price.input_per_m, price.output_per_m), decision.then_some(config.classifier.price))
@@ -968,6 +1020,14 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
             e
         }
     };
+    if let Some(chars) = p.summary.as_ref().and_then(|s| s.request_chars(&prompts)).filter(|_| summary_problem(config).is_none()) {
+        // At its own prices; `None`: on a login, nothing billed.
+        let priced = match (own_summary_chat(config), summary_chat(config)) {
+            (Some(job), Some(own)) => Some(job_prices(job, own.as_ref(), config)).filter(|p| p.from != "subscription"),
+            _ => matches!(config.provider.route(), Route::Api).then(|| prices(model(config).as_ref(), config)),
+        };
+        e.add_summary(chars, priced.map(|p| (p.input_per_m, p.output_per_m)));
+    }
     Ok((e, p.guidelines_used, context.map(|c| c.used)))
 }
 
@@ -981,13 +1041,14 @@ pub fn show_prompt(req: &Request, config: &Config) -> Result<String> {
 pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> Result<String> {
     let (prompts, stored) = instructions(config, repository_of(req))?;
     let p = prepare(req, config, &prompts, stored.as_deref(), host, &mut || {})?;
-    let Some(first) = p.plan.batches.first() else { return Ok("Nothing would be sent: the diff holds no reviewable changes.".to_string()) };
+    let summary = p.summary.as_ref().and_then(|s| s.request(&prompts)).map(|(system, user)| format!("\n--- summary: system ---\n{system}\n\n--- summary: user ---\n{user}\n")).unwrap_or_default();
+    let Some(first) = p.plan.batches.first() else { return Ok(format!("No review request would be sent: the diff holds no reviewable changes.\n{summary}")) };
     let context = preview_context(&p, config, host);
     let c = context.as_ref().and_then(|c| c.per_batch[0].as_deref());
     let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c);
     let said = context.map(|c| format!(" {}", c.used.line())).unwrap_or_default();
     let fingerprint = instructions_fingerprint(&prompts.used, &p.guidelines_used).fingerprint;
-    Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n", p.plan.batches.len()))
+    Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n{summary}", p.plan.batches.len()))
 }
 
 /// A whole review with the model these settings name.
@@ -1022,7 +1083,7 @@ pub fn run_with_host(
         Ok(d) => d,
         Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
-    run_with_models(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref() }, host, on_stage, on_progress)
+    run_with_models(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref(), summary_chat: summary_chat(config).as_deref() }, host, on_stage, on_progress)
 }
 
 /// The sources of known vulnerabilities these settings name, or the run's
@@ -1063,7 +1124,7 @@ pub fn run_with_sources(
         Ok(d) => d,
         Err(e) => return Err(RunFailure { error: format!("{e:#}"), usage: Box::new(Usage::new(&config.model)), prompts: Box::new(PromptsUsed::default()) }),
     };
-    run_with_models_and_sources(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref() }, host, sources, on_stage, on_progress)
+    run_with_models_and_sources(req, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref(), summary_chat: summary_chat(config).as_deref() }, host, sources, on_stage, on_progress)
 }
 
 /// A whole review with the models, the git host and the sources of known
@@ -1096,7 +1157,6 @@ pub fn run_with_files(
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<RunResult, RunFailure> {
-    let llm = models.chat;
     let started = Instant::now();
     let (prompts, stored) = match instructions(config, repository_of(req)) {
         Ok(read) => read,
@@ -1111,7 +1171,7 @@ pub fn run_with_files(
     let mut chosen: Option<GuidelinesUsed> = None;
     let result = stages(req, config, models, host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
-    settle(&mut usage, llm, models.check_chat, config);
+    settle(&mut usage, models, config);
     match result {
         Ok((review, pull)) => Ok(RunResult { prompts: instructions_fingerprint(&prompts.used, &review.guidelines), review, usage, pull }),
         Err(e) => {
@@ -1139,24 +1199,57 @@ fn stages(
     on_stage: &mut dyn FnMut(Stage),
     on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<(Review, Option<PullInfo>)> {
+    let mut clock = Instant::now();
+    // Fetching lasts until the change is in hand, so a fetch that fails
+    // fails in `fetching`; splitting starts only after.
+    on_stage(Stage::Fetching);
+    let mut fetched = || {
+        usage.stages.insert(Stage::Fetching.name().to_string(), clock.elapsed().as_secs_f64());
+        clock = Instant::now();
+        on_stage(Stage::Splitting);
+    };
+    let mut prepared = prepare(req, config, prompts, stored, host, &mut fetched).context("reading the change")?;
+    *chosen = Some(prepared.guidelines_used.clone());
+    on_progress(Progress::Guidelines(prepared.guidelines_used.clone()));
+    usage.stages.insert(Stage::Splitting.name().to_string(), clock.elapsed().as_secs_f64());
+
+    // The summary of the change is written beside the review, from here on.
+    let input = prepared.summary.take();
+    std::thread::scope(|s| {
+        let mut summary = input.map(|i| summary::Running::start(s, i, summary_problem(config), models.summary_chat.unwrap_or(models.chat), prompts));
+        let review = review_prepared(req, config, models, host, sources, given_files, prompts, prepared, &mut summary, usage, on_stage, on_progress);
+        // A review that failed part-way: what the summary used is counted.
+        if let Some(running) = summary {
+            running.finish(usage);
+        }
+        review
+    })
+}
+
+/// The review of a prepared change: every stage after splitting. `summary`
+/// is taken once the rest is done.
+#[allow(clippy::too_many_arguments)]
+fn review_prepared<'s>(
+    req: &Request,
+    config: &Config,
+    models: Models,
+    host: &dyn GitHost,
+    sources: &[&dyn VulnSource],
+    given_files: Option<&dyn SourceFiles>,
+    prompts: &Prompts,
+    prepared: Prepared,
+    summary: &mut Option<summary::Running<'s>>,
+    usage: &mut Usage,
+    on_stage: &mut dyn FnMut(Stage),
+    on_progress: &(dyn Fn(Progress) + Sync),
+) -> Result<(Review, Option<PullInfo>)> {
     let llm = models.chat;
     let mut clock = Instant::now();
     let mut lap = |usage: &mut Usage, stage: &str| {
         usage.stages.insert(stage.to_string(), clock.elapsed().as_secs_f64());
         clock = Instant::now();
     };
-
-    // Fetching lasts until the change is in hand, so a fetch that fails
-    // fails in `fetching`; splitting starts only after.
-    on_stage(Stage::Fetching);
-    let mut fetched = || {
-        lap(usage, Stage::Fetching.name());
-        on_stage(Stage::Splitting);
-    };
-    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow } = prepare(req, config, prompts, stored, host, &mut fetched).context("reading the change")?;
-    *chosen = Some(guidelines_used.clone());
-    on_progress(Progress::Guidelines(guidelines_used.clone()));
-    lap(usage, Stage::Splitting.name());
+    let Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary: _ } = prepared;
 
     let mut findings = secrets;
     let mut skipped = plan.skipped;
@@ -1316,6 +1409,19 @@ fn stages(
         _ => None,
     };
 
+    // Only what is left of it is waited for, and it never fails the review.
+    let change_summary = summary.take().map(|running| {
+        let waited = !running.is_finished();
+        if waited {
+            on_stage(Stage::Summary);
+        }
+        let done = running.finish(usage);
+        if waited {
+            lap(usage, Stage::Summary.name());
+        }
+        done
+    });
+
     on_stage(Stage::Reporting);
     let failed: Vec<&str> = skipped.iter().filter(|s| !s.by_design).map(|s| s.file.as_str()).collect();
     let mut files_reviewed: Vec<String> = Vec::new();
@@ -1351,6 +1457,7 @@ fn stages(
         learnings,
         rules: config.rules.clone(),
         held_back,
+        change_summary,
     };
     Ok((review, pull))
 }
@@ -1414,6 +1521,38 @@ pub fn usage_combination(usage: &Usage) -> Option<String> {
     let mut names: Vec<&str> = known.iter().copied().filter(|n| usage.jobs.contains_key(*n)).collect();
     names.extend(usage.jobs.keys().map(String::as_str).filter(|n| !known.contains(n)));
     Some(names.iter().map(|n| format!("{n}: {}", usage.jobs[*n].line())).collect::<Vec<_>>().join(" · "))
+}
+
+/// The jobs that ran on a chat model of their own, billed per call, each
+/// with its cost: "the second look's own chat model: $0.01000".
+pub fn billed_apart(usage: &Usage, decimals: usize) -> Vec<String> {
+    [("check-finding", "the second look's"), (summary::TOOL, "the summary's")]
+        .into_iter()
+        .filter(|(tool, _)| usage.tool_prices.get(*tool).is_some_and(|p| p.from != "subscription"))
+        .filter_map(|(tool, whose)| Some(format!("{whose} own chat model: ${:.decimals$}", usage.billed_for(tool)?)))
+        .collect()
+}
+
+/// The summary's part of an estimate in a sentence; `None` when none was
+/// asked for (`asked`, or a repository's rules).
+pub fn summary_estimate(e: &Estimate, asked: bool) -> Option<String> {
+    let Some(s) = &e.summary else {
+        return asked.then(|| "Summary of the change: no model would be asked (nothing to show it, or its model cannot be used).".to_string());
+    };
+    let billed = match (s.billed_usd, e.priced) {
+        (Some(usd), true) => format!("${usd:.5}, in the figures above"),
+        (Some(usd), false) => format!("billed per call: about ${usd:.5}"),
+        (None, _) => "on a login: no per-call price".to_string(),
+    };
+    Some(format!("Summary of the change: one more request, about {} input tokens ({billed}).", s.input_tokens))
+}
+
+/// `usage_combination` of the jobs that make and check findings: what
+/// reviews are compared by. A summary of the change bears on none.
+pub(crate) fn finding_models(usage: &Usage) -> Option<String> {
+    let mut u = usage.clone();
+    u.jobs.remove(Job::Summary.name());
+    usage_combination(&u)
 }
 
 /// The models each job used and where each value came from, in words:
@@ -1505,7 +1644,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     pub(crate) fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -1584,6 +1723,9 @@ diff --git a/package-lock.json b/package-lock.json
         for j in &c.jobs.resolved {
             u.jobs.insert(j.job.name().to_string(), j.used());
         }
+        // Reviews are compared by the jobs that bear on the findings.
+        assert!(usage_combination(&u).unwrap().contains(" · summary: ") && !finding_models(&u).unwrap().contains("summary"));
+        u.jobs.remove("summary");
         assert_eq!(models_used(&u).unwrap(), "Models: review: api r (effort low) at api.novita.ai (provider: default, model: environment, effort: default, base url: default); check: decision autotrust/jev-27b-vl at api.novita.ai (all default, asked as auto)");
         // A job recorded with no sources, or one this build does not know, is shown, never a panic.
         u.jobs.insert("summary".into(), crate::platform::usage::JobUsed { provider: "api".into(), model: "s".into(), ..Default::default() });
@@ -1609,7 +1751,7 @@ diff --git a/package-lock.json b/package-lock.json
         assert_eq!(describe_checks(&c), "second look: api checker (effort low) at 127.0.0.1:9 (the finding and the lines it points at are sent to 127.0.0.1)");
         let review = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
         let check = Fake { seen: Mutex::new(Vec::new()), review: None };
-        let r = run_with_models(&request(DIFF), &c, Models { chat: &review, classifier: None, check_chat: Some(&check) }, &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        let r = run_with_models(&request(DIFF), &c, Models { chat: &review, classifier: None, check_chat: Some(&check), summary_chat: None }, &c.github(), &mut |_| {}, &|_| {}).unwrap();
         assert!(review.seen.lock().unwrap().iter().all(|u| !u.contains("<finding>")));
         assert_eq!(check.seen.lock().unwrap().iter().filter(|u| u.contains("<finding>")).count(), 1);
         let u = &r.usage;
@@ -1823,7 +1965,7 @@ diff --git a/package-lock.json b/package-lock.json
         for provider in [Provider::Api, Provider::ClaudeCli, Provider::OpenCodeCli] {
             let c = Config { provider, ..config() };
             let mut usage = Usage::new("");
-            settle(&mut usage, &llm, None, &c);
+            settle(&mut usage, Models::new(&llm, None), &c);
             assert_eq!(usage.provider, provider.name());
             assert_eq!(usage.cost_usd.is_some(), provider.route() == Route::Api, "{provider}");
             assert_eq!(serde_json::to_value(estimate(&request(DIFF), &c).unwrap().0).unwrap()["priced"], serde_json::json!(provider.route() == Route::Api));

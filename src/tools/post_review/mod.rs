@@ -15,9 +15,11 @@
 //! model; it costs one or two requests to the git host.
 
 mod draft;
+mod section;
 mod send;
 
 pub use draft::{draft, held_back_line, hold_back, neutralise, with_held_back, Draft, DraftComment, HeldComment, MAX_INLINE};
+pub use section::{Section, MAX_SECTION_CHARS};
 pub use send::{send, Posted};
 
 use crate::shared::types::Material;

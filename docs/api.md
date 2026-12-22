@@ -53,6 +53,8 @@ For a checkout, the estimate counts the context beyond the diff its review would
 
 `estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. When the checks will use the decision model, `estimate.checks_billed_usd` is what they are expected to be billed, a number on any route, also when `priced` is false and the other `*_usd` figures are 0 (the decision model is billed per call even on a login); it is absent otherwise. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
 
+`estimate.summary` is the summary of the change's one request, `{input_tokens, output_tokens, billed_usd}`, in the totals when `priced`; absent when none is asked for, as always on this route (a repository's rules or the CLI's `--summary` ask for one).
+
 `estimate.checks_by` says which model the checks are estimated for: `decision` or `chat`. An estimate stored before this field existed has no `checks_by`, and reads as `chat`. A decision check is estimated at about 650 input tokens, plus a provisional allowance for the checks that reason (15% of them, at 4.6 times the input), at `REVIEWER_CLASSIFIER_PRICE` with no output billed, and at most 2 attempts in `up_to_usd`.
 
 Errors: 400 for both or neither of `repo` and `diff`, a checkout that is not there, a base or head that is not a branch, tag or commit (`"nope" is not a branch, tag or commit in this checkout.` when the checkout has no such revision), guidelines over 20,000 characters, a diff over 4 MB, or text that is no unified diff (`the text given is not a unified diff (no file changes could be read from it)`).
@@ -89,7 +91,7 @@ One review:
 }
 ```
 
-- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `dependencies` (only while the packages a change adds are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff: the repository's names and definitions indexed and each batch's unchanged code read), `reviewing`, `checking`, `learnings` (only while findings are compared with what the repository's team dismissed), `reporting`. `usage.stages` has the seconds of each stage that ran, `indexing` included.
+- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `dependencies` (only while the packages a change adds are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff: the repository's names and definitions indexed and each batch's unchanged code read), `reviewing`, `checking`, `learnings` (only while findings are compared with what the repository's team dismissed), `summary` (only while the review waits for the summary of the change, which is written beside the stages above), `reporting`. `usage.stages` has the seconds of each stage that ran, `indexing` included.
 - `provider` (also in the list, and as `usage.provider`): where the calls went, `api`, `claude-cli` or `opencode-cli`; null until the review has used something. Stored usage from before there was a choice (no `provider` key) is `api`. Any other stored name, an empty one included, is not recognised: it is shown as it was stored, never read as the API.
 - `actual_usd` is the cost billed per call: on `api`, `usage.cost_usd`. On a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), it is null, unless the second look used the decision model, which is billed per call: then it is that cost alone (`usage.classifier_cost_usd`). Null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
 - On a command-line agent's login: `usage.cost_usd` is null, `usage.prices.from` is `subscription` (both prices 0), and `usage.reported_cost_usd` (and `reported_cost_usd` per tool in `usage.by_tool`) is the dollar figure the tool itself reported, which is the tool's and not a charge. `ran_on` (also in the list) is `"ran on the Claude Code login"` or `"ran on the OpenCode login"`; `usage_note` is a sentence with the tokens used and the tool's figure, e.g. `"It ran on the Claude Code login: 3512 input and 250 output tokens in 2 call(s); $0.0421 reported by the tool, not a charge."`.
@@ -134,6 +136,18 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
+`change_summary` (on `GET /api/reviews/{id}`; null in the list and when none was asked for): the summary of the change (decision 0038).
+
+```json
+{"title": "Summary of the change", "none": null, "failed": false, "detail": null,
+ "overview": "Adds a search page and the query behind it. …",
+ "files": [{"files": ["app/search/page.tsx", "app/db.ts"], "what": "Reads q from the address and shows the matches."}],
+ "notes": [{"text": "Not seen by the summary (a lock file (generated))", "files": ["package-lock.json"], "more": 0}],
+ "written_by": "Written by a model from the diff, …"}
+```
+
+`title` is "Summary of the new commits since abc1234" for a follow-up of the commits since. When there is none, `none` is the sentence saying why, `failed` whether it was to be made and could not be, and `detail` the error. `notes`: what it was not shown, was shown only in part, or says nothing about; `more` files beyond the 20 named. It is a model's text: show it as text. `review.change_summary` has it as stored. It never changes the review's status, findings or merge check. Its call is `usage.by_tool["summarize-changes"]`, its model `usage.jobs.summary`, and the time the review waited for it `usage.stages.summary`.
+
 `rules` (on `GET /api/reviews/{id}` and in the list): the repository's review rules in force when the review started, in words ("Review rules: automatic reviews only into main; drafts not reviewed automatically; findings below major not posted."); null when they were the defaults, when there were none, and for a review stored before them. `review.rules` has them whole. `held_back` (on `GET /api/reviews/{id}`; empty in the list): the findings held back from posting, each `{"finding_id": "f-4", "why": "…", "posted_by_hand": false}`: below the repository's minimum severity (decision 0034) or the same kind as one its team dismissed (decision 0035), which is the reason given when both hold; `review.held_back` has the `reason` as in the preview below. They are in `review.findings` like any other, and a follow-up does not count them as already reported unless they were posted by hand.
 
 `second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
@@ -159,6 +173,8 @@ The words a finished pull request review would be posted with, to show and edit 
                 "why": "below this repository's minimum severity to post, major"}]}
 ```
 
+`change_summary` (absent when the review has none): `{"title", "text"}`, the summary of the change as Markdown. It is posted as one folded section of the same review, right after the headline.
+
 `held_back`: the findings held back (decisions 0034 and 0035), as they would be posted. They are not posted unless their ids are sent in `comments`; `body` says how many there are and why ("Held back, not posted here: …"). `reason` is `{"kind": "below_severity", "minimum"}` or `{"kind": "dismissed", "learning": "<id>"}`; it may gain kinds: show `why`.
 
 `comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space, `<` is escaped, links are made inert (`https:` + a zero-width space + `//`, `www` + a zero-width space, `](` written `]\(`) and a heading's `#` gets a `\` in everything the model or the repository wrote (not in a suggestion's fenced block). A title is one line; an unclosed code fence in a comment is closed.
@@ -177,6 +193,7 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
 ```
 
 - `body`, when given, replaces the summary: not empty, at most 60,000 characters.
+- `change_summary`: absent, the summary of the change is posted as drafted; `null` or blank, it is left out; text (at most 4,000 characters) replaces it. 400 for a text when the review has none.
 - `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's `comments` or `held_back`, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
 - The text is posted as written (it is the person's own words), but for the sentence on held-back findings: a line that starts "Held back, not posted here: " and a number is corrected to count exactly those not posted (and left out when there are none), also when the number was edited. A `body` without it gets none. The ones posted are marked `posted_by_hand` in the review's `held_back`, and a later follow-up counts them as already reported.
 - A review whose repository was removed can still be posted this way (a person chose it); only posting by itself stops when the repository is removed.
@@ -219,7 +236,8 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
                   "from": {"provider": "default", "model": "default", "effort": "default", "base_url": "default"},
                   "line": "api deepseek/deepseek-v4.1-flash (effort low) at api.novita.ai"},
      "saved": null, "fixed": [], "fixed_by_provider": {"api": [], "claude-cli": [], "opencode-cli": []}, "problem": null},
-    {"job": "check", "providers": ["auto", "decision", "chat", "api", "claude-cli", "opencode-cli"], "default_provider": "auto", "…": "…"}],
+    {"job": "check", "providers": ["auto", "decision", "chat", "api", "claude-cli", "opencode-cli"], "default_provider": "auto", "…": "…"},
+    {"job": "summary", "providers": ["chat", "api", "claude-cli", "opencode-cli"], "default_provider": "chat", "…": "…"}],
   "providers": [
     {"name": "api", "efforts": ["minimal", "low", "medium", "high", "default"], "takes_base_url": true,
      "default_model": "deepseek/deepseek-v4.1-flash", "default_base_url": "https://api.novita.ai/openai/v1", "installed": null},
@@ -231,7 +249,7 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
 
 - `in_force.asked` is what was asked for (`auto` and `chat` are the check's old choices: `auto` is the decision model when there is a key for it, else the review's model; `chat` the review's model); `provider` what it resolves to. `effort` is null when none is sent. `from` says where each value comes from: `env` (a flag or environment variable, the job's own such as `REVIEWER_REVIEW_MODEL` or an older one such as `REVIEWER_MODEL`), `saved` (stored here) or `default`.
 - `saved` is the stored choice (`{provider, model, effort, base_url}`, each optional) or null. `fixed` lists the values the server's environment sets, which cannot be changed here; `fixed_by_provider` the same for each provider a person may choose.
-- `problem` is why the job cannot run, as a sentence (most often: no key in the environment for its base URL); null when it can. A review that needs it fails with that sentence.
+- `problem` is why the job cannot run, as a sentence (most often: no key in the environment for its base URL); null when it can. A review that needs it fails with that sentence; for the `summary` job, reviews are complete without a summary instead.
 - `installed` is whether a command-line agent's program was found on the server's machine (null for the others).
 - Never a key: keys come only from the server's environment.
 
@@ -243,7 +261,7 @@ More than `max_concurrent_reviews` wait in the queue, oldest first, and start as
 
 Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`; only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources and the models per job to the next review that starts (a running review keeps what it started with).
 
-`job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` to this machine is taken only from the server's environment, never stored), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for, so a stored base URL can only name a place the server's environment already gave a key for: never a new host, nor an internal, loopback, link-local or metadata address the operator did not configure; `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, the check takes no model, effort or base URL. A changed base URL receives the redacted diff and the findings.
+`job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review or the summary job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` to this machine is taken only from the server's environment, never stored), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for, so a stored base URL can only name a place the server's environment already gave a key for: never a new host, nor an internal, loopback, link-local or metadata address the operator did not configure; `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, the check takes no model, effort or base URL. A changed base URL receives the redacted diff and the findings.
 
 Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; none of the keys given).
 
@@ -268,7 +286,7 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
  "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
- "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null}}
+ "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null, "summary": false}}
 ```
 
 `rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
@@ -319,7 +337,7 @@ Changes its settings; only the keys given change.
 ```json
 {"auto_review": true, "auto_post": false, "review_new_commits": true,
  "rules": {"base_branches": ["main", "release/*"], "skip_drafts": true, "skip_bots": true,
-           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical"}}
+           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical", "summary": true}}
 ```
 
 - `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
@@ -331,8 +349,9 @@ Changes its settings; only the keys given change.
   - `ignore_paths`: files not sent to the model, in every review, manual ones too. They are in `review.skipped` with `by_design: true` and the reason "ignored by this repository's review rules (dist/**)"; secrets and known vulnerabilities in them are still reported.
   - `min_severity`: `critical`, `major`, `minor`, `trivial`, `info` or `null` (post everything). Findings below it are held back from posting (`held_back` on the review), in every review; secrets and known vulnerabilities never are.
   - `fail_check_at`: `critical`, `major`, `minor` or `null` (off, the default). The merge check: a commit status named `reviewer` on the reviewed head that fails when a finding is at that severity or above ([below](#the-merge-check)). Set whether or not reviews are posted.
+  - `summary` (off by default): each review adds a short summary of the change, one more model call (decision 0038): `change_summary` on the review, and a folded section of the post.
   - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
-  - `ignore_paths`, `min_severity` and `fail_check_at` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
+  - `ignore_paths`, `min_severity`, `fail_check_at` and `summary` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
 
 Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
@@ -563,9 +582,9 @@ The costs module (decision 0030): what the reviews cost and one monthly budget. 
 
 **Who can change the budget.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and set it low with `pause_auto` to stop automatic review on every repository. No author or history is kept. Until B-11, the budget is as trustworthy as the network the server is on.
 
-**What is billed.** `billed_usd` = `chat_usd` + `decision_usd`, over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
+**What is billed.** `billed_usd` = `chat_usd` + `decision_usd` (`summary_usd` is the part of `chat_usd` that summaries of changes cost), over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
 
-A **sums** object: `{reviews, billed_usd, chat_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
+A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, unknown, api, login, reported_usd, reported}`.
 
 ### `GET /api/costs?month=YYYY-MM`
 
@@ -573,10 +592,10 @@ One month; the current one without `month`. 400 for a month that is not `YYYY-MM
 
 ```json
 {"month": "2026-12", "timezone": "UTC", "reviews_available": true, "truncated": false,
- "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "decision_usd": 0.0, "known": 5, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
+ "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
  "by_repository": [{"repository": "ann/shop", "reviews": 6, "billed_usd": 0.96, "...": "the same sums"}],
  "top": [{"id": "…", "finished_at": "…", "status": "done", "repository": "ann/shop", "pull_number": 4, "trigger": "auto",
-          "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "decision_usd": 0.0, "reported_usd": null}],
+          "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "summary_usd": 0.01, "decision_usd": 0.0, "reported_usd": null}],
  "reported_note": "Reported by the tool, not a charge: …"}
 ```
 
@@ -733,7 +752,7 @@ Every frame from the server is one JSON text message:
 |---|---|---|
 | `review.queued` | `{id, pull: {repo, number} \| null, trigger: "manual" \| "auto", queued_ahead, follows}` | A review was queued (`POST /reviews`, the Review button, automatic review). `follows`: the earlier review a follow-up follows, else null. |
 | `review.started` | `{id}` | A worker claimed it: it is `running`. |
-| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `dependencies` (only when packages are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff), `reviewing`, `checking`, `learnings` (only when findings are compared with what the repository dismissed), `reporting`. |
+| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `dependencies` (only when packages are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff), `reviewing`, `checking`, `learnings` (only when findings are compared with what the repository dismissed), `summary` (only when the summary of the change is waited for), `reporting`. |
 | `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
 | `review.finished` | `{id, pull: {repo, number} \| null, status: "done", headline, findings, posted_url \| null, follow_up_counts}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. `follow_up_counts`: for a follow-up, `{new, already_reported, lines_changed, whole}`, else null; a follow-up may change the outcomes of its pull request's earlier findings. |
 | `review.failed` | `{id}` | It is `failed`; the sentence is the review's `error` (`GET /reviews/{id}`). |

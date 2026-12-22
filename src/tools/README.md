@@ -20,6 +20,7 @@ One job each, one folder each. A tool uses only `platform/` and `shared/`; it im
 | [`post_review`](post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
 | [`score_review`](score_review/README.md) | Score a review of an evaluation case: caught, missed, invented; a run's totals and summary; the calibration points of its findings. | no |
 | [`match_findings`](match_findings/README.md) | Say which findings of a follow-up review an earlier review of the pull request already reported, and which earlier lines the new commits changed. | no |
+| [`summarize_changes`](summarize_changes/README.md) | Say what a change does, in a few sentences and a line per file. | yes, once |
 | [`match_learnings`](match_learnings/README.md) | Say which findings are the same kind as one the repository's team dismissed. | yes, the decision model |
 | [`calibrate_checks`](calibrate_checks/README.md) | Say what a pair of decision lines does to labelled findings, and which pair to use. | no |
 

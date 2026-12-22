@@ -3,13 +3,14 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo};
+use crate::pipeline::{with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
 use crate::shared::globs::{self, Globs};
 use crate::shared::merge_check;
+use crate::shared::change_summary::{ChangeSummary, Note, SummaryLine, WRITTEN_BY};
 use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, HeldFinding, PointLabel, PullRequest, Review, ReviewRules, Severity, Status, StillOpen};
 use crate::tools::calibrate_checks;
 use crate::tools::score_review::EvalReport;
@@ -168,6 +169,9 @@ pub struct ReviewJson {
     /// null when they were the defaults or there were none.
     /// `review.rules` has them whole.
     pub rules: Option<String>,
+    /// The summary of the change, or why there is none, with its words
+    /// (one review alone); null when none was asked for.
+    pub change_summary: Option<ChangeSummaryJson>,
     /// The findings held back from posting, each with why in words (one
     /// review alone; empty in the list's form).
     pub held_back: Vec<HeldJson>,
@@ -209,6 +213,29 @@ pub struct HeldJson {
     pub posted_by_hand: bool,
 }
 
+/// The summary of a change as the page and an API client show it: the
+/// stored one with the words on it.
+#[derive(Debug, Serialize)]
+pub struct ChangeSummaryJson {
+    pub title: String,
+    /// Why there is no summary, as a sentence; then the rest is empty.
+    pub none: Option<String>,
+    /// It was to be made and could not be; `detail` has the error.
+    pub failed: bool,
+    pub detail: Option<String>,
+    pub overview: String,
+    pub files: Vec<SummaryLine>,
+    /// What it did not see or say, a sentence's start and the files each.
+    pub notes: Vec<Note>,
+    pub written_by: &'static str,
+}
+
+impl ChangeSummaryJson {
+    fn of(s: &ChangeSummary) -> ChangeSummaryJson {
+        ChangeSummaryJson { title: s.title(), none: s.no_summary(), failed: s.failed, detail: s.detail.clone(), overview: s.overview.clone(), files: s.files.clone(), notes: s.notes(), written_by: WRITTEN_BY }
+    }
+}
+
 /// What a run on a command-line agent used, in a sentence; `None` for the
 /// API, whose cost is `actual_usd`. For a provider this build does not
 /// know, that no cost is shown, with the tokens.
@@ -221,8 +248,8 @@ pub fn usage_note(usage: &Usage) -> Option<String> {
             let reported = usage.reported_cost_usd.map(|c| format!("; ${c:.4} reported by the tool, not a charge")).unwrap_or_default();
             // The decision model is billed per call even on a login.
             let second = usage.classifier_cost_usd.map(|c| format!(" The second look used the decision model: ${c:.4}.")).unwrap_or_default();
-            // A second look on a chat model of its own, billed per call.
-            let other = usage.other_billed_usd.map(|c| format!(" The second look's own chat model, billed per call: ${c:.4}.")).unwrap_or_default();
+            // A second look or a summary on a chat model of its own.
+            let other: String = crate::pipeline::billed_apart(usage, 4).iter().map(|a| format!(" Billed per call: {a}.")).collect();
             Some(format!("It {ran_on}: {tokens}{reported}.{second}{other}"))
         }
         StoredProvider::Unknown(name) => Some(format!("Provider not recognised: cost not shown (stored as {name:?}; {tokens}).")),
@@ -231,7 +258,7 @@ pub fn usage_note(usage: &Usage) -> Option<String> {
 
 /// The cost billed per call: on the API, all of it (the decision model's
 /// calls included); on a login, only the calls billed per call even there:
-/// the decision model's, and a second look's own chat model on the API
+/// the decision model's, and a second look's or a summary's own chat model
 /// (none: `None`).
 pub fn actual_usd(usage: &Usage) -> Option<f64> {
     match Provider::from_stored(&usage.provider) {
@@ -322,6 +349,7 @@ impl ReviewJson {
             second_look: usage.as_ref().and_then(crate::pipeline::second_look),
             models: usage.as_ref().and_then(crate::pipeline::usage_combination),
             rules: review.as_ref().and_then(|r| r.rules.as_ref()).and_then(ReviewRules::line),
+            change_summary: review.iter().filter(|_| full).find_map(|r| r.change_summary.as_ref().map(ChangeSummaryJson::of)),
             held_back: review.iter().filter(|_| full).flat_map(|r| &r.held_back).map(|h| HeldJson { finding_id: h.finding_id.clone(), why: h.reason.why(), posted_by_hand: h.posted_by_hand }).collect(),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
@@ -369,6 +397,8 @@ pub struct RulesChange {
     /// The merge check: absent: kept; `null`: off; else the severity it fails at.
     #[serde(deserialize_with = "given_or_null")]
     pub fail_check_at: Option<Option<String>>,
+    /// Whether each review adds a summary of the change (decision 0038).
+    pub summary: Option<bool>,
 }
 
 fn given_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -385,6 +415,7 @@ pub struct CheckedRules {
     pub ignore_paths: Option<Vec<String>>,
     pub min_severity: Option<Option<Severity>>,
     pub fail_check_at: Option<Option<Severity>>,
+    pub summary: Option<bool>,
 }
 
 /// The rules given, checked whole before anything is written. Each error
@@ -416,9 +447,10 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
         ignore_paths: list(&c.ignore_paths, globs::Kind::Path, "path to ignore")?,
         min_severity,
         fail_check_at,
+        summary: c.summary,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary.".into());
     }
     Ok(checked)
 }
@@ -1005,6 +1037,8 @@ pub fn check_concurrency(new: &NewSettings) -> Result<i32, String> {
 /// The longest summary and comment a person may post.
 pub const MAX_EDITED_BODY: usize = 60_000;
 pub const MAX_EDITED_COMMENT: usize = 10_000;
+/// And the longest summary of the change.
+pub const MAX_EDITED_SECTION: usize = crate::pipeline::MAX_SECTION_CHARS;
 
 /// What `POST /api/reviews/{id}/post` may take: the draft as a person
 /// edited it. Absent, the draft is posted as it is.
@@ -1014,6 +1048,10 @@ pub struct PostEdit {
     pub body: Option<String>,
     /// When given, only these comments are posted, with this text.
     pub comments: Option<Vec<EditedComment>>,
+    /// The text of the summary of the change: absent: as drafted; `null`
+    /// or blank: left out; else a person's own text in its place.
+    #[serde(default, deserialize_with = "given_or_null")]
+    pub change_summary: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1064,6 +1102,17 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
         kept.sort_by_key(|c: &DraftComment| offered.iter().position(|d| d.finding_id == c.finding_id));
         draft.held_back.retain(|h: &HeldComment| !kept.iter().any(|c| c.finding_id == h.comment.finding_id));
         draft.comments = kept;
+    }
+    if let Some(text) = edit.change_summary {
+        let text = text.filter(|t| !t.trim().is_empty());
+        if text.as_ref().is_some_and(|t| t.chars().count() > MAX_EDITED_SECTION) {
+            return Err(format!("The summary of the change is longer than {MAX_EDITED_SECTION} characters."));
+        }
+        draft.change_summary = match (draft.change_summary, text) {
+            (Some(s), Some(text)) => Some(Section { text, ..s }),
+            (None, Some(_)) => return Err("This review has no summary of the change to replace.".into()),
+            (_, None) => None,
+        };
     }
     if any_held {
         draft.body = with_held_back(&draft.body, &draft.held_back);
@@ -1304,7 +1353,7 @@ mod tests {
         assert!(change(serde_json::json!({"review": null})).is_ok());
         assert!(saved_jobs(&serde_json::json!({"review": null, "check": {"provider": "chat"}})).unwrap().len() == 1);
         assert!(saved_jobs(&serde_json::json!([{"review": {}}, null])).is_err());
-        assert!(names_every_job(&serde_json::json!({"review": null, "check": null})) && !names_every_job(&serde_json::json!({"review": null})));
+        assert!(names_every_job(&serde_json::json!({"review": null, "check": null, "summary": null})) && !names_every_job(&serde_json::json!({"review": null, "check": null})));
     }
 
     #[test]
@@ -1318,13 +1367,14 @@ mod tests {
         assert_eq!(check_job_models(&serde_json::json!({"check": null}), &s, &all).unwrap().as_json(), serde_json::json!({"check": null}));
         let e = |v: serde_json::Value| check_job_models(&v, &s, &all).unwrap_err();
         assert!(e(serde_json::json!({"review": {"provider": "api", "api_key": "sk-x"}})).starts_with("Keys are never stored: set the review job's key in the server's environment (REVIEWER_REVIEW_API_KEY)"));
-        assert!(e(serde_json::json!({"summary": {"provider": "api"}})).starts_with("There is no job \"summary\""));
+        assert!(e(serde_json::json!({"digest": {"provider": "api"}})).starts_with("There is no job \"digest\""));
         assert!(e(serde_json::json!({"review": {"provider": "decision"}})).contains("cannot write findings"));
         assert!(e(serde_json::json!({"check": {"provider": "api", "base_url": "http://example.com/v1"}})).contains("must be https"));
         assert!(check_job_models(&serde_json::json!({"review": {"provider": "claude-cli"}}), &s, &|_| false).unwrap_err().contains("needs Claude Code installed"));
         // As stored, read back; a job this build does not know is left out.
-        let saved = saved_jobs(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "summary": {"provider": "api"}})).unwrap();
+        let saved = saved_jobs(&serde_json::json!({"review": {"provider": "claude-cli", "model": "sonnet"}, "digest": {"provider": "api"}})).unwrap();
         assert_eq!(saved.len(), 1);
+        assert_eq!(e(serde_json::json!({"summary": {"provider": "decision"}})), "The decision model answers yes or no and cannot write a summary: the summary job takes chat, api, claude-cli, opencode-cli.");
         assert_eq!(saved[&Job::Review].model.as_deref(), Some("sonnet"));
     }
 
@@ -1556,6 +1606,7 @@ mod tests {
             learnings: None,
             rules: None,
             held_back: Vec::new(),
+            change_summary: None,
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();
@@ -1679,7 +1730,7 @@ mod tests {
     fn draft() -> Draft {
         use crate::pipeline::DraftComment;
         let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}") };
-        Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![], held_back: vec![] }
+        Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![], held_back: vec![], change_summary: None }
     }
 
     fn edited(id: &str, body: &str) -> EditedComment {
@@ -1694,7 +1745,7 @@ mod tests {
         let (dismissed, below) = (|| HeldBack::Dismissed { learning: "l".into() }, || HeldBack::BelowSeverity { minimum: Severity::Major });
         d.held_back = vec![held("f-3", 1, dismissed()), held("f-4", 2, below()), held("f-5", 3, dismissed()), held("f-6", 4, below())];
         d.body = format!("Summary.\n\n{}\n", held_back_line(&d.held_back));
-        let tick = |ids: &[&str], body: Option<String>| apply_edit(d.clone(), Some(PostEdit { body, comments: Some(ids.iter().map(|id| edited(id, "post it")).collect()) })).unwrap();
+        let tick = |ids: &[&str], body: Option<String>| apply_edit(d.clone(), Some(PostEdit { body, comments: Some(ids.iter().map(|id| edited(id, "post it")).collect()), ..PostEdit::default() })).unwrap();
         // One of each, with the number changed by hand too.
         let got = tick(&["f-1", "f-3", "f-4"], Some(d.body.replace("4 findings", "9 findings")));
         assert_eq!(got.comments.iter().map(|c| (c.finding_id.as_str(), c.line)).collect::<Vec<_>>(), [("f-1", 7), ("f-3", 1), ("f-4", 2)]);
@@ -1708,22 +1759,22 @@ mod tests {
     #[test]
     fn an_edited_draft_posts_only_the_comments_kept_with_their_stored_lines() {
         assert_eq!(apply_edit(draft(), None).unwrap(), draft());
-        let d = apply_edit(draft(), Some(PostEdit { body: Some("My summary, @ann".into()), comments: Some(vec![edited("f-1", "My words"), edited("f-2", "Also mine")]) })).unwrap();
+        let d = apply_edit(draft(), Some(PostEdit { body: Some("My summary, @ann".into()), comments: Some(vec![edited("f-1", "My words"), edited("f-2", "Also mine")]), ..PostEdit::default() })).unwrap();
         assert_eq!(d.body, "My summary, @ann");
         let got: Vec<(&str, u32, &str)> = d.comments.iter().map(|c| (c.finding_id.as_str(), c.line, c.body.as_str())).collect();
         assert_eq!(got, [("f-2", 3, "Also mine"), ("f-1", 7, "My words")]);
         // Leaving one out posts the rest; leaving the body out keeps the draft's.
-        let d = apply_edit(draft(), Some(PostEdit { body: None, comments: Some(vec![edited("f-1", "x")]) })).unwrap();
+        let d = apply_edit(draft(), Some(PostEdit { body: None, comments: Some(vec![edited("f-1", "x")]), ..PostEdit::default() })).unwrap();
         assert_eq!((d.body.as_str(), d.comments.len(), d.comments[0].line), ("Drafted summary.", 1, 7));
-        let d = apply_edit(draft(), Some(PostEdit { body: None, comments: Some(vec![]) })).unwrap();
+        let d = apply_edit(draft(), Some(PostEdit { body: None, comments: Some(vec![]), ..PostEdit::default() })).unwrap();
         assert!(d.comments.is_empty());
         for (edit, says) in [
-            (PostEdit { body: Some("  ".into()), comments: None }, "summary is empty"),
-            (PostEdit { body: Some("x".repeat(MAX_EDITED_BODY + 1)), comments: None }, "longer than 60000"),
-            (PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]) }, "no comment for \"f-9\""),
-            (PostEdit { body: None, comments: Some(vec![edited("f-2", " \n")]) }, "comment on app/page.tsx:3 (f-2) is empty"),
-            (PostEdit { body: None, comments: Some(vec![edited("f-2", &"x".repeat(MAX_EDITED_COMMENT + 1))]) }, "longer than 10000"),
-            (PostEdit { body: None, comments: Some(vec![edited("f-2", "a"), edited("f-2", "b")]) }, "given twice"),
+            (PostEdit { body: Some("  ".into()), comments: None, ..PostEdit::default() }, "summary is empty"),
+            (PostEdit { body: Some("x".repeat(MAX_EDITED_BODY + 1)), comments: None, ..PostEdit::default() }, "longer than 60000"),
+            (PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]), ..PostEdit::default() }, "no comment for \"f-9\""),
+            (PostEdit { body: None, comments: Some(vec![edited("f-2", " \n")]), ..PostEdit::default() }, "comment on app/page.tsx:3 (f-2) is empty"),
+            (PostEdit { body: None, comments: Some(vec![edited("f-2", &"x".repeat(MAX_EDITED_COMMENT + 1))]), ..PostEdit::default() }, "longer than 10000"),
+            (PostEdit { body: None, comments: Some(vec![edited("f-2", "a"), edited("f-2", "b")]), ..PostEdit::default() }, "given twice"),
         ] {
             let e = apply_edit(draft(), Some(edit)).unwrap_err();
             assert!(e.contains(says), "{e}");
@@ -1904,6 +1955,7 @@ mod tests {
         assert_eq!(rules(serde_json::json!({"min_severity": null})).unwrap().min_severity, Some(None));
         assert_eq!(rules(serde_json::json!({"fail_check_at": "minor"})).unwrap(), CheckedRules { fail_check_at: Some(Some(Severity::Minor)), ..CheckedRules::default() });
         assert_eq!(rules(serde_json::json!({"fail_check_at": null})).unwrap().fail_check_at, Some(None));
+        assert_eq!(rules(serde_json::json!({"summary": true})).unwrap(), CheckedRules { summary: Some(true), ..CheckedRules::default() });
         let pass = |r: &str| check_pass(&NewPass { reason: Some(r.into()) });
         assert_eq!(pass(" a false\nalarm ").unwrap(), "a false alarm");
         assert!(pass(" . ").is_err() && check_pass(&NewPass::default()).is_err() && pass(&"x".repeat(301)).is_err());
@@ -1981,7 +2033,7 @@ mod tests {
         // Ticked in the preview: the page sends the drafted summary and the comments.
         let drafted = crate::pipeline::draft(&review);
         assert!(drafted.body.contains("Held back, not posted here: 2 findings"));
-        let edit = PostEdit { body: Some(drafted.body.clone()), comments: Some(vec![edited("f-1", "one"), edited("f-2", "two")]) };
+        let edit = PostEdit { body: Some(drafted.body.clone()), comments: Some(vec![edited("f-1", "one"), edited("f-2", "two")]), ..PostEdit::default() };
         let sent = apply_edit(drafted, Some(edit)).unwrap();
         assert_eq!(sent.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-1", "f-2"]);
         assert!(sent.body.contains("Held back, not posted here: 1 finding (1 trivial") && !sent.body.contains("2 findings ("), "{}", sent.body);
@@ -2010,6 +2062,22 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_of_the_change_is_posted_as_drafted_changed_or_left_out() {
+        let d = Draft { change_summary: Some(Section { title: "Summary of the change".into(), text: "Adds search.".into() }), ..draft() };
+        let edit = |v: serde_json::Value| apply_edit(d.clone(), Some(serde_json::from_value(v).unwrap()));
+        let text = |v| edit(v).unwrap().change_summary.map(|s| s.text);
+        assert_eq!(text(serde_json::json!({"body": "x"})).as_deref(), Some("Adds search."));
+        assert_eq!(text(serde_json::json!({"change_summary": "Mine."})).as_deref(), Some("Mine."));
+        for out in [serde_json::json!(null), serde_json::json!("  ")] {
+            assert_eq!(text(serde_json::json!({ "change_summary": out })), None);
+        }
+        assert!(edit(serde_json::json!({"change_summary": "x".repeat(MAX_EDITED_SECTION + 1)})).unwrap_err().contains("longer than 4000"));
+        let none = apply_edit(draft(), Some(PostEdit { change_summary: Some(Some("Mine.".into())), ..PostEdit::default() }));
+        assert_eq!(none.unwrap_err(), "This review has no summary of the change to replace.");
+        assert!(apply_edit(draft(), Some(PostEdit { change_summary: Some(None), ..PostEdit::default() })).is_ok());
+    }
+
+    #[test]
     fn a_held_back_comment_ticked_by_hand_is_posted_and_the_summary_counts_the_others() {
         use crate::shared::types::HeldBack;
         let mut d = draft();
@@ -2022,16 +2090,16 @@ mod tests {
         // Posted as drafted: they stay out.
         assert_eq!(apply_edit(d.clone(), None).unwrap(), d);
         // Ticked: posted with its stored line, after the draft's own; the sentence counts the other.
-        let got = apply_edit(d.clone(), Some(PostEdit { body: None, comments: Some(vec![edited("f-4", "Mine"), edited("f-1", "x")]) })).unwrap();
+        let got = apply_edit(d.clone(), Some(PostEdit { body: None, comments: Some(vec![edited("f-4", "Mine"), edited("f-1", "x")]), ..PostEdit::default() })).unwrap();
         assert_eq!(got.comments.iter().map(|c| (c.finding_id.as_str(), c.path.as_str(), c.line, c.body.as_str())).collect::<Vec<_>>(), [("f-1", "app/page.tsx", 7, "x"), ("f-4", "b.ts", 9, "Mine")]);
         assert_eq!(got.body, format!("Top.\n\n{}\n\nEnd.", held_back_line(&d.held_back[..1])));
         // Both ticked: no sentence left. A summary of the person's own words is not touched.
         let both = Some(vec![edited("f-3", "a"), edited("f-4", "b")]);
-        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: None, comments: both.clone() })).unwrap().body, "Top.\n\n\n\nEnd.");
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: None, comments: both.clone(), ..PostEdit::default() })).unwrap().body, "Top.\n\n\n\nEnd.");
         let own = "Held back, not posted here: my words.";
-        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(own.into()), comments: both })).unwrap().body, own);
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(own.into()), comments: both, ..PostEdit::default() })).unwrap().body, own);
         // What the page sends: the summary always, and the comments ticked.
-        let page = |body: String, ids: &[&str]| apply_edit(d.clone(), Some(PostEdit { body: Some(body), comments: Some(ids.iter().map(|i| edited(i, "x")).collect()) })).unwrap();
+        let page = |body: String, ids: &[&str]| apply_edit(d.clone(), Some(PostEdit { body: Some(body), comments: Some(ids.iter().map(|i| edited(i, "x")).collect()), ..PostEdit::default() })).unwrap();
         let one_left = held_back_line(&d.held_back[..1]);
         assert_eq!(page(d.body.clone(), &["f-1", "f-4"]).body, format!("Top.\n\n{one_left}\n\nEnd."));
         assert_eq!(page(d.body.clone(), &["f-1"]).body, d.body);
@@ -2039,8 +2107,8 @@ mod tests {
         assert_eq!(page(d.body.replace("Top.", "Hello!"), &["f-4"]).body, format!("Hello!\n\n{one_left}\n\nEnd."));
         let wrong = d.body.replace("2 findings", "7 findings");
         assert_eq!(page(wrong.clone(), &["f-1"]).body, d.body);
-        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(wrong), comments: None })).unwrap().body, d.body);
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(wrong), comments: None, ..PostEdit::default() })).unwrap().body, d.body);
         // An unknown id is still refused.
-        assert!(apply_edit(d, Some(PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]) })).is_err());
+        assert!(apply_edit(d, Some(PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]), ..PostEdit::default() })).is_err());
     }
 }

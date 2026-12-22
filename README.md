@@ -118,10 +118,11 @@ you ask for a review  (a checkout + base, a pasted diff, or a pull request; opti
                                  model]
     Learnings  match_learnings  [decision    a pull request: the kinds its team dismissed held back
                                  model]
+    Summary    summarize_changes [AI model]  beside 3 and 4, when switched on: what the change does
  5. Report     report                        the review as JSON, Markdown and on the page
 ```
 
-Only stages 3 and 4, and the comparison with learnings, call a model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
+Only stages 3 and 4, the comparison with learnings and the summary call a model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
 
 ### The second look
 
@@ -130,6 +131,14 @@ Only stages 3 and 4, and the comparison with learnings, call a model, and only a
 ### Learning from dismissals
 
 On a finding of a pull request's review, **Don't flag this here** stores a *learning* for that repository, with a reason and the paths it applies to if you like. Later reviews of the repository compare each new finding with them (a yes/no question to the decision model for each one that is alike, at most five) and hold the same kind back: it stays in the review, labelled and linked, is not posted, and the summary says how many were held back. A critical finding, a secret and a known vulnerability are never held back. The Learnings page lists them with how often each was applied; edit, switch off or remove one there. **There is no sign-in: anyone who can reach the server can silence findings this way** (decision 0035).
+
+### A summary of the change
+
+Off by default. Switch on **Add a summary of the change** under a repository's Review rules, or give the CLI `--summary`, and each review also says what the change does: two to four sentences and a short line per file or group of files, in the order to read them. It is at the top of the review and of the report, and a folded section of the review posted to the pull request; the preview lets you change it or leave it out. It never touches the pull request's own description.
+
+It is one more model call per review, made beside the review, on the review's model unless you give it another (**Settings, Models per job**, or `REVIEWER_SUMMARY_PROVIDER`, `_MODEL`, `_EFFORT`, `_BASE_URL` and `_API_KEY`). A large change is summarised from its most changed files, and the summary says which files it did not see. A follow-up summarises only its new commits, and none under 10 changed lines. If the call fails, the review is complete all the same and says why there is no summary.
+
+It is a model's text from the diff: it describes, and is told never to call a change safe, tested or good. Nothing checks it, and no finding, status or merge check depends on it.
 
 ## Context beyond the diff
 
@@ -163,6 +172,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open pull requests, newest first, drafts marked. | no |
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
+| [`summarize_changes`](src/tools/summarize_changes/README.md) | Say what a change does, in a few sentences and a line per file. | yes, once, when switched on |
 | [`match_learnings`](src/tools/match_learnings/README.md) | Say which findings are the same kind as one the repository's team dismissed. | yes, the decision model |
 | [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented; the calibration points of its findings. | no |
 | [`calibrate_checks`](src/tools/calibrate_checks/README.md) | Say what a pair of decision lines does to labelled findings, and which pair to use. | no |
@@ -173,7 +183,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
 | `src/shared/` | Plain data, running git, GitHub, the sources of known vulnerabilities, a repository's files and its index. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The eighteen tools. | [src/tools](src/tools/README.md) |
+| `src/tools/` | The nineteen tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |

@@ -1,0 +1,290 @@
+//! The summary of the change within a run (backlog B-16, decision 0038):
+//! what it is given (the redacted change, a follow-up's new commits only),
+//! and the one call made beside the review. However it goes, the review is
+//! as it would be without it. Whether one is wanted, and on which model, is
+//! the pipeline's.
+
+use crate::platform::prompts::Prompts;
+use crate::platform::provider::ChatModel;
+use crate::platform::usage::{ChatUsage, Usage};
+use crate::shared::change_summary::ChangeSummary;
+use crate::shared::globs::Globs;
+use crate::shared::types::{DiffFile, LineKind};
+use crate::tools::scan_secrets;
+use crate::tools::summarize_changes::{self, Shown, BUDGET_CHARS};
+use anyhow::{anyhow, Result};
+use std::thread::{Scope, ScopedJoinHandle};
+
+/// The tool's name in the usage.
+pub(crate) const TOOL: &str = "summarize-changes";
+
+/// New commits that add and remove fewer lines than this get no summary:
+/// reading them takes less time than reading about them.
+pub const TRIVIAL_LINES: usize = 10;
+
+/// What the summary is written from.
+pub(crate) struct Input {
+    shown: Shown,
+    /// The earlier head, for a follow-up's new commits.
+    since: Option<String>,
+}
+
+impl Input {
+    /// `files` as `scan_secrets` left them: the added lines redacted. The
+    /// removed and unchanged lines are redacted here as well, so that a key
+    /// a change takes out is not sent to be summarised.
+    pub(crate) fn new(files: &[DiffFile], ignore: &Globs, since: Option<&str>) -> Input {
+        let mut files = files.to_vec();
+        for h in files.iter_mut().flat_map(|f| &mut f.hunks) {
+            scan_secrets::redact_lines(std::slice::from_mut(&mut h.header));
+            for l in h.lines.iter_mut().filter(|l| l.kind != LineKind::Added) {
+                scan_secrets::redact_lines(std::slice::from_mut(&mut l.text));
+            }
+        }
+        Input { shown: summarize_changes::choose(&files, ignore, BUDGET_CHARS), since: since.map(str::to_owned) }
+    }
+
+    /// Why no model is asked at all, if none is.
+    fn nothing_to_ask(&self) -> Option<String> {
+        if let Some(why) = self.shown.nothing {
+            return Some(why.into());
+        }
+        let n = self.shown.changed_lines;
+        (self.since.is_some() && n < TRIVIAL_LINES).then(|| format!("they change {n} {}, which are quicker to read than a summary", if n == 1 { "line" } else { "lines" }))
+    }
+
+    /// The one request, exactly as sent; `None` when none is.
+    pub(crate) fn request(&self, prompts: &Prompts) -> Option<(String, String)> {
+        self.nothing_to_ask().is_none().then(|| summarize_changes::request(prompts, &self.shown))
+    }
+
+    /// The one call.
+    pub(crate) fn ask(&self, llm: &dyn ChatModel, prompts: &Prompts, used: &mut ChatUsage) -> Result<ChangeSummary> {
+        summarize_changes::summarize(llm, prompts, &self.shown, used)
+    }
+
+    /// The characters of that request, for the estimate.
+    pub(crate) fn request_chars(&self, prompts: &Prompts) -> Option<usize> {
+        self.request(prompts).map(|(system, user)| system.len() + user.len())
+    }
+}
+
+/// The summary while it is being written.
+pub(crate) struct Running<'s> {
+    since: Option<String>,
+    call: Call<'s>,
+}
+
+enum Call<'s> {
+    /// Known without a call.
+    Settled(Box<ChangeSummary>),
+    Asked(ScopedJoinHandle<'s, (Result<ChangeSummary>, ChatUsage)>),
+}
+
+impl<'s> Running<'s> {
+    /// Starts the call on a thread of its own, unless there is nothing to
+    /// ask or the model set for it cannot be used (`problem`).
+    pub(crate) fn start<'e>(scope: &'s Scope<'s, 'e>, input: Input, problem: Option<String>, llm: &'s dyn ChatModel, prompts: &'s Prompts) -> Running<'s> {
+        let since = input.since.clone();
+        let settled = |s| Running { since: since.clone(), call: Call::Settled(Box::new(s)) };
+        if let Some(why) = input.nothing_to_ask() {
+            return settled(ChangeSummary::none(&why, since.clone()));
+        }
+        if let Some(problem) = problem {
+            eprintln!("  no summary of the change: {problem}");
+            return settled(ChangeSummary::failed("the model set for it cannot be used", problem, since.clone()));
+        }
+        let handle = scope.spawn(move || {
+            let mut used = ChatUsage::default();
+            let r = input.ask(llm, prompts, &mut used);
+            (r, used)
+        });
+        Running { since, call: Call::Asked(handle) }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        match &self.call {
+            Call::Settled(_) => true,
+            Call::Asked(h) => h.is_finished(),
+        }
+    }
+
+    /// Waits for it, counts what it used, and answers the summary or why
+    /// there is none.
+    pub(crate) fn finish(self, usage: &mut Usage) -> ChangeSummary {
+        let (result, used) = match self.call {
+            Call::Settled(s) => return *s,
+            Call::Asked(h) => h.join().unwrap_or_else(|_| (Err(anyhow!("the summary's thread panicked")), ChatUsage::default())),
+        };
+        usage.tool(TOOL).add(&used);
+        match result {
+            Ok(s) => ChangeSummary { since: self.since, ..s },
+            Err(e) => {
+                eprintln!("  the change could not be summarised: {e:#}");
+                let detail = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();
+                ChangeSummary::failed("the model gave no usable answer", detail, self.since)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::jobs::Globals;
+    use super::super::tests::config;
+    use super::super::{apply_jobs, estimate, run_with_models, summary_problem, Config, Job, JobChoice, JobSettings, KeySources, Models, Request, Source, Stage};
+    use super::*;
+    use crate::platform::provider::{ChatReply, Provider};
+    use crate::platform::usage::TokenUsage;
+    use crate::shared::types::{ReviewRules, Status};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const DIFF: &str = "diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,3 @@
+ fn main() {
+-    old();
++    new();
++    more();
+ }
+";
+    const SUMMARY: &str = r#"{"overview": "Calls new and more.", "files": [{"files": ["a.rs"], "what": "Swaps a call."}]}"#;
+
+    /// The chat model of both jobs. The summary's call waits for the
+    /// review's and the other way round, so one after the other would time
+    /// out. `None`: that job's calls fail.
+    struct Both {
+        summary: Option<&'static str>,
+        review: Option<&'static str>,
+        seen: Mutex<Vec<bool>>,
+    }
+    impl ChatModel for Both {
+        fn complete_json(&self, _: &str, user: &str) -> Result<ChatReply> {
+            let mine = user.contains("<files>");
+            self.seen.lock().unwrap().push(mine);
+            let until = Instant::now() + Duration::from_secs(10);
+            while self.summary.is_some() && !self.seen.lock().unwrap().contains(&!mine) {
+                assert!(Instant::now() < until, "the two calls did not run side by side");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let content = if mine { self.summary } else { self.review }.ok_or_else(|| anyhow!("HTTP 500 at <b>host</b>"))?;
+            Ok(ChatReply { content: Some(content.into()), usage: Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 100 }), cost_usd: None })
+        }
+    }
+    fn both(summary: Option<&'static str>, review: Option<&'static str>) -> Both {
+        Both { summary, review, seen: Mutex::new(Vec::new()) }
+    }
+    fn request() -> Request {
+        Request { source: Source::Diff { text: DIFF.into(), folder: None }, guidelines: None, checks: true }
+    }
+    fn asked(llm: &Both) -> usize {
+        llm.seen.lock().unwrap().iter().filter(|mine| **mine).count()
+    }
+
+    #[test]
+    fn it_runs_beside_the_review_once_and_is_counted_and_only_when_switched_on() {
+        let on = Config { rules: Some(ReviewRules { summary: true, ..ReviewRules::default() }), ..config() };
+        let llm = both(Some(SUMMARY), Some(r#"{"findings": []}"#));
+        let done = run_with_models(&request(), &on, Models::new(&llm, None), &on.github(), &mut |_| {}, &|_| {}).unwrap();
+        let s = done.review.change_summary.unwrap();
+        assert_eq!((s.overview.as_str(), s.title().as_str(), s.not_described.len()), ("Calls new and more.", "Summary of the change", 0));
+        assert_eq!((done.review.status, asked(&llm)), (Status::Complete, 1));
+        assert_eq!((done.usage.by_tool[TOOL].calls, done.usage.total().calls), (1, 2));
+        assert!((done.usage.billed_for(TOOL).unwrap() - 0.0012).abs() < 1e-12);
+        assert!(done.review.rules.unwrap().line().unwrap().contains("a summary of the change added"));
+        // Off, and off with rules that do not ask for it: no call.
+        for off in [config(), Config { rules: Some(ReviewRules::default()), ..config() }] {
+            let llm = both(None, Some(r#"{"findings": []}"#));
+            let done = run_with_models(&request(), &off, Models::new(&llm, None), &off.github(), &mut |_| {}, &|_| {}).unwrap();
+            assert_eq!((done.review.change_summary, asked(&llm), done.usage.by_tool.contains_key(TOOL)), (None, 0, false));
+        }
+    }
+
+    #[test]
+    fn one_that_fails_leaves_the_review_complete_and_says_so_and_a_failed_review_counts_it() {
+        let on = Config { summary: true, ..config() };
+        for (reply, calls) in [(None, 0), (Some("no"), 1)] {
+            let llm = both(reply, Some(r#"{"findings": []}"#));
+            let done = run_with_models(&request(), &on, Models::new(&llm, None), &on.github(), &mut |_| {}, &|_| {}).unwrap();
+            let s = done.review.change_summary.as_ref().unwrap();
+            assert_eq!((done.review.status, asked(&llm), done.usage.by_tool[TOOL].calls), (Status::Complete, 1, calls));
+            assert_eq!((s.failed, s.no_summary().unwrap().as_str()), (true, "No summary of the change: the model gave no usable answer."));
+            // Why in detail is for the review, not for the pull request.
+            let post = super::super::draft(&done.review);
+            assert!(post.body.contains("No summary of the change: the model gave no usable answer.") && post.change_summary.is_none() && !post.body.contains("HTTP 500"));
+            assert_eq!(super::super::report_markdown(&done.review, None).contains("(HTTP 500 at &lt;b>host&lt;/b>)"), reply.is_none());
+        }
+        // The review's own calls fail: it ends as it would without a summary.
+        let llm = both(Some(SUMMARY), None);
+        let done = run_with_models(&request(), &on, Models::new(&llm, None), &on.github(), &mut |_| {}, &|_| {});
+        let usage = match done {
+            Ok(done) => {
+                assert_eq!(done.review.status, Status::Incomplete);
+                done.usage
+            }
+            Err(f) => *f.usage,
+        };
+        assert_eq!(usage.by_tool[TOOL].calls, 1);
+    }
+
+    #[test]
+    fn a_model_that_cannot_be_used_is_said_and_nothing_is_asked() {
+        let job = JobChoice::new(Some("api".into()), None, None, Some("http://127.0.0.1:9/v1".into()));
+        let keys = KeySources { novita_key: Some("n".into()), ..KeySources::default() };
+        let mut on = Config { summary: true, jobs: JobSettings { globals: Globals::default(), env: [(Job::Summary, job)].into(), keys, ..JobSettings::default() }, ..config() };
+        apply_jobs(&mut on, true).unwrap();
+        assert!(summary_problem(&on).unwrap().contains("REVIEWER_SUMMARY_API_KEY"));
+        let llm = both(None, Some(r#"{"findings": []}"#));
+        let done = run_with_models(&request(), &on, Models::new(&llm, None), &on.github(), &mut |_| {}, &|_| {}).unwrap();
+        let s = done.review.change_summary.unwrap();
+        assert_eq!((asked(&llm), done.review.status, s.no_summary().unwrap().as_str()), (0, Status::Complete, "No summary of the change: the model set for it cannot be used."));
+        assert!(!done.usage.jobs.contains_key("summary") && done.usage.jobs.contains_key("review"));
+        assert!(estimate(&request(), &on).unwrap().0.summary.is_none());
+    }
+
+    #[test]
+    fn its_own_model_is_asked_and_priced_apart_and_the_estimate_counts_it() {
+        let job = JobChoice::new(Some("api".into()), Some("s".into()), None, None);
+        let keys = KeySources { novita_key: Some("n".into()), ..KeySources::default() };
+        let globals = Globals { provider: Some(Provider::ClaudeCli), llm_url: Some("http://127.0.0.1:9/v1".into()), ..Globals::default() };
+        let keys = KeySources { api_key: Some("k".into()), ..keys };
+        let mut on = Config { summary: true, jobs: JobSettings { globals, env: [(Job::Summary, job)].into(), keys, ..JobSettings::default() }, ..config() };
+        apply_jobs(&mut on, true).unwrap();
+        let (review, own) = (both(None, Some(r#"{"findings": []}"#)), Mutex::new(0));
+        struct Own<'a>(&'a Mutex<u32>);
+        impl ChatModel for Own<'_> {
+            fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+                *self.0.lock().unwrap() += 1;
+                Ok(ChatReply { content: Some(SUMMARY.into()), usage: Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 100 }), cost_usd: None })
+            }
+        }
+        let own_model = Own(&own);
+        let mut stages = Vec::new();
+        let done = run_with_models(&request(), &on, Models { summary_chat: Some(&own_model), ..Models::new(&review, None) }, &on.github(), &mut |s| stages.push(s), &|_| {}).unwrap();
+        assert_eq!((asked(&review), *own.lock().unwrap()), (0, 1));
+        // The review on a login, the summary billed: only that is a charge.
+        assert!((done.usage.other_billed_usd.unwrap() - 0.0012).abs() < 1e-12 && done.usage.cost_usd.is_none());
+        assert_eq!(super::super::billed_apart(&done.usage, 4), ["the summary's own chat model: $0.0012"]);
+        assert_eq!(done.usage.jobs["summary"].line(), "api s (effort low) at 127.0.0.1:9");
+        assert_eq!(stages.iter().filter(|s| **s == Stage::Summary).count(), usize::from(done.usage.stages.contains_key("summary")));
+        let e = estimate(&request(), &on).unwrap().0;
+        assert!(e.summary.as_ref().unwrap().billed_usd.unwrap() > 0.0 && e.total_usd == 0.0 && !e.priced);
+        assert!(super::super::summary_estimate(&e, true).unwrap().contains("billed per call: about $"));
+        // And with it off, none.
+        assert!(estimate(&request(), &Config { summary: false, ..on }).unwrap().0.summary.is_none());
+    }
+
+    #[test]
+    fn a_trivial_follow_up_gets_none_and_a_first_review_of_the_same_size_does() {
+        let files = |n: usize| {
+            let lines: String = (0..n).map(|i| format!("+line {i}\n")).collect();
+            crate::tools::split_diff::parse(&format!("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,0 +1,{n} @@\n{lines}"))
+        };
+        let nine = Input::new(&files(TRIVIAL_LINES - 1), &Globs::none(), Some("0123456789"));
+        assert_eq!(nine.nothing_to_ask().unwrap(), "they change 9 lines, which are quicker to read than a summary");
+        assert!(Input::new(&files(TRIVIAL_LINES), &Globs::none(), Some("0123456789")).nothing_to_ask().is_none());
+        assert!(Input::new(&files(1), &Globs::none(), None).nothing_to_ask().is_none());
+    }
+}
