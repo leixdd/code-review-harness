@@ -1,3 +1,4 @@
+use super::section::{section, Section};
 use crate::shared::types::{owasp_counts, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity};
 use crate::shared::learnings::LearningsApplied;
 use crate::shared::merge_check;
@@ -32,6 +33,10 @@ pub struct Draft {
     /// how many there are (`held_back_line`).
     #[serde(default)]
     pub held_back: Vec<HeldComment>,
+    /// The summary of the change, when the review has one: a collapsed
+    /// section of the same review, put in as it is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_summary: Option<Section>,
 }
 
 /// A held-back finding's comment.
@@ -332,7 +337,7 @@ fn closed(text: &str) -> String {
 
 /// A path or a short value in a code span: no backtick or line break can
 /// end it early (and nothing in a code span mentions anyone).
-fn code(text: &str) -> String {
+pub(super) fn code(text: &str) -> String {
     format!("`{}`", text.replace(['`', '\n', '\r'], "'"))
 }
 
@@ -408,7 +413,7 @@ fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment
         body = body.chars().take(MAX_BODY_CHARS).collect::<String>() + "\n\n(The rest was cut: GitHub takes no longer summary.)\n";
     }
     footer(&mut body);
-    Draft { body, comments: Vec::new(), listed_in_body: Vec::new(), held_back }
+    Draft { body, comments: Vec::new(), listed_in_body: Vec::new(), held_back, change_summary: review.change_summary.as_ref().and_then(section) }
 }
 
 /// The review as one pull request review: a summary and a comment per
@@ -429,6 +434,11 @@ pub fn draft(review: &Review) -> Draft {
     let (inline, over) = kept.split_at(kept.len().min(MAX_INLINE));
 
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
+    // One that was asked for and could not be made is said, with why; new
+    // commits too few for one are not worth the author's time.
+    if let Some(line) = review.change_summary.as_ref().filter(|s| s.failed).and_then(|s| s.no_summary()) {
+        body.push_str(&format!("\n{}\n", neutralise(&line)));
+    }
     if let Some(u) = follow {
         body.push_str(&format!("\n{}\n", neutralise(&u.line(&review.findings))));
     }
@@ -518,6 +528,7 @@ pub fn draft(review: &Review) -> Draft {
         comments: inline.iter().map(|f| on_line(f)).collect(),
         listed_in_body: over.iter().map(|f| f.id.clone()).collect(),
         held_back,
+        change_summary: review.change_summary.as_ref().and_then(section),
     }
 }
 
@@ -557,6 +568,7 @@ mod tests {
             learnings: None,
             rules: None,
             held_back: Vec::new(),
+            change_summary: None,
         }
     }
 

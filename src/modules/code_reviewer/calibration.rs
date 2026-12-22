@@ -246,7 +246,7 @@ async fn run(state: Arc<ReviewerState>, id: Uuid, mut config: Config, _active: A
         }
     }
     let dir = state.eval_dir.clone();
-    config.cli.on_limits = Some(super::limits::sink(&state, Default::default()));
+    config.cli.on_limits = Some(super::limits::sink(&state, &config.model, Default::default()));
     let result = tokio::task::spawn_blocking(move || evaluate::evaluate(&dir, &[], &config, &|c| eprintln!("  calibration: {} done", c.name))).await;
     let (status, written) = match result {
         Ok(Ok(report)) if report.points.is_empty() => {

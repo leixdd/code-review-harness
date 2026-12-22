@@ -237,10 +237,10 @@ fn merge_window(name: &str, o: &Window, w: &Window, older_call: bool, now: DateT
     Window { used, read_at, resets_at: w.resets_at.or(o.resets_at), status: if older_call { o.status.max(w.status) } else { w.status.or(o.status) } }
 }
 
-type Take = dyn Fn(Reading, DateTime<Utc>) + Send + Sync;
+type Take = dyn Fn(Reading, DateTime<Utc>, Option<&str>) + Send + Sync;
 
-/// Where a command-line agent's readings go: called with each reading and
-/// when its call started, before the call returns.
+/// Where a command-line agent's readings go: called with each reading,
+/// when its call started and the model asked, before the call returns.
 #[derive(Clone)]
 pub struct LimitsSink(pub Arc<Take>);
 

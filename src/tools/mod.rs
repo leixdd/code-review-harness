@@ -27,10 +27,11 @@ pub mod scan_dependencies;
 pub mod scan_secrets;
 pub mod score_review;
 pub mod split_diff;
+pub mod summarize_changes;
 
 /// Every tool: its folder, what it works on and its descriptive name, as
 /// each declares them in its `mod.rs`; `docs/tools.md` lists the same.
-pub const TOOLS: [(&str, Material, &str); 18] = [
+pub const TOOLS: [(&str, Material, &str); 19] = [
     ("fetch_diff", fetch_diff::CATEGORY, fetch_diff::NAME),
     ("split_diff", split_diff::CATEGORY, split_diff::NAME),
     ("detect_stack", detect_stack::CATEGORY, detect_stack::NAME),
@@ -49,10 +50,11 @@ pub const TOOLS: [(&str, Material, &str); 18] = [
     ("read_context", read_context::CATEGORY, read_context::NAME),
     ("match_findings", match_findings::CATEGORY, match_findings::NAME),
     ("match_learnings", match_learnings::CATEGORY, match_learnings::NAME),
+    ("summarize_changes", summarize_changes::CATEGORY, summarize_changes::NAME),
 ];
 
 /// Every tool that talks to a model, in the order their files are read.
-pub static MODEL_TOOLS: [&Declaration; 3] = [&review_changes::DECLARATION, &check_finding::DECLARATION, &match_learnings::DECLARATION];
+pub static MODEL_TOOLS: [&Declaration; 4] = [&review_changes::DECLARATION, &check_finding::DECLARATION, &match_learnings::DECLARATION, &summarize_changes::DECLARATION];
 
 #[cfg(test)]
 mod tests {

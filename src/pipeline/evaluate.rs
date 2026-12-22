@@ -121,12 +121,14 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     let watch = Watch { inner: models.chat, never: &case.expect.never_sent, sent: Mutex::new(false) };
     let decisions = models.classifier.map(|inner| WatchDecisions { inner, never: &case.expect.never_sent, sent: &watch.sent });
     // An evaluation measures the reviewer, never what a team dismissed: a
-    // case names no repository, and the store is taken out all the same.
-    let config = &Config { learnings: None, ..config.clone() };
+    // case names no repository, and the store is taken out all the same. A
+    // summary changes no finding, so none is paid for here: its own cases
+    // are in `devtools/eval/summaries`.
+    let config = &Config { learnings: None, summary: false, ..config.clone() };
     let req = Request { source: Source::Diff { text: case.diff.clone(), folder: case.repo.clone() }, guidelines: None, checks: true };
     // The check job's own chat model sees the findings and their lines too.
     let check_watch = models.check_chat.map(|inner| Watch { inner, never: &case.expect.never_sent, sent: Mutex::new(false) });
-    let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier), check_chat: check_watch.as_ref().map(|w| w as &dyn ChatModel) };
+    let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier), check_chat: check_watch.as_ref().map(|w| w as &dyn ChatModel), summary_chat: None };
     let outcome = run_with_models(&req, config, watched, &config.github(), &mut |_| {}, &|_| {});
     let (score, findings, error, usage, fingerprint) = match outcome {
         Ok(done) => (score_review::score(&done.review, &case.expect), done.review.findings, None, done.usage, Some(done.prompts.fingerprint)),
@@ -161,7 +163,7 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
 pub fn evaluate_with(cases_dir: &Path, only: &[String], config: &Config, llm: &dyn ChatModel, on_case: &(dyn Fn(&CaseResult) + Sync)) -> Result<EvalReport> {
     let decision = classifier(config)?;
     let check = super::check_chat(config)?;
-    evaluate_with_models(cases_dir, only, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref() }, on_case)
+    evaluate_with_models(cases_dir, only, config, Models { chat: llm, classifier: decision.as_deref(), check_chat: check.as_deref(), summary_chat: None }, on_case)
 }
 
 /// The set with the models given (the seam the tests use, a fake
@@ -249,6 +251,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     learnings: None,
                     rules: None,
                     held_back: Vec::new(),
+                    change_summary: None,
                 };
                 score_review::score(&review, &case.expect)
             }
@@ -319,7 +322,7 @@ mod tests {
     use crate::tools::split_diff;
 
     fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: crate::pipeline::ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() }
     }
 
     fn write_case(dir: &Path, name: &str, diff: &str, expect: &str) {

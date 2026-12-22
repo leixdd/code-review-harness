@@ -209,13 +209,14 @@ pub async fn now(state: &ReviewerState) -> Now {
 
 /// Where a run's readings go: stored and published before the call that
 /// brought them returns, so the next review claimed sees them. `refused`
-/// is set when one says the call was refused for a limit. Called from the run's
+/// is set when a call on `model`, the review's, was refused for a limit (a
+/// summary on another model says nothing of why the review ended). Called from the run's
 /// threads, which are not the async runtime's; a write that fails or takes
 /// too long is logged and changes nothing for the review.
-pub fn sink(state: &Arc<ReviewerState>, refused: Arc<AtomicBool>) -> LimitsSink {
-    let (state, runtime) = (state.clone(), tokio::runtime::Handle::current());
-    LimitsSink(Arc::new(move |reading, asked| {
-        if reading.refused() {
+pub fn sink(state: &Arc<ReviewerState>, model: &str, refused: Arc<AtomicBool>) -> LimitsSink {
+    let (state, runtime, model) = (state.clone(), tokio::runtime::Handle::current(), model.trim().to_string());
+    LimitsSink(Arc::new(move |reading, asked, on| {
+        if reading.refused() && on.unwrap_or_default() == model {
             refused.store(true, Ordering::Relaxed);
         }
         let write = db::save_limits(&state.pool, Provider::ClaudeCli.name(), reading, asked, merge);

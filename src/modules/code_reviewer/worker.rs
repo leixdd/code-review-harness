@@ -173,7 +173,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // What the run's output says of the subscription's limits is stored
     // as it is read.
     let refused = Arc::new(AtomicBool::new(false));
-    config.cli.on_limits = Some(limits::sink(state, refused.clone()));
+    config.cli.on_limits = Some(limits::sink(state, &config.model, refused.clone()));
     let on_claude = config.provider == Provider::ClaudeCli;
     let mut result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();
@@ -298,16 +298,17 @@ fn after_refusal<E>(result: &Result<Ran, E>, until_known: bool) -> AfterRefusal 
     }
 }
 
-/// Whether a run ended with no file reviewed and nothing asked of the
-/// decision model (paid per call): there is nothing to lose in running it
-/// again. A review that got part of the way is kept as it is, incomplete.
+/// Whether a run ended with no file reviewed and nothing billed per call
+/// (the decision model, a summary on the API): there is nothing to lose in
+/// running it again, and nothing the costs would not show. A review that got part of the way is kept as it is, incomplete.
 fn nothing_done<E>(result: &Result<Ran, E>) -> bool {
     let (reviewed, usage) = match result {
         Ok(Ok(done)) => (!done.review.files_reviewed.is_empty(), &done.usage),
         Ok(Err(failure)) => (false, &*failure.usage),
         Err(_) => return false,
     };
-    !reviewed && usage.classifier_by_tool.is_empty()
+    let charges = pipeline::record::charges(Some(usage), true);
+    !reviewed && usage.classifier_by_tool.is_empty() && charges.billed_usd() == Some(0.0) && charges.given_up == 0
 }
 
 /// The run as a failure that says why, with what it used.
@@ -368,6 +369,19 @@ mod tests {
         assert!(nothing_done(&ended(&[], 0)) && nothing_done(&ended(&[], 1)) && nothing_done(&failed()));
         assert!(!nothing_done(&ended(&["a.js"], 0)));
         assert!(!nothing_done(&paid(ended(&[], 0))) && !nothing_done(&paid(failed())));
+        // A summary on the login is not billed: nothing lost. One on the API is, answered or given up.
+        let summary = |on: &str, given_up: u64| {
+            let mut usage = Usage { provider: "claude-cli".into(), ..Usage::default() };
+            let used = usage.tool("summarize-changes");
+            used.add_reply(Some(crate::platform::usage::TokenUsage { prompt_tokens: 1000, completion_tokens: 100 }));
+            used.given_up = given_up;
+            usage.on_login();
+            if on == "api" {
+                usage.price_tool("summarize-changes", crate::platform::usage::Prices { input_per_m: 0.3, output_per_m: 1.2, from: "settings".into() });
+            }
+            nothing_done(&Ok::<Ran, ()>(Err(pipeline::RunFailure { error: String::new(), usage: Box::new(usage), prompts: Box::default() })))
+        };
+        assert_eq!((summary("login", 0), summary("login", 1), summary("api", 0), summary("api", 1)), (true, true, false, false));
         // A run that stopped unexpectedly is reported, never run again.
         assert!(!nothing_done(&Err::<Ran, _>("panicked")));
     }

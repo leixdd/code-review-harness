@@ -1,6 +1,6 @@
 //! A model choice per job (backlog B-04, decision 0032). Each model job (the
-//! review of the batches, the second look at each finding; later a summary
-//! or a self-hosted decision endpoint, B-35) names its own provider, model,
+//! review of the batches, the second look at each finding, the summary of
+//! the change; later a self-hosted decision endpoint, B-35) names its own provider, model,
 //! effort and, where the provider is reached at one, base URL. Every value
 //! comes from, in the order it wins: the job's own flag or environment
 //! variable (`REVIEWER_REVIEW_MODEL`), the old global one (`REVIEWER_MODEL`,
@@ -143,16 +143,20 @@ pub enum Job {
     /// `check_finding`: the second look at each finding, on the decision
     /// model or a chat model.
     Check,
+    /// `summarize_changes`: a chat model writes the summary of the change,
+    /// where one was asked for.
+    Summary,
 }
 
 impl Job {
     /// Every job, in the order they are shown.
-    pub const ALL: [Job; 2] = [Job::Review, Job::Check];
+    pub const ALL: [Job; 3] = [Job::Review, Job::Check, Job::Summary];
 
     pub fn name(self) -> &'static str {
         match self {
             Job::Review => "review",
             Job::Check => "check",
+            Job::Summary => "summary",
         }
     }
 
@@ -166,15 +170,18 @@ impl Job {
         match self {
             Job::Review => "Reviews each batch of the diff and writes the findings (review_changes): a chat model.",
             Job::Check => "Takes the second look at each finding (check_finding): the decision model, or a chat model. auto is the decision model whenever there is a key for it, else the review's model; chat is the review's model.",
+            Job::Summary => "Writes the summary of the change, one call per review, only where a repository's review rules switch it on (summarize_changes): a chat model. chat is the review's model. The redacted diff is sent to it.",
         }
     }
 
     /// The providers the job takes. `auto` and `chat` are the second look's
-    /// old choices (`REVIEWER_CHECK_WITH`).
+    /// old choices (`REVIEWER_CHECK_WITH`); `chat`, the review's own model,
+    /// is the summary's too.
     pub fn providers(self) -> &'static [&'static str] {
         match self {
             Job::Review => &["api", "claude-cli", "opencode-cli"],
             Job::Check => &["auto", "decision", "chat", "api", "claude-cli", "opencode-cli"],
+            Job::Summary => &["chat", "api", "claude-cli", "opencode-cli"],
         }
     }
 
@@ -183,6 +190,15 @@ impl Job {
         match self {
             Job::Review => "api",
             Job::Check => "auto",
+            Job::Summary => "chat",
+        }
+    }
+
+    /// What the job's model writes, for a refusal.
+    fn writes(self) -> &'static str {
+        match self {
+            Job::Summary => "a summary",
+            _ => "findings",
         }
     }
 
@@ -404,6 +420,7 @@ impl JobSettings {
         let global = match job {
             Job::Review => self.globals.provider.map(|p| p.name().to_string()),
             Job::Check => self.globals.check_with.map(|c| c.name().to_string()),
+            Job::Summary => None,
         };
         first(&[(self.env_of(job).provider, Layer::Env), (global, Layer::Env), (self.saved_of(job).provider, Layer::Saved)], job.default_provider().to_string())
     }
@@ -487,7 +504,23 @@ impl JobSettings {
     pub fn resolve(&self) -> Result<Vec<JobModel>, String> {
         let review = self.resolve_one(Job::Review, None)?;
         let check = self.resolve_one(Job::Check, Some(&review))?;
-        Ok(vec![review, check])
+        let summary = self.resolve_summary(&review);
+        Ok(vec![review, check, summary])
+    }
+
+    /// The summary's job. Values that cannot be used are its `problem`,
+    /// not an error: they leave a review without a summary and never stop
+    /// it. A model, effort or base URL of its own beside `chat` would be
+    /// passed over in silence: that is a problem too.
+    fn resolve_summary(&self, review: &JobModel) -> JobModel {
+        let job = Job::Summary;
+        let with = |problem| JobModel { job, asked: self.asked(job), problem: Some(problem), ..review.clone() };
+        let env = self.env_of(job);
+        if self.asked(job).value == "chat" && (env.model.is_some() || env.effort.is_some() || env.base_url.is_some()) {
+            let p = job.env_prefix();
+            return with(format!("the summary job has a model, effort or base URL of its own, but its provider is chat, the review's model, which takes none: set {p}_PROVIDER to one of its own ({}), or leave the others unset", job.providers()[1..].join(", ")));
+        }
+        self.resolve_one(job, Some(review)).unwrap_or_else(with)
     }
 
     /// One job resolved; `review` is the review job, for the check's `chat`
@@ -503,7 +536,7 @@ impl JobSettings {
         };
         if !job.providers().contains(&asked.value.as_str()) {
             let why = if asked.value == "decision" {
-                format!("the decision model answers yes or no and cannot write findings: the {} job takes {}", job.name(), job.providers().join(", "))
+                format!("the decision model answers yes or no and cannot write {}: the {} job takes {}", job.writes(), job.name(), job.providers().join(", "))
             } else {
                 format!("unknown provider `{}` for the {} job: use one of {}", asked.value, job.name(), job.providers().join(", "))
             };
@@ -686,9 +719,10 @@ pub fn default_model_of(p: JobProvider) -> String {
 }
 
 /// The models of a run in one line, in job order: "review: api m (effort
-/// low) · check: decision d at api.novita.ai".
+/// low) · check: decision d at api.novita.ai"; the summary's only when it
+/// has one of its own that can run.
 pub fn combination(jobs: &[JobModel]) -> String {
-    jobs.iter().map(|j| format!("{}: {}", j.job.name(), j.used().line())).collect::<Vec<_>>().join(" · ")
+    jobs.iter().filter(|j| j.job != Job::Summary || (j.asked.value != "chat" && j.problem.is_none())).map(|j| format!("{}: {}", j.job.name(), j.used().line())).collect::<Vec<_>>().join(" · ")
 }
 
 impl JobSettings {
@@ -706,7 +740,7 @@ impl JobSettings {
         let asked = choice.provider.clone().ok_or_else(|| format!("Choose a provider for the {name} job ({}).", job.providers().join(", ")))?;
         if !job.providers().contains(&asked.as_str()) {
             return Err(if asked == "decision" {
-                format!("The decision model answers yes or no and cannot write findings: the {name} job takes {}.", job.providers().join(", "))
+                format!("The decision model answers yes or no and cannot write {}: the {name} job takes {}.", job.writes(), job.providers().join(", "))
             } else {
                 format!("Unknown provider \"{asked}\" for the {name} job: use one of {}.", job.providers().join(", "))
             });
@@ -901,5 +935,42 @@ mod tests {
         let ok = s.check_saved(Job::Check, &choice("api", Some("m"), Some("HIGH"), Some("https://api.novita.ai/openai/v1/")), &found).unwrap();
         assert_eq!((ok.effort.as_deref(), ok.base_url.as_deref()), (Some("high"), Some("https://api.novita.ai/openai/v1")));
         assert!(s.check_saved(Job::Check, &choice("decision", None, None, None), &found).is_ok());
+    }
+
+    #[test]
+    fn the_summary_follows_the_review_unless_it_has_its_own_and_never_stops_a_run() {
+        let summary = |s: &JobSettings| s.resolve().unwrap().pop().unwrap();
+        let n = ("NOVITA_API_KEY", "n");
+        let s = settings(Globals { provider: Some(Provider::ClaudeCli), model: Some("sonnet".into()), ..Globals::default() }, &[n]);
+        let m = summary(&s);
+        assert_eq!((m.job, m.asked.value.as_str(), m.provider.value, m.model.value.as_str(), m.problem.clone()), (Job::Summary, "chat", JobProvider::Chat(Provider::ClaudeCli), "sonnet", None));
+        // It is named in the one line only with a model of its own.
+        assert!(!combination(&s.resolve().unwrap()).contains("summary"));
+        // Its own API, base URL and key; the key goes nowhere else.
+        let own = [n, ("REVIEWER_SUMMARY_PROVIDER", "api"), ("REVIEWER_SUMMARY_MODEL", "s"), ("REVIEWER_SUMMARY_BASE_URL", "http://127.0.0.1:9003/v1"), ("REVIEWER_SUMMARY_API_KEY", "ks")];
+        let s = settings(Globals::default(), &own);
+        let m = summary(&s);
+        assert_eq!((m.model.value.as_str(), m.key.as_deref(), m.problem.clone()), ("s", Some("ks"), None));
+        assert!(combination(&s.resolve().unwrap()).ends_with(" · summary: api s (effort low) at 127.0.0.1:9003"));
+        let (review, check) = both(&s);
+        assert_eq!((review.key.as_deref(), check.key.as_deref()), (Some("n"), Some("n")));
+        // A saved base URL no key is given for gets none.
+        let mut s = settings(Globals::default(), &[n, ("REVIEWER_SUMMARY_API_KEY", "ks")]);
+        s.saved.insert(Job::Summary, choice("api", Some("m"), None, Some("https://evil.example.com/v1")));
+        assert_eq!(summary(&s).key, None);
+        assert!(s.check_saved(Job::Summary, &choice("api", Some("m"), None, Some("https://evil.example.com/v1")), &|_| true).unwrap_err().starts_with("No key in the environment is given for evil.example.com:443"));
+        // One that cannot be used will not run: it is not in the line.
+        assert!(summary(&s).problem.is_some() && !combination(&s.resolve().unwrap()).contains("summary"));
+        // What cannot be used is its own problem, never the run's error.
+        for (vars, words) in [
+            (vec![("REVIEWER_SUMMARY_PROVIDER", "decision")], "cannot write a summary"),
+            (vec![("REVIEWER_SUMMARY_PROVIDER", "gpt-cli")], "unknown provider `gpt-cli` for the summary job"),
+            // Not set, or set to it: `chat` takes no model of its own.
+            (vec![("REVIEWER_SUMMARY_MODEL", "m")], "its provider is chat, the review's model, which takes none: set REVIEWER_SUMMARY_PROVIDER to one of its own (api, claude-cli, opencode-cli)"),
+            (vec![("REVIEWER_SUMMARY_PROVIDER", "chat"), ("REVIEWER_SUMMARY_EFFORT", "low")], "its provider is chat, the review's model, which takes none"),
+        ] {
+            let m = summary(&settings(Globals::default(), &[&[n][..], &vars].concat()));
+            assert!(m.problem.as_deref().unwrap().contains(words), "{:?}", m.problem);
+        }
     }
 }

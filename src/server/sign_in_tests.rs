@@ -387,6 +387,29 @@ async fn each_role_by_cookie_and_by_token_does_what_it_may() {
     assert_eq!(budget, [("session", Some("ada"), "monthly budget", detail), ("token", Some("ada"), "monthly budget", detail)]);
 }
 
+/// The summary of a change (B-16): switching it on for a repository and
+/// choosing its model are an admin's, and the log names both.
+#[tokio::test]
+async fn the_summary_and_its_model_are_an_admins_and_are_logged() {
+    let Some(s) = Server::with_everyone("si_summary").await else { return };
+    let id = uuid::Uuid::from_u128(16);
+    sqlx::query("INSERT INTO repositories (id, full_name) VALUES ($1, 'ann/summed') ON CONFLICT (id) DO UPDATE SET summary = false").bind(id).execute(&s.pool).await.unwrap();
+    let repository = format!("/api/repositories/{id}");
+    for (name, status) in [("vic", 403), ("rex", 403), ("ada", 200)] {
+        let cookie = s.sign_in(name).await;
+        let c = [("cookie", cookie.as_str())];
+        let a = s.call("PUT", &repository, &c, Some(json!({"rules": {"summary": true}}))).await;
+        assert_eq!(a.status, status, "{name} {}", a.body);
+        let on = s.call("GET", &repository, &c, None).await.body["rules"]["summary"].clone();
+        assert_eq!(on, status == 200, "{name}");
+        let a = s.call("PUT", "/api/settings", &c, Some(json!({"job_models": {"summary": null}}))).await;
+        assert_eq!(a.status, status, "{name} {}", a.body);
+    }
+    let log: Vec<_> = s.audit().await.into_iter().filter(|e| e.2 == "repository.changed" || e.2 == "settings.changed").map(|e| (e.1.unwrap(), e.3, e.4)).collect();
+    let entry = |target: &str, detail: &str| ("ada".to_string(), target.to_string(), detail.to_string());
+    assert_eq!(log, [entry("ann/summed", "rules: summary"), entry("settings", "models of summary")]);
+}
+
 #[tokio::test]
 async fn an_unknown_name_and_a_wrong_password_get_the_same_answer() {
     let Some(s) = Server::with_everyone("si_same").await else { return };

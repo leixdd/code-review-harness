@@ -14,6 +14,7 @@ import { may, needs } from "../../shell/session.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
+import { changeSummary } from "./change-summary.js";
 import { checkCard } from "./merge-check.js";
 import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
 import { waitingWords } from "./limits.js";
@@ -100,6 +101,7 @@ function running(r) {
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;
   const working = r.stage === "dependencies" ? "Checking dependencies for known vulnerabilities…"
     : r.stage === "learnings" ? "Comparing the findings with what this repository dismissed before…"
+    : r.stage === "summary" ? "The review is done; waiting for the summary of the change…"
     : r.stage === "indexing" ? "Reading the repository for context beyond the diff…"
     : `Working: ${r.stage || "starting"}…`;
   const lines = [h("p", {}, r.status === "queued" ? waiting : working)];
@@ -171,7 +173,10 @@ function done(r, marks, dismiss) {
   const doubtful = review.findings.filter(rejected);
   const g = review.guidelines;
   const source = guidelinesSource(g);
+  // What the change does comes first: where to start reading.
+  const summary = changeSummary(r);
   const out = [
+    ...(summary ? [summary] : []),
     h("section", { class: "card " + (review.status === "complete" ? "" : "warn") },
       h("p", { class: "headline" }, r.headline),
       h("p", { class: "muted" }, `Compared: ${review.scope}. Guidelines: ${source}.` + (g.stacks.length ? ` Stack detected: ${g.stacks.join(", ")}.` : "")),
@@ -185,7 +190,7 @@ function done(r, marks, dismiss) {
       modelsLine(r),
       // Which decision model labelled the findings, at which lines, and where they came from.
       r.second_look ? h("p", { class: "muted second-look" }, r.second_look + ". ", h("a", { href: "/calibration" }, "Calibration")) : null,
-      h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
+      h("p", { class: "muted" }, r.usage_note ? `${r.usage_note} ` : r.actual_usd === null ? "" : `Cost: ${money(r.actual_usd)}. `, r.given_up_note ? `${r.given_up_note} ` : "", h("a", { href: `/api/reviews/${r.id}/report`, target: "_blank" }, "Report as Markdown"))),
   ];
   // A follow-up: what it follows, its labels, the earlier lines changed.
   const follow = review.follow_up || null;
@@ -252,7 +257,8 @@ export function drawReview(main, id) {
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)
-            : r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`)));
+            : r.actual_usd === null ? null : h("p", { class: "muted" }, `It had spent ${money(r.actual_usd)}.`),
+          r.given_up_note ? h("p", { class: "muted" }, r.given_up_note) : null));
       } else {
         card = running(r);
         body.append(card);
@@ -308,7 +314,7 @@ const FROM_WORDS = { env: "environment", saved: "saved", default: "default" };
 function modelsLine(r) {
   const jobs = r.usage && r.usage.jobs;
   if (!jobs || !Object.keys(jobs).length) return r.models ? h("p", { class: "muted models-used" }, `Models: ${r.models}.`) : null;
-  const names = ["review", "check"].filter((n) => jobs[n]).concat(Object.keys(jobs).filter((n) => n !== "review" && n !== "check"));
+  const names = ["review", "check", "summary"].filter((n) => jobs[n]).concat(Object.keys(jobs).filter((n) => !["review", "check", "summary"].includes(n)));
   const parts = names.map((name) => {
     const u = jobs[name];
     const from = Object.entries(u.from || {});
