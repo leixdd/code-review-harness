@@ -104,7 +104,7 @@ export function postPanel(id, done, cancel) {
       rows.length ? h("h3", {}, "Comments on lines") : null,
       rows.map((r) => r.card),
       held.length ? h("h3", {}, `Held back by this repository's rules (${held.length})`) : null,
-      held.length ? h("p", { class: "muted" }, "Not posted unless you tick them. The summary's own sentence about them is corrected to count only those left out.") : null,
+      held.length ? h("p", { class: "muted" }, "Not posted unless you tick them. When you post, the summary's sentence \"Held back, not posted here\" is corrected to count only those left out, also if you changed its number.") : null,
       held.map((r) => r.card),
       count,
       h("div", { class: "actions" }, send, h("button", { type: "button", class: "secondary", onclick: cancel }, "Cancel")),

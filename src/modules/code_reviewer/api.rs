@@ -264,22 +264,12 @@ pub async fn repository(State(state): AppState, Path(id): Path<String>) -> Resul
 
 /// `PUT /api/repositories/{id}`: `{auto_review?, auto_post?,
 /// review_new_commits?, rules?}`; only the keys given change, each of
-/// `rules` too, and all are checked before any is written. Switching automatic review on starts it from now.
+/// `rules` too; all are checked before any is written, and all are written
+/// or none. Switching automatic review on starts it from now.
 pub async fn update_repository(State(state): AppState, Path(id): Path<String>, ApiJson(settings): ApiJson<RepositorySettings>) -> Result<Json<RepositoryJson>, ApiError> {
     let rules = model::check_settings(&settings).map_err(ApiError::bad_request)?;
     let row = find_repository(&state, &id).await?;
-    if let Some(on) = settings.auto_review {
-        db::set_auto_review(&state.pool, row.id, on).await?;
-    }
-    if let Some(on) = settings.auto_post {
-        db::set_auto_post(&state.pool, row.id, on).await?;
-    }
-    if let Some(on) = settings.review_new_commits {
-        db::set_review_new_commits(&state.pool, row.id, on).await?;
-    }
-    if let Some(rules) = &rules {
-        db::set_rules(&state.pool, row.id, rules).await?;
-    }
+    db::update_settings(&state.pool, row.id, &settings, rules.as_ref()).await?;
     state.events.publish("repository.changed", notify::repository(row.id));
     let row = find_repository(&state, &id).await?;
     Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))

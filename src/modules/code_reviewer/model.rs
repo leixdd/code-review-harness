@@ -3,7 +3,7 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{held_back_line, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo};
+use crate::pipeline::{with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
@@ -944,11 +944,12 @@ pub struct EditedComment {
 /// The draft with a person's edits. The path and line of each comment
 /// always come from the draft (the stored review), never the request; the
 /// text is the person's own, sent as they wrote it, but for one thing: a
-/// held-back finding given is posted, and the draft's own sentence saying
-/// how many are held back, where the summary still has it word for word,
-/// then counts only the others. Each error is a sentence.
+/// held-back finding given is posted, and the summary's sentence saying
+/// how many are held back always counts those that are not, also when the
+/// person changed its number (`with_held_back`). Each error is a sentence.
 pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, String> {
     let Some(edit) = edit else { return Ok(draft) };
+    let any_held = !draft.held_back.is_empty();
     if let Some(body) = edit.body {
         if body.trim().is_empty() {
             return Err("The summary is empty: write one, or post the draft as it is.".into());
@@ -980,13 +981,11 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
         }
         // In the draft's order (most serious first, held-back ones last).
         kept.sort_by_key(|c: &DraftComment| offered.iter().position(|d| d.finding_id == c.finding_id));
-        let all = held_back_line(&draft.held_back);
-        let (ticked, left): (Vec<HeldComment>, Vec<HeldComment>) = draft.held_back.drain(..).partition(|h| kept.iter().any(|c| c.finding_id == h.comment.finding_id));
-        if !ticked.is_empty() {
-            draft.body = draft.body.replacen(&all, &held_back_line(&left), 1);
-        }
-        draft.held_back = left;
+        draft.held_back.retain(|h: &HeldComment| !kept.iter().any(|c| c.finding_id == h.comment.finding_id));
         draft.comments = kept;
+    }
+    if any_held {
+        draft.body = with_held_back(&draft.body, &draft.held_back);
     }
     Ok(draft)
 }
@@ -1135,6 +1134,7 @@ pub fn calibration_usage(report: &EvalReport) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::held_back_line;
 
     fn new(repo: Option<&str>, base: Option<&str>, head: Option<&str>, diff: Option<&str>) -> NewReview {
         NewReview { repo: repo.map(Into::into), base: base.map(Into::into), head: head.map(Into::into), diff: diff.map(Into::into), ..NewReview::default() }
@@ -1822,6 +1822,37 @@ mod tests {
         assert!(skipped_now(&r, &pulls, &[], &[]).is_empty());
     }
 
+    /// From a finished review with two findings held back to the next
+    /// follow-up: the one a person ticks is posted, marked, and already
+    /// reported when found again; the other is new.
+    #[test]
+    fn a_held_back_finding_posted_by_hand_is_already_reported_to_the_next_follow_up() {
+        use crate::tools::match_findings::{match_findings, Changes};
+        let finding = |id: &str, line: u32, severity: &str, title: &str| serde_json::json!({"id": id, "file": "a.rs", "line": line, "severity": severity, "title": title, "comment": "c", "suggestion": null, "source": "review-changes"});
+        let held = |id: &str| serde_json::json!({"finding_id": id, "reason": {"kind": "below_severity", "minimum": "major"}, "posted_by_hand": false});
+        let mut review: Review = serde_json::from_value(serde_json::json!({
+            "status": "complete", "scope": "pull request #1", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+            "findings": [finding("f-1", 5, "major", "Query built from input"), finding("f-2", 40, "minor", "Debug flag left on"), finding("f-3", 90, "trivial", "Typo in the heading")],
+            "held_back": [held("f-2"), held("f-3")]
+        }))
+        .unwrap();
+        // Ticked in the preview: the page sends the drafted summary and the comments.
+        let drafted = crate::pipeline::draft(&review);
+        assert!(drafted.body.contains("Held back, not posted here: 2 findings"));
+        let edit = PostEdit { body: Some(drafted.body.clone()), comments: Some(vec![edited("f-1", "one"), edited("f-2", "two")]) };
+        let sent = apply_edit(drafted, Some(edit)).unwrap();
+        assert_eq!(sent.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-1", "f-2"]);
+        assert!(sent.body.contains("Held back, not posted here: 1 finding (1 trivial") && !sent.body.contains("2 findings ("), "{}", sent.body);
+        review.held_back = mark_ticked(&review, &sent).unwrap();
+        assert_eq!(review.held_back.iter().map(|h| h.posted_by_hand).collect::<Vec<_>>(), [true, false]);
+        // The next follow-up finds all three again.
+        let earlier: Vec<Finding> = earlier_findings(Uuid::from_u128(1), &review).into_iter().map(|e| e.finding).collect();
+        let again = match_findings(&review.findings, &earlier, Changes::Unknown);
+        let reported: Vec<&str> = again.same.iter().map(|&(i, _)| review.findings[i].id.as_str()).collect();
+        assert_eq!(reported, ["f-1", "f-2"]);
+    }
+
     #[test]
     fn a_held_back_comment_ticked_by_hand_is_posted_and_the_summary_counts_the_others() {
         use crate::shared::types::HeldBack;
@@ -1843,6 +1874,16 @@ mod tests {
         assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: None, comments: both.clone() })).unwrap().body, "Top.\n\n\n\nEnd.");
         let own = "Held back, not posted here: my words.";
         assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(own.into()), comments: both })).unwrap().body, own);
+        // What the page sends: the summary always, and the comments ticked.
+        let page = |body: String, ids: &[&str]| apply_edit(d.clone(), Some(PostEdit { body: Some(body), comments: Some(ids.iter().map(|i| edited(i, "x")).collect()) })).unwrap();
+        let one_left = held_back_line(&d.held_back[..1]);
+        assert_eq!(page(d.body.clone(), &["f-1", "f-4"]).body, format!("Top.\n\n{one_left}\n\nEnd."));
+        assert_eq!(page(d.body.clone(), &["f-1"]).body, d.body);
+        // The rest of the summary edited, the number in the sentence too: the person's words stay, the count is what is held back.
+        assert_eq!(page(d.body.replace("Top.", "Hello!"), &["f-4"]).body, format!("Hello!\n\n{one_left}\n\nEnd."));
+        let wrong = d.body.replace("2 findings", "7 findings");
+        assert_eq!(page(wrong.clone(), &["f-1"]).body, d.body);
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(wrong), comments: None })).unwrap().body, d.body);
         // An unknown id is still refused.
         assert!(apply_edit(d, Some(PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]) })).is_err());
     }

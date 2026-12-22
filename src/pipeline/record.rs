@@ -261,6 +261,10 @@ pub struct FindingRecord {
     /// posted it by hand), so its author was not shown it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_back: bool,
+    /// A rule held it back and a person posted it by hand: its author was
+    /// shown it. Never with `held_back`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub posted_by_hand: bool,
 }
 
 /// The row's facts the caller knows.
@@ -355,7 +359,9 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
             probability: f.check.as_ref().and_then(|c| c.probability),
             confidence: f.check.as_ref().and_then(|c| c.confidence),
             owasp: f.owasp.clone(),
+            // `held` leaves out one posted by hand.
             held_back: review.is_some_and(|r| r.held(&f.id).is_some()),
+            posted_by_hand: review.is_some_and(|r| r.held_back.iter().any(|h| h.finding_id == f.id && h.posted_by_hand)),
         });
     }
     look.lines = usage.and_then(|u| u.decision_lines.clone());
@@ -524,6 +530,34 @@ mod tests {
         let text = serde_json::to_string(&rec).unwrap();
         assert!(!text.contains("SECRET-TITLE") && !text.contains("a.rs") && !text.contains("x.rs"), "{text}");
         assert_eq!((host_review_id("https://x/pull/1#pullrequestreview-0"), host_review_id("https://x/pull/1"), host_review_id("u#pullrequestreview-x")), (None, None, None));
+    }
+
+    #[test]
+    fn a_finding_held_back_and_one_posted_by_hand_are_told_apart() {
+        let mut r = review();
+        r.findings[1].check = None;
+        let mut fourth = r.findings[1].clone();
+        (fourth.id, fourth.line) = ("f-4".into(), 4);
+        r.findings.push(fourth);
+        // f-2 and f-4 held back; a person ticked f-4 when posting.
+        let held = |id: &str, by_hand: bool| json!({"finding_id": id, "reason": {"kind": "below_severity", "minimum": "major"}, "posted_by_hand": by_hand});
+        r.held_back = serde_json::from_value(json!([held("f-2", false), held("f-4", true)])).unwrap();
+        let mut rw = row("done");
+        rw.posted_at = Some(rw.created_at);
+        let rec = record(rw, Some(&r), None, None);
+        let marks: Vec<(&str, bool, bool)> = rec.findings.iter().map(|f| (f.id.as_str(), f.held_back, f.posted_by_hand)).collect();
+        assert_eq!(marks, [("f-1", false, false), ("f-2", true, false), ("f-3", false, false), ("f-4", false, true)]);
+        // Posted: the draft's two and the one ticked, once; never the other.
+        let lines: Vec<(String, u32)> = rec.posted.clone().unwrap().comments.into_iter().map(|(id, _, line)| (id, line)).collect();
+        assert_eq!(lines, [("f-3".to_string(), 3), ("f-1".into(), 1), ("f-4".into(), 4)]);
+        // In JSON a mark is there only when true.
+        let v = serde_json::to_value(&rec.findings).unwrap();
+        assert_eq!((&v[1]["held_back"], &v[3]["posted_by_hand"]), (&json!(true), &json!(true)));
+        assert!(v[0].get("held_back").is_none() && v[1].get("posted_by_hand").is_none() && v[3].get("held_back").is_none());
+        // Not posted yet: nothing was, and both rules held.
+        r.held_back[1].posted_by_hand = false;
+        let rec = record(row("done"), Some(&r), None, None);
+        assert_eq!((rec.posted, rec.findings[1].held_back, rec.findings[3].held_back), (None, true, true));
     }
 
     #[test]

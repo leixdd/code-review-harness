@@ -586,7 +586,7 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use post_review::{held_back_line, Draft, DraftComment, HeldComment, Posted};
+pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, HeldComment, Posted};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]

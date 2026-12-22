@@ -1,7 +1,7 @@
 use crate::shared::types::{owasp_full_id, DiffFile, Finding, LineKind, Severity};
 
 /// The `source` of this tool's findings.
-pub const SOURCE: &str = "scan-secrets";
+pub const SOURCE: &str = crate::shared::types::SECRET_SOURCE;
 
 const REDACTED: &str = "[REDACTED]";
 

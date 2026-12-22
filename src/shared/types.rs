@@ -5,6 +5,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// `Finding::source` of a secret found in the change (`scan_secrets`) and
+/// of a known vulnerability in a package it adds (`scan_dependencies`).
+/// Here since `post_review` must know them too: they are always posted.
+pub const SECRET_SOURCE: &str = "scan-secrets";
+pub const DEPENDENCY_SOURCE: &str = "scan-dependencies";
+
 /// What a tool or module works on: its category in the maps
 /// (`docs/tools.md`, `docs/modules.md`) and in `GET /api/modules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

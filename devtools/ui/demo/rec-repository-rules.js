@@ -57,8 +57,11 @@ const CURSOR = () => {
 
   let repo, review;
   try {
-    repo = givenRepo ? await api("GET", `/repositories/${givenRepo}`) : (await api("GET", "/repositories")).repositories[0];
-    if (!repo) throw new Error("No repository is connected.");
+    const first = givenRepo ? { id: givenRepo } : (await api("GET", "/repositories")).repositories[0];
+    if (!first) throw new Error("No repository is connected.");
+    // Read by its id just before anything changes: these are put back.
+    repo = await api("GET", `/repositories/${first.id}`);
+    if (!repo.rules) throw new Error("The server gives no review rules: nothing could be put back.");
     if (givenReview) review = await api("GET", `/reviews/${givenReview}`);
     else {
       for (const r of (await api("GET", "/reviews")).reviews.filter((r) => r.repository_id === repo.id && r.status === "done" && !r.posted_url)) {
@@ -75,6 +78,7 @@ const CURSOR = () => {
     throw e;
   }
 
+  let failed = null;
   try {
     mark("the open pull requests");
     await p.goto(`${base}/repositories/${repo.id}`);
@@ -121,13 +125,18 @@ const CURSOR = () => {
       await pause(1000);
     }
     mark(errors.length ? `console errors: ${errors.join(" | ")}` : "no console errors");
-  } finally {
-    try {
-      await api("PUT", `/repositories/${repo.id}`, { rules: repo.rules });
-    } finally {
-      await ctx.close();
-      await browser.close();
-    }
+  } catch (e) {
+    failed = e;
   }
+  // Both are said when both go wrong.
+  try {
+    await api("PUT", `/repositories/${repo.id}`, { rules: repo.rules });
+  } catch (e) {
+    console.error(`The rules were NOT put back (${e.message}). They were: ${JSON.stringify(repo.rules)}`);
+    failed = failed || e;
+  }
+  await ctx.close();
+  await browser.close();
+  if (failed) throw failed;
   if (errors.length) process.exit(1);
 })();

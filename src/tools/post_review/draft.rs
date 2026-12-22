@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity};
+use crate::shared::types::{by_owasp, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity, DEPENDENCY_SOURCE, SECRET_SOURCE};
 use serde::{Deserialize, Serialize};
 
 /// Line comments posted at most; the rest are listed in the summary.
@@ -8,8 +8,12 @@ pub const MAX_INLINE: usize = 30;
 const MAX_BODY_CHARS: usize = 60_000;
 
 /// The tools whose findings are always posted: a secret and a known
-/// vulnerability (`scan_secrets::SOURCE`, `scan_dependencies::SOURCE`).
-const ALWAYS_POSTED: [&str; 2] = ["scan-secrets", "scan-dependencies"];
+/// vulnerability.
+const ALWAYS_POSTED: [&str; 2] = [SECRET_SOURCE, DEPENDENCY_SOURCE];
+
+/// How `held_back_line` starts and ends (`it` or `them`).
+const HELD_START: &str = "Held back, not posted here: ";
+const HELD_END: [&str; 2] = ["The review itself lists it.", "The review itself lists them."];
 
 /// Where the drafted summary's footer starts.
 pub const FOOTER_START: &str = "\n---\n<sub>Posted by";
@@ -85,7 +89,31 @@ pub fn held_back_line(held: &[HeldComment]) -> String {
         })
         .collect();
     let (n, it) = (plural(held.len(), "finding", "findings"), if held.len() == 1 { "it" } else { "them" });
-    format!("Held back, not posted here: {n} ({}). The review itself lists {it}.", each.join("; "))
+    format!("{HELD_START}{n} ({}). The review itself lists {it}.", each.join("; "))
+}
+
+/// `summary` with its sentence on the findings held back made true of
+/// `held`, whatever a person made of the number in it: the first line that
+/// starts as `held_back_line` does and goes on with a number (list marks
+/// and the like before it are kept), up to the sentence's end, or the
+/// line's when a person cut that. A summary without one is left as it is:
+/// it gives no count.
+pub fn with_held_back(summary: &str, held: &[HeldComment]) -> String {
+    let mut done = false;
+    let lines: Vec<String> = summary
+        .split('\n')
+        .map(|line| {
+            let text = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+            let ours = text.strip_prefix(HELD_START).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+            if done || !ours {
+                return line.to_string();
+            }
+            done = true;
+            let end = HELD_END.iter().filter_map(|e| text.find(e).map(|i| i + e.len())).min().unwrap_or(text.trim_end().len());
+            format!("{}{}{}", &line[..line.len() - text.len()], held_back_line(held), &text[end..])
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// A comment on one line of the pull request's new side.
@@ -776,5 +804,21 @@ mod tests {
         let d = draft(&r);
         assert!(d.comments.is_empty() && d.held_back.len() == 1);
         assert!(d.body.contains("1 new finding, 1 already reported") && d.body.contains("Held back, not posted here: 1 finding (1 minor") && !d.body.contains("Guidelines:"), "{}", d.body);
+    }
+
+    #[test]
+    fn an_edited_summarys_count_is_made_true_and_its_other_words_are_kept() {
+        let reason = HeldBack::BelowSeverity { minimum: Severity::Major };
+        let one = [HeldComment { comment: DraftComment { finding_id: "f-1".into(), path: "a".into(), line: 1, body: "b".into() }, severity: Severity::Minor, why: reason.why(), reason }];
+        let line = held_back_line(&one);
+        // The number changed, a list mark before and words after; the end cut off.
+        assert_eq!(with_held_back("Hi.\n- Held back, not posted here: 9 findings (x). The review itself lists them. Ask me.\nBye.", &one), format!("Hi.\n- {line} Ask me.\nBye."));
+        assert_eq!(with_held_back("Held back, not posted here: 0 findings", &one), line);
+        // None held back any more: the sentence goes.
+        assert_eq!(with_held_back(&format!("a\n{line}\nb"), &[]), "a\n\nb");
+        // No count of ours: not touched, nor a mention inside a line.
+        for own in ["Held back, not posted here: some.", "See \"Held back, not posted here: 2 findings\".", ""] {
+            assert_eq!(with_held_back(own, &one), own);
+        }
     }
 }

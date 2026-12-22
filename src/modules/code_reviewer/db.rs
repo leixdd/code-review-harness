@@ -1,13 +1,13 @@
 //! The code reviewer's queries: the `reviews` and `repositories` tables,
 //! which it owns.
 
-use super::model::{CheckedJobs, CheckedRules, Progress, QueuedPull, StoredRequest};
+use super::model::{CheckedJobs, CheckedRules, Progress, QueuedPull, RepositorySettings, StoredRequest};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
 use crate::shared::types::{CalibrationPoint, HeldFinding, PointLabel, Review, ReviewRules, Severity};
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -229,12 +229,31 @@ pub async fn pull_history(pool: &PgPool, repository_id: Uuid) -> sqlx::Result<Ve
     .await
 }
 
-pub async fn set_review_new_commits(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+async fn set_review_new_commits(pool: impl PgExecutor<'_>, id: Uuid, on: bool) -> sqlx::Result<()> {
     sqlx::query("UPDATE repositories SET review_new_commits = $2 WHERE id = $1").bind(id).bind(on).execute(pool).await.map(|_| ())
 }
 
+/// Writes the settings given, and the rules as checked from them, all or
+/// none: one transaction.
+pub async fn update_settings(pool: &PgPool, id: Uuid, s: &RepositorySettings, rules: Option<&CheckedRules>) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    if let Some(on) = s.auto_review {
+        set_auto_review(&mut *tx, id, on).await?;
+    }
+    if let Some(on) = s.auto_post {
+        set_auto_post(&mut *tx, id, on).await?;
+    }
+    if let Some(on) = s.review_new_commits {
+        set_review_new_commits(&mut *tx, id, on).await?;
+    }
+    if let Some(rules) = rules {
+        set_rules(&mut *tx, id, rules).await?;
+    }
+    tx.commit().await
+}
+
 /// Changes the rules given (`None` keeps a value) in one statement.
-pub async fn set_rules(pool: &PgPool, id: Uuid, c: &CheckedRules) -> sqlx::Result<()> {
+async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE repositories SET base_branches = COALESCE($2, base_branches), skip_drafts = COALESCE($3, skip_drafts), skip_bots = COALESCE($4, skip_bots),
                 ignore_paths = COALESCE($5, ignore_paths), min_severity = CASE WHEN $6 THEN $7 ELSE min_severity END
@@ -477,7 +496,7 @@ pub async fn auto_repositories(pool: &PgPool) -> sqlx::Result<Vec<RepositoryRow>
 /// Switching automatic review on starts it from now (pull requests opened
 /// before are left alone); switching it on again keeps its start; off
 /// clears it.
-pub async fn set_auto_review(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+async fn set_auto_review(pool: impl PgExecutor<'_>, id: Uuid, on: bool) -> sqlx::Result<()> {
     sqlx::query("UPDATE repositories SET auto_since = CASE WHEN $2 THEN COALESCE(CASE WHEN auto_review THEN auto_since END, now()) END, auto_review = $2 WHERE id = $1")
         .bind(id)
         .bind(on)
@@ -486,7 +505,7 @@ pub async fn set_auto_review(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<
         .map(|_| ())
 }
 
-pub async fn set_auto_post(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+async fn set_auto_post(pool: impl PgExecutor<'_>, id: Uuid, on: bool) -> sqlx::Result<()> {
     sqlx::query("UPDATE repositories SET auto_post = $2 WHERE id = $1").bind(id).bind(on).execute(pool).await.map(|_| ())
 }
 
@@ -842,6 +861,16 @@ mod tests {
             assert_eq!(repositories(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap().rules.0, want);
             set_rules(&pool, id, &CheckedRules { min_severity: Some(None), base_branches: Some(vec![]), ..CheckedRules::default() }).await.unwrap();
             assert_eq!(get_repository(&pool, id).await.unwrap().unwrap().rules.0, ReviewRules { min_severity: None, base_branches: vec![], ..want });
+            // All or none: rules the database refuses take the other settings back too.
+            let before = get_repository(&pool, id).await.unwrap().unwrap();
+            let settings = RepositorySettings { auto_review: Some(!before.auto_review), auto_post: Some(!before.auto_post), review_new_commits: Some(!before.review_new_commits), ..Default::default() };
+            let refused = CheckedRules { base_branches: Some(vec!["x".into(); 101]), ..CheckedRules::default() };
+            assert!(update_settings(&pool, id, &settings, Some(&refused)).await.is_err());
+            let flags = |r: &RepositoryRow| (r.auto_review, r.auto_post, r.review_new_commits);
+            assert_eq!(flags(&get_repository(&pool, id).await.unwrap().unwrap()), flags(&before));
+            update_settings(&pool, id, &settings, Some(&CheckedRules { skip_drafts: Some(false), ..CheckedRules::default() })).await.unwrap();
+            let after = get_repository(&pool, id).await.unwrap().unwrap();
+            assert_eq!((flags(&after), after.rules.0.skip_drafts), ((!before.auto_review, !before.auto_post, !before.review_new_commits), false));
             // The database refuses a severity there is not.
             assert!(sqlx::query("UPDATE repositories SET min_severity = 'blocker' WHERE id = $1").bind(id).execute(&pool).await.is_err());
             finish_at(&pool, review.id, &sha('a')).await;

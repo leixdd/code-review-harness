@@ -13,14 +13,45 @@ const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_draft
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));
+
+// Of the open pull requests the rules keep from automatic review now
+// (`before`, as the server listed them), those the rules `next` would let
+// through: each is reviewed on the next look. `sure` and `maybe`, their
+// numbers: a changed base branch is compared here only with patterns that
+// have no * or ?; what the others match is the server's to say.
+export function letThrough(before, next, pulls) {
+  const sameBranches = JSON.stringify(before.base_branches) === JSON.stringify(next.base_branches);
+  const sure = [];
+  const maybe = [];
+  for (const p of pulls) {
+    const skipped = p.auto_skipped || [];
+    if (!skipped.length || (next.skip_drafts && p.draft) || (next.skip_bots && p.author_is_bot)) continue;
+    const branch = sameBranches ? !skipped.some((s) => s.rule === "base_branch") : !next.base_branches.length || next.base_branches.includes(p.base_ref);
+    if (branch) sure.push(p.number);
+    else if (!sameBranches && next.base_branches.some((b) => /[*?]/.test(b))) maybe.push(p.number);
+  }
+  return { sure, maybe };
+}
+
+// What saving would start, in words; empty when nothing.
+export function costText({ sure, maybe }, paused) {
+  const n = sure.length + maybe.length;
+  if (!n) return "";
+  const what = `${maybe.length ? "up to " : ""}${n} open pull request${n === 1 ? "" : "s"} skipped until now (${sure.concat(maybe).map((x) => "#" + x).join(", ")})`;
+  return `Saving starts an automatic review of ${what}${paused ? ", once automatic review is no longer paused" : ""}. Each review costs as usual.`;
+}
+
 const lines = (text) => text.split("\n").map((l) => l.trim()).filter(Boolean);
 
 // The card for repository `id`. `saved(repository)` is called with the
 // server's answer. `show(rules)` follows the server; `dirty()` says
-// whether something is unsaved.
+// whether something is unsaved. `listed(pulls, paused)`: the open pull
+// requests as last listed, to say how many a change would have reviewed.
 export function rulesCard(id, first, saved) {
   let server = first;
   let saving = false;
+  let open = [];
+  let paused = null;
   const area = (name, rows) => h("textarea", { id: name, rows, spellcheck: "false", autocapitalize: "off", "aria-describedby": name + "-help" });
   const branches = area("rules-branches", "3");
   const paths = area("rules-paths", "4");
@@ -44,6 +75,13 @@ export function rulesCard(id, first, saved) {
     ignore_paths: lines(paths.value),
     min_severity: severity.value || null,
   });
+  // Says what saving would start; the same words are not said twice.
+  const cost = h("p", { class: "notice small rules-cost", role: "status", hidden: true });
+  function sayCost() {
+    const text = dirty() ? costText(letThrough(server, here(), open), paused) : "";
+    if (cost.textContent !== text) cost.textContent = text;
+    cost.hidden = !text;
+  }
   const same = (a, b) => rulesText(a) === rulesText(b);
   const dirty = () => !same(here(), server);
 
@@ -58,6 +96,7 @@ export function rulesCard(id, first, saved) {
   }
   function changed() {
     const unsaved = dirty();
+    sayCost();
     undo.hidden = !unsaved || saving;
     if (unsaved) status.textContent = saving ? "Saving…" : "Not saved.";
     else if (status.textContent !== "Saved.") status.textContent = "";
@@ -119,6 +158,7 @@ export function rulesCard(id, first, saved) {
       h("div", { class: "rules-severity" }, field("rules-severity", "Findings to post", severity)),
       h("p", { class: "help", id: "rules-severity-help" }, "Findings below this stay in the review and are held back from the pull request. Secrets and known vulnerabilities are always posted.")),
     elsewhere,
+    cost,
     error,
     h("div", { class: "actions" }, save, undo, status));
   form.addEventListener("input", changed);
@@ -128,6 +168,11 @@ export function rulesCard(id, first, saved) {
   return {
     el: form,
     dirty,
+    listed(pulls, pausedNow) {
+      open = pulls;
+      paused = pausedNow;
+      sayCost();
+    },
     show(rules) {
       if (same(rules, server)) return;
       const unsaved = dirty();

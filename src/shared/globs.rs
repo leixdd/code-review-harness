@@ -172,12 +172,14 @@ impl Globs {
                 }
                 return Err(format!("The {what} \"{shown}\" {why}."));
             }
-            if !list.iter().any(|g| g.text == p) {
-                list.push(Glob::new(p, kind));
+            if list.iter().any(|g| g.text == p) {
+                continue;
             }
-        }
-        if list.len() > MAX_PATTERNS {
-            return Err(format!("The list has {} patterns ({what}): at most {MAX_PATTERNS} are taken.", list.len()));
+            // Stopped here, so a long list costs no more than a full one.
+            if list.len() == MAX_PATTERNS {
+                return Err(format!("The list has more than {MAX_PATTERNS} patterns ({what}): at most {MAX_PATTERNS} are taken."));
+            }
+            list.push(Glob::new(p, kind));
         }
         Ok(Globs { list })
     }

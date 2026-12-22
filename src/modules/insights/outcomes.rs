@@ -186,20 +186,25 @@ pub fn outcomes(records: &[ReviewRecord], states: &HashMap<PullKey, PullState>) 
         for (i, r) in list.iter().enumerate() {
             for f in &r.findings {
                 let again = r.follow_up.as_ref().and_then(|u| u.already_reported.iter().find(|s| s.finding_id == f.id)).map(|s| s.first.clone());
-                let (start, first, tracked) = match &again {
+                // Held back or not is read, like its lines, from the finding
+                // followed: found again, the first report's flag decides
+                // (was the author shown it then?), not this review's.
+                let (start, first, tracked, held_back) = match &again {
                     // Followed from the review that first reported it, when it is here.
                     Some(first) => match list.iter().position(|x| x.id.to_string() == first.review_id) {
                         Some(s) => {
-                            let tracked = list[s].findings.iter().find(|g| g.id == first.finding_id).is_none_or(|g| g.verdict.as_deref() != Some("rejected"));
-                            (s, first.clone(), tracked)
+                            let reported = list[s].findings.iter().find(|g| g.id == first.finding_id);
+                            let tracked = reported.is_none_or(|g| g.verdict.as_deref() != Some("rejected"));
+                            (s, first.clone(), tracked, reported.map_or(f.held_back, |g| g.held_back))
                         }
-                        None => (i, first.clone(), true),
+                        // The first report is gone: what this review says of it.
+                        None => (i, first.clone(), true, f.held_back),
                     },
-                    None => (i, EarlierRef { review_id: r.id.to_string(), finding_id: f.id.clone() }, f.verdict.as_deref() != Some("rejected")),
+                    None => (i, EarlierRef { review_id: r.id.to_string(), finding_id: f.id.clone() }, f.verdict.as_deref() != Some("rejected"), f.held_back),
                 };
                 // Held back from posting: its author was never shown it, so what
                 // became of its lines is no answer to it (decision 0034).
-                let (outcome, why, told_by) = if f.held_back {
+                let (outcome, why, told_by) = if held_back {
                     unknown("The repository's review rules held it back from posting, so its author was not shown it and later reviews did not follow it.", None)
                 } else {
                     follow(&list, start, &first, tracked, state)
@@ -247,7 +252,7 @@ mod tests {
     }
 
     fn f(id: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false }
+        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false, posted_by_hand: false }
     }
 
     fn r(n: u128, m: i64, head: &str, findings: Vec<FindingRecord>, follow_up: Option<FollowUpRecord>) -> ReviewRecord {
@@ -380,6 +385,27 @@ mod tests {
         let o = outcomes(std::slice::from_ref(&first), &state("merged", "h1"));
         assert_eq!((of(&o, 1, "f-1"), of(&o, 1, "f-2")), (Outcome::Unknown, Outcome::LeftAsIs));
         assert!(o[&(Uuid::from_u128(1), "f-1".to_string())].why.contains("held it back from posting"));
+    }
+
+    #[test]
+    fn found_again_the_first_reports_own_flag_decides_whether_it_was_held_back() {
+        let held = |yes: bool| FindingRecord { held_back: yes, ..f("f-1", Some("confirmed")) };
+        let pair = |first: bool, again: bool| {
+            let list = vec![r(1, 0, "h1", vec![held(first)], None), r(2, 10, "h2", vec![held(again)], up(1, false, vec![("f-1", e(1, "f-1"))], vec![], vec![]))];
+            let o = outcomes(&list, &state("open", "h2"));
+            (of(&o, 1, "f-1"), of(&o, 2, "f-1"))
+        };
+        // The author was shown the first report: a later mark does not undo that, and both say the same.
+        assert_eq!(pair(false, false), (Outcome::StillThere, Outcome::StillThere));
+        assert_eq!(pair(false, true), (Outcome::StillThere, Outcome::StillThere));
+        // Never shown the first: no outcome to follow from it.
+        assert_eq!(pair(true, false), (Outcome::Unknown, Outcome::Unknown));
+        // The first review is not here: this one's own flag.
+        let alone = |again: bool| of(&outcomes(&[r(2, 10, "h2", vec![held(again)], up(1, false, vec![("f-1", e(1, "f-1"))], vec![], vec![]))], &state("merged", "h2")), 2, "f-1");
+        assert_eq!((alone(true), alone(false)), (Outcome::Unknown, Outcome::LeftAsIs));
+        // Held back, then posted by hand: shown, so followed as any other.
+        let by_hand = FindingRecord { posted_by_hand: true, ..held(false) };
+        assert_eq!(of(&outcomes(&[r(1, 0, "h1", vec![by_hand], None)], &state("merged", "h1")), 1, "f-1"), Outcome::LeftAsIs);
     }
 
     #[test]

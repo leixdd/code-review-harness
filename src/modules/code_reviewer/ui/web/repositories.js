@@ -238,10 +238,16 @@ export function drawRepository(main, id) {
     try {
       const { pulls, repository } = await get(`/repositories/${id}/pulls`);
       if (stopped) return;
-      repo = repository;
-      pullsFor = settingsOf(repo);
-      // Asked for before the rules were saved here: it may have the old ones.
-      if (rules && before === rulesSaved) rules.show(repo.rules);
+      pullsFor = settingsOf(repository);
+      // Asked for before the rules were saved here: it may have the old
+      // ones, and the list is asked for again.
+      if (before === rulesSaved) {
+        repo = repository;
+        if (rules) {
+          rules.show(repo.rules);
+          rules.listed(pulls, repo.auto_paused);
+        }
+      }
       const table = h("table", { class: "pulls" },
         h("thead", {}, h("tr", {}, ["Pull request", "Author", "Branch", "Updated", "Review", ""].map((t) => h("th", { scope: "col" }, t)))),
         h("tbody", {}, pulls.map((p) => {
@@ -283,9 +289,15 @@ export function drawRepository(main, id) {
   // The repository changed (elsewhere, or its last look): the switches
   // follow unless one is being changed here, and the line under them.
   async function loadRepo() {
+    const before = rulesSaved;
     try {
       const next = await get("/repositories/" + id);
       if (stopped || !repo) return;
+      // Asked for before the rules were saved here: ask again.
+      if (before !== rulesSaved) {
+        refreshRepo();
+        return;
+      }
       repo = next;
       for (const [inputId, on] of [["auto-review", repo.auto_review], ["auto-post", repo.auto_post], ["review-new-commits", repo.review_new_commits]]) {
         const input = document.getElementById(inputId);

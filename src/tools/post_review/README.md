@@ -25,7 +25,7 @@
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `draft.rs` | `draft`, `hold_back`, `held_back_line`, `neutralise`, `Draft`, `DraftComment`, `HeldComment`, `MAX_INLINE`, and the tests (wording, the limit, neutralising). |
+| `draft.rs` | `draft`, `hold_back`, `held_back_line`, `with_held_back` (an edited summary's count made true), `neutralise`, `Draft`, `DraftComment`, `HeldComment`, `MAX_INLINE`, and the tests (wording, the limit, neutralising). |
 | `send.rs` | `send`, `Posted`, and the tests (a fake host that records what was posted and can refuse the lines). |
 
 ## Limits
