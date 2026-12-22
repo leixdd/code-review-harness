@@ -295,6 +295,7 @@ mod tests {
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: Vec::new(), defaults: Vec::new(), notice: None, overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
+            learnings: None,
         }
     }
 

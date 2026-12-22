@@ -23,6 +23,10 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 
 **Events.** A mark set or taken back is published as `insights.feedback` `{review_id, finding_id, mark}` (`mark` null when taken back), right after it is written. Reactions whose counts changed: `insights.reactions` `{review_id, findings}`. A reviewed pull request's state changed: `insights.outcomes` `{repository, pull_number, state}`. A follow-up that changes outcomes is announced by its own `review.finished`.
 
+## Findings held back (decision 0035)
+
+A finding held back because the team dismissed the same kind before was never posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, useful, wrong}` counts them and the marks on them apart. A `useful` one there means a learning hid a real problem.
+
 ## What happened afterwards (decision 0033)
 
 `outcomes.rs`, pure: each finding of a pull request review is followed from the review that first reported it through the later done reviews of its pull request (by the ids each follow-up records: `lines_changed`, `already_reported`, `carried`), then the pull request's state as last read.
@@ -46,7 +50,7 @@ Reactions are marks of their own (source `github`), never merged into the page's
 
 **Who marks.** Nobody is signed in: the server has no sign-in (backlog B-11, parked), so a mark is anonymous. Anyone who can reach the API can set, change or take back any mark, and no author or history is kept, only the last mark per finding. Until B-11, the marks are as trustworthy as the network the server is on.
 
-**On by default.** `REVIEWER_MODULES` defaults to every module (`code_reviewer,insights,costs,guidelines`), so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off, leave it out of the list (for example `REVIEWER_MODULES=code_reviewer,costs,guidelines`); its table, if made, is kept.
+**On by default.** `REVIEWER_MODULES` defaults to every module (`code_reviewer,insights,costs,guidelines,learnings`), so a server upgraded without setting it runs migration 2001 and serves these routes, the marking ones included. To keep the module off, leave it out of the list (for example `REVIEWER_MODULES=code_reviewer,costs,guidelines,learnings`); its table, if made, is kept.
 
 ## Tables (migrations 2000-2999)
 

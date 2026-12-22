@@ -2,6 +2,7 @@
 //! a parsed diff, a finding and its check, and a review as reported. No
 //! logic that belongs to one tool lives here.
 
+use super::learnings::LearningsApplied;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -533,6 +534,29 @@ pub struct Review {
     /// a first review and in reviews stored before follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<FollowUp>,
+    /// What the repository dismissed before, compared with the findings;
+    /// `None` when nothing was, and in reviews stored before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learnings: Option<LearningsApplied>,
+}
+
+/// Why a finding is held back: kept in the review with its label, not
+/// posted unless a person ticks it in the preview. More reasons can be
+/// added: whatever shows one uses its words (`why`), never its kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HeldBack {
+    /// The same kind as a learning (its id): dismissed before in this repository.
+    Dismissed { learning: String },
+}
+
+impl HeldBack {
+    /// The reason, as it reads after "held back: ".
+    pub fn why(&self) -> String {
+        match self {
+            HeldBack::Dismissed { .. } => "dismissed before in this repository".into(),
+        }
+    }
 }
 
 /// A finding of an earlier review of the same pull request, at the head
@@ -798,6 +822,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Review {
+    /// Why a finding of this review is held back, if it is.
+    pub fn held(&self, finding_id: &str) -> Option<HeldBack> {
+        self.learnings.as_ref()?.of(finding_id).filter(|m| m.held_back).map(|m| HeldBack::Dismissed { learning: m.learning.clone() })
+    }
+
     /// The review in one sentence: how it ended and what it found. Only a
     /// complete review with no findings says the code came back clean.
     pub fn headline(&self) -> String {

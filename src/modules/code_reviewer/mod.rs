@@ -44,7 +44,7 @@ mod records;
 mod symbols;
 mod worker;
 
-pub use records::{finished_between, finished_of_pulls, finished_one, finished_since, queue_now, MAX_RECORDS};
+pub use records::{finding_of, finished_between, finished_of_pulls, finished_one, finished_since, learnings_applied, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;
 use crate::server::events::Events;

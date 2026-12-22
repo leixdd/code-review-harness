@@ -29,8 +29,9 @@ use crate::platform::provider::{
     host_of, origin_of, reasoning_effort, ChatModel, Classifier, CliChat, CliSettings, JobProvider, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL,
     DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
 };
-use crate::platform::usage::{ChatUsage, LinesUsed, Prices, Usage};
+use crate::platform::usage::{ChatUsage, ClassifierUsage, LinesUsed, Prices, Usage};
 use crate::shared::git;
+use crate::shared::learnings::{self, Learning, LearningsApplied};
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
 use crate::shared::symbols::{Index, MemoryCache, SymbolCache};
@@ -41,7 +42,7 @@ use crate::tools::estimate::{self, Estimate};
 use crate::tools::split_diff::{self, Plan};
 use crate::tools::post_review;
 use crate::tools::check_finding::{CheckUsage, CheckWith, Contexts};
-use crate::tools::{check_finding, fetch_diff, fetch_pull_request, index_repository, read_context, review_changes, scan_dependencies, scan_secrets};
+use crate::tools::{check_finding, fetch_diff, fetch_pull_request, index_repository, match_learnings, read_context, review_changes, scan_dependencies, scan_secrets};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -107,6 +108,10 @@ pub struct Config {
     /// run starts (the guidelines module's store, put here by the shell;
     /// decision 0031). `None`: the files alone, as on the CLI.
     pub guidelines: Option<Arc<dyn guidelines::Store>>,
+    /// Where a repository's learnings (what its team turned down) are read
+    /// for a pull request's review (the learnings module's store, put here
+    /// by the shell; decision 0035). `None`: none, as on the CLI.
+    pub learnings: Option<Arc<dyn learnings::Store>>,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -536,6 +541,9 @@ pub enum Stage {
     Dependencies,
     Reviewing,
     Checking,
+    /// Asking the decision model whether findings are the same kind as
+    /// something the repository's team dismissed; reported only when it asks.
+    Learnings,
     Reporting,
 }
 
@@ -548,6 +556,7 @@ impl Stage {
             Stage::Dependencies => "dependencies",
             Stage::Reviewing => "reviewing",
             Stage::Checking => "checking",
+            Stage::Learnings => "learnings",
             Stage::Reporting => "reporting",
         }
     }
@@ -581,7 +590,7 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use post_review::{Draft, DraftComment, Posted};
+pub use post_review::{Draft, DraftComment, HeldComment, Posted};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]
@@ -1275,6 +1284,30 @@ fn stages(
         lap(usage, Stage::Checking.name());
     }
 
+    // A follow-up: which findings were reported before, which earlier lines changed.
+    let follow_up = follow.map(|f| f.finish(&findings));
+    // What the repository's team turned down before: the same kind is held
+    // back. Only for a pull request (a pasted diff, a checkout and an
+    // evaluation case name no repository), never a reason to fail.
+    let learnings = match (&config.learnings, repository_of(req)) {
+        (Some(store), Some(repository)) => {
+            let new: Vec<Finding> = findings.iter().filter(|f| !follow_up.as_ref().is_some_and(|u| u.already(&f.id))).cloned().collect();
+            let mut used = ClassifierUsage::default();
+            let mut asked = false;
+            let applied = compare_with_learnings(store.as_ref(), repository, new, models.classifier, prompts, &mut used, &mut || {
+                asked = true;
+                on_stage(Stage::Learnings);
+            });
+            if asked {
+                usage.classifier_model = config.classifier.model.clone();
+                usage.classifier_tool("match-learnings").add(&used);
+                lap(usage, Stage::Learnings.name());
+            }
+            applied
+        }
+        _ => None,
+    };
+
     on_stage(Stage::Reporting);
     let failed: Vec<&str> = skipped.iter().filter(|s| !s.by_design).map(|s| s.file.as_str()).collect();
     let mut files_reviewed: Vec<String> = Vec::new();
@@ -1293,9 +1326,38 @@ fn stages(
     } else {
         Status::Complete
     };
-    // A follow-up: which findings were reported before, which earlier lines changed.
-    let follow_up = follow.map(|f| f.finish(&findings));
-    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used), follow_up }, pull))
+    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used), follow_up, learnings }, pull))
+}
+
+/// A text with what looks like a secret taken out, as in the diff.
+fn redacted(text: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    scan_secrets::redact_lines(&mut lines);
+    lines.join("\n")
+}
+
+/// The findings compared with the repository's learnings, both redacted
+/// first (`match_learnings`); `None` when there was nothing to compare.
+/// Learnings that cannot be read hold nothing back, and the review says so.
+fn compare_with_learnings(store: &dyn learnings::Store, repository: &str, mut findings: Vec<Finding>, model: Option<&dyn Classifier>, prompts: &Prompts, used: &mut ClassifierUsage, on_ask: &mut dyn FnMut()) -> Option<LearningsApplied> {
+    findings.retain(|f| match_learnings::eligible(f, review_changes::SOURCE));
+    if findings.is_empty() {
+        return None;
+    }
+    let known = match store.read(repository) {
+        Ok(known) if known.is_empty() => return None,
+        Ok(known) => known,
+        Err(e) => {
+            // The details stay in the server's own log: the review may be posted.
+            eprintln!("  the repository's learnings could not be read: {e:#}");
+            return Some(LearningsApplied { error: Some("the server's database gave no answer".into()), ..Default::default() });
+        }
+    };
+    for f in &mut findings {
+        (f.title, f.comment) = (redacted(&f.title), redacted(&f.comment));
+    }
+    let known: Vec<Learning> = known.into_iter().map(|l| Learning { title: redacted(&l.title), comment: redacted(&l.comment), reason: redacted(&l.reason), ..l }).collect();
+    Some(match_learnings::compare_all(model, prompts, &findings, &known, review_changes::SOURCE, used, on_ask))
 }
 
 /// A finished review as Markdown (`report::markdown`), with the second
@@ -1417,7 +1479,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     pub(crate) fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, learnings: None, jobs: Default::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -2478,5 +2540,117 @@ diff --git a/Cargo.lock b/Cargo.lock
         assert!(failed.error.starts_with("The guidelines stored on this server could not be read, so nothing was sent to a model"), "{}", failed.error);
         assert!(llm.seen.lock().unwrap().is_empty());
         assert!(estimate(&request(DIFF), &with).is_err());
+    }
+
+    /// Learnings of `ann/shop`; what was asked for is kept.
+    #[derive(Debug)]
+    struct Dismissed {
+        reads: Mutex<Vec<String>>,
+        known: Vec<Learning>,
+        broken: bool,
+    }
+    impl learnings::Store for Dismissed {
+        fn read(&self, repository: &str) -> Result<Vec<Learning>> {
+            self.reads.lock().unwrap().push(repository.to_string());
+            if self.broken {
+                bail!("password authentication failed for user reviewer");
+            }
+            Ok(if repository == "ann/shop" { self.known.clone() } else { Vec::new() })
+        }
+    }
+
+    /// Confirms every finding, and answers the comparing with this chance
+    /// (`None`: no answer).
+    struct Compares {
+        same: Option<f64>,
+        asked: Mutex<Vec<String>>,
+    }
+    impl Classifier for Compares {
+        fn decide(&self, content: &[crate::platform::provider::Part], _: &str, _: &crate::platform::provider::Ask, _: Option<crate::platform::provider::Thinking>) -> Result<crate::platform::provider::Decision> {
+            let crate::platform::provider::Part::Text(t) = &content[0];
+            let p = if t.contains("</dismissed>") && t.contains("the repository's team") {
+                self.asked.lock().unwrap().push(t.clone());
+                self.same.ok_or_else(|| anyhow!("the decision endpoint is down"))?
+            } else {
+                0.9
+            };
+            Ok(crate::platform::provider::Decision { probabilities: Ok(vec![1.0 - p, p]), prompt_tokens: Some(100), completion_tokens: Some(1), thought: false, reasoning: None })
+        }
+    }
+
+    #[test]
+    fn a_kind_the_team_dismissed_is_held_back_in_its_repository_only_and_never_a_secret() {
+        let secret = ["AKIA", "IOSFODNN7ABCDEFG"].concat();
+        let known = vec![
+            Learning { id: "l-1".into(), title: "XSS".into(), comment: "raw html".into(), reason: format!("sanitised upstream, key {secret}"), ..Default::default() },
+            // Even a learning that names the secret finding holds no secret back.
+            Learning { id: "l-2".into(), title: "AWS access key".into(), comment: "A secret in the code".into(), ..Default::default() },
+        ];
+        // The fixture's finding is critical: that one is never held back.
+        let major: &'static str = Box::leak(ONE.replace("critical", "major").into_boxed_str());
+        let run = |repo: &str, broken: bool, known: Vec<Learning>, model: Option<&Compares>| {
+            let store = Arc::new(Dismissed { reads: Mutex::new(Vec::new()), known, broken });
+            let config = Config { learnings: Some(store.clone()), ..config() };
+            let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(major) };
+            let host = Host { read: Mutex::new(Vec::new()), posted: Mutex::new(Vec::new()) };
+            let req = Request { source: Source::Pull { repo: repo.into(), number: 12, since: None }, guidelines: None, checks: true };
+            let mut stages = Vec::new();
+            let r = run_with_models(&req, &config, Models::new(&llm, model.map(|m| m as &dyn Classifier)), &host, &mut |s| stages.push(s.name()), &|_| {}).unwrap();
+            let reads = store.reads.lock().unwrap().clone();
+            (r, stages, reads)
+        };
+        let yes = Compares { same: Some(0.95), asked: Mutex::new(Vec::new()) };
+        let (r, stages, reads) = run("ann/shop", false, known.clone(), Some(&yes));
+        assert_eq!((reads, r.review.status), (vec!["ann/shop".to_string()], Status::Complete));
+        assert!(stages.ends_with(&["checking", "learnings", "reporting"]), "{stages:?}");
+        let xss = r.review.findings.iter().find(|f| f.title == "XSS").unwrap();
+        let applied = r.review.learnings.clone().unwrap();
+        assert_eq!(applied.matches.iter().map(|m| (m.finding_id.as_str(), m.learning.as_str(), m.held_back)).collect::<Vec<_>>(), [(xss.id.as_str(), "l-1", true)]);
+        // Still in the review; posted are the rest: here the secret.
+        let d = draft(&r.review);
+        assert_eq!((r.review.findings.len(), d.comments.len(), d.held_back.len()), (2, 1, 1));
+        assert_ne!(d.comments[0].finding_id, xss.id);
+        // One question, redacted, counted and priced on its own line.
+        let asked = yes.asked.lock().unwrap();
+        assert!(asked.len() == 1 && asked[0].contains("sanitised upstream") && !asked[0].contains(&secret), "{asked:?}");
+        assert_eq!((r.usage.classifier_by_tool["match-learnings"].calls, r.usage.classifier_by_tool["check-finding"].calls), (1, 1));
+        assert!((r.usage.classifier_cost_usd.unwrap() - r.usage.classifier_total().prompt_tokens as f64 / 1e6 * config().classifier.price).abs() < 1e-12);
+        // A stored review from before learnings loads.
+        let mut old = serde_json::to_value(&r.review).unwrap();
+        old.as_object_mut().unwrap().remove("learnings");
+        assert_eq!(serde_json::from_value::<Review>(old).unwrap().learnings, None);
+
+        // Another repository, no learnings: no question, no stage, no record.
+        let (r, stages, _) = run("bob/other", false, known.clone(), Some(&yes));
+        assert!(r.review.learnings.is_none() && !stages.contains(&"learnings") && !r.usage.classifier_by_tool.contains_key("match-learnings"));
+        assert_eq!(draft(&r.review).comments.len(), 2);
+
+        // No answer to the question: nothing held back, said, and the review is not failed.
+        let (r, _, _) = run("ann/shop", false, known.clone(), Some(&Compares { same: None, asked: Mutex::new(Vec::new()) }));
+        let d = draft(&r.review);
+        assert_eq!((r.review.status, d.comments.len(), d.held_back.len()), (Status::Complete, 2, 0));
+        assert!(d.body.contains("1 finding could not be compared with what was dismissed before (the decision endpoint is down), so nothing was held back for it."), "{}", d.body);
+
+        // The learnings cannot be read: the same, and the database's words stay in the log.
+        let (r, _, _) = run("ann/shop", true, Vec::new(), Some(&yes));
+        let d = draft(&r.review);
+        assert!(d.comments.len() == 2 && d.body.contains("could not be read") && !d.body.contains("password"), "{}", d.body);
+
+        // No decision model: the same title and tags only, and it says so.
+        let mut exact = known.clone();
+        exact[0].owasp = xss.owasp.clone();
+        exact[0].cwe = xss.cwe.clone();
+        let (r, _, _) = run("ann/shop", false, exact, None);
+        assert_eq!(r.review.learnings.as_ref().unwrap().held(), 1);
+        assert!(draft(&r.review).body.contains("Without a decision model"));
+    }
+
+    #[test]
+    fn a_pasted_diff_and_so_an_evaluation_case_never_reads_learnings() {
+        let store = Arc::new(Dismissed { reads: Mutex::new(Vec::new()), known: Vec::new(), broken: true });
+        let config = Config { learnings: Some(store.clone()), ..config() };
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+        let r = run_with(&request(DIFF), &config, &llm, &mut |_| {}, &|_| {}).unwrap();
+        assert!(r.review.learnings.is_none() && store.reads.lock().unwrap().is_empty());
     }
 }

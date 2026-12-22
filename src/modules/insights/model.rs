@@ -156,6 +156,15 @@ pub struct Verdicts {
     pub unchecked: u32,
 }
 
+/// Findings held back by a learning, and how people marked those.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct HeldBackCounts {
+    pub findings: u32,
+    /// Marked useful: the learning hid a real one.
+    pub useful: u32,
+    pub wrong: u32,
+}
+
 /// The figures of one group of reviews (or of findings, for a severity or
 /// a tool: `finding_level`, where cost and time are the review's and are
 /// not shared out, so they are `null`).
@@ -182,6 +191,10 @@ pub struct Group {
     /// The same, per second-look verdict (`confirmed`, `unsure`, `rejected`).
     pub outcomes_by_verdict: BTreeMap<&'static str, OutcomeCounts>,
     pub verdicts: Verdicts,
+    /// Findings held back because the team dismissed the same kind before,
+    /// and the marks on them, apart (decision 0035): they are in `findings`
+    /// and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
+    pub held_back: HeldBackCounts,
     /// What the reviews were billed, summed over the `cost_known` reviews
     /// whose cost is known.
     pub cost_usd: Option<f64>,
@@ -310,6 +323,17 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
             None => g.verdicts.unchecked += 1,
         }
         let key = (r.id, f.id.clone());
+        // Held back: never posted, so it is no false alarm anyone saw, and
+        // its marks judge the learning, not the reviewer. Counted apart.
+        if f.held_back {
+            g.held_back.findings += 1;
+            match known.marks.get(&key) {
+                Some(Mark::Useful) => g.held_back.useful += 1,
+                Some(Mark::Wrong) => g.held_back.wrong += 1,
+                None => {}
+            }
+            continue;
+        }
         if let Some(&(up, down)) = known.reactions.get(&key) {
             let c = &mut g.reactions;
             c.read += 1;
@@ -487,7 +511,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: &str, tool: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None }
+        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, learning: None }
     }
 
     #[test]
@@ -645,6 +669,19 @@ mod tests {
         assert_eq!(sev.iter().map(|g| (g.key.clone().unwrap(), g.outcomes.known)).collect::<Vec<_>>(), [("major".to_string(), 1), ("minor".to_string(), 1)]);
         assert!(sev.iter().all(|g| g.cost_per_addressed_usd.is_none()));
         assert_eq!(d.by["repository"][0].outcomes.addressed, 1);
+    }
+
+    #[test]
+    fn what_was_held_back_is_counted_apart_from_the_marks() {
+        let mut held = finding("f-1", "minor", "review-changes", Some("confirmed"));
+        held.held_back = true;
+        let records = vec![rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.02), Some(30.0), vec![held.clone(), finding("f-2", "major", "review-changes", Some("confirmed"))])];
+        let feedback = vec![marked(1, "f-1", Mark::Wrong), marked(1, "f-2", Mark::Useful)];
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &[], outcomes: &Outcomes::new() }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let g = &d.totals;
+        assert_eq!((g.findings, g.verdicts.confirmed), (2, 2));
+        assert_eq!(g.held_back, HeldBackCounts { findings: 1, useful: 0, wrong: 1 });
+        assert_eq!(g.feedback, MarkCounts { useful: 1, wrong: 0, marked: 1 });
     }
 
     #[test]

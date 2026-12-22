@@ -15,6 +15,9 @@
 //!   review here covered the head it was closed at and still had it (found
 //!   again, its lines left as they were, or reported by that review itself).
 //! - `unknown`: anything else. Never a guess.
+//!
+//! A finding held back (the team dismissed the same kind before, decision
+//! 0035) was not posted and has no outcome at all.
 
 use crate::pipeline::record::{EarlierRef, ReviewRecord};
 use crate::shared::types::PullStatus;
@@ -183,7 +186,9 @@ pub fn outcomes(records: &[ReviewRecord], states: &HashMap<PullKey, PullState>) 
     for (key, list) in pulls(records) {
         let state = states.get(&key);
         for (i, r) in list.iter().enumerate() {
-            for f in &r.findings {
+            // One held back (decision 0035) was never posted: nothing anyone
+            // did afterwards says anything about it.
+            for f in r.findings.iter().filter(|f| !f.held_back) {
                 let again = r.follow_up.as_ref().and_then(|u| u.already_reported.iter().find(|s| s.finding_id == f.id)).map(|s| s.first.clone());
                 let (start, first, tracked) = match &again {
                     // Followed from the review that first reported it, when it is here.
@@ -240,7 +245,7 @@ mod tests {
     }
 
     fn f(id: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None }
+        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false, learning: None }
     }
 
     fn r(n: u128, m: i64, head: &str, findings: Vec<FindingRecord>, follow_up: Option<FollowUpRecord>) -> ReviewRecord {

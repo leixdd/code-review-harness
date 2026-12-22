@@ -6,7 +6,7 @@ use super::model::{actual_usd, StoredRequest};
 use crate::pipeline::record::{self, ReviewRecord, Row};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
-use crate::shared::types::Review;
+use crate::shared::types::{Finding, Review};
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::PgPool;
@@ -126,6 +126,43 @@ pub async fn finished_of_pulls(pool: &PgPool, pulls: &[(String, u64)]) -> sqlx::
     rows.truncate(MAX_RECORDS as usize);
     rows.reverse();
     Ok((rows.into_iter().map(to_record).collect(), more))
+}
+
+/// A done review's pull request repository (`None` when it was not of one)
+/// and the finding of that id (`None` when it has none); `None` when there
+/// is no such done review. For the learnings module, through the shell.
+pub async fn finding_of(pool: &PgPool, review: Uuid, finding: &str) -> sqlx::Result<Option<(Option<String>, Option<Finding>)>> {
+    let row: Option<(Json<StoredRequest>, Json<Review>)> = sqlx::query_as("SELECT request, result FROM reviews WHERE id = $1 AND status = 'done' AND result IS NOT NULL").bind(review).fetch_optional(pool).await?;
+    Ok(row.map(|(request, result)| (request.0.pull_repo, result.0.findings.into_iter().find(|f| f.id == finding))))
+}
+
+/// What one learning did in the finished reviews.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct LearningUse {
+    pub learning: String,
+    pub held_back: i64,
+    pub labelled: i64,
+    pub last_at: DateTime<Utc>,
+    pub last_review: Uuid,
+}
+
+/// What each learning did in the done reviews of these repositories' pull
+/// requests (lower case, on the index of migration 1008), added up from
+/// what each review recorded (`Review::learnings`). Nothing is stored for it.
+pub async fn learnings_applied(pool: &PgPool, repositories: &[String]) -> sqlx::Result<Vec<LearningUse>> {
+    sqlx::query_as(
+        "SELECT m->>'learning' AS learning,
+                count(*) FILTER (WHERE (m->>'held_back')::boolean) AS held_back,
+                count(*) FILTER (WHERE NOT (m->>'held_back')::boolean) AS labelled,
+                max(r.finished_at) AS last_at,
+                (array_agg(r.id ORDER BY r.finished_at DESC, r.id))[1] AS last_review
+         FROM reviews r, jsonb_array_elements(r.result->'learnings'->'matches') m
+         WHERE r.status = 'done' AND r.finished_at IS NOT NULL AND lower(r.request->>'pull_repo') = ANY($1)
+         GROUP BY 1",
+    )
+    .bind(repositories)
+    .fetch_all(pool)
+    .await
 }
 
 /// The queue now: (queued, running, the limit on reviews running at once,

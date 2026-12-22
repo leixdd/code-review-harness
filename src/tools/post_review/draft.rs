@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, Review, Severity};
+use crate::shared::types::{by_owasp, security_tag, Finding, HeldBack, Review, Severity};
 use serde::{Deserialize, Serialize};
 
 /// Line comments posted at most; the rest are listed in the summary.
@@ -20,6 +20,21 @@ pub struct Draft {
     pub comments: Vec<DraftComment>,
     /// The findings over the limit, written into the summary instead.
     pub listed_in_body: Vec<String>,
+    /// The comments of the findings held back, most serious first: not
+    /// posted unless a person ticks them in the preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_back: Vec<HeldComment>,
+}
+
+/// A held-back finding's comment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeldComment {
+    #[serde(flatten)]
+    pub comment: DraftComment,
+    pub severity: Severity,
+    pub reason: HeldBack,
+    /// The reason in words.
+    pub why: String,
 }
 
 /// A comment on one line of the pull request's new side.
@@ -244,9 +259,13 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
 
-/// One finding as the text of its line comment.
-fn comment(f: &Finding) -> String {
+/// One finding as the text of its line comment, with its label when it is
+/// like something dismissed before and posted all the same (critical).
+fn comment(f: &Finding, review: &Review) -> String {
     let mut out = format!("**{}**: {}\n\n", f.severity.name().to_uppercase(), title(&f.title));
+    if let Some(m) = review.learnings.as_ref().and_then(|l| l.of(&f.id)).filter(|m| !m.held_back) {
+        out.push_str(&format!("_{}; a critical finding is always posted._\n\n", m.label()));
+    }
     // The ids are validated and the names are ours.
     if let Some(tag) = security_tag(f) {
         out.push_str(&format!("_{tag}_\n\n"));
@@ -292,7 +311,7 @@ fn short_follow_up(review: &Review, mut body: String) -> Draft {
         body = body.chars().take(MAX_BODY_CHARS).collect::<String>() + "\n\n(The rest was cut: GitHub takes no longer summary.)\n";
     }
     footer(&mut body);
-    Draft { body, comments: Vec::new(), listed_in_body: Vec::new() }
+    Draft { body, comments: Vec::new(), listed_in_body: Vec::new(), held_back: Vec::new() }
 }
 
 /// The review as one pull request review: a summary and a comment per
@@ -303,15 +322,23 @@ pub fn draft(review: &Review) -> Draft {
     let reported_before = |f: &Finding| follow.is_some_and(|u| u.already(&f.id));
     let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f)).collect();
     kept.sort_by_key(|f| f.severity);
+    let drafted = |f: &Finding| DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f, review) };
+    let held_back: Vec<HeldComment> = kept.iter().filter_map(|f| review.held(&f.id).map(|reason| HeldComment { comment: drafted(f), severity: f.severity, why: reason.why(), reason })).collect();
+    let kept: Vec<&Finding> = kept.into_iter().filter(|f| review.held(&f.id).is_none()).collect();
     let (inline, over) = kept.split_at(kept.len().min(MAX_INLINE));
 
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
     if let Some(u) = follow {
         body.push_str(&format!("\n{}\n", neutralise(&u.line(&review.findings))));
+    }
+    if let Some(line) = review.learnings.as_ref().and_then(|l| l.line()) {
+        body.push_str(&format!("\n{}\n", neutralise(&line)));
+    }
+    if follow.is_some() {
         // The summary alone only when nothing at all is new: a new finding
         // the check thinks is wrong is still listed, as in any review.
         if kept.is_empty() && !review.findings.iter().any(|f| f.rejected() && !reported_before(f)) {
-            return short_follow_up(review, body);
+            return Draft { held_back, ..short_follow_up(review, body) };
         }
     }
     let g = &review.guidelines;
@@ -349,7 +376,7 @@ pub fn draft(review: &Review) -> Draft {
     if !over.is_empty() {
         body.push_str(&format!("\n### More findings\n\nOnly {MAX_INLINE} are posted on lines; these are the rest.\n"));
         for f in over {
-            body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f)));
+            body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f, review)));
         }
     }
     if let Some(u) = follow.filter(|u| !u.lines_changed.is_empty()) {
@@ -386,8 +413,9 @@ pub fn draft(review: &Review) -> Draft {
 
     Draft {
         body,
-        comments: inline.iter().map(|f| DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f) }).collect(),
+        comments: inline.iter().map(|f| drafted(f)).collect(),
         listed_in_body: over.iter().map(|f| f.id.clone()).collect(),
+        held_back,
     }
 }
 
@@ -424,7 +452,32 @@ mod tests {
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()), overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
+            learnings: None,
         }
+    }
+
+    #[test]
+    fn a_finding_held_back_is_counted_and_offered_but_not_posted_and_a_critical_one_is_posted_with_its_label() {
+        use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        let m = |id: &str, held_back| LearningMatch { finding_id: id.into(), learning: "l-9".into(), chance: Some(0.93), shown: 1, held_back };
+        let mut r = review(vec![finding("f-1", Severity::Major, None), finding("f-2", Severity::Critical, None), finding("f-3", Severity::Minor, None)]);
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![m("f-1", true), m("f-2", false)], ..Default::default() });
+        let d = draft(&r);
+        assert_eq!(d.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-2", "f-3"]);
+        assert!(d.comments[0].body.contains("_Dismissed before in this repository (93% the same kind); a critical finding is always posted._"), "{}", d.comments[0].body);
+        assert_eq!(d.held_back.iter().map(|c| (c.comment.finding_id.as_str(), c.reason.clone(), c.why.as_str())).collect::<Vec<_>>(), [("f-1", HeldBack::Dismissed { learning: "l-9".into() }, "dismissed before in this repository")]);
+        assert!(d.body.contains("1 finding was held back: the same kind was dismissed before in this repository."), "{}", d.body);
+        assert!(d.body.contains("Findings: 1 critical, 1 minor (2 comments") && !d.body.contains("title f-1"));
+        // Nothing matched: as without learnings, and a draft stored before loads.
+        r.learnings = None;
+        let plain = serde_json::to_value(draft(&r)).unwrap();
+        assert!(plain.get("held_back").is_none());
+        // A follow-up whose only new finding is held back: the short summary, the finding offered.
+        let mut r = review(vec![finding("f-1", Severity::Major, None)]);
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![m("f-1", true)], ..Default::default() });
+        r.follow_up = Some(crate::shared::types::FollowUp { since: "a".repeat(40), head: "b".repeat(40), whole: None, already_reported: vec![], lines_changed: vec![], earlier: 0, carried: vec![] });
+        let d = draft(&r);
+        assert!(d.comments.is_empty() && d.held_back.len() == 1 && d.body.contains("1 finding was held back"), "{}", d.body);
     }
 
     #[test]
@@ -447,7 +500,7 @@ mod tests {
         assert_eq!(d.comments[0].body, "**CRITICAL**: title f-2\n\nwhy\n\nCheck: unsure (90% sure). because");
         let mut decided = finding("f-4", Severity::Minor, None);
         decided.check = Some(Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.55), by: CheckedBy::Decision });
-        assert!(comment(&decided).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided));
+        assert!(comment(&decided, &review(vec![])).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided, &review(vec![])));
         assert!(d.listed_in_body.is_empty());
     }
 

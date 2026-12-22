@@ -112,14 +112,20 @@ you ask for a review  (a checkout + base, a pasted diff, or a pull request; opti
  3. Review     review_changes   [AI model]   findings: file, line, severity, comment, fix
  4. Check      check_finding    [decision    each finding labelled confirmed / unsure / rejected
                                  model]
+    Learnings  match_learnings  [decision    a pull request: the kinds its team dismissed held back
+                                 model]
  5. Report     report                        the review as JSON, Markdown and on the page
 ```
 
-Only stages 3 and 4 call a model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
+Only stages 3 and 4, and the comparison with learnings, call a model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
 
 ### The second look
 
 **Whenever there is a key for it, the second look sends each finding and the lines it points at to Novita's decision model at `api.novita.ai`, also when the reviews run on Claude Code or OpenCode; set `REVIEWER_CHECK_WITH=chat` to keep everything on the chat model's provider (on a login: on the machine's login).** Both binaries say where it goes when they start ("second look: the decision model at api.novita.ai (the finding and the lines it points at are sent there)"), and so do `GET /api/settings` (`check_with`, `check_sent_to`) and the Settings page. Each finding the reviewer reports is checked once more, and only labelled: nothing is removed. The decision model (JEV, `autotrust/jev-27b-vl`) is a different model from the one that reviewed: it is asked one yes/no question ("Is this finding a real problem in the code shown?") about the finding and the lines it points at, and answers with the chance that the finding is real. At 70% or more the finding is `confirmed`, at 30% or less `rejected`, between the two `unsure`; when its answer falls between the two it reasons first, and its reasoning becomes the check's reason. **These lines are ours to set, per decision model**: the instruction file (`src/tools/check_finding/prompts/settings.md`) holds the default, the decision model's profile saved on the Calibration page wins over it, and a flag wins over both (see "Calibration" below). A check costs about $0.00002 (input tokens only), against about $0.0006 with the chat model, and the second opinion comes from a different model. Under Claude Code or OpenCode its calls are the only per-call charge of the review. With no key for it, or with `--check-with chat`, the chat model checks as before; `--check-with decision` with no key is refused at startup. Which key it uses, in this order: `REVIEWER_CLASSIFIER_KEY`; else `NOVITA_API_KEY`, only when the decision endpoint is on `api.novita.ai`; else `REVIEWER_API_KEY`, only when the provider is `api` and the decision endpoint is on the same host as `REVIEWER_LLM_URL` (never under `claude-cli` or `opencode-cli`, where that key has no stated owner, and never to another host). The report and the page show "91% likely real · decision model" for its checks, "80% sure" for the chat model's. Decision 0023.
+
+### Learning from dismissals
+
+On a finding of a pull request's review, **Don't flag this here** stores a *learning* for that repository, with a reason and the paths it applies to if you like. Later reviews of the repository compare each new finding with them (one yes/no question to the decision model, only when one is alike) and hold the same kind back: it stays in the review, labelled and linked, is not posted, and the summary says how many were held back. A critical finding, a secret and a known vulnerability are never held back. The Learnings page lists them with how often each was applied; edit, switch off or remove one there. **There is no sign-in: anyone who can reach the server can silence findings this way** (decision 0035).
 
 ## Context beyond the diff
 
@@ -153,6 +159,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
+| [`match_learnings`](src/tools/match_learnings/README.md) | Say which findings are the same kind as one the repository's team dismissed. | yes, the decision model |
 | [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented; the calibration points of its findings. | no |
 | [`calibrate_checks`](src/tools/calibrate_checks/README.md) | Say what a pair of decision lines does to labelled findings, and which pair to use. | no |
 
@@ -162,7 +169,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 |---|---|---|
 | `src/platform/` | The model trait, the prompt engine, usage and cost. | [src/platform](src/platform/README.md) |
 | `src/shared/` | Plain data, running git, GitHub, the sources of known vulnerabilities, a repository's files and its index. | [src/shared](src/shared/README.md) |
-| `src/tools/` | The sixteen tools. | [src/tools](src/tools/README.md) |
+| `src/tools/` | The eighteen tools. | [src/tools](src/tools/README.md) |
 | `src/config/` | The review guidelines and the run's instructions. | [src/config](src/config/README.md) |
 | `src/pipeline.rs` | One review, stage by stage. | [src](src/README.md) |
 | `src/modules/` | The features: `code_reviewer`. | [src/modules](src/modules/README.md), [code_reviewer](src/modules/code_reviewer/README.md) |
@@ -226,7 +233,7 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |
 | `REVIEWER_REASONING_EFFORT` | low | How hard a reasoning model thinks before answering: `minimal`, `low`, `medium`, `high`, or `default` to send no setting (environment only). Higher costs much more and takes much longer; left to the model's own default, large batches never got an answer. |
 | `DATABASE_URL` | none (server) | Postgres. |
-| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines` | The modules switched on. |
+| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines,learnings` | The modules switched on. |
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
 | `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
 | `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |

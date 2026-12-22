@@ -8,6 +8,7 @@ use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
+use crate::shared::learnings::held_sentence;
 use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, PointLabel, PullRequest, Review};
 use crate::tools::calibrate_checks;
 use crate::tools::score_review::EvalReport;
@@ -571,13 +572,14 @@ pub fn to_follow_up<'a>(pulls: &'a [PullRequest], history: &[PullHistory]) -> Ve
 
 /// The earlier findings a follow-up of `review` (finished, id `id`)
 /// compares against, at the head it covered: its findings the check did
-/// not reject (one found again keeps the review and id it was first
-/// reported under), and the earlier ones it carried.
+/// not reject and that were not held back (those were not posted, so they
+/// are not "already reported"; one found again keeps the review and id it
+/// was first reported under), and the earlier ones it carried.
 pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
         .findings
         .iter()
-        .filter(|f| !f.rejected())
+        .filter(|f| !f.rejected() && review.held(&f.id).is_none())
         .map(|f| {
             let first = review.follow_up.as_ref().and_then(|u| u.already_reported.iter().find(|s| s.finding_id == f.id));
             match first {
@@ -832,7 +834,7 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             if edited[..i].iter().any(|o| o.finding_id == e.finding_id) {
                 return Err(format!("The comment for {} is given twice.", e.finding_id));
             }
-            let Some(c) = draft.comments.iter().find(|c| c.finding_id == e.finding_id) else {
+            let Some(c) = draft.comments.iter().chain(draft.held_back.iter().map(|h| &h.comment)).find(|c| c.finding_id == e.finding_id) else {
                 return Err(format!("This review's draft has no comment for \"{}\".", e.finding_id.chars().take(40).collect::<String>()));
             };
             if e.body.trim().is_empty() {
@@ -846,7 +848,19 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             kept.push(c);
         }
         // In the draft's order (most serious first).
-        kept.sort_by_key(|c| draft.comments.iter().position(|d| d.finding_id == c.finding_id));
+        kept.sort_by_key(|c| draft.comments.iter().chain(draft.held_back.iter().map(|h| &h.comment)).position(|d| d.finding_id == c.finding_id));
+        // A person ticked some of those held back: they are not any more,
+        // and the drafted sentence that counts them (when it is still
+        // there) says so.
+        let before = draft.held_back.len();
+        draft.held_back.retain(|h| !kept.iter().any(|c| c.finding_id == h.comment.finding_id));
+        if let Some(said) = held_sentence(before).filter(|_| draft.held_back.len() < before) {
+            draft.body = match held_sentence(draft.held_back.len()) {
+                Some(now) => draft.body.replacen(&said, &now, 1),
+                None if draft.body.contains(&format!("{said} ")) => draft.body.replacen(&format!("{said} "), "", 1),
+                None => draft.body.replacen(&said, "", 1),
+            };
+        }
         draft.comments = kept;
     }
     Ok(draft)
@@ -1293,12 +1307,14 @@ mod tests {
             owasp: None,
             cwe: None,
         };
+        use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        // f-5 was held back: never posted, so it is not among them.
         let carried = EarlierFinding { review_id: "first".into(), finding: f("f-4", None) };
         let review = Review {
             status: Status::Complete,
             scope: String::new(),
             files_reviewed: Vec::new(),
-            findings: vec![f("f-1", None), f("f-2", Some(Verdict::Rejected)), f("f-3", Some(Verdict::Confirmed))],
+            findings: vec![f("f-1", None), f("f-2", Some(Verdict::Rejected)), f("f-3", Some(Verdict::Confirmed)), f("f-5", None)],
             skipped: Vec::new(),
             dropped: 0,
             checked: true,
@@ -1313,6 +1329,7 @@ mod tests {
                 earlier: 2,
                 carried: vec![carried.clone()],
             }),
+            learnings: Some(LearningsApplied { matches: vec![LearningMatch { finding_id: "f-5".into(), learning: "l".into(), chance: None, shown: 1, held_back: true }], ..Default::default() }),
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();
@@ -1401,11 +1418,33 @@ mod tests {
     fn draft() -> Draft {
         use crate::pipeline::DraftComment;
         let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}") };
-        Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![] }
+        Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![], held_back: vec![] }
     }
 
     fn edited(id: &str, body: &str) -> EditedComment {
         EditedComment { finding_id: id.into(), body: body.into() }
+    }
+
+    #[test]
+    fn a_comment_held_back_is_posted_only_when_a_person_ticks_it_and_the_count_follows() {
+        use crate::pipeline::{DraftComment, HeldComment};
+        use crate::shared::types::{HeldBack, Severity};
+        let mut d = draft();
+        let held = |id: &str, line| {
+            let reason = HeldBack::Dismissed { learning: "l".into() };
+            HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into() }, severity: Severity::Minor, why: reason.why(), reason }
+        };
+        d.held_back = vec![held("f-3", 1), held("f-4", 2)];
+        d.body = format!("Summary.\n\n{}\n", held_sentence(2).unwrap());
+        // As drafted, and edited without them: not posted.
+        assert_eq!(apply_edit(d.clone(), None).unwrap().comments.len(), 2);
+        let ticked = apply_edit(d.clone(), Some(PostEdit { body: None, comments: Some(vec![edited("f-4", "post it"), edited("f-1", "x")]) })).unwrap();
+        assert_eq!(ticked.comments.iter().map(|c| (c.finding_id.as_str(), c.line)).collect::<Vec<_>>(), [("f-1", 7), ("f-4", 2)]);
+        assert_eq!(ticked.held_back.iter().map(|h| h.comment.finding_id.as_str()).collect::<Vec<_>>(), ["f-3"]);
+        assert_eq!(ticked.body, format!("Summary.\n\n{}\n", held_sentence(1).unwrap()));
+        let both = apply_edit(d.clone(), Some(PostEdit { body: Some("Mine".into()), comments: Some(vec![edited("f-3", "a"), edited("f-4", "b")]) })).unwrap();
+        assert_eq!((both.body.as_str(), both.comments.len()), ("Mine", 2));
+        assert!(!apply_edit(d.clone(), Some(PostEdit { body: Some(d.body.clone()), comments: Some(vec![edited("f-3", "a"), edited("f-4", "b")]) })).unwrap().body.contains("held back"));
     }
 
     #[test]

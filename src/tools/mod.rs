@@ -18,6 +18,7 @@ pub mod fetch_pull_request;
 pub mod index_repository;
 pub mod list_pull_requests;
 pub mod match_findings;
+pub mod match_learnings;
 pub mod post_review;
 pub mod read_context;
 pub mod report;
@@ -29,7 +30,7 @@ pub mod split_diff;
 
 /// Every tool: its folder, what it works on and its descriptive name, as
 /// each declares them in its `mod.rs`; `docs/tools.md` lists the same.
-pub const TOOLS: [(&str, Material, &str); 17] = [
+pub const TOOLS: [(&str, Material, &str); 18] = [
     ("fetch_diff", fetch_diff::CATEGORY, fetch_diff::NAME),
     ("split_diff", split_diff::CATEGORY, split_diff::NAME),
     ("detect_stack", detect_stack::CATEGORY, detect_stack::NAME),
@@ -47,10 +48,11 @@ pub const TOOLS: [(&str, Material, &str); 17] = [
     ("index_repository", index_repository::CATEGORY, index_repository::NAME),
     ("read_context", read_context::CATEGORY, read_context::NAME),
     ("match_findings", match_findings::CATEGORY, match_findings::NAME),
+    ("match_learnings", match_learnings::CATEGORY, match_learnings::NAME),
 ];
 
 /// Every tool that talks to a model, in the order their files are read.
-pub static MODEL_TOOLS: [&Declaration; 2] = [&review_changes::DECLARATION, &check_finding::DECLARATION];
+pub static MODEL_TOOLS: [&Declaration; 3] = [&review_changes::DECLARATION, &check_finding::DECLARATION, &match_learnings::DECLARATION];
 
 #[cfg(test)]
 mod tests {

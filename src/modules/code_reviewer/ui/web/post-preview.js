@@ -1,5 +1,6 @@
 // Preview and edit before posting: the summary and each line comment the
-// reviewer drafted, as text fields; a comment can be left out. Posting
+// reviewer drafted, as text fields; a comment can be left out, and one held
+// back is offered unticked. Posting
 // sends the text as written (the person's own words); the server takes
 // each comment's file and line from the stored review, never from here.
 
@@ -28,7 +29,9 @@ export function postPanel(id, done, cancel) {
     const summary = h("textarea", { id: summaryId, rows: "10", spellcheck: "true", value: draft.body });
     const count = h("p", { class: "muted", role: "status" });
     const note = h("div", { class: "note", role: "alert" });
-    const rows = draft.comments.map((c, i) => {
+    const held = draft.held_back || [];
+    const rows = draft.comments.concat(held).map((c, i) => {
+      if (c.why) return heldRow(c, i);
       const textId = `post-${id}-comment-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body });
       const out = h("input", { id: textId + "-out", type: "checkbox", "aria-label": `Leave out the comment on ${c.path}:${c.line} (${c.finding_id})` });
@@ -42,10 +45,27 @@ export function postPanel(id, done, cancel) {
         card.classList.toggle("left-out", out.checked);
         counted();
       });
-      return { c, text, out, card };
+      return { c, text, card, posted: () => !out.checked };
     });
+    // One held back (dismissed before in this repository): posted only when ticked.
+    function heldRow(c, i) {
+      const textId = `post-${id}-comment-${i}`;
+      const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body, disabled: true });
+      const tick = h("input", { id: textId + "-in", type: "checkbox" });
+      const card = h("article", { class: "finding post-comment left-out" },
+        h("header", {}, h("code", {}, `${c.path}:${c.line}`), h("span", { class: "muted small" }, c.finding_id), h("span", { class: "badge label-dismissed" }, `Held back: ${c.why}`)),
+        h("label", { for: textId }, `Comment on ${c.path}:${c.line}`),
+        text,
+        h("label", { class: "check", for: textId + "-in" }, tick, ` Post this one all the same (${c.finding_id})`));
+      tick.addEventListener("change", () => {
+        text.disabled = !tick.checked;
+        card.classList.toggle("left-out", !tick.checked);
+        counted();
+      });
+      return { c, text, card, posted: () => tick.checked };
+    }
     function counted() {
-      const n = rows.filter((r) => !r.out.checked).length;
+      const n = rows.filter((r) => r.posted()).length;
       count.textContent = rows.length
         ? `${n} of ${rows.length} comment${rows.length === 1 ? "" : "s"} will be posted on lines.`
         : "No comments on lines: only the summary will be posted.";
@@ -59,7 +79,7 @@ export function postPanel(id, done, cancel) {
       try {
         const body = {
           body: summary.value,
-          comments: rows.filter((r) => !r.out.checked).map((r) => ({ finding_id: r.c.finding_id, body: r.text.value })),
+          comments: rows.filter((r) => r.posted()).map((r) => ({ finding_id: r.c.finding_id, body: r.text.value })),
         };
         const review = await post(`/reviews/${id}/post`, body);
         done(review);
@@ -76,8 +96,11 @@ export function postPanel(id, done, cancel) {
       draft.listed_in_body.length
         ? h("p", { class: "muted" }, `${draft.listed_in_body.length} more finding${draft.listed_in_body.length === 1 ? " is" : "s are"} in the summary: only ${draft.comments.length} go on lines.`)
         : null,
-      rows.length ? h("h3", {}, "Comments on lines") : null,
-      rows.map((r) => r.card),
+      draft.comments.length ? h("h3", {}, "Comments on lines") : null,
+      rows.filter((r) => !r.c.why).map((r) => r.card),
+      held.length ? h("h3", {}, "Held back") : null,
+      held.length ? h("p", { class: "muted" }, "These are not posted unless you tick them. The summary's count follows what you tick.") : null,
+      rows.filter((r) => r.c.why).map((r) => r.card),
       count,
       h("div", { class: "actions" }, send, h("button", { type: "button", class: "secondary", onclick: cancel }, "Cancel")),
       note));

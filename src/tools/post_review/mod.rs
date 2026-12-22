@@ -15,7 +15,7 @@
 mod draft;
 mod send;
 
-pub use draft::{draft, neutralise, Draft, DraftComment, MAX_INLINE};
+pub use draft::{draft, neutralise, Draft, DraftComment, HeldComment, MAX_INLINE};
 pub use send::{send, Posted};
 
 use crate::shared::types::Material;

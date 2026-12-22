@@ -257,6 +257,11 @@ pub struct FindingRecord {
     /// The chat model's own confidence in its verdict.
     pub confidence: Option<f64>,
     pub owasp: Option<String>,
+    /// The same kind as a learning, so not posted by itself (decision 0035).
+    pub held_back: bool,
+    /// The learning it matched, held back or (critical) only labelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learning: Option<String>,
 }
 
 /// The row's facts the caller knows.
@@ -339,6 +344,8 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
             probability: f.check.as_ref().and_then(|c| c.probability),
             confidence: f.check.as_ref().and_then(|c| c.confidence),
             owasp: f.owasp.clone(),
+            held_back: review.is_some_and(|r| r.held(&f.id).is_some()),
+            learning: review.and_then(|r| r.learnings.as_ref()?.of(&f.id)).map(|m| m.learning.clone()),
         });
     }
     look.lines = usage.and_then(|u| u.decision_lines.clone());
@@ -365,7 +372,11 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
     let posted = match (row.posted_at, review) {
         (Some(_), Some(r)) if row.source == "pull" => Some(PostedComments {
             host_review_id: row.posted_url.as_deref().and_then(host_review_id),
-            comments: super::draft(r).comments.into_iter().map(|c| (c.finding_id, c.path, c.line)).collect(),
+            comments: {
+                // One held back that a person ticked is among them too.
+                let d = super::draft(r);
+                d.comments.into_iter().chain(d.held_back.into_iter().map(|h| h.comment)).map(|c| (c.finding_id, c.path, c.line)).collect()
+            },
         }),
         _ => None,
     };

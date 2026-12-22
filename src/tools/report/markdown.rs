@@ -45,12 +45,17 @@ fn one(f: &Finding) -> String {
 /// A finding with its follow-up label: "already reported" when an earlier
 /// review of the pull request reported it, "new" otherwise.
 fn labelled(f: &Finding, review: &Review) -> String {
-    match &review.follow_up {
+    let text = match &review.follow_up {
         Some(u) => {
             let label = if u.already(&f.id) { "already reported" } else { "new" };
             one(f).replacen("\n\n", &format!("\n\n_{label}_\n\n"), 1)
         }
         None => one(f),
+    };
+    // And the one that says the team dismissed the same kind before.
+    match review.learnings.as_ref().and_then(|l| l.of(&f.id)) {
+        Some(m) => text.replacen("\n\n", &format!("\n\n_{}: learning {}_\n\n", m.label(), plain(&m.learning)), 1),
+        None => text,
     }
 }
 
@@ -75,8 +80,11 @@ pub fn markdown(review: &Review) -> String {
     if let Some(u) = &review.follow_up {
         out.push_str(&format!("\n{}\n", plain(&u.line(&review.findings))));
     }
+    if let Some(line) = review.learnings.as_ref().and_then(|l| l.line()) {
+        out.push_str(&format!("\n{}\n", plain(&line)));
+    }
 
-    let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !rejected(f)).collect();
+    let (held, mut kept): (Vec<&Finding>, Vec<&Finding>) = review.findings.iter().filter(|f| !rejected(f)).partition(|f| review.held(&f.id).is_some());
     kept.sort_by_key(|f| f.severity);
     if !kept.is_empty() {
         let counts: Vec<String> = Severity::ALL
@@ -95,6 +103,10 @@ pub fn markdown(review: &Review) -> String {
         }
         out.push_str(&format!("\n## Findings ({})\n\n", counts.join(", ")));
         out.push_str(&kept.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
+    }
+    if !held.is_empty() {
+        out.push_str("\n## Held back\n\nNot posted on lines. They are kept so you can judge.\n\n");
+        out.push_str(&held.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
     }
     let doubtful: Vec<&Finding> = review.findings.iter().filter(|f| rejected(f)).collect();
     if !doubtful.is_empty() {
@@ -143,6 +155,7 @@ mod tests {
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()), overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
+            learnings: None,
         }
     }
 
@@ -250,5 +263,16 @@ mod tests {
         assert!(!md.contains("Approved") && !md.contains("<img") && !md.contains("OWASP"), "{md}");
         // No tagged finding: no such list.
         assert!(!markdown(&review(Status::Complete, vec![finding("f-1", Severity::Minor, Verdict::Confirmed)], 0)).contains("OWASP"));
+    }
+
+    #[test]
+    fn what_was_held_back_is_listed_apart_with_its_label() {
+        use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Major, Verdict::Confirmed)], 0);
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-2".into(), learning: "l-9".into(), chance: Some(0.9), shown: 1, held_back: true }], ..Default::default() });
+        let md = markdown(&r);
+        let (posted, held) = md.split_once("\n## Held back\n").expect("a section of its own");
+        assert!(posted.contains("1 finding was held back") && posted.contains("f-1 ·") && !posted.contains("f-2 ·"), "{md}");
+        assert!(held.contains("_Dismissed before in this repository (90% the same kind): learning l-9_") && held.contains("f-2 ·"), "{md}");
     }
 }
