@@ -587,7 +587,7 @@ mod tests {
         let nowhere = "http://127.0.0.1:9";
         let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, jobs: Default::default() };
         let dir = std::env::temp_dir();
-        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default() })
+        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default(), limits_outages: Default::default() })
     }
 
     /// Runs `body` as its own task, so the schema goes away also when an

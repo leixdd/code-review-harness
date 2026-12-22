@@ -31,8 +31,11 @@ const answer = async (r, what) => {
   const api = await request.newContext();
   await signIn({ request: api }, base);
   const before = await answer(await api.get(base + "/api/settings"), "reading the settings");
-  const shares = before.limits.windows.map((w) => w.used_percent).filter((p) => p >= 1);
-  if (!before.limits.applies || !shares.length) throw new Error("no share used is known: the server's reviews must run on Claude Code, and one must have reported the limits");
+  // Shares that can hold: of the 5-hour or 7-day window, with its reset to
+  // come. The setting takes 100 at most; a share can be over it.
+  const known = before.limits?.applies ? before.limits.windows : [];
+  const shares = known.filter((w) => /^(five_hour|seven_day)$/.test(w.window) && w.used_percent >= 1 && w.resets_at && !w.reset_since).map((w) => Math.min(100, Math.floor(w.used_percent)));
+  if (!shares.length) throw new Error("no share used is known: the server's reviews must run on Claude Code, and one must have reported the limits");
   const browser = await chromium.launch({ args: ["--no-proxy-server"] });
   try {
     await record(browser, Math.max(...shares), before.hold_auto_at_percent);

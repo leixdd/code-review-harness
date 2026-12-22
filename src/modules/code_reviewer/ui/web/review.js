@@ -94,7 +94,7 @@ function finding(f, marks, dismiss) {
 function running(r) {
   const p = r.progress || {};
   const waiting = r.waiting
-    ? `${waitingWords(r.waiting)} It then starts by itself.${may("reviewer") ? " To run it now, press Review now on its repository's page." : ""}`
+    ? [waitingWords(r.waiting), ` It then starts by itself.${may("reviewer") ? " To run it now, press Review now on its repository's page." : ""}`]
     : r.queued_ahead === undefined || r.queued_ahead === null
     ? "Waiting for a free slot…"
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;

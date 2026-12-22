@@ -287,7 +287,7 @@ Errors: 404 for an id that is not a review.
 
 For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it (for one started by hand, without the automatic ones that wait for a limit).
 
-`waiting` (also in the list, and on a pull request's `review`): `{"why", "until"}` for a queued automatic review held for the subscription's limit, a sentence and the time it goes on; else null. The answer to `POST /api/reviews` and to a pull request's review has `limit_warning`, a sentence, when the subscription is near or past a limit; the review runs all the same.
+`waiting` (also in the list, and on a pull request's `review`): `{"why", "until", "read_at"}` for a queued automatic review held for the subscription's limit: a sentence, the time it goes on, and when the figure behind it was read; else null. The answer to `POST /api/reviews` and to a pull request's review has `limit_warning`, a sentence, when the subscription is near or past a limit; the review runs all the same.
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
@@ -412,7 +412,8 @@ When the stored choice cannot be read, `job_models` is `{"error": "<sentence>"}`
     {"window": "five_hour", "label": "5-hour limit", "used_percent": 84, "resets_at": "2026-12-22T09:30:00Z",
      "reset_since": false, "status": "allowed", "read_at": "2026-12-22T07:04:51Z"},
     {"window": "seven_day", "label": "7-day limit", "used_percent": 34, "…": "…"}],
-  "hold": {"why": "The Claude subscription's 5-hour limit is 84% used; automatic reviews wait from 80%.", "until": "2026-12-22T09:30:00Z"},
+  "hold": {"why": "The Claude subscription's 5-hour limit is 84% used; automatic reviews wait from 80%.", "until": "2026-12-22T09:30:00Z", "read_at": "2026-12-22T07:04:51Z"},
+  "problem": null,
   "warning": "… A review started by hand still runs, and may fail if the limit is reached.",
   "note": "Other use of the same Claude login counts too, …"}
 ```
@@ -420,7 +421,9 @@ When the stored choice cannot be read, `job_models` is `{"error": "<sentence>"}`
 - Read from the output of reviews that ran on Claude Code; nothing is asked only to read them. `read_at` says how old a figure is. `provider` is the review job's; `applies` is true when it is `claude-cli`, the only one automatic reviews are held for. OpenCode reports no limits, and `note` says so.
 - `reported` false: Claude Code has not said (an older version, or no review yet); `windows` is empty. `used_percent` (rounded down), `resets_at` and `status` (`allowed`, `allowed_warning`, `rejected`) are null when not reported: never read null as 0.
 - `reset_since` true: the window has reset since, so its share is not known.
-- `hold` is why automatic reviews wait now and until when, else null; `warning` what to know before starting one by hand, else null. `extra_usage`: calls run past the limits, on extra usage.
+- `window` can be a name not listed here (`monthly`): its `label` is that name ("monthly limit"), and its share holds nothing.
+- `problem`: a sentence when the stored reading cannot be read, so nothing is held until a review brings a new one; else null.
+- `hold` is why automatic reviews wait now, until when, and when that figure was read, else null; `warning` what to know before starting one by hand, else null. `extra_usage`: calls run past the limits, on extra usage.
 
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 

@@ -9,6 +9,7 @@
 use super::model::Progress;
 use super::{check, db, limits, model, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
+use crate::platform::provider::Provider;
 use crate::shared::types::Since;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -85,7 +86,7 @@ async fn request_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Reques
 
 async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     let request = request_of(state, &row).await;
-    let (id, stored, post, follows) = (row.id, row.request.0, row.post, row.follows);
+    let (id, stored, post, follows, auto) = (row.id, row.request.0, row.post, row.follows, row.trigger == model::Trigger::Auto.name());
     let request = match request {
         Ok(r) => r,
         Err(why) => {
@@ -171,9 +172,10 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // with the models per job.
     // What the run's output says of the subscription's limits is stored
     // as it is read.
-    let reached = Arc::new(AtomicBool::new(false));
-    config.cli.on_limits = Some(limits::sink(state, reached.clone()));
-    let result = tokio::task::spawn_blocking(move || {
+    let refused = Arc::new(AtomicBool::new(false));
+    config.cli.on_limits = Some(limits::sink(state, refused.clone()));
+    let on_claude = config.provider == Provider::ClaudeCli;
+    let mut result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();
         pipeline::run(
             &request,
@@ -192,16 +194,20 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     let _ = writer.await;
 
     // An automatic review the limit stopped before anything was reviewed
-    // goes back to the queue and waits there, not reported as failed.
-    if reached.load(Ordering::Relaxed) && nothing_done(&result) && limits::now(state).await.hold().is_some() {
-        match db::requeue_auto(&state.pool, id).await {
-            Ok(true) => {
-                eprintln!("review {id}: the subscription's limit is reached, so it waits in the queue for the reset");
-                notify::review_queued(&state.pool, &state.events, id, &stored, model::Trigger::Auto.name(), follows, true).await;
-                return;
-            }
-            Ok(false) => {}
-            Err(e) => eprintln!("review {id}: putting it back in the queue failed: {e}"),
+    // waits in the queue for the reset, not reported as failed.
+    if auto && on_claude && refused.load(Ordering::Relaxed) {
+        match after_refusal(&result, limits::now(state).await.reached().is_some()) {
+            AfterRefusal::Wait => match db::requeue_auto(&state.pool, id).await {
+                Ok(true) => {
+                    eprintln!("review {id}: the subscription's limit is reached, so it waits in the queue for the reset");
+                    notify::review_queued(&state.pool, &state.events, id, &stored, model::Trigger::Auto.name(), follows, true).await;
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("review {id}: putting it back in the queue failed: {e}"),
+            },
+            AfterRefusal::Fail => result = result.map(refused_for_good),
+            AfterRefusal::Keep => {}
         }
     }
 
@@ -267,16 +273,50 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     }
 }
 
+type Ran = Result<pipeline::RunResult, pipeline::RunFailure>;
+
+/// What becomes of an automatic review whose calls were refused for a limit.
+#[derive(Debug, PartialEq)]
+enum AfterRefusal {
+    /// Back to the queue, until the reset.
+    Wait,
+    /// No time to wait for is known: put back, it would only be refused
+    /// again, over and over. It fails with the reason.
+    Fail,
+    /// Something was done: kept as it ended.
+    Keep,
+}
+
+/// `until_known`: a reached limit's reset is still to come.
+fn after_refusal<E>(result: &Result<Ran, E>, until_known: bool) -> AfterRefusal {
+    let found = matches!(result, Ok(Ok(done)) if !done.review.findings.is_empty());
+    match (nothing_done(result), until_known) {
+        (true, true) => AfterRefusal::Wait,
+        // What was found without a model (a secret, a vulnerable package) is not thrown away.
+        (true, false) if !found => AfterRefusal::Fail,
+        _ => AfterRefusal::Keep,
+    }
+}
+
 /// Whether a run ended with no file reviewed and nothing asked of the
 /// decision model (paid per call): there is nothing to lose in running it
 /// again. A review that got part of the way is kept as it is, incomplete.
-fn nothing_done<E>(result: &Result<Result<pipeline::RunResult, pipeline::RunFailure>, E>) -> bool {
+fn nothing_done<E>(result: &Result<Ran, E>) -> bool {
     let (reviewed, usage) = match result {
         Ok(Ok(done)) => (!done.review.files_reviewed.is_empty(), &done.usage),
         Ok(Err(failure)) => (false, &*failure.usage),
         Err(_) => return false,
     };
     !reviewed && usage.classifier_by_tool.is_empty()
+}
+
+/// The run as a failure that says why, with what it used.
+fn refused_for_good(ran: Ran) -> Ran {
+    let error = "Claude Code refused the review: the subscription's limit is reached, and it gave no time when it resets, so there is nothing to wait for. Start the review by hand once the limit is over.".to_string();
+    Err(match ran {
+        Ok(done) => pipeline::RunFailure { error, usage: Box::new(done.usage), prompts: Box::new(done.prompts) },
+        Err(failure) => pipeline::RunFailure { error, ..failure },
+    })
 }
 
 /// Posts a finished review as drafted, off the async runtime. The posted
@@ -292,5 +332,57 @@ async fn post_now(state: &ReviewerState, review: &crate::shared::types::Review, 
         }
         Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
         Err(e) => Err(format!("Posting to the pull request stopped unexpectedly: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::usage::Usage;
+    use serde_json::json;
+
+    /// A run that ended with these files reviewed and findings.
+    fn ended(files: &[&str], findings: usize) -> Result<Ran, ()> {
+        let finding = json!({"id": "f-1", "source": "check-secrets", "file": "a.js", "line": 1, "severity": "critical", "title": "t", "comment": "c", "suggestion": null, "check": null});
+        let review = json!({"status": "incomplete", "scope": "s", "files_reviewed": files, "findings": vec![finding; findings], "skipped": [], "dropped": 0, "checked": false,
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null}});
+        Ok(Ok(pipeline::RunResult { review: serde_json::from_value(review).unwrap(), usage: Usage::default(), prompts: Default::default(), pull: None }))
+    }
+
+    fn failed() -> Result<Ran, ()> {
+        Ok(Err(pipeline::RunFailure { error: "no part could be reviewed".into(), usage: Box::default(), prompts: Box::default() }))
+    }
+
+    /// The decision model (paid per call) was asked.
+    fn paid(mut run: Result<Ran, ()>) -> Result<Ran, ()> {
+        let usage = match run.as_mut().unwrap() {
+            Ok(done) => &mut done.usage,
+            Err(failure) => &mut *failure.usage,
+        };
+        usage.classifier_by_tool.insert("check-finding".into(), Default::default());
+        run
+    }
+
+    #[test]
+    fn nothing_is_done_only_with_no_file_reviewed_and_nothing_paid() {
+        assert!(nothing_done(&ended(&[], 0)) && nothing_done(&ended(&[], 1)) && nothing_done(&failed()));
+        assert!(!nothing_done(&ended(&["a.js"], 0)));
+        assert!(!nothing_done(&paid(ended(&[], 0))) && !nothing_done(&paid(failed())));
+        // A run that stopped unexpectedly is reported, never run again.
+        assert!(!nothing_done(&Err::<Ran, _>("panicked")));
+    }
+
+    #[test]
+    fn a_refused_review_waits_for_a_known_reset_and_else_fails_with_the_reason() {
+        for run in [ended(&[], 0), failed()] {
+            assert_eq!((after_refusal(&run, true), after_refusal(&run, false)), (AfterRefusal::Wait, AfterRefusal::Fail));
+            let Ok(Err(f)) = run.map(refused_for_good) else { panic!("not a failure") };
+            assert!(f.error.contains("limit is reached") && f.error.contains("no time when it resets"));
+        }
+        for kept in [ended(&["a.js"], 0), paid(ended(&[], 0)), paid(failed()), Err(())] {
+            assert_eq!((after_refusal(&kept, true), after_refusal(&kept, false)), (AfterRefusal::Keep, AfterRefusal::Keep));
+        }
+        // What was found without a model is reported, not lost.
+        assert_eq!((after_refusal(&ended(&[], 1), true), after_refusal(&ended(&[], 1), false)), (AfterRefusal::Wait, AfterRefusal::Keep));
     }
 }

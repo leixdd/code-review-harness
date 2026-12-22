@@ -8,23 +8,44 @@
 
 use super::model::Trigger;
 use super::{db, notify, ReviewerState};
-use crate::platform::limits::{applies_to, merge, LimitStatus, LimitsSink, Reading};
+use crate::platform::limits::{applies_to, known, merge, LimitStatus, LimitsSink, Reading};
 use crate::platform::provider::Provider;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How often the reset times are looked at, for the page and the workers.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 
-/// Why automatic reviews wait, and until when.
+/// What cannot be read right now. It is looked at every few seconds from
+/// many places, so each failure is logged once, when it starts.
+#[derive(Default)]
+pub struct Outages(Mutex<BTreeSet<&'static str>>);
+
+impl Outages {
+    /// Notes whether reading `what` failed; true when that is news to log.
+    fn starts(&self, what: &'static str, failed: bool) -> bool {
+        let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed {
+            now.insert(what)
+        } else {
+            now.remove(what);
+            false
+        }
+    }
+}
+
+/// Why automatic reviews wait, until when, and when the figure behind it
+/// was read.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Hold {
     pub why: String,
     pub until: DateTime<Utc>,
+    pub read_at: DateTime<Utc>,
 }
 
 /// What is known now, and what the review job runs on.
@@ -35,16 +56,17 @@ pub struct Now {
     pub model: String,
     pub reading: Option<Reading>,
     pub hold_at: Option<i32>,
+    /// A sentence when what is stored could not be read, so nothing is held.
+    pub problem: Option<&'static str>,
     pub at: DateTime<Utc>,
 }
 
-/// A window in words: "5-hour limit", "7-day limit (opus)".
+/// A window in words: "5-hour limit", "7-day limit (opus)"; one of a kind
+/// not known here by the name Claude Code gave it: "monthly limit".
 fn label(window: &str) -> String {
-    let (base, words) = if window.starts_with("five_hour") { ("five_hour", "5-hour limit") } else { ("seven_day", "7-day limit") };
-    match window.strip_prefix(base).and_then(|r| r.strip_prefix('_')) {
-        Some(family) => format!("{words} ({family})"),
-        None => words.to_string(),
-    }
+    let Some((base, family)) = known(window) else { return format!("{window} limit") };
+    let words = if base == "five_hour" { "5-hour limit" } else { "7-day limit" };
+    family.map_or_else(|| words.to_string(), |f| format!("{words} ({f})"))
 }
 
 /// A share in whole percent, rounded down so it never reads as at a line
@@ -59,26 +81,30 @@ impl Now {
     /// review job runs on Claude Code. A window with no reset time holds
     /// nothing: nothing would say when to go on.
     pub fn hold(&self) -> Option<Hold> {
-        if self.provider != Some(Provider::ClaudeCli) {
-            return None;
-        }
-        let r = self.reading.as_ref()?;
-        let mut holds: Vec<Hold> = Vec::new();
-        if let Some(reached) = r.reached.as_ref().filter(|h| h.until > self.at && h.window.as_deref().is_none_or(|w| applies_to(w, &self.model))) {
-            let which = reached.window.as_deref().map_or_else(|| "usage limit".to_string(), label);
-            holds.push(Hold { why: format!("The Claude subscription's {which} is reached."), until: reached.until });
-        }
+        let r = self.reading.as_ref().filter(|_| self.provider == Some(Provider::ClaudeCli))?;
+        let mut holds: Vec<Hold> = self.reached().into_iter().collect();
         if let Some(line) = self.hold_at {
-            for (name, w) in r.windows.iter().filter(|(name, _)| applies_to(name, &self.model)) {
+            // Only windows of a kind known here: what another one's share
+            // is of, nobody said.
+            for (name, w) in r.windows.iter().filter(|(name, _)| known(name).is_some() && applies_to(name, &self.model)) {
                 if let (Some(used), Some(until)) = (w.used.map(percent), w.resets_at.filter(|t| *t > self.at)) {
                     if used >= i64::from(line) {
-                        holds.push(Hold { why: format!("The Claude subscription's {} is {used}% used; automatic reviews wait from {line}%.", label(name)), until });
+                        holds.push(Hold { why: format!("The Claude subscription's {} is {used}% used; automatic reviews wait from {line}%.", label(name)), until, read_at: w.read_at });
                     }
                 }
             }
         }
         // The one that ends last; of two that end together, the first.
         holds.into_iter().rev().max_by_key(|h| h.until)
+    }
+
+    /// The limit Claude Code said is reached, while its reset is to come;
+    /// of several, the one that ends last.
+    pub fn reached(&self) -> Option<Hold> {
+        let r = self.reading.as_ref().filter(|_| self.provider == Some(Provider::ClaudeCli))?;
+        let last = r.reached.iter().filter(|h| h.until > self.at && h.window.as_deref().is_none_or(|w| applies_to(w, &self.model))).max_by_key(|h| h.until)?;
+        let which = last.window.as_deref().map_or_else(|| "usage limit".to_string(), label);
+        Some(Hold { why: format!("The Claude subscription's {which} is reached."), until: last.until, read_at: last.read_at })
     }
 
     /// What a person starting a review now should know: it runs, but near
@@ -127,6 +153,7 @@ impl Now {
             "extra_usage": self.reading.as_ref().and_then(|r| r.overage),
             "read_at": self.reading.as_ref().map(|r| r.read_at),
             "hold": self.hold(),
+            "problem": self.problem,
             "warning": self.warning(),
             "note": note,
         })
@@ -141,48 +168,64 @@ impl Now {
         }
     }
 
-    /// What changes by time alone: the hold, and which windows have reset.
-    fn by_the_clock(&self) -> (Option<Hold>, Vec<String>) {
+    /// What changes with no new reading: the hold, which windows have
+    /// reset, and whether what is stored can be read.
+    fn by_the_clock(&self) -> (Option<Hold>, Vec<String>, Option<&'static str>) {
         let reset = self.reading.iter().flat_map(|r| &r.windows).filter(|(_, w)| w.resets_at.is_some_and(|t| t <= self.at)).map(|(n, _)| n.clone()).collect();
-        (self.hold(), reset)
+        (self.hold(), reset, self.problem)
     }
 }
 
-/// What is known now. What cannot be read is logged and holds nothing.
+/// What is known now. What cannot be read holds nothing, is logged once
+/// and is said (`problem`).
 pub async fn now(state: &ReviewerState) -> Now {
-    let failed = |what: &str, e: &dyn std::fmt::Display| eprintln!("the subscription's limits: reading {what} failed: {e}");
-    let (provider, model) = match db::job_models(&state.pool).await {
+    let look = |what: &'static str, error: Option<String>| {
+        if state.limits_outages.starts(what, error.is_some()) {
+            eprintln!("the subscription's limits: {what} could not be read, so automatic reviews are not held for them: {}", error.unwrap_or_default());
+        }
+    };
+    let stored = db::job_models(&state.pool).await;
+    look("the models per job", stored.as_ref().err().map(ToString::to_string));
+    let (provider, model) = match stored {
         Ok(stored) => match super::job_models::config_from(&state.config, &stored, false) {
             Ok(c) => (Some(c.provider), c.model),
             // The review that needs them fails with this sentence itself.
             Err(_) => (None, String::new()),
         },
-        Err(e) => {
-            failed("the models per job", &e);
-            (None, String::new())
-        }
+        Err(_) => (None, String::new()),
     };
-    let (hold_at, reading) = db::limits(&state.pool, Provider::ClaudeCli.name()).await.unwrap_or_else(|e| {
-        failed("them", &e);
-        (None, None)
-    });
-    Now { provider, model, reading, hold_at, at: Utc::now() }
+    let stored = db::limits(&state.pool, Provider::ClaudeCli.name()).await;
+    look("the settings and the last reading", stored.as_ref().err().map(ToString::to_string));
+    let (hold_at, reading, problem) = match stored {
+        Ok((hold_at, reading)) => {
+            look("the stored reading", reading.as_ref().err().cloned());
+            let problem = reading.is_err().then_some("The stored reading of the subscription's limits cannot be read, so automatic reviews are not held for a limit until a review brings a new one.");
+            (hold_at, reading.ok().flatten(), problem)
+        }
+        Err(_) => (None, None, Some("The subscription's limits could not be read from the database, so automatic reviews are not held for them now.")),
+    };
+    Now { provider, model, reading, hold_at, problem, at: Utc::now() }
 }
 
 /// Where a run's readings go: stored and published before the call that
-/// brought them returns, so the next review claimed sees them. `reached`
-/// is set when one says the limit is reached. Called from the run's
+/// brought them returns, so the next review claimed sees them. `refused`
+/// is set when one says the call was refused for a limit. Called from the run's
 /// threads, which are not the async runtime's; a write that fails or takes
 /// too long is logged and changes nothing for the review.
-pub fn sink(state: &Arc<ReviewerState>, reached: Arc<AtomicBool>) -> LimitsSink {
+pub fn sink(state: &Arc<ReviewerState>, refused: Arc<AtomicBool>) -> LimitsSink {
     let (state, runtime) = (state.clone(), tokio::runtime::Handle::current());
     LimitsSink(Arc::new(move |reading, asked| {
-        if reading.reached.is_some() {
-            reached.store(true, Ordering::Relaxed);
+        if reading.refused() {
+            refused.store(true, Ordering::Relaxed);
         }
         let write = db::save_limits(&state.pool, Provider::ClaudeCli.name(), reading, asked, merge);
         match runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), write).await }) {
-            Ok(Ok(())) => state.events.publish("limits.changed", notify::limits(Provider::ClaudeCli.name())),
+            Ok(Ok(replaced)) => {
+                if let Some(why) = replaced {
+                    eprintln!("the subscription's limits: the stored reading could not be read ({why}); a new one took its place");
+                }
+                state.events.publish("limits.changed", notify::limits(Provider::ClaudeCli.name()));
+            }
             Ok(Err(e)) => eprintln!("storing the subscription's limits failed: {e}"),
             Err(_) => eprintln!("storing the subscription's limits took too long"),
         }
@@ -220,9 +263,9 @@ mod tests {
         DateTime::from_timestamp(secs, 0).unwrap()
     }
 
-    fn known(info: Value, hold_at: Option<i32>, now: i64) -> Now {
+    fn known_as(info: Value, hold_at: Option<i32>, now: i64) -> Now {
         let line = json!({ "type": "rate_limit_event", "rate_limit_info": info }).to_string();
-        Now { provider: Some(Provider::ClaudeCli), model: "opus".into(), reading: read_events(&line, at(T)), hold_at, at: at(now) }
+        Now { provider: Some(Provider::ClaudeCli), model: "opus".into(), reading: read_events(&line, at(T)), hold_at, problem: None, at: at(now) }
     }
 
     fn windows(five: f64, seven: f64) -> Value {
@@ -233,47 +276,89 @@ mod tests {
 
     #[test]
     fn automatic_reviews_wait_at_the_line_until_the_last_window_over_it_resets() {
-        assert_eq!(known(windows(0.99, 0.99), None, T).hold(), None);
-        assert_eq!(known(windows(0.799, 0.1), Some(80), T).hold(), None);
-        let h = known(windows(0.29, 0.1), Some(29), T).hold().unwrap();
+        assert_eq!(known_as(windows(0.99, 0.99), None, T).hold(), None);
+        assert_eq!(known_as(windows(0.799, 0.1), Some(80), T).hold(), None);
+        let h = known_as(windows(0.29, 0.1), Some(29), T).hold().unwrap();
         assert_eq!((h.why.as_str(), h.until), ("The Claude subscription's 5-hour limit is 29% used; automatic reviews wait from 29%.", at(T + 100)));
         // Both over it: the later one. The first has reset: still the later.
-        assert_eq!(known(windows(0.9, 0.8), Some(80), T).hold().unwrap().until, at(T + 9000));
-        assert_eq!(known(windows(0.9, 0.1), Some(80), T + 100).hold(), None);
+        assert_eq!(known_as(windows(0.9, 0.8), Some(80), T).hold().unwrap().until, at(T + 9000));
+        assert_eq!(known_as(windows(0.9, 0.1), Some(80), T + 100).hold(), None);
         // Nothing reported, no reset time, another provider, another family of models: no wait.
-        assert_eq!(known(json!({"status": "odd"}), Some(1), T).hold(), None);
-        assert_eq!(known(json!({"rateLimitType": "five_hour", "utilization": 1.0}), Some(1), T).hold(), None);
+        assert_eq!(known_as(json!({"status": "odd"}), Some(1), T).hold(), None);
+        assert_eq!(known_as(json!({"rateLimitType": "five_hour", "utilization": 1.0}), Some(1), T).hold(), None);
         for p in [Some(Provider::Api), Some(Provider::OpenCodeCli), None] {
-            assert_eq!(Now { provider: p, ..known(windows(1.0, 1.0), Some(1), T) }.hold(), None);
+            assert_eq!(Now { provider: p, ..known_as(windows(1.0, 1.0), Some(1), T) }.hold(), None);
         }
         let sonnet = json!({"rateLimitType": "seven_day_sonnet", "utilization": 1.0, "resetsAt": T + 50});
-        assert_eq!(known(sonnet.clone(), Some(80), T).hold(), None);
-        assert!(Now { model: "claude-sonnet-5".into(), ..known(sonnet, Some(80), T) }.hold().unwrap().why.contains("7-day limit (sonnet)"));
+        assert_eq!(known_as(sonnet.clone(), Some(80), T).hold(), None);
+        assert!(Now { model: "claude-sonnet-5".into(), ..known_as(sonnet, Some(80), T) }.hold().unwrap().why.contains("7-day limit (sonnet)"));
     }
 
     #[test]
     fn a_reached_limit_always_holds_until_its_reset_and_only_automatic_reviews() {
         let hit = json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": T + 100});
-        let k = known(hit.clone(), None, T);
-        assert_eq!(k.hold(), Some(Hold { why: "The Claude subscription's 5-hour limit is reached.".into(), until: at(T + 100) }));
+        let k = known_as(hit.clone(), None, T);
+        assert_eq!(k.hold(), Some(Hold { why: "The Claude subscription's 5-hour limit is reached.".into(), until: at(T + 100), read_at: at(T) }));
         assert!(k.waiting("queued", "auto").is_some());
         assert!(k.waiting("queued", "manual").is_none() && k.waiting("running", "auto").is_none());
         assert!(k.warning().unwrap().contains("still runs"));
-        let after = known(hit, None, T + 100);
+        let after = known_as(hit, None, T + 100);
         assert_eq!((after.hold(), after.warning()), (None, None));
     }
 
     #[test]
     fn a_window_that_reset_shows_no_share_and_nothing_reported_is_said_so() {
-        let j = known(windows(0.24, 0.34), None, T).json();
+        let j = known_as(windows(0.24, 0.34), None, T).json();
         assert_eq!((&j["reported"], &j["windows"][0]["label"], &j["windows"][0]["used_percent"]), (&json!(true), &json!("5-hour limit"), &json!(24)));
-        let j = known(windows(0.24, 0.34), None, T + 200).json();
+        let j = known_as(windows(0.24, 0.34), None, T + 200).json();
         assert_eq!((&j["windows"][0]["used_percent"], &j["windows"][0]["reset_since"], &j["windows"][1]["used_percent"]), (&Value::Null, &json!(true), &json!(34)));
-        let none = Now { reading: None, ..known(json!(null), None, T) }.json();
+        let none = Now { reading: None, ..known_as(json!(null), None, T) }.json();
         assert_eq!((&none["reported"], &none["windows"], &none["hold"]), (&json!(false), &json!([]), &Value::Null));
-        let open = Now { provider: Some(Provider::OpenCodeCli), ..known(json!(null), None, T) }.json();
+        let open = Now { provider: Some(Provider::OpenCodeCli), ..known_as(json!(null), None, T) }.json();
         assert!(open["note"].as_str().unwrap().contains("OpenCode does not report"));
-        let warned = known(json!({"status": "allowed_warning", "rateLimitType": "five_hour", "resetsAt": T + 9}), None, T);
+        let warned = known_as(json!({"status": "allowed_warning", "rateLimitType": "five_hour", "resetsAt": T + 9}), None, T);
         assert!(warned.warning().unwrap().contains("nearly used up") && warned.hold().is_none());
+    }
+
+    #[test]
+    fn of_two_reached_limits_the_later_reset_and_the_last_ones_time_read() {
+        let at_reset = |now: i64, info: Value| {
+            let line = json!({ "type": "rate_limit_event", "rate_limit_info": info }).to_string();
+            read_events(&line, at(now)).unwrap()
+        };
+        let first = at_reset(T, json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": T + 100}));
+        let k = |reading: &Reading, now: i64| Now { reading: Some(reading.clone()), ..known_now(now) };
+        assert_eq!(k(&first, T + 100).reached(), None);
+        // Refused again after the reset: the new time; with no time: nothing to wait for.
+        let again = merge(first.clone(), at_reset(T + 105, json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": T + 900})), at(T + 101));
+        assert_eq!(k(&again, T + 105).reached().map(|h| (h.until, h.read_at)), Some((at(T + 900), at(T + 105))));
+        let timeless = merge(first.clone(), at_reset(T + 105, json!({"status": "rejected", "rateLimitType": "five_hour"})), at(T + 101));
+        assert_eq!(k(&timeless, T + 105).reached(), None);
+        let both = merge(first, at_reset(T + 5, json!({"status": "rejected", "rateLimitType": "seven_day", "resetsAt": T + 9000})), at(T + 1));
+        assert!(k(&both, T + 5).hold().unwrap().why.contains("7-day limit is reached"));
+    }
+
+    fn known_now(now: i64) -> Now {
+        known_as(json!(null), None, now)
+    }
+
+    #[test]
+    fn a_window_not_known_is_shown_by_its_name_and_holds_nothing_by_its_share() {
+        let k = known_as(json!({"status": "allowed", "unifiedWindows": {"monthly": {"utilization": 0.95, "resetsAt": T + 100}}}), Some(50), T);
+        let j = k.json();
+        assert_eq!((&j["windows"][0]["label"], &j["windows"][0]["used_percent"]), (&json!("monthly limit"), &json!(95)));
+        assert_eq!(k.hold(), None);
+        assert_eq!((label("seven_day_opus"), label("five_hour"), label("five_hourly")), ("7-day limit (opus)".into(), "5-hour limit".into(), "five_hourly limit".into()));
+        // The CLI refused calls for it, with a time: that does hold.
+        let hit = known_as(json!({"status": "rejected", "rateLimitType": "monthly", "resetsAt": T + 100}), None, T);
+        assert!(hit.hold().unwrap().why.contains("monthly limit is reached"));
+    }
+
+    #[test]
+    fn a_failure_is_news_once_per_outage() {
+        let o = Outages::default();
+        let news: Vec<bool> = [true, true, true, false, false, true, true].map(|failed| o.starts("a", failed)).to_vec();
+        assert_eq!(news, [true, false, false, false, false, true, false]);
+        assert!(o.starts("b", true), "another thing failing is its own news");
     }
 }

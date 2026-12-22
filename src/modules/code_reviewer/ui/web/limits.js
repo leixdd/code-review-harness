@@ -27,18 +27,29 @@ function ago(iso) {
   return of(Math.floor(minutes / 1440), "day");
 }
 
+// "read 3 minutes ago", kept current by the clock wherever it is drawn.
+const readWords = (iso) => `read ${ago(iso)}`;
+const age = (iso) => h("span", { "data-read-at": iso }, readWords(iso));
+setInterval(() => {
+  for (const el of document.querySelectorAll("[data-read-at]")) el.textContent = readWords(el.dataset.readAt);
+}, 30000);
+
 function words(w) {
   if (w.reset_since) return `${w.label}: reset ${clock(w.resets_at)}, not reported since`;
   const used = w.used_percent === null ? "share used not reported" : `${w.used_percent}% used`;
-  return `${w.label}: ${used}, ${w.resets_at ? `resets ${clock(w.resets_at)}` : "reset time not reported"} (read ${ago(w.read_at)})`;
+  return [`${w.label}: ${used}, ${w.resets_at ? `resets ${clock(w.resets_at)}` : "reset time not reported"} (`, age(w.read_at), ")"];
 }
 
-// "Waiting until 14:30: why", for a review held for a limit.
+// Why a hold is, with how old the figure behind it is: a list, for h().
+const reason = (hold) => [`${hold.why} (`, age(hold.read_at), ")"];
+
+// "Waiting until 14:30. Why (read 3 minutes ago)", for a review held for a
+// limit: a list, for h().
 export function waitingWords(waiting) {
-  return `Waiting until ${clock(waiting.until)}. ${waiting.why}`;
+  return [`Waiting until ${clock(waiting.until)}. `, reason(waiting)];
 }
 
-// The page's words follow the clock: `draw` again every half minute, until
+// The other words follow the clock too: `draw` again every half minute, until
 // the function answered is called.
 function ticking(draw) {
   const t = setInterval(draw, 30000);
@@ -46,7 +57,7 @@ function ticking(draw) {
 }
 
 function holdNotice(l) {
-  return l.hold ? h("p", { class: "notice" }, `Automatic reviews are waiting until ${clock(l.hold.until)}. ${l.hold.why} Reviews started by hand still run.`) : null;
+  return l.hold ? h("p", { class: "notice" }, `Automatic reviews are waiting until ${clock(l.hold.until)}. `, reason(l.hold), " Reviews started by hand still run.") : null;
 }
 
 // Where reviews are queued: {el, show(limits), stop}.
@@ -56,9 +67,10 @@ export function limitsLine() {
   function draw() {
     clear(el);
     if (!last || last.provider === "api" || !last.provider) return;
-    const text = last.windows.length && last.applies ? last.windows.map(words).join(" · ")
+    const text = last.windows.length && last.applies ? last.windows.map((w, i) => [i ? " · " : "", words(w)])
       : last.applies ? "The Claude subscription's limits: not reported yet." : last.note;
-    el.append(h("p", { class: "muted small" }, text));
+    if (last.problem && last.applies) el.append(h("p", { class: "notice" }, last.problem));
+    else el.append(h("p", { class: "muted small" }, text));
     if (last.hold) el.append(holdNotice(last));
     else if (last.warning) el.append(h("p", { class: "notice" }, last.warning));
   }
@@ -89,6 +101,8 @@ export function limitsCard(saved) {
     if (last.windows.length) {
       if (!last.applies) info.append(h("p", { class: "help" }, "Last read from Claude Code:"));
       info.append(h("ul", { class: "plain-list" }, last.windows.map((w) => h("li", {}, words(w)))));
+    } else if (last.problem) {
+      info.append(h("p", { class: "notice" }, last.problem));
     } else if (last.applies) {
       info.append(h("p", {}, "Not reported yet: Claude Code has not said how much is used in a review on this server."));
     }
@@ -99,7 +113,6 @@ export function limitsCard(saved) {
   }
 
   function show(s) {
-    if (!s.limits) return;
     last = s.limits;
     server = s.hold_auto_at_percent;
     if (!edited && document.activeElement !== input) input.value = server ?? "";
@@ -110,7 +123,10 @@ export function limitsCard(saved) {
     event.preventDefault();
     clear(error);
     clear(done);
-    if (server === undefined) return;
+    if (server === undefined) {
+      error.append("Not saved: the settings have not loaded yet. Try again in a moment.");
+      return;
+    }
     if (input.validity.badInput) {
       error.append("Give a whole number from 1 to 100, or leave it empty for off.");
       return;
@@ -130,12 +146,13 @@ export function limitsCard(saved) {
   const el = h("form", { class: "card", id: "subscription-limits", novalidate: true, onsubmit: save },
     h("h2", {}, "Subscription limits"),
     info,
-    needs("admin", h("div", { class: "field narrow" },
-      h("label", { for: "hold-auto" }, "Hold automatic reviews from (% used)"),
-      input,
-      unsaved,
-      h("p", { id: "hold-auto-help", class: "help" }, "Empty: off. While a window of the Claude subscription is this full, automatic reviews stay in the queue until it resets; none is dropped, and reviews started by hand always run. When Claude Code says a limit is reached, automatic reviews wait for its reset in any case."),
-      error),
-    h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), done)));
+    needs("admin",
+      h("div", { class: "field narrow" },
+        h("label", { for: "hold-auto" }, "Hold automatic reviews from (% used)"),
+        input,
+        unsaved,
+        h("p", { id: "hold-auto-help", class: "help" }, "Empty: off. While a window of the Claude subscription is this full, automatic reviews stay in the queue until it resets; none is dropped, and reviews started by hand always run. When Claude Code says a limit is reached, automatic reviews wait for its reset in any case."),
+        error),
+      h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "Save"), done)));
   return { el, show, stop: ticking(draw) };
 }

@@ -929,8 +929,9 @@ pub fn settings_changed(new: &NewSettings) -> String {
     if let Some(jobs) = new.job_models.as_ref().and_then(|v| v.as_object()) {
         parts.push(format!("models of {}", jobs.keys().cloned().collect::<Vec<_>>().join(", ")));
     }
-    if let Some(percent) = &new.hold_auto_at_percent {
-        parts.push(if percent.is_null() { "automatic reviews not held for a limit".into() } else { format!("automatic reviews held from {percent}% used") });
+    // As stored: 80.0 was taken as 80.
+    if let Some(Ok(percent)) = new.hold_auto_at_percent.as_ref().map(check_hold) {
+        parts.push(percent.map_or_else(|| "automatic reviews not held for a limit".into(), |p| format!("automatic reviews held from {p}% used")));
     }
     parts.join("; ")
 }
@@ -1747,6 +1748,9 @@ mod tests {
         assert_eq!(change(json!({"hold_auto_at_percent": null})).unwrap().hold_auto_at_percent, Some(None));
         for bad in [json!(0), json!(101), json!("80"), json!(79.5), json!([])] {
             assert!(change(json!({ "hold_auto_at_percent": bad })).unwrap_err().contains("from 1 to 100, or null"), "{bad}");
+        }
+        for (given, said) in [(json!(80), "automatic reviews held from 80% used"), (json!(80.0), "automatic reviews held from 80% used"), (json!(null), "automatic reviews not held for a limit")] {
+            assert_eq!(settings_changed(&serde_json::from_value(json!({ "hold_auto_at_percent": given })).unwrap()), said);
         }
         assert_eq!(change(json!({"vulnerability_sources": ["kev", "osv"]})), Ok(SettingsChange { vulnerability_sources: Some(vec!["osv".into(), "kev".into()]), ..SettingsChange::default() }));
         assert_eq!(change(json!({"vulnerability_sources": []})).unwrap().vulnerability_sources, Some(vec![]));

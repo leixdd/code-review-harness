@@ -1479,7 +1479,7 @@ mod tests {
         .replace("RESET", &(chrono::Utc::now().timestamp() + 600).to_string());
         chat.runner = Box::new(FakeRunner { answer: Ok(ProgramOutput { stdout: refused, stderr: String::new(), code: Some(1) }), seen: Seen::default() });
         assert_eq!(chat.complete_json("s", "u").unwrap_err().to_string(), "`claude` failed (exit code 1): You've hit your session limit");
-        assert!(got.lock().unwrap()[1].reached.is_some());
+        assert!(!got.lock().unwrap()[1].reached.is_empty());
         // Only Claude Code's are read.
         let settings = CliSettings { on_limits: Some(sink), ..CliSettings::default() };
         assert!(CliChat::new(CliFlavour::OpenCode, &settings, "").on_limits.is_none() && CliChat::new(CliFlavour::ClaudeCode, &settings, "").on_limits.is_some());

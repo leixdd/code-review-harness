@@ -108,7 +108,7 @@ export function drawSettings(main) {
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
     if (s.job_models) jobs.show(s.job_models);
-    limits.show(s);
+    if (s.limits) limits.show(s);
     // A queue event carries the counts only: the model line keeps what the
     // settings answer said.
     if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`, s.models ? h("span", { class: "block muted" }, `Per job: ${s.models}.`) : "");

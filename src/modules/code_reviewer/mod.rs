@@ -149,6 +149,8 @@ pub struct ReviewerState {
     pub automatic: Automatic,
     /// One commit's status is sent by one task at a time.
     pub check_locks: check::Locks,
+    /// What of the subscription's limits cannot be read now.
+    pub limits_outages: limits::Outages,
 }
 
 impl ReviewerState {
@@ -211,7 +213,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default() });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default() });
     tokio::spawn(check::sweep(state.clone()));
     tokio::spawn(limits::watch(state.clone()));
     for _ in 0..model::MAX_CONCURRENT {
