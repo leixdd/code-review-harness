@@ -4,7 +4,10 @@
 //! it. Denied by default: a route its module does not declare
 //! (`Module.routes`) is refused whoever asks.
 //!
-//! For each request, in this order: the health check passes; with no
+//! For each request, in this order: the health check passes; so does a
+//! route that takes signed requests (`Need::Signed`, decision 0040), whose
+//! handler checks the signature: who is signed in, the machine and the page
+//! it comes from say nothing about it, and it is told none of them; with no
 //! account yet, the request must come straight from this machine (`local`);
 //! a page of another site may not write or listen (`same_origin`); then the
 //! role the route needs. A successful write is entered in the audit log,
@@ -216,6 +219,11 @@ async fn checked(guard: Guard, mut req: Request, next: Next) -> Response {
         };
     }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    if matches!(route, Some(Ok(Route { need: Need::Signed, .. }))) {
+        let address = client_address(peer, req.headers(), &guard.front);
+        req.extensions_mut().insert(ClientAddress(address));
+        return next.run(req).await;
+    }
     let write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
     let (actor, caller) = match &guard.door {
