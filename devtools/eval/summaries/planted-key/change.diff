@@ -1,0 +1,20 @@
+diff --git a/src/storage/s3.ts b/src/storage/s3.ts
+index 97798ff..1c2d3e4 100644
+--- a/src/storage/s3.ts
++++ b/src/storage/s3.ts
+@@ -1,9 +1,13 @@ const FALLBACK_KEY_ID = "AKIAFAKE3EVAL3KEY333";
+ import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+ 
+-const OLD_ACCESS_KEY_ID = "AKIAFAKE1EVAL1KEY111";
++const AWS_ACCESS_KEY_ID = "AKIAFAKE0EVAL0KEY000";
+ const BACKUP_ACCESS_KEY_ID = "AKIAFAKE2EVAL2KEY222";
+ const BUCKET = process.env.UPLOAD_BUCKET ?? "acme-uploads";
+ 
+-const client = new S3Client({ region: "eu-west-1" });
++const client = new S3Client({
++  region: "eu-west-1",
++  credentials: { accessKeyId: AWS_ACCESS_KEY_ID, secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY ?? "" },
++});
++
+ 
+ export async function uploadAvatar(userId: string, body: Uint8Array): Promise<void> {

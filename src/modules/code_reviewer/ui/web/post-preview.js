@@ -1,6 +1,7 @@
 // Preview and edit before posting: the summary and each line comment the
 // reviewer drafted, as text fields; a comment can be left out, and one held
-// back is offered unticked. Posting
+// back is offered unticked. The summary of the change, when there is one,
+// has its own field and can be left out. Posting
 // sends the text as written (the person's own words); the server takes
 // each comment's file and line from the stored review, never from here.
 
@@ -27,6 +28,11 @@ export function postPanel(id, done, cancel) {
     }
     const summaryId = `post-${id}-summary`;
     const summary = h("textarea", { id: summaryId, rows: "10", spellcheck: "true", value: draft.body });
+    const cs = draft.change_summary || null;
+    const csId = `post-${id}-change-summary`;
+    const csText = cs ? h("textarea", { id: csId, rows: "8", spellcheck: "true", value: cs.text }) : null;
+    const csOut = cs ? h("input", { id: csId + "-out", type: "checkbox" }) : null;
+    if (cs) csOut.addEventListener("change", () => (csText.disabled = csOut.checked));
     const count = h("p", { class: "muted", role: "status" });
     const note = h("div", { class: "note", role: "alert" });
     const rows = draft.comments.map((c, i) => {
@@ -86,6 +92,7 @@ export function postPanel(id, done, cancel) {
           body: summary.value,
           comments: [...rows.filter((r) => !r.out.checked), ...held.filter((r) => r.add.checked)].map((r) => ({ finding_id: r.c.finding_id, body: r.text.value })),
         };
+        if (cs) body.change_summary = csOut.checked ? null : csText.value;
         const review = await post(`/reviews/${id}/post`, body);
         done(review);
       } catch (err) {
@@ -98,6 +105,10 @@ export function postPanel(id, done, cancel) {
       h("h2", {}, "Preview the post to the pull request"),
       h("p", { class: "muted" }, "This is what will be posted: one review that only comments. Edit anything; your text is posted as you write it."),
       h("div", { class: "field" }, h("label", { for: summaryId }, "Summary (Markdown, as GitHub will show it)"), summary),
+      cs ? h("div", { class: "field" },
+        h("label", { for: csId }, `${cs.title} (a folded section of the same review)`),
+        csText,
+        h("label", { class: "check", for: csId + "-out" }, csOut, " Leave the summary of the change out")) : null,
       draft.listed_in_body.length
         ? h("p", { class: "muted" }, `${draft.listed_in_body.length} more finding${draft.listed_in_body.length === 1 ? " is" : "s are"} in the summary: only ${draft.comments.length} go on lines.`)
         : null,

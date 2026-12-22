@@ -533,6 +533,8 @@ pub(super) mod tests {
     pub struct Hub {
         set: Mutex<Vec<(String, serde_json::Value)>>,
         first: Mutex<HashMap<String, First>>,
+        /// The reviews posted, as sent.
+        posted: Mutex<Vec<serde_json::Value>>,
         slow_ms: std::sync::atomic::AtomicU64,
         /// Being answered now, and the most there were at once.
         busy: Mutex<(usize, usize)>,
@@ -562,13 +564,17 @@ pub(super) mod tests {
                 (StatusCode::from_u16(code).unwrap(), axum::response::AppendHeaders(headers), "{}")
             }
         };
+        let posted = move |Json(body): Json<serde_json::Value>| async move {
+            hub.posted.lock().unwrap().push(body);
+            Json(json!({"html_url": "https://github.com/o/r/pull/1#pullrequestreview-1"}))
+        };
         let pull = |n: u64| json!({"number": n, "title": "t", "user": {"login": "ann"}, "draft": false, "html_url": "https://github.com/o/r/pull/1", "head": {"sha": "a".repeat(40), "ref": "f"},
             "base": {"ref": "main"}, "created_at": "2026-12-22T00:00:00Z", "updated_at": "2026-12-22T00:00:00Z"});
         let app = axum::Router::new()
             .route("/repos/{o}/{r}/statuses/{sha}", post(status))
             .route("/repos/{o}/{r}/pulls", get(move || async move { Json(json!([pull(1)])) }))
             .route("/repos/{o}/{r}/pulls/{n}", get(move |Path((_, _, n)): Path<(String, String, u64)>| async move { Json(pull(n)) }))
-            .route("/repos/{o}/{r}/pulls/{n}/reviews", post(|| async { Json(json!({"html_url": "https://github.com/o/r/pull/1#pullrequestreview-1"})) }));
+            .route("/repos/{o}/{r}/pulls/{n}/reviews", post(posted));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -585,7 +591,7 @@ pub(super) mod tests {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&pool).await.unwrap();
         sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect()).run(&pool).await.unwrap();
         let nowhere = "http://127.0.0.1:9";
-        let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, jobs: Default::default() };
+        let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() };
         let dir = std::env::temp_dir();
         Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default(), webhooks: Default::default() })
     }
@@ -695,6 +701,38 @@ pub(super) mod tests {
             sqlx::query("ALTER TABLE merge_checks RENAME TO gone").execute(&state.pool).await.unwrap();
             let (code, v) = call(&state, "POST", format!("/reviews/{third}/post"), json!({})).await;
             assert!(code == 200 && v["posted_url"].is_string() && v["check"].is_null(), "{code} {v}");
+        });
+    }
+
+    #[test]
+    fn a_summary_of_the_change_left_out_of_the_post_is_not_posted() {
+        with_module(|state, hub| async move {
+            // (what is asked to be posted, what the one review sent holds)
+            let cases = [
+                (json!({}), Some("Adds search.")),
+                (json!({"comments": []}), Some("Adds search.")),
+                (json!({"change_summary": null}), None),
+                (json!({"body": "Mine.", "comments": [], "change_summary": null}), None),
+                (json!({"change_summary": "  "}), None),
+                (json!({"change_summary": "My own words."}), Some("My own words.")),
+            ];
+            for (n, (edit, holds)) in cases.into_iter().enumerate() {
+                let id = Uuid::new_v4();
+                let request = sqlx::types::Json(model::StoredRequest { pull_repo: Some("o/r".into()), pull_number: Some(1), ..Default::default() });
+                sqlx::query("INSERT INTO reviews (id, request, pr_number, head_sha) VALUES ($1, $2, 1, $3)").bind(id).bind(request).bind("a".repeat(40)).execute(&state.pool).await.unwrap();
+                finished(&state.pool, &id.to_string()).await;
+                let summary = json!({"overview": "Adds search.", "files": [{"files": ["a.rs"], "what": "The query."}], "failed": false});
+                sqlx::query("UPDATE reviews SET result = jsonb_set(result, '{change_summary}', $2) WHERE id = $1").bind(id).bind(summary).execute(&state.pool).await.unwrap();
+                let (code, v) = call(&state, "POST", format!("/reviews/{id}/post"), edit.clone()).await;
+                assert_eq!(code, 200, "{edit} {v}");
+                let posted = hub.posted.lock().unwrap().clone();
+                assert_eq!(posted.len(), n + 1, "one review for each post");
+                let sent = posted[n].to_string();
+                match holds {
+                    Some(text) => assert!(sent.contains(text) && sent.contains("Summary of the change"), "{edit} {sent}"),
+                    None => assert!(!sent.contains("Adds search") && !sent.contains("The query") && !sent.contains("Summary of the change") && !sent.contains("<details>"), "{edit} {sent}"),
+                }
+            }
         });
     }
 

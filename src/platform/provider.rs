@@ -32,6 +32,15 @@ pub trait ChatModel: Sync {
     /// means no reply came back; a reply without text is `Ok` with
     /// `content: None`, as it may still have been billed.
     fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply>;
+
+    /// `complete_json`, given up as soon as `stop` is set: a `GivenUp` error
+    /// then, and nothing of the call left behind (the connection closed, the
+    /// agent and what it started stopped). A model that does not say how
+    /// answers when it is done.
+    fn complete_json_unless(&self, system: &str, user: &str, stop: &Stop) -> Result<ChatReply> {
+        let _ = stop;
+        self.complete_json(system, user)
+    }
     /// The provider's published price in US dollars per million input and
     /// output tokens, where it can be looked up.
     fn token_prices(&self) -> Option<(f64, f64)> {
@@ -114,9 +123,34 @@ pub fn complete_parsed<T>(
     parse: impl Fn(&str) -> Result<T>,
     usage: &mut ChatUsage,
 ) -> Result<T> {
+    complete_parsed_within(ATTEMPTS, None, llm, system, user, what, parse, usage)
+}
+
+/// `complete_parsed` with at most `attempts` attempts in all, the call
+/// given up (and counted so) once `stop` is set. No attempt starts after
+/// that: one that was over by then keeps its own error.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_parsed_within<T>(
+    attempts: u32,
+    stop: Option<&Stop>,
+    llm: &dyn ChatModel,
+    system: &str,
+    user: &str,
+    what: &str,
+    parse: impl Fn(&str) -> Result<T>,
+    usage: &mut ChatUsage,
+) -> Result<T> {
     let mut attempt = 1;
+    let stopped = || stop.is_some_and(Stop::is_set);
     loop {
-        let answer = match llm.complete_json(system, user) {
+        if stopped() {
+            return Err(GivenUp { started: false }.into());
+        }
+        let reply = match stop {
+            Some(stop) => llm.complete_json_unless(system, user, stop),
+            None => llm.complete_json(system, user),
+        };
+        let answer = match reply {
             Ok(reply) => {
                 usage.add_reply(reply.usage);
                 usage.add_reported_cost(reply.cost_usd);
@@ -141,13 +175,19 @@ pub fn complete_parsed<T>(
                 }
             }
             Err(e) => {
+                // Only a call that ended because of `stop`: one that failed
+                // for a reason of its own at that moment failed.
+                if let Some(given_up) = e.downcast_ref::<GivenUp>() {
+                    usage.given_up += u64::from(given_up.started);
+                    return Err(e);
+                }
                 usage.failed_calls += 1;
                 Err(e)
             }
         };
         match answer {
             Ok(v) => return Ok(v),
-            Err(e) if attempt < ATTEMPTS => {
+            Err(e) if attempt < attempts && !stopped() => {
                 eprintln!("  {what} request failed (attempt {attempt}), retrying: {e:#}");
                 usage.retries += 1;
                 attempt += 1;
@@ -159,6 +199,76 @@ pub fn complete_parsed<T>(
 
 /// The longest a chat call may take.
 const CHAT_TIMEOUT: Duration = Duration::from_secs(600);
+/// The longest a server's list of models, read for its prices, may take:
+/// without it the prices set are used.
+const PRICES_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Says to a call that nobody waits for its answer any more. Copies share
+/// the one flag; it is never unset.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Stop {
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The error of a call that ended because its `Stop` was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GivenUp {
+    /// It was running: what it used, and may be charged for, is not known.
+    /// False when nothing had been sent or started.
+    pub started: bool,
+}
+
+impl std::fmt::Display for GivenUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.started { "given up before it answered" } else { "given up before it was asked" })
+    }
+}
+
+impl std::error::Error for GivenUp {}
+
+/// How often a call looks whether it is to be given up.
+const STOP_EVERY: Duration = Duration::from_millis(20);
+
+/// Posts `body` and reads the answer, unless `stop` is set first: then the
+/// connection is closed at once. The blocking client cannot do that, so
+/// this one runs on a small runtime of its own (never call it from async
+/// code).
+fn post_unless(url: &str, key: &str, body: &serde_json::Value, stop: &Stop) -> Result<(reqwest::StatusCode, String)> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting the call")?;
+    let answer = runtime.block_on(async {
+        let call = async {
+            let client = client_settings().build().context("the HTTP client could not be built")?;
+            let resp = client.post(url).timeout(CHAT_TIMEOUT).bearer_auth(key).json(body).send().await.with_context(|| format!("calling {url}"))?;
+            Ok((resp.status(), resp.text().await?))
+        };
+        let stopped = async {
+            while !stop.is_set() {
+                tokio::time::sleep(STOP_EVERY).await;
+            }
+        };
+        tokio::select! {
+            answer = call => answer,
+            () = stopped => Err(GivenUp { started: true }.into()),
+        }
+    });
+    // Not held for a name still being looked up.
+    runtime.shutdown_background();
+    answer
+}
+
+/// How every HTTP client here is set up, the blocking one and the one a call
+/// that can be given up has to itself.
+fn client_settings() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+}
 
 /// One HTTP client for every call to an API, chat and decision alike, built
 /// the first time it is needed (it keeps its connections for the next
@@ -166,7 +276,7 @@ const CHAT_TIMEOUT: Duration = Duration::from_secs(600);
 fn http() -> Result<&'static reqwest::blocking::Client> {
     static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
     CLIENT
-        .get_or_init(|| reqwest::blocking::Client::builder().build().map_err(|e| e.to_string()))
+        .get_or_init(|| reqwest::blocking::ClientBuilder::from(client_settings()).build().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| anyhow!("the HTTP client could not be built: {e}"))
 }
@@ -181,8 +291,8 @@ pub struct OpenAiCompatChat {
     pub effort: Option<String>,
 }
 
-impl ChatModel for OpenAiCompatChat {
-    fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+impl OpenAiCompatChat {
+    fn ask(&self, system: &str, user: &str, stop: Option<&Stop>) -> Result<ChatReply> {
         // No key, no request: nothing is ever sent without the key chosen
         // for this place (`JobSettings::key_for`).
         if self.api_key.trim().is_empty() {
@@ -205,6 +315,12 @@ impl ChatModel for OpenAiCompatChat {
             body["reasoning_effort"] = json!(effort);
         }
         let send = |body: &serde_json::Value| -> Result<(reqwest::StatusCode, String)> {
+            if let Some(stop) = stop {
+                if stop.is_set() {
+                    return Err(GivenUp { started: false }.into());
+                }
+                return post_unless(&url, &self.api_key, body, stop);
+            }
             let resp = http()?.post(&url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).json(body).send().with_context(|| format!("calling {url}"))?;
             Ok((resp.status(), resp.text()?))
         };
@@ -227,6 +343,16 @@ impl ChatModel for OpenAiCompatChat {
         }
         read_chat_reply(&text)
     }
+}
+
+impl ChatModel for OpenAiCompatChat {
+    fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+        self.ask(system, user, None)
+    }
+
+    fn complete_json_unless(&self, system: &str, user: &str, stop: &Stop) -> Result<ChatReply> {
+        self.ask(system, user, Some(stop))
+    }
 
     /// Some servers' model lists carry prices in 1/10000 of a dollar per
     /// million tokens. Others leave the fields out, and this is `None`.
@@ -239,7 +365,7 @@ impl ChatModel for OpenAiCompatChat {
             return None;
         }
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        let list: serde_json::Value = http().ok()?.get(url).timeout(CHAT_TIMEOUT).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
+        let list: serde_json::Value = http().ok()?.get(url).timeout(PRICES_TIMEOUT).bearer_auth(&self.api_key).send().ok()?.json().ok()?;
         let model = list["data"].as_array()?.iter().find(|m| m["id"] == self.model.as_str())?;
         let price = |key: &str| Some(model[key].as_f64()? / 10_000.0);
         Some((price("input_token_price_per_m")?, price("output_token_price_per_m")?))
@@ -599,7 +725,7 @@ impl Default for CliSettings {
 /// One run of a program: arguments as a list (never a shell), the text
 /// for its standard input, its working folder, extra environment variables
 /// and how long it may take.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ProgramRun<'a> {
     pub program: &'a str,
     pub args: &'a [String],
@@ -607,6 +733,8 @@ pub struct ProgramRun<'a> {
     pub dir: &'a Path,
     pub env: &'a [(String, String)],
     pub timeout: Duration,
+    /// Once set, the program is stopped as at its timeout.
+    pub stop: Option<&'a Stop>,
 }
 
 /// What a program that ran wrote, and how it ended (`None`: by a signal).
@@ -622,6 +750,8 @@ pub struct ProgramOutput {
 pub enum ProgramFailure {
     NotFound,
     TimedOut,
+    /// It was no longer wanted (`ProgramRun::stop`) and was stopped.
+    GivenUp,
     /// It ended, but what it wrote could not be read completely: a stream
     /// was still open after the grace period (something it started holds
     /// it), or reading it failed. The sentence says which.
@@ -713,7 +843,11 @@ impl RunProgram for SystemPrograms {
                     stop_group(&mut child);
                     return Err(ProgramFailure::TimedOut);
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) if run.stop.is_some_and(Stop::is_set) => {
+                    stop_group(&mut child);
+                    return Err(ProgramFailure::GivenUp);
+                }
+                Ok(None) => std::thread::sleep(STOP_EVERY),
                 Err(e) => {
                     stop_group(&mut child);
                     return Err(ProgramFailure::Other(format!("could not wait for it: {e}")));
@@ -987,21 +1121,35 @@ impl CliChat {
     }
 }
 
-impl ChatModel for CliChat {
-    fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+impl CliChat {
+    fn ask(&self, system: &str, user: &str, stop: Option<&Stop>) -> Result<ChatReply> {
+        if stop.is_some_and(Stop::is_set) {
+            return Err(GivenUp { started: false }.into());
+        }
         let (args, stdin) = self.command(system, user);
         let dir = EmptyDir::new()?;
         let env = [("NO_COLOR".to_string(), "1".to_string())];
-        let run = ProgramRun { program: &self.program, args: &args, stdin: &stdin, dir: dir.path(), env: &env, timeout: self.timeout };
+        let run = ProgramRun { program: &self.program, args: &args, stdin: &stdin, dir: dir.path(), env: &env, timeout: self.timeout, stop };
         let out = match self.runner.run(&run) {
             Ok(out) => out,
             Err(ProgramFailure::NotFound) => bail!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program),
             Err(ProgramFailure::TimedOut) => bail!("`{}` gave no answer within {} s and was stopped", self.program, self.timeout.as_secs()),
+            Err(ProgramFailure::GivenUp) => return Err(GivenUp { started: true }.into()),
             Err(ProgramFailure::OutputIncomplete(e)) => bail!("`{}` ended, but its output could not be read completely, so its reply is not used: {e}", self.program),
             Err(ProgramFailure::Other(e)) => bail!("`{}` could not be run: {e}", self.program),
         };
         drop(dir);
         self.read(&out)
+    }
+}
+
+impl ChatModel for CliChat {
+    fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+        self.ask(system, user, None)
+    }
+
+    fn complete_json_unless(&self, system: &str, user: &str, stop: &Stop) -> Result<ChatReply> {
+        self.ask(system, user, Some(stop))
     }
 }
 
@@ -1544,7 +1692,7 @@ mod tests {
         let dir = EmptyDir::new().unwrap();
         let path = dir.path().to_path_buf();
         assert!(path.is_dir() && std::fs::read_dir(&path).unwrap().next().is_none());
-        let run = |program: &str, args: &[String], stdin: &str| SystemPrograms::default().run(&ProgramRun { program, args, stdin, dir: &path, env: &[], timeout: Duration::from_secs(20) });
+        let run = |program: &str, args: &[String], stdin: &str| SystemPrograms::default().run(&ProgramRun { program, args, stdin, dir: &path, env: &[], timeout: Duration::from_secs(20), stop: None });
         let text = "a prompt\nof two lines, \"quoted\" and $(not run)\n".repeat(5000);
         let out = run("cat", &[], &text).unwrap();
         assert_eq!((out.stdout.as_str(), out.code), (text.as_str(), Some(0)));
@@ -1573,9 +1721,140 @@ mod tests {
         }
         let dir = EmptyDir::new().unwrap();
         let started = Instant::now();
-        let got = SystemPrograms::default().run(&ProgramRun { program: "sleep", args: &["30".to_string()], stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_millis(300) });
+        let got = SystemPrograms::default().run(&ProgramRun { program: "sleep", args: &["30".to_string()], stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_millis(300), stop: None });
         assert_eq!(got, Err(ProgramFailure::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    /// Whether a process is there and not only waiting to be reaped.
+    #[cfg(target_os = "linux")]
+    fn runs(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_call_given_up_stops_the_agent_and_what_it_started_and_its_usage_is_not_known() {
+        if !have(&["sh", "sleep"]) {
+            return;
+        }
+        // An agent that starts another process and never answers.
+        let kept = EmptyDir::new().unwrap();
+        let (pids, script) = (kept.path().join("pids"), kept.path().join("agent"));
+        std::fs::write(&script, format!("sleep 60 &\necho $$ $! > {0}.new\nmv {0}.new {0}\nwait\n", pids.display())).unwrap();
+        /// Runs the script in the agent's place.
+        struct Script(PathBuf);
+        impl RunProgram for Script {
+            fn run(&self, run: &ProgramRun) -> Result<ProgramOutput, ProgramFailure> {
+                SystemPrograms::default().run(&ProgramRun { program: "sh", args: &[self.0.display().to_string()], ..run.clone() })
+            }
+        }
+        let chat = CliChat { runner: Box::new(Script(script)), ..agent(CliFlavour::ClaudeCode, None, ok("")) };
+        let (stop, mut usage) = (Stop::default(), ChatUsage::default());
+        let took = std::thread::scope(|s| {
+            let call = s.spawn(|| complete_parsed_within(3, Some(&stop), &chat, "s", "u", "summary", |_| Ok(()), &mut usage));
+            let until = Instant::now() + Duration::from_secs(20);
+            while !pids.exists() {
+                assert!(Instant::now() < until && !call.is_finished(), "the agent did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let at = Instant::now();
+            stop.set();
+            assert!(call.join().unwrap().unwrap_err().is::<GivenUp>());
+            at.elapsed()
+        });
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let pids = std::fs::read_to_string(&pids).unwrap();
+        assert_eq!(pids.split_whitespace().count(), 2);
+        let until = Instant::now() + Duration::from_secs(5);
+        while pids.split_whitespace().any(runs) {
+            assert!(Instant::now() < until, "still running: {pids}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((usage.given_up, usage.calls, usage.failed_calls, usage.retries), (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn once_stopped_no_attempt_starts_and_an_error_of_its_own_is_not_a_call_given_up() {
+        /// Is stopped while its call runs, which then ends by itself.
+        struct Ends {
+            stop: Stop,
+            reply: Option<&'static str>,
+            asked: AtomicU64,
+        }
+        impl ChatModel for Ends {
+            fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                self.stop.set();
+                let content = self.reply.ok_or_else(|| anyhow!("HTTP 401"))?;
+                Ok(ChatReply { content: Some(content.into()), usage: Some(TokenUsage { prompt_tokens: 5, completion_tokens: 1 }), cost_usd: None })
+            }
+        }
+        let ask = |llm: &dyn ChatModel, stop: &Stop| {
+            let mut usage = ChatUsage::default();
+            let e = complete_parsed_within(3, Some(stop), llm, "s", "u", "summary", |_| -> Result<()> { bail!("not usable") }, &mut usage).unwrap_err();
+            (e, usage)
+        };
+        // An unrelated error, and a reply that cannot be used: neither is
+        // asked again, neither is counted as given up.
+        for (reply, says, counts) in [(None, "HTTP 401", (0, 1, 0)), (Some("x"), "not usable", (1, 0, 1))] {
+            let stop = Stop::default();
+            let llm = Ends { stop: stop.clone(), reply, asked: AtomicU64::new(0) };
+            let (e, u) = ask(&llm, &stop);
+            assert_eq!((e.to_string().as_str(), llm.asked.load(Ordering::SeqCst)), (says, 1));
+            assert_eq!((u.calls, u.failed_calls, u.unusable_replies), counts);
+            assert_eq!((u.given_up, u.retries), (0, 0));
+            // Stopped before the first: nothing is asked at all.
+            let (e, u) = ask(&llm, &stop);
+            assert_eq!((e.downcast_ref(), llm.asked.load(Ordering::SeqCst)), (Some(&GivenUp { started: false }), 1));
+            assert_eq!(u, ChatUsage::default());
+        }
+        // Nor does either real model start anything by itself.
+        let stop = Stop::default();
+        stop.set();
+        let (cli, seen) = recording(CliFlavour::ClaudeCode, None, ok(""));
+        assert_eq!(cli.complete_json_unless("s", "u", &stop).unwrap_err().downcast_ref(), Some(&GivenUp { started: false }));
+        assert!(seen.lock().unwrap().is_empty());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let api = OpenAiCompatChat { base_url: format!("http://{}/v1", listener.local_addr().unwrap()), api_key: "k".into(), model: "m".into(), effort: Some("low".into()) };
+        assert_eq!(api.complete_json_unless("s", "u", &stop).unwrap_err().downcast_ref(), Some(&GivenUp { started: false }));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_call_to_an_api_given_up_closes_its_connection_and_one_that_answers_is_read_the_same() {
+        use std::io::Read;
+        // Takes the request and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (stop, mut usage) = (Stop::default(), ChatUsage::default());
+        let chat = OpenAiCompatChat { base_url: base, api_key: "k".into(), model: "m".into(), effort: None };
+        std::thread::scope(|s| {
+            let call = s.spawn(|| complete_parsed_within(3, Some(&stop), &chat, "s", "u", "summary", |_| Ok(()), &mut usage));
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(conn.read(&mut buf).unwrap() > 0);
+            stop.set();
+            assert_eq!(call.join().unwrap().unwrap_err().to_string(), "given up before it answered");
+            // Closed: the end or a reset is reached, not the read's timeout.
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+                        break;
+                    }
+                }
+            }
+        });
+        assert_eq!((usage.given_up, usage.calls, usage.failed_calls, usage.retries), (1, 0, 0, 0));
+        let (url, seen) = serve_once("200 OK", r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":7,"completion_tokens":1}}"#);
+        let chat = OpenAiCompatChat { base_url: url.trim_end_matches("/v3/autotrust/v1/decide").to_string() + "/v1", ..chat };
+        assert_eq!(chat.complete_json_unless("s", "u", &Stop::default()).unwrap().usage.unwrap().prompt_tokens, 7);
+        assert!(seen.join().unwrap().to_ascii_lowercase().contains("authorization: bearer k"));
     }
 
     #[cfg(unix)]
@@ -1588,7 +1867,7 @@ mod tests {
         let started = Instant::now();
         let runner = SystemPrograms { grace: Duration::from_millis(200) };
         let args = ["-c".to_string(), "sleep 5 & echo hi".to_string()];
-        let got = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20) });
+        let got = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20), stop: None });
         match got {
             Err(ProgramFailure::OutputIncomplete(e)) => assert!(e.contains("still open 200 ms after it ended"), "{e}"),
             other => panic!("expected OutputIncomplete, got {other:?}"),
@@ -1597,7 +1876,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         // A program that leaves nothing behind is read in full.
         let args = ["-c".to_string(), "echo hi".to_string()];
-        let out = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20) }).unwrap();
+        let out = runner.run(&ProgramRun { program: "sh", args: &args, stdin: "", dir: dir.path(), env: &[], timeout: Duration::from_secs(20), stop: None }).unwrap();
         assert_eq!(out.stdout, "hi\n");
     }
 

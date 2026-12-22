@@ -1,4 +1,5 @@
 use super::draft::{Draft, FOOTER_START};
+use super::section::with_section;
 use crate::shared::github::{host_status, GitHost};
 use crate::shared::types::{InlineComment, ReviewPost};
 use anyhow::Result;
@@ -30,7 +31,7 @@ fn cut(text: String) -> String {
 /// `path:line`.
 pub fn send(host: &dyn GitHost, repo: &str, number: u64, commit_id: &str, draft: &Draft) -> Result<Posted> {
     let comments: Vec<InlineComment> = draft.comments.iter().map(|c| InlineComment { path: c.path.clone(), line: c.line, body: c.body.clone() }).collect();
-    let first = ReviewPost { commit_id: commit_id.to_string(), body: cut(draft.body.clone()), comments };
+    let first = ReviewPost { commit_id: commit_id.to_string(), body: cut(with_section(&draft.body, draft.change_summary.as_ref())), comments };
     match host.post_review(repo, number, &first) {
         Ok(posted) => Ok(Posted { html_url: posted.html_url, inline: true }),
         Err(e) if host_status(&e) == Some(422) && !first.comments.is_empty() => {
@@ -42,7 +43,7 @@ pub fn send(host: &dyn GitHost, repo: &str, number: u64, commit_id: &str, draft:
             let mut body = draft.body.clone();
             let at = body.rfind(FOOTER_START).unwrap_or(body.len());
             body.insert_str(at, &section);
-            let again = ReviewPost { commit_id: commit_id.to_string(), body: cut(body), comments: Vec::new() };
+            let again = ReviewPost { commit_id: commit_id.to_string(), body: cut(with_section(&body, draft.change_summary.as_ref())), comments: Vec::new() };
             let posted = host.post_review(repo, number, &again)?;
             Ok(Posted { html_url: posted.html_url, inline: false })
         }
@@ -89,7 +90,7 @@ mod tests {
     }
 
     fn draft() -> Draft {
-        Draft { body: format!("Summary.\n{FOOTER_START}\n<sub>Posted by the in-house reviewer.</sub>\n"), comments: vec![DraftComment { finding_id: "f-1".into(), path: "a.ts".into(), line: 3, body: "**MAJOR**: x".into() }], listed_in_body: vec![], held_back: Vec::new() }
+        Draft { body: format!("Summary.\n{FOOTER_START}\n<sub>Posted by the in-house reviewer.</sub>\n"), comments: vec![DraftComment { finding_id: "f-1".into(), path: "a.ts".into(), line: 3, body: "**MAJOR**: x".into() }], listed_in_body: vec![], held_back: Vec::new(), change_summary: None }
     }
 
     #[test]
@@ -101,6 +102,23 @@ mod tests {
         assert_eq!(posted.len(), 1);
         assert_eq!((posted[0].commit_id.as_str(), posted[0].body.as_str()), ("h1", draft().body.as_str()));
         assert_eq!(posted[0].comments, [InlineComment { path: "a.ts".into(), line: 3, body: "**MAJOR**: x".into() }]);
+    }
+
+    #[test]
+    fn the_summary_of_the_change_is_a_folded_section_of_the_one_review() {
+        for refuse_lines in [false, true] {
+            let host = Host { posted: Mutex::new(Vec::new()), refuse_lines };
+            let section = super::super::Section { title: "Summary of the change".into(), text: "Adds search.".into() };
+            // However long the rest is, the fold is closed.
+            let d = Draft { body: format!("**One finding.**\n\n{}", "x".repeat(MAX_SENT_CHARS)), change_summary: Some(section), ..draft() };
+            send(&host, "a/b", 12, "h1", &d).unwrap();
+            let posted = host.posted.lock().unwrap();
+            assert_eq!(posted.len(), if refuse_lines { 2 } else { 1 });
+            for p in posted.iter() {
+                assert!(p.body.starts_with("**One finding.**\n\n<details>\n<summary>Summary of the change</summary>\n\nAdds search.\n\n</details>\n\nxxx"), "{}", &p.body[..200]);
+                assert!(p.body.chars().count() < 65_536);
+            }
+        }
     }
 
     #[test]

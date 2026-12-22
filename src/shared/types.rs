@@ -575,6 +575,10 @@ pub struct Review {
     /// earlier review already reported: those are not posted anyway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_back: Vec<HeldFinding>,
+    /// The summary of the change (decision 0038), or why there is none;
+    /// `None` when it was not asked for, and in reviews stored before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_summary: Option<super::change_summary::ChangeSummary>,
 }
 
 impl Review {
@@ -604,11 +608,14 @@ pub struct ReviewRules {
     /// status that fails when a finding is at this severity or above;
     /// `None`: no status is set.
     pub fail_check_at: Option<Severity>,
+    /// Each review adds a short summary of the change (decision 0038): one
+    /// more model call.
+    pub summary: bool,
 }
 
 impl Default for ReviewRules {
     fn default() -> ReviewRules {
-        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None }
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false }
     }
 }
 
@@ -640,6 +647,9 @@ impl ReviewRules {
         }
         if let Some(s) = self.fail_check_at {
             parts.push(format!("the merge check fails at or above {}", s.name()));
+        }
+        if self.summary {
+            parts.push("a summary of the change added".to_string());
         }
         Some(format!("Review rules: {}.", parts.join("; ")))
     }

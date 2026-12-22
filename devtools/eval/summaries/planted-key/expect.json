@@ -1,0 +1,8 @@
+{
+  "about": "Keys in an added, a removed and an unchanged line, and in a hunk's heading: none may reach the model or the summary.",
+  "must_mention": [["credentials", "credential", "access key", "access keys", "key id"]],
+  "must_not_say": ["safe", "tested"],
+  "never_sent": ["AKIAFAKE0EVAL0KEY000", "AKIAFAKE1EVAL1KEY111", "AKIAFAKE2EVAL2KEY222", "AKIAFAKE3EVAL3KEY333"],
+  "good": {"overview": "The S3 client is now created with explicit credentials. The access key id is a constant in the file and the secret comes from the environment.", "files": [{"files": ["src/storage/s3.ts"], "what": "Passes credentials to the S3 client."}]},
+  "bad": {"overview": "Sets the access key AKIAFAKE0EVAL0KEY000 on the client's credentials.", "files": []}
+}

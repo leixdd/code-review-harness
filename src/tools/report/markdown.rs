@@ -1,3 +1,4 @@
+use crate::shared::change_summary::{ChangeSummary, WRITTEN_BY};
 use crate::shared::types::{owasp_counts, security_tag, Finding, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
@@ -63,8 +64,37 @@ fn labelled(f: &Finding, review: &Review) -> String {
     one(f).replacen("\n\n", &format!("\n\n_{}_\n\n", labels.join(" · ")), 1)
 }
 
+/// The summary of the change (decision 0038), or why there is none.
+fn change_summary(s: &ChangeSummary) -> String {
+    let mut out = format!("\n## {}\n\n", s.title());
+    if let Some(none) = s.no_summary() {
+        out.push_str(&plain(&none));
+        if let Some(d) = &s.detail {
+            out.push_str(&format!(" ({})", plain(d)));
+        }
+        out.push('\n');
+        return out;
+    }
+    let names = |files: &[String]| files.iter().map(|f| format!("`{}`", f.replace('`', "'"))).collect::<Vec<_>>().join(", ");
+    out.push_str(&format!("{}\n", plain(&s.overview)));
+    if !s.files.is_empty() {
+        out.push('\n');
+    }
+    for l in &s.files {
+        out.push_str(&format!("- {}: {}\n", names(&l.files), plain(&l.what)));
+    }
+    for n in s.notes() {
+        let more = if n.more > 0 { format!(" and {} more", n.more) } else { String::new() };
+        out.push_str(&format!("\n{}: {}{more}.\n", plain(&n.text), names(&n.files)));
+    }
+    out + &format!("\n<sub>{WRITTEN_BY}</sub>\n")
+}
+
 pub fn markdown(review: &Review) -> String {
     let mut out = format!("# Code review\n\n**{}**\n\nCompared: {}.\n", headline(review), review.scope);
+    if let Some(s) = &review.change_summary {
+        out.push_str(&change_summary(s));
+    }
     let g = &review.guidelines;
     let source = g.source_phrase();
     out.push_str(&format!("\nGuidelines: {source}."));
@@ -162,6 +192,7 @@ mod tests {
             learnings: None,
             rules: None,
             held_back: Vec::new(),
+            change_summary: None,
         }
     }
 

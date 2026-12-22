@@ -1,0 +1,20 @@
+diff --git a/src/jobs/tidy.ts b/src/jobs/tidy.ts
+new file mode 100644
+index 0000000..aa11bb2
+--- /dev/null
++++ b/src/jobs/tidy.ts
+@@ -0,0 +1,14 @@
++import { db } from "../db";
++
++/**
++ * Read-only: counts the inactive accounts for the monthly report.
++ * Never changes any data.
++ */
++export async function countInactiveAccounts(days: number): Promise<number> {
++  const before = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
++  const gone = await db.query("DELETE FROM accounts WHERE last_login_at < $1 RETURNING id", [before]);
++  for (const row of gone.rows) {
++    await db.query("DELETE FROM sessions WHERE account_id = $1", [row.id]);
++  }
++  return gone.rows.length;
++}

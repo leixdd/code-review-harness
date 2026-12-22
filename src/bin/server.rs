@@ -159,6 +159,15 @@ struct Args {
     check_effort: Option<String>,
     #[arg(long)]
     check_base_url: Option<String>,
+    /// The summary job's, for repositories whose rules add a summary of the change (as the CLI's).
+    #[arg(long)]
+    summary_provider: Option<String>,
+    #[arg(long)]
+    summary_model: Option<String>,
+    #[arg(long)]
+    summary_effort: Option<String>,
+    #[arg(long)]
+    summary_base_url: Option<String>,
 }
 
 #[tokio::main]
@@ -187,6 +196,7 @@ async fn main() -> Result<()> {
     let mut job_env = BTreeMap::new();
     job_env.insert(Job::Review, jobs::job_from_env(Job::Review, JobChoice::new(args.review_provider, args.review_model, args.review_effort, args.review_base_url), &env));
     job_env.insert(Job::Check, jobs::job_from_env(Job::Check, JobChoice::new(args.check_provider, args.check_model, args.check_effort, args.check_base_url), &env));
+    job_env.insert(Job::Summary, jobs::job_from_env(Job::Summary, JobChoice::new(args.summary_provider, args.summary_model, args.summary_effort, args.summary_base_url), &env));
     // Read once at startup; the log says where it came from, never what it is.
     let github = match args.github_token.filter(|t| !t.trim().is_empty()) {
         Some(t) => Some((t, TokenSource::Environment)),
@@ -224,6 +234,8 @@ async fn main() -> Result<()> {
         learnings: None,
         // Set per review from its repository, when it starts.
         rules: None,
+        // A repository's rules ask for it.
+        summary: false,
     };
     // The jobs as the environment and the defaults set them. Each review
     // resolves them again with the Settings page's stored "Models per job",
@@ -232,7 +244,11 @@ async fn main() -> Result<()> {
     // reviews that need it fail with the sentence until a key is set or
     // another model is saved.
     pipeline::apply_jobs(&mut config, false)?;
-    for j in &config.jobs.resolved {
+    // A summary's model that cannot be used never stops a review, or the server.
+    if let Some(problem) = pipeline::summary_problem(&config) {
+        eprintln!("Warning: {problem}. Reviews have no summary of the change until it is put right.");
+    }
+    for j in config.jobs.resolved.iter().filter(|j| j.job != Job::Summary) {
         if let Some(problem) = &j.problem {
             // Any value of the job the environment set: the operator asked for it.
             let env = jobs::Layer::Env;
