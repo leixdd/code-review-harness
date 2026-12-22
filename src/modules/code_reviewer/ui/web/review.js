@@ -15,6 +15,7 @@ import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
 import { changeSummary } from "./change-summary.js";
+import { labelFix } from "./exact-fix.js";
 import { checkCard } from "./merge-check.js";
 import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
@@ -194,7 +195,7 @@ function done(r, marks, dismiss) {
   const card = followsCard(r);
   if (card) out.push(card);
   // One turned down already is not offered again.
-  const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, follow), f, r.held_back), f, review, Boolean(dismiss));
+  const findingOf = (f) => learningLabel(labelHeld(labelFinding(labelFix(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, r.exact_fixes), f, follow), f, r.held_back), f, review, Boolean(dismiss));
   // One held back is counted too, and said to be (shared::types::owasp_counts).
   const security = byOwasp(listed);
   if (security.length) {

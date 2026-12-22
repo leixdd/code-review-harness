@@ -1,4 +1,5 @@
 use crate::shared::change_summary::{ChangeSummary, WRITTEN_BY};
+use crate::shared::exact_fix::{self, lines_named, FindingFix};
 use crate::shared::types::{owasp_counts, security_tag, Finding, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
@@ -21,7 +22,19 @@ fn plain(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-fn one(f: &Finding) -> String {
+/// What became of a finding's exact fix: the lines before and after in a
+/// fence they cannot end, or why it is not offered.
+fn exact_fix(x: &FindingFix) -> String {
+    let Some(fix) = &x.fix else {
+        return x.dropped.map(|d| format!("\nNo one-click fix: {}.\n", d.why())).unwrap_or_default();
+    };
+    let marked = |mark: char, lines: &[String]| lines.iter().map(|l| format!("{mark}{l}\n")).collect::<String>();
+    let text = marked('-', &fix.before) + &marked('+', &fix.after);
+    let fence = "`".repeat((text.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1).max(3));
+    format!("\nExact fix for {}:\n\n{fence}diff\n{text}{fence}\n", lines_named(fix.first, fix.last))
+}
+
+fn one(f: &Finding, fix: Option<&FindingFix>) -> String {
     let mut out = format!("### {} `{}:{}` {}\n\n", f.severity.name().to_uppercase(), f.file.replace('`', "'"), f.line, plain(&f.title));
     // The ids are validated and the names are ours.
     if let Some(tag) = security_tag(f) {
@@ -34,6 +47,9 @@ fn one(f: &Finding) -> String {
         } else {
             out.push_str(&format!("\nSuggested fix: `{}`\n", s.replace('`', "'")));
         }
+    }
+    if let Some(x) = fix {
+        out.push_str(&exact_fix(x));
     }
     if let Some(c) = &f.check {
         let sure = c.how_sure();
@@ -59,9 +75,9 @@ fn labelled(f: &Finding, review: &Review) -> String {
         (None, None) => {}
     }
     if labels.is_empty() {
-        return one(f);
+        return one(f, review.exact_fix(&f.id));
     }
-    one(f).replacen("\n\n", &format!("\n\n_{}_\n\n", labels.join(" · ")), 1)
+    one(f, review.exact_fix(&f.id)).replacen("\n\n", &format!("\n\n_{}_\n\n", labels.join(" · ")), 1)
 }
 
 /// The summary of the change (decision 0038), or why there is none.
@@ -119,6 +135,9 @@ pub fn markdown(review: &Review) -> String {
     }
     if let Some(line) = review.rules.as_ref().and_then(|r| r.line()) {
         out.push_str(&format!("\n{}\n", plain(&line)));
+    }
+    if let Some(line) = exact_fix::line(&review.exact_fixes) {
+        out.push_str(&format!("\n{line}\n"));
     }
 
     let (mut held, mut kept): (Vec<&Finding>, Vec<&Finding>) = review.findings.iter().filter(|f| !rejected(f)).partition(|f| review.held(&f.id).is_some());
@@ -193,6 +212,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            exact_fixes: Vec::new(),
         }
     }
 
@@ -262,7 +282,7 @@ mod tests {
         // The decision model's check shows its chance, not a confidence.
         let mut f = finding("f-9", Severity::Minor, Verdict::Confirmed);
         f.check = Some(Check { verdict: Verdict::Confirmed, confidence: None, reason: "The decision model put it at 91%.".into(), probability: Some(0.91), by: CheckedBy::Decision });
-        assert!(one(&f).contains("Check: confirmed (91% likely real · decision model). The decision model put it at 91%."), "{}", one(&f));
+        assert!(one(&f, None).contains("Check: confirmed (91% likely real · decision model). The decision model put it at 91%."), "{}", one(&f, None));
         assert!(md.contains("> No guidelines of its own."));
         // Overrides and the texts' fingerprints are said with the source.
         let mut edited = review(Status::Complete, vec![], 0);
@@ -332,5 +352,20 @@ mod tests {
         // A security finding held back is counted, as in the posted summary.
         r.findings[1].owasp = Some("A05:2025".into());
         assert!(markdown(&r).contains("\n## Security findings by OWASP category, those held back included\n\n- A05:2025 Injection: 1\n"));
+    }
+
+    #[test]
+    fn an_exact_fix_is_shown_as_before_and_after_or_why_not() {
+        use crate::shared::exact_fix::{ExactFix, FixDropped};
+        let f = |id: &str| Finding { id: id.into(), file: "a.ts".into(), line: 3, severity: Severity::Major, title: "t".into(), comment: "c".into(), suggestion: None, source: "review-changes".into(), check: None, owasp: None, cwe: None };
+        let mut r = review(Status::Complete, vec![f("f-1"), f("f-2")], 0);
+        assert!(!markdown(&r).contains("fix"));
+        r.exact_fixes = vec![
+            FindingFix { finding_id: "f-1".into(), fix: Some(ExactFix { first: 3, last: 4, before: vec!["a".into(), "```".into()], after: vec!["b".into()] }), dropped: None },
+            FindingFix { finding_id: "f-2".into(), fix: None, dropped: Some(FixDropped::Secret) },
+        ];
+        let md = markdown(&r);
+        assert!(md.contains("\nExact fix for lines 3 to 4:\n\n````diff\n-a\n-```\n+b\n````\n") && md.contains("\nNo one-click fix: it holds what looks like a secret.\n"), "{md}");
+        assert!(md.contains("\nOne-click fixes: 2 proposed, 1 offered; not offered: 1 because it holds what looks like a secret.\n"), "{md}");
     }
 }

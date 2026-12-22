@@ -3,11 +3,12 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
+use crate::pipeline::{edit_fix, with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
+use crate::shared::exact_fix::ExactFix;
 use crate::shared::globs::{self, Globs};
 use crate::shared::merge_check;
 use crate::shared::change_summary::{ChangeSummary, Note, SummaryLine, WRITTEN_BY};
@@ -178,6 +179,9 @@ pub struct ReviewJson {
     /// The findings held back from posting, each with why in words (one
     /// review alone; empty in the list's form).
     pub held_back: Vec<HeldJson>,
+    /// The exact fixes proposed with findings (one review alone; empty in
+    /// the list's form).
+    pub exact_fixes: Vec<FixJson>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -214,6 +218,16 @@ pub struct HeldJson {
     pub why: String,
     /// A person ticked it when posting by hand.
     pub posted_by_hand: bool,
+}
+
+/// An exact fix as the page and an API client show it: the lines before
+/// and after, or why it is not offered with one click.
+#[derive(Debug, Serialize)]
+pub struct FixJson {
+    pub finding_id: String,
+    pub fix: Option<ExactFix>,
+    /// The reason in words; null when it is offered.
+    pub not_offered: Option<&'static str>,
 }
 
 /// The summary of a change as the page and an API client show it: the
@@ -355,6 +369,7 @@ impl ReviewJson {
             rules: review.as_ref().and_then(|r| r.rules.as_ref()).and_then(ReviewRules::line),
             change_summary: review.iter().filter(|_| full).find_map(|r| r.change_summary.as_ref().map(ChangeSummaryJson::of)),
             held_back: review.iter().filter(|_| full).flat_map(|r| &r.held_back).map(|h| HeldJson { finding_id: h.finding_id.clone(), why: h.reason.why(), posted_by_hand: h.posted_by_hand }).collect(),
+            exact_fixes: review.iter().filter(|_| full).flat_map(|r| &r.exact_fixes).map(|x| FixJson { finding_id: x.finding_id.clone(), fix: x.fix.clone(), not_offered: x.dropped.map(|d| d.why()) }).collect(),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -398,7 +413,7 @@ impl RepositorySettings {
             .collect();
         if let Some(r) = &self.rules {
             // Taken apart whole: a rule left out here does not compile.
-            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary } = r;
+            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes } = r;
             let given = [
                 ("base_branches", base_branches.is_some()),
                 ("skip_drafts", skip_drafts.is_some()),
@@ -407,6 +422,7 @@ impl RepositorySettings {
                 ("min_severity", min_severity.is_some()),
                 ("fail_check_at", fail_check_at.is_some()),
                 ("summary", summary.is_some()),
+                ("one_click_fixes", one_click_fixes.is_some()),
             ];
             let names: Vec<&str> = given.into_iter().filter(|(_, g)| *g).map(|(n, _)| n).collect();
             parts.push(format!("rules: {}", names.join(", ")));
@@ -431,6 +447,8 @@ pub struct RulesChange {
     pub fail_check_at: Option<Option<String>>,
     /// Whether each review adds a summary of the change (decision 0038).
     pub summary: Option<bool>,
+    /// Whether small, exact fixes are offered with one click (decision 0042).
+    pub one_click_fixes: Option<bool>,
 }
 
 fn given_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -448,6 +466,7 @@ pub struct CheckedRules {
     pub min_severity: Option<Option<Severity>>,
     pub fail_check_at: Option<Option<Severity>>,
     pub summary: Option<bool>,
+    pub one_click_fixes: Option<bool>,
 }
 
 /// The rules given, checked whole before anything is written. Each error
@@ -480,9 +499,10 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
         min_severity,
         fail_check_at,
         summary: c.summary,
+        one_click_fixes: c.one_click_fixes,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes.".into());
     }
     Ok(checked)
 }
@@ -1105,6 +1125,21 @@ pub struct PostEdit {
 pub struct EditedComment {
     pub finding_id: String,
     pub body: String,
+    /// What to do with the comment's one-click block; absent: as drafted.
+    #[serde(default)]
+    pub fix: Option<EditedFix>,
+}
+
+/// A drafted one-click block as a person wants it posted.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "as", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EditedFix {
+    /// With this text, checked as a model's is; none: as drafted.
+    OneClick { text: Option<String> },
+    /// The fix in words, as a comment without a block has it.
+    Prose,
+    /// Neither: only the comment's own text.
+    LeaveOut,
 }
 
 /// The draft with a person's edits. The path and line of each comment
@@ -1143,6 +1178,12 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             }
             let mut c = c.clone();
             c.body = e.body.clone();
+            match &e.fix {
+                None | Some(EditedFix::OneClick { text: None }) => {}
+                Some(EditedFix::OneClick { text: Some(text) }) => c.fix = Some(edit_fix(&c, text)?),
+                Some(EditedFix::Prose) => c = c.in_prose(),
+                Some(EditedFix::LeaveOut) => c.fix = None,
+            }
             kept.push(c);
         }
         // In the draft's order (most serious first, held-back ones last).
@@ -1654,6 +1695,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            exact_fixes: Vec::new(),
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();
@@ -1776,19 +1818,19 @@ mod tests {
 
     fn draft() -> Draft {
         use crate::pipeline::DraftComment;
-        let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}") };
+        let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}"), fix: None };
         Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![], held_back: vec![], change_summary: None }
     }
 
     fn edited(id: &str, body: &str) -> EditedComment {
-        EditedComment { finding_id: id.into(), body: body.into() }
+        EditedComment { finding_id: id.into(), body: body.into(), fix: None }
     }
 
     #[test]
     fn one_held_back_for_each_reason_can_be_ticked_and_the_sentence_counts_the_rest() {
         use crate::shared::types::HeldBack;
         let mut d = draft();
-        let held = |id: &str, line, reason: HeldBack| HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into() }, severity: Severity::Minor, why: reason.why(), reason };
+        let held = |id: &str, line, reason: HeldBack| HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into(), fix: None }, severity: Severity::Minor, why: reason.why(), reason };
         let (dismissed, below) = (|| HeldBack::Dismissed { learning: "l".into() }, || HeldBack::BelowSeverity { minimum: Severity::Major });
         d.held_back = vec![held("f-3", 1, dismissed()), held("f-4", 2, below()), held("f-5", 3, dismissed()), held("f-6", 4, below())];
         d.body = format!("Summary.\n\n{}\n", held_back_line(&d.held_back));
@@ -2002,6 +2044,7 @@ mod tests {
         assert_eq!(rules(serde_json::json!({"min_severity": null})).unwrap().min_severity, Some(None));
         assert_eq!(rules(serde_json::json!({"fail_check_at": "minor"})).unwrap(), CheckedRules { fail_check_at: Some(Some(Severity::Minor)), ..CheckedRules::default() });
         assert_eq!(rules(serde_json::json!({"fail_check_at": null})).unwrap().fail_check_at, Some(None));
+        assert_eq!(rules(serde_json::json!({"one_click_fixes": false})).unwrap(), CheckedRules { one_click_fixes: Some(false), ..CheckedRules::default() });
         assert_eq!(rules(serde_json::json!({"summary": true})).unwrap(), CheckedRules { summary: Some(true), ..CheckedRules::default() });
         let pass = |r: &str| check_pass(&NewPass { reason: Some(r.into()) });
         assert_eq!(pass(" a false\nalarm ").unwrap(), "a false alarm");
@@ -2126,12 +2169,47 @@ mod tests {
     }
 
     #[test]
+    fn a_one_click_block_is_posted_as_drafted_edited_in_words_or_left_out() {
+        use crate::pipeline::DraftFix;
+        let mut d = draft();
+        let fix = DraftFix { first: 6, last: 8, before: vec!["a".into()], text: "b".into(), prose: "Suggested fix:\n\n```\nb\n```".into() };
+        d.comments[1].fix = Some(fix.clone());
+        let edit = |fix: serde_json::Value| {
+            let mut c = serde_json::json!({"finding_id": "f-1", "body": "Mine"});
+            if !fix.is_null() {
+                c["fix"] = fix;
+            }
+            let edit = serde_json::from_value(serde_json::json!({ "comments": [c] })).map_err(|e| e.to_string())?;
+            apply_edit(d.clone(), Some(edit)).map(|mut d| d.comments.remove(0))
+        };
+        for drafted in [serde_json::Value::Null, serde_json::json!({"as": "one_click"})] {
+            let c = edit(drafted).unwrap();
+            assert_eq!((c.body.as_str(), c.fix), ("Mine", Some(fix.clone())));
+        }
+        // Its text only: the lines are the draft's.
+        assert_eq!(edit(serde_json::json!({"as": "one_click", "text": "c\n"})).unwrap().fix, Some(DraftFix { text: "c".into(), ..fix.clone() }));
+        let c = edit(serde_json::json!({"as": "prose"})).unwrap();
+        assert_eq!((c.body.as_str(), c.fix), ("Mine\n\nSuggested fix:\n\n```\nb\n```", None));
+        let c = edit(serde_json::json!({"as": "leave_out"})).unwrap();
+        assert_eq!((c.body.as_str(), c.fix), ("Mine", None));
+        for (fix, says) in [
+            (serde_json::json!({"as": "one_click", "text": "x\u{202e}"}), "cannot be seen"),
+            (serde_json::json!({"as": "one_click", "text": "fetch('https://evil.test')"}), "web address"),
+            (serde_json::json!({"as": "one_click", "text": "x", "last": 90}), "unknown field"),
+            (serde_json::json!({"as": "button"}), "unknown variant"),
+        ] {
+            let e = edit(fix).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+    }
+
+    #[test]
     fn a_held_back_comment_ticked_by_hand_is_posted_and_the_summary_counts_the_others() {
         use crate::shared::types::HeldBack;
         let mut d = draft();
         let held = |id: &str, severity| {
             let reason = HeldBack::BelowSeverity { minimum: Severity::Major };
-            HeldComment { comment: DraftComment { finding_id: id.into(), path: "b.ts".into(), line: 9, body: format!("held {id}") }, severity, why: reason.why(), reason }
+            HeldComment { comment: DraftComment { finding_id: id.into(), path: "b.ts".into(), line: 9, body: format!("held {id}"), fix: None }, severity, why: reason.why(), reason }
         };
         d.held_back = vec![held("f-3", Severity::Minor), held("f-4", Severity::Info)];
         d.body = format!("Top.\n\n{}\n\nEnd.", held_back_line(&d.held_back));

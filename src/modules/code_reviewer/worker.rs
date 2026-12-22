@@ -256,6 +256,9 @@ async fn post_now(state: &ReviewerState, review: &crate::shared::types::Review, 
             if !posted.inline {
                 eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
             }
+            if posted.one_click_refused {
+                eprintln!("posted {} with every fix in words: GitHub would not take the one-click blocks", posted.html_url);
+            }
             Ok(posted.html_url)
         }
         Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),

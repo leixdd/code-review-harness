@@ -468,7 +468,7 @@ where
 }
 
 /// `POST /api/reviews/{id}/post`: posts a finished pull request review now,
-/// as drafted or as edited (`{body?, comments?: [{finding_id, body}]}`). A
+/// as drafted or as edited (`{body?, comments?: [{finding_id, body, fix?}]}`). A
 /// review is posted at most once: the guard for the review is taken first,
 /// then the row is read and checked (`posted_at`), posted, and written, so
 /// two requests can never both pass the check. The post runs in a task the
@@ -496,6 +496,9 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
             Ok(Ok(posted)) => {
                 if !posted.inline {
                     eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+                }
+                if posted.one_click_refused {
+                    eprintln!("posted {} with every fix in words: GitHub would not take the one-click blocks", posted.html_url);
                 }
                 // It is on GitHub now, whatever comes after.
                 note.target(format!("review {}", row.id));

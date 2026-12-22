@@ -1,12 +1,14 @@
 // Preview and edit before posting: the summary and each line comment the
 // reviewer drafted, as text fields; a comment can be left out, and one held
 // back is offered unticked. The summary of the change, when there is one,
-// has its own field and can be left out. Posting
+// has its own field and can be left out, and so has a comment's one-click
+// fix (`exact-fix.js`). Posting
 // sends the text as written (the person's own words); the server takes
 // each comment's file and line from the stored review, never from here.
 
 import { get, post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { fixField } from "./exact-fix.js";
 
 // The panel for review `id`. `done(review)` is called once it is posted;
 // `cancel()` when the person closes it.
@@ -39,37 +41,51 @@ export function postPanel(id, done, cancel) {
       const textId = `post-${id}-comment-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body });
       const out = h("input", { id: textId + "-out", type: "checkbox", "aria-label": `Leave out the comment on ${c.path}:${c.line} (${c.finding_id})` });
+      const fix = fixField(textId, c, () => counted());
       const card = h("article", { class: "finding post-comment" },
         h("header", {}, h("code", {}, `${c.path}:${c.line}`), h("span", { class: "muted small" }, c.finding_id)),
         h("label", { for: textId }, `Comment on ${c.path}:${c.line}`),
         text,
+        fix.el,
         h("label", { class: "check", for: textId + "-out" }, out, " Leave this one out"));
       out.addEventListener("change", () => {
         text.disabled = out.checked;
+        fix.enable(!out.checked);
         card.classList.toggle("left-out", out.checked);
         counted();
       });
-      return { c, text, out, card };
+      return { c, text, out, card, fix };
     });
     // Held back: posted only when ticked here.
     const held = (draft.held_back || []).map((c, i) => {
       const textId = `post-${id}-held-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body, disabled: true });
       const add = h("input", { id: textId + "-in", type: "checkbox", "aria-label": `Post the held-back comment on ${c.path}:${c.line} too (${c.finding_id})` });
+      const fix = fixField(textId, c, () => counted());
+      fix.enable(false);
       const card = h("article", { class: "finding post-comment post-held left-out" },
         h("header", {}, h("code", {}, `${c.path}:${c.line}`), h("span", { class: "badge" }, c.severity), h("span", { class: "muted small" }, c.finding_id)),
         h("p", { class: "muted small" }, `Held back: ${c.why}.`),
         h("label", { class: "check", for: textId + "-in" }, add, " Post this one too"),
         h("label", { for: textId }, `Comment on ${c.path}:${c.line}`),
-        text);
+        text,
+        fix.el);
       add.addEventListener("change", () => {
         text.disabled = !add.checked;
+        fix.enable(add.checked);
         card.classList.toggle("left-out", !add.checked);
         counted();
       });
-      return { c, text, add, card };
+      return { c, text, add, card, fix };
     });
+    // Those that will be posted, as they stand.
+    const going = () => [...rows.filter((r) => !r.out.checked), ...held.filter((r) => r.add.checked)];
     function counted() {
+      sayCount();
+      const n = going().filter((r) => r.fix.one_click()).length;
+      if (n) count.textContent += ` ${n} with a fix the author can apply with one click.`;
+    }
+    function sayCount() {
       const ticked = held.filter((r) => r.add.checked).length;
       if (ticked || (held.length && !rows.length)) {
         const n = rows.filter((r) => !r.out.checked).length + ticked;
@@ -90,7 +106,7 @@ export function postPanel(id, done, cancel) {
       try {
         const body = {
           body: summary.value,
-          comments: [...rows.filter((r) => !r.out.checked), ...held.filter((r) => r.add.checked)].map((r) => ({ finding_id: r.c.finding_id, body: r.text.value })),
+          comments: going().map((r) => ({ finding_id: r.c.finding_id, body: r.text.value, fix: r.fix.value() })),
         };
         if (cs) body.change_summary = csOut.checked ? null : csText.value;
         const review = await post(`/reviews/${id}/post`, body);

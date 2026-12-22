@@ -1,5 +1,6 @@
 use super::section::{section, Section};
-use crate::shared::types::{owasp_counts, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity};
+use crate::shared::types::{owasp_counts, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity, Verdict};
+use crate::shared::exact_fix::{lines_named, lines_of, text_of, ExactFix};
 use crate::shared::learnings::LearningsApplied;
 use crate::shared::merge_check;
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,41 @@ pub struct DraftComment {
     pub path: String,
     pub line: u32,
     pub body: String,
+    /// The exact fix offered with it (decision 0042): posted as a block the
+    /// author applies with one click, unless a person takes it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<DraftFix>,
+}
+
+/// A comment's one-click block, kept apart from its words until it is sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftFix {
+    /// The lines it replaces.
+    pub first: u32,
+    pub last: u32,
+    /// What they say now, from the diff.
+    pub before: Vec<String>,
+    /// The new text of those lines (`exact_fix::lines_of`); empty: they are
+    /// deleted.
+    pub text: String,
+    /// What the comment ends with instead when there is no block; empty
+    /// when its words say the fix already.
+    pub prose: String,
+}
+
+impl DraftComment {
+    /// The comment with its fix in words only, on the finding's line.
+    pub fn in_prose(&self) -> DraftComment {
+        let prose = self.fix.as_ref().map(|f| f.prose.as_str()).filter(|p| !p.is_empty());
+        let body = prose.map_or_else(|| self.body.clone(), |p| format!("{}\n\n{p}", closed(self.body.trim_end())));
+        DraftComment { body, fix: None, ..self.clone() }
+    }
+
+    /// The comment's text as sent with its block: the words, then the
+    /// block, which a fence left open in the words cannot swallow.
+    pub(super) fn with_block(&self, f: &DraftFix) -> String {
+        format!("{}\n\nOne-click fix for {}. Read it before you commit it:\n\n{}", closed(self.body.trim_end()), lines_named(f.first, f.last), suggestion_block(&lines_of(&f.text)))
+    }
 }
 
 /// Text a model or a repository wrote, made safe to post: `&` and `<`
@@ -349,9 +385,36 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
 
+/// The lines as GitHub's suggestion block: exactly these lines, a fence
+/// longer than any run of backticks in them, so nothing in it can end the
+/// block, and all of it is code: no mention, link or markup.
+fn suggestion_block(lines: &[String]) -> String {
+    let longest = lines.iter().flat_map(|l| l.split(|c| c != '`')).map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    format!("{fence}suggestion\n{text}{fence}")
+}
+
+/// A finding's fix in words, as a comment without a block has it.
+fn suggested(f: &Finding) -> Option<String> {
+    f.suggestion.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("Suggested fix:\n\n{}", fenced(s)))
+}
+
+/// The block offered with a finding: its exact fix, and only when the
+/// second look confirmed the finding. `prose` is the finding's own fix in
+/// words when that says no more than the block, which then stands in its
+/// place.
+fn draft_fix(f: &Finding, fix: &ExactFix) -> DraftFix {
+    let text = text_of(&fix.after);
+    let bare = |s: &str| s.split_whitespace().collect::<String>();
+    let same = f.suggestion.as_deref().is_none_or(|s| bare(s) == bare(&text) || (fix.after.is_empty() && s == format!("Delete {}.", lines_named(fix.first, fix.last))));
+    let prose = if same { suggested(f).unwrap_or_default() } else { String::new() };
+    DraftFix { first: fix.first, last: fix.last, before: fix.before.clone(), text, prose }
+}
+
 /// One finding as the text of its line comment, with its label when it is
 /// like something dismissed before and posted all the same (critical).
-fn comment(f: &Finding, review: &Review) -> String {
+fn comment(f: &Finding, review: &Review, fix_in_words: bool) -> String {
     let mut out = format!("**{}**: {}\n\n", f.severity.name().to_uppercase(), title(&f.title));
     if let Some(m) = review.learnings.as_ref().and_then(|l| l.of(&f.id)).filter(|_| f.severity == Severity::Critical) {
         out.push_str(&format!("_{}; a critical finding is always posted._\n\n", m.label()));
@@ -361,8 +424,8 @@ fn comment(f: &Finding, review: &Review) -> String {
         out.push_str(&format!("_{tag}_\n\n"));
     }
     out.push_str(&neutralise_block(&closed(f.comment.trim())));
-    if let Some(s) = f.suggestion.as_deref().filter(|s| !s.trim().is_empty()) {
-        out.push_str(&format!("\n\nSuggested fix:\n\n{}", fenced(s)));
+    if let Some(s) = suggested(f).filter(|_| fix_in_words) {
+        out.push_str(&format!("\n\n{s}"));
     }
     if let Some(c) = &f.check {
         let sure = c.how_sure();
@@ -424,7 +487,12 @@ pub fn draft(review: &Review) -> Draft {
     let reported_before = |f: &Finding| follow.is_some_and(|u| u.already(&f.id));
     let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f) && review.held(&f.id).is_none()).collect();
     kept.sort_by_key(|f| f.severity);
-    let on_line = |f: &Finding| DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f, review) };
+    let on_line = |f: &Finding| {
+        let confirmed = f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Confirmed);
+        let fix = review.exact_fix(&f.id).and_then(|x| x.fix.as_ref()).filter(|_| confirmed).map(|x| draft_fix(f, x));
+        let in_words = fix.as_ref().is_none_or(|x| x.prose.is_empty());
+        DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f, review, in_words), fix }
+    };
     // Never one that is not posted anyway: it would be said twice.
     let mut held: Vec<(&Finding, &HeldBack)> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f)).filter_map(|f| Some((f, review.held(&f.id)?))).collect();
     held.sort_by_key(|(f, _)| f.severity);
@@ -488,7 +556,7 @@ pub fn draft(review: &Review) -> Draft {
     if !over.is_empty() {
         body.push_str(&format!("\n### More findings\n\nOnly {MAX_INLINE} are posted on lines; these are the rest.\n"));
         for f in over {
-            body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f, review)));
+            body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f, review, true)));
         }
     }
     if let Some(u) = follow.filter(|u| !u.lines_changed.is_empty()) {
@@ -535,7 +603,7 @@ pub fn draft(review: &Review) -> Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{Check, CheckedBy, GuidelinesSource, GuidelinesUsed, Skipped, Status, Verdict};
+    use crate::shared::types::{Check, CheckedBy, GuidelinesSource, GuidelinesUsed, Skipped, Status};
 
     pub fn finding(id: &str, severity: Severity, verdict: Option<Verdict>) -> Finding {
         Finding {
@@ -569,6 +637,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            exact_fixes: Vec::new(),
         }
     }
 
@@ -620,7 +689,7 @@ mod tests {
         assert_eq!(d.comments[0].body, "**CRITICAL**: title f-2\n\nwhy\n\nCheck: unsure (90% sure). because");
         let mut decided = finding("f-4", Severity::Minor, None);
         decided.check = Some(Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.55), by: CheckedBy::Decision });
-        assert!(comment(&decided, &review(vec![])).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided, &review(vec![])));
+        assert!(comment(&decided, &review(vec![]), true).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided, &review(vec![]), true));
         assert!(d.listed_in_body.is_empty());
     }
 
@@ -937,7 +1006,7 @@ mod tests {
     #[test]
     fn an_edited_summarys_count_is_made_true_and_its_other_words_are_kept() {
         let reason = HeldBack::BelowSeverity { minimum: Severity::Major };
-        let one = [HeldComment { comment: DraftComment { finding_id: "f-1".into(), path: "a".into(), line: 1, body: "b".into() }, severity: Severity::Minor, why: reason.why(), reason }];
+        let one = [HeldComment { comment: DraftComment { finding_id: "f-1".into(), path: "a".into(), line: 1, body: "b".into(), fix: None }, severity: Severity::Minor, why: reason.why(), reason }];
         let line = held_back_line(&one);
         // The number changed, a list mark before and words after; the end cut off.
         assert_eq!(with_held_back("Hi.\n- Held back, not posted here: 9 findings (x). The review itself lists them. Ask me.\nBye.", &one), format!("Hi.\n- {line} Ask me.\nBye."));
@@ -947,6 +1016,40 @@ mod tests {
         // No count of ours: not touched, nor a mention inside a line.
         for own in ["Held back, not posted here: some.", "See \"Held back, not posted here: 2 findings\".", ""] {
             assert_eq!(with_held_back(own, &one), own);
+        }
+    }
+
+    #[test]
+    fn a_confirmed_findings_exact_fix_is_a_block_nothing_in_it_can_leave() {
+        use crate::shared::exact_fix::FindingFix;
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let nasty = l(&["  const s = `a ```` b`; // @ann #12", "```", "[x](https://evil.test) <img src=x>", ""]);
+        let with = |f: Finding, after: &[String]| {
+            let mut r = review(vec![f.clone()]);
+            r.exact_fixes = vec![FindingFix { finding_id: f.id.clone(), fix: Some(ExactFix { first: 3, last: 4, before: l(&["a", "b"]), after: after.to_vec() }), dropped: None }];
+            draft(&r).comments.remove(0)
+        };
+        let f = Finding { suggestion: Some(text_of(&nasty)), ..finding("f-1", Severity::Major, Some(Verdict::Confirmed)) };
+        let c = with(f.clone(), &nasty);
+        let fix = c.fix.clone().unwrap();
+        assert_eq!((fix.first, fix.last, lines_of(&fix.text)), (3, 4, nasty.clone()));
+        assert!(!c.body.contains("Suggested fix"), "said once: {}", c.body);
+        let sent = c.with_block(&fix);
+        assert!(sent.ends_with(&format!("One-click fix for lines 3 to 4. Read it before you commit it:\n\n`````suggestion\n{}\n`````", nasty.join("\n"))), "{sent}");
+        // In words it is what it was before there were blocks.
+        assert!(c.in_prose().fix.is_none() && c.in_prose().body.ends_with(&suggested(&f).unwrap()), "{}", c.in_prose().body);
+        // Words that say more than the block stay beside it.
+        let c = with(Finding { suggestion: Some("Escape it, here and in the export.".into()), ..f.clone() }, &nasty);
+        assert!(c.body.contains("here and in the export") && c.fix.as_ref().unwrap().prose.is_empty() && c.in_prose().body == c.body);
+        // Deleted lines are an empty block, one empty line is one line.
+        assert_eq!((suggestion_block(&[]), suggestion_block(&l(&[""]))), ("```suggestion\n```".into(), "```suggestion\n\n```".into()));
+        // A person's open fence cannot swallow the block.
+        let open = DraftComment { body: "See:\n```\nx".into(), ..with(f.clone(), &nasty) };
+        assert!(open.with_block(&fix).starts_with("See:\n```\nx\n```\n\nOne-click"));
+        // Not confirmed, or not checked: in words, as before.
+        for verdict in [Some(Verdict::Unsure), Some(Verdict::NotChecked), None] {
+            let c = with(Finding { check: verdict.and_then(|v| finding("f-1", Severity::Major, Some(v)).check), ..f.clone() }, &nasty);
+            assert!(c.fix.is_none() && c.body.contains("Suggested fix:"), "{verdict:?}");
         }
     }
 }

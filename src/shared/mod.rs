@@ -2,10 +2,12 @@
 //! host's API, the sources of known vulnerabilities, and where a
 //! repository's files come from (`sources`) and its names and definitions
 //! (`symbols`), name patterns (`globs`), what a team turned down
-//! (`learnings`), comparing short texts by their words (`words`), and what
-//! a merge check says of a review (`merge_check`).
+//! (`learnings`), comparing short texts by their words (`words`), an exact
+//! fix (`exact_fix`), and what a merge check says of a review
+//! (`merge_check`).
 
 pub mod change_summary;
+pub mod exact_fix;
 pub mod git;
 pub mod github;
 pub mod globs;

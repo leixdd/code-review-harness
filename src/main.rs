@@ -553,6 +553,9 @@ fn main() -> Result<()> {
     if let Some(c) = &done.review.context {
         println!("{}", c.line());
     }
+    if let Some(line) = reviewer::shared::exact_fix::line(&done.review.exact_fixes) {
+        println!("{line}");
+    }
     for f in &done.review.findings {
         let check = f.check.as_ref().map(|c| format!(" [{}]", c.verdict.name().replace('_', " "))).unwrap_or_default();
         let doubt = if f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected) { " (likely a false positive)" } else { "" };
@@ -573,6 +576,11 @@ fn main() -> Result<()> {
             eprintln!("Posted to the pull request: {}", posted.html_url);
         } else {
             eprintln!("Posted to the pull request, with the line comments in the summary (GitHub would not take them on lines): {}", posted.html_url);
+        }
+        if posted.one_click_refused {
+            eprintln!("Every fix is in words: GitHub would not take the one-click blocks.");
+        } else if posted.one_click > 0 {
+            eprintln!("Fixes the author can apply with one click: {}", posted.one_click);
         }
     }
     // A review that is not complete must not look like a pass to a script.

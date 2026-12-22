@@ -2,6 +2,7 @@
 //! a parsed diff, a finding and its check, and a review as reported. No
 //! logic that belongs to one tool lives here.
 
+use super::exact_fix::FindingFix;
 use super::learnings::LearningsApplied;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -579,6 +580,10 @@ pub struct Review {
     /// `None` when it was not asked for, and in reviews stored before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_summary: Option<super::change_summary::ChangeSummary>,
+    /// What became of each exact fix the reviewer proposed (decision 0042);
+    /// empty when none was, and in reviews stored before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_fixes: Vec<FindingFix>,
 }
 
 impl Review {
@@ -586,6 +591,11 @@ impl Review {
     /// once a person posted it by hand.
     pub fn held(&self, finding_id: &str) -> Option<&HeldBack> {
         self.held_back.iter().find(|h| h.finding_id == finding_id && !h.posted_by_hand).map(|h| &h.reason)
+    }
+
+    /// What became of the exact fix proposed with this finding, if one was.
+    pub fn exact_fix(&self, finding_id: &str) -> Option<&FindingFix> {
+        self.exact_fixes.iter().find(|x| x.finding_id == finding_id)
     }
 }
 
@@ -611,11 +621,14 @@ pub struct ReviewRules {
     /// Each review adds a short summary of the change (decision 0038): one
     /// more model call.
     pub summary: bool,
+    /// Offers a small, exact fix as a block the author applies with one
+    /// click (decision 0042).
+    pub one_click_fixes: bool,
 }
 
 impl Default for ReviewRules {
     fn default() -> ReviewRules {
-        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false }
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false, one_click_fixes: true }
     }
 }
 
@@ -650,6 +663,9 @@ impl ReviewRules {
         }
         if self.summary {
             parts.push("a summary of the change added".to_string());
+        }
+        if !self.one_click_fixes {
+            parts.push("no one-click fixes".to_string());
         }
         Some(format!("Review rules: {}.", parts.join("; ")))
     }
@@ -1083,6 +1099,10 @@ pub struct PullRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InlineComment {
     pub path: String,
+    /// The first line, for a comment on more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// The line, or the last of several.
     pub line: u32,
     pub body: String,
 }

@@ -87,6 +87,7 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
             min_severity: severity("min_severity")?,
             fail_check_at: severity("fail_check_at")?,
             summary: row.try_get("summary")?,
+            one_click_fixes: row.try_get("one_click_fixes")?,
         }))
     }
 }
@@ -94,7 +95,7 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
 macro_rules! repository {
     () => {
         "SELECT r.id, r.full_name, r.auto_review, r.auto_since, r.auto_post, r.last_polled_at, r.last_error, r.created_at, r.review_new_commits,
-                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary,
+                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary, r.one_click_fixes,
                 (SELECT count(*) FROM reviews v WHERE v.repository_id = r.id) AS reviews
          FROM repositories r "
     };
@@ -274,7 +275,8 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
     sqlx::query(
         "UPDATE repositories SET base_branches = COALESCE($2, base_branches), skip_drafts = COALESCE($3, skip_drafts), skip_bots = COALESCE($4, skip_bots),
                 ignore_paths = COALESCE($5, ignore_paths), min_severity = CASE WHEN $6 THEN $7 ELSE min_severity END,
-                fail_check_at = CASE WHEN $8 THEN $9 ELSE fail_check_at END, summary = COALESCE($10, summary)
+                fail_check_at = CASE WHEN $8 THEN $9 ELSE fail_check_at END, summary = COALESCE($10, summary),
+                one_click_fixes = COALESCE($11, one_click_fixes)
          WHERE id = $1",
     )
     .bind(id)
@@ -287,6 +289,7 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
     .bind(c.fail_check_at.is_some())
     .bind(c.fail_check_at.flatten().map(Severity::name))
     .bind(c.summary)
+    .bind(c.one_click_fixes)
     .execute(pool)
     .await
     .map(|_| ())
@@ -296,7 +299,7 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
 /// when it is of no connected repository.
 pub async fn rules_of_review(pool: &PgPool, review_id: Uuid) -> sqlx::Result<Option<ReviewRules>> {
     let row: Option<StoredRules> = sqlx::query_as(
-        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary
+        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at, r.summary, r.one_click_fixes
          FROM repositories r JOIN reviews v ON v.repository_id = r.id WHERE v.id = $1",
     )
     .bind(review_id)
@@ -876,8 +879,8 @@ mod tests {
             let Queued::Inserted(review) = insert_pull(&pool, Uuid::new_v4(), &queued(id, 1, &sha('a'), false)).await.unwrap() else { panic!("not queued") };
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(ReviewRules::default()));
             set_rules(&pool, id, &CheckedRules { base_branches: Some(vec!["main".into(), "release/*".into()]), min_severity: Some(Some(Severity::Major)), ..CheckedRules::default() }).await.unwrap();
-            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), fail_check_at: Some(Some(Severity::Critical)), summary: Some(true), ..CheckedRules::default() }).await.unwrap();
-            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major), fail_check_at: Some(Severity::Critical), summary: true };
+            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), fail_check_at: Some(Some(Severity::Critical)), summary: Some(true), one_click_fixes: Some(false), ..CheckedRules::default() }).await.unwrap();
+            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major), fail_check_at: Some(Severity::Critical), summary: true, one_click_fixes: false };
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(want.clone()));
             assert_eq!(repositories(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap().rules.0, want);
             set_rules(&pool, id, &CheckedRules { min_severity: Some(None), base_branches: Some(vec![]), ..CheckedRules::default() }).await.unwrap();
