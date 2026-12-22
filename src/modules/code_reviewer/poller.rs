@@ -25,9 +25,13 @@
 //! turns to yes queues them. A change of the answer is published as
 //! `repository.changed` for each repository with automatic review on, so
 //! its page says why automatic review is paused.
+//!
+//! Where GitHub says itself that a pull request changed (`webhooks`), that
+//! one is looked at as soon as it does, by the same `queue_new` as here, one
+//! look of a repository at a time; the poller goes on beside it, less often.
 
 use super::model::{self, Trigger};
-use super::{check, db, notify, ReviewerState};
+use super::{check, db, limits, notify, webhooks, ReviewerState};
 use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
@@ -70,8 +74,11 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
     if paused.is_some() {
         return;
     }
-    for repository in repositories {
-        let outcome = one(state, &repository).await;
+    let quiet = webhooks::left_out(state).await;
+    for repository in repositories.into_iter().filter(|r| !quiet.contains(&r.id)) {
+        let look = webhooks::look_begins(state, repository.id).await;
+        let outcome = one(state, &repository).await.map(|n| n.queued.len());
+        look.ended(state, matches!(outcome, Ok(0))).await;
         if let Ok(n) = outcome {
             if n > 0 {
                 eprintln!("automatic review: queued {n} pull request(s) of {}", repository.full_name);
@@ -90,15 +97,41 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
     }
 }
 
-/// Queues what is new in one repository; how many, or why it could not
-/// look, as a sentence.
-async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Result<usize, String> {
-    let Some(since) = repository.auto_since else { return Ok(0) };
+/// Queues what is new in one repository; what, or why it could not look,
+/// as a sentence.
+pub(super) async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Result<Found, String> {
+    // Automatic review off: GitHub is not asked (`poll_once` leaves such a
+    // repository out already).
+    if repository.auto_since.is_none() {
+        return Ok(Found::default());
+    }
     let (host, name) = (state.config.github(), repository.full_name.clone());
     let pulls = tokio::task::spawn_blocking(move || list_pull_requests::list(&host, &name))
         .await
         .map_err(|e| format!("Listing the pull requests stopped unexpectedly: {e}"))?
         .map_err(|e| format!("{e:#}"))?;
+    queue_new(state, repository, &pulls).await
+}
+
+/// What a look queued, and what it judged by.
+#[derive(Debug, Default)]
+pub(super) struct Found {
+    pub queued: Vec<Uuid>,
+    /// One it would have queued had a review of it queued or running.
+    pub in_flight: bool,
+    pub reviewed: Vec<i32>,
+    pub history: Vec<db::PullHistory>,
+    /// Why automatic reviews wait now for the subscription's limit, those
+    /// queued here too.
+    pub held: Option<limits::Hold>,
+}
+
+/// Queues what is new among these open pull requests, as GitHub gave them
+/// now: the one place where automatic review is decided, for a whole look
+/// and for the one pull request a webhook named. Called with the
+/// repository's look held (`webhooks::look_begins`).
+pub(super) async fn queue_new(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, pulls: &[PullRequest]) -> Result<Found, String> {
+    let Some(since) = repository.auto_since else { return Ok(Found::default()) };
     let reviewed = db::reviewed_numbers(&state.pool, repository.id).await.map_err(|e| {
         eprintln!("automatic review: reading the reviews of {} failed: {e}", repository.full_name);
         "Reading this repository's reviews failed.".to_string()
@@ -111,18 +144,21 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
     } else {
         Vec::new()
     };
-    let mut queued = 0;
+    let held = limits::now(state).await.hold();
+    let mut queued = Vec::new();
+    let mut in_flight = false;
     let mut failed = None;
-    for q in to_queue(repository, &pulls, &reviewed, &history, since) {
+    for q in to_queue(repository, pulls, &reviewed, &history, since) {
         match db::insert_pull(&state.pool, Uuid::new_v4(), &q).await {
             Ok(db::Queued::Inserted(row)) => {
-                queued += 1;
+                queued.push(row.id);
                 check::queued(state, &row, repository.rules.0.fail_check_at).await;
-                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows).await;
+                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows, held.is_some()).await;
             }
             // One was queued meanwhile (the Review button), or a review
             // finished at this head meanwhile: nothing to do.
-            Ok(db::Queued::InFlight | db::Queued::NothingNew(_)) => {}
+            Ok(db::Queued::InFlight) => in_flight = true,
+            Ok(db::Queued::NothingNew(_)) => {}
             Err(e) => {
                 eprintln!("automatic review: queueing #{} of {} failed: {e}", q.number, repository.full_name);
                 failed = Some(format!("Queueing pull request #{} failed.", q.number));
@@ -131,14 +167,14 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
         }
     }
     // The reviews queued before a failure are still told about and run.
-    if queued > 0 {
+    if !queued.is_empty() {
         notify::queue_changed(&state.pool, &state.events).await;
         state.events.publish("pulls.changed", notify::pulls(repository.id));
-        for _ in 0..queued {
+        for _ in &queued {
             state.queued.notify_one();
         }
     }
-    failed.map_or(Ok(queued), Err)
+    failed.map_or(Ok(Found { queued, in_flight, reviewed, history, held }), Err)
 }
 
 /// What one look queues: a first review of each pull request opened since

@@ -3,16 +3,16 @@
 Everything the reviewer does is behind this API, under `/api`. The web page in `web/` and `src/modules/*/ui/web/` is one front end of it and does nothing the API does not; another (a desktop app, a page served elsewhere) talks to the same routes. Run the server with `REVIEWER_WEB_DIR=none` (or `--web-dir none`) to serve only `/api`.
 
 - Bodies are JSON (`content-type: application/json`). Times are RFC 3339 in UTC. Ids are UUIDs.
-- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}` for a signed-in caller; for anyone else it is the 401 of every other route. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is a 413 that says the limit: 16 KB for the accounts module's routes (`"The request is too large (over 16 KB)."`), a 4 MB diff for the code reviewer's (`"The request is too large (over 4 MB). Review a smaller change."`), 2 MB for the rest.
+- Every error is `{"error": "a sentence a person can act on"}` with a 4xx or 5xx status. An unknown path under `/api` (`/api/` itself included, with or without the page), or a route of a module that is off, is `404 {"error": "no such endpoint"}` for a signed-in caller; for anyone else it is the 401 of every other route. A body that is not valid JSON is `400 "The request body is not the JSON this route expects: it is not valid JSON."`; one with a field missing or of the wrong type is a 400 that says "a field is missing or has the wrong type", with serde's own words in parentheses (at most 160 characters). A body over the limit is a 413 that says the limit: 16 KB for the accounts module's routes (`"The request is too large (over 16 KB)."`), 1 MB for GitHub's webhook, a 4 MB diff for the code reviewer's other routes (`"The request is too large (over 4 MB). Review a smaller change."`), 2 MB for the rest.
 - An address with characters a URL may not hold (a raw `<`, `>`, `"` or space: encode them, `%3C`) is a 400 with an empty body: it is refused before any route is looked at.
-- Every route needs a signed-in person with the role it names, once the server has an account ([Signing in](#signing-in)).
+- Every route needs a signed-in person with the role it names, once the server has an account ([Signing in](#signing-in)); the one GitHub calls needs its signature instead ([Webhooks](#code-reviewer-webhooks)).
 - GitHub is reached with one token on the server, taken at startup from `REVIEWER_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, or the server machine's GitHub CLI login (`gh auth token`). A front end never sees it.
 
 ## Signing in
 
 The accounts module (decision 0036) and the shell's guard. Accounts are local: a name, a password and a role. The first admin is made on the server's machine, never over HTTP: `reviewer-server account add <name> --role admin` ([deploying.md](deploying.md)).
 
-**While there is no account** the server answers without sign-in, as an admin, and only to its own machine: it refuses to start on an address that is not loopback, and refuses (403) a request that does not come from a loopback address, whose `Host` is not `localhost`, `127.0.0.1` or `[::1]`, or that has a header a proxy adds (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). A proxy on the same machine that adds none of them cannot be told apart ([deploying.md](deploying.md)). The one exception is `GET /api/health`, answered to anyone. **From the first account on, sign-in is always needed**, on a running server too.
+**While there is no account** the server answers without sign-in, as an admin, and only to its own machine: it refuses to start on an address that is not loopback, and refuses (403) a request that does not come from a loopback address, whose `Host` is not `localhost`, `127.0.0.1` or `[::1]`, or that has a header a proxy adds (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`). A proxy on the same machine that adds none of them cannot be told apart ([deploying.md](deploying.md)). The exceptions are `GET /api/health`, answered to anyone, and `POST /api/webhooks/github`, which answers by its signature. **From the first account on, sign-in is always needed**, on a running server too.
 
 **Two ways to be signed in:**
 
@@ -27,7 +27,7 @@ The accounts module (decision 0036) and the shell's guard. Accounts are local: a
 | `reviewer` | also estimate, start and post reviews, mark findings, dismiss a finding ("Don't flag this here"), send a merge check again |
 | `admin` | also repositories and their rules, settings and models, calibration, the budget, guidelines, learnings, passing a merge check, accounts, the audit log |
 
-Each route below says the role it needs. The open ones: `GET /api/health`, `GET /api/session`, `POST /api/session`, and the page's own files, which hold no data.
+Each route below says the role it needs. The open ones: `GET /api/health`, `GET /api/session`, `POST /api/session`, and the page's own files, which hold no data. One route is "Signed": no account opens it, only a signature made with a secret the server shares with GitHub: `POST /api/webhooks/github`.
 
 | Answer | When |
 |---|---|
@@ -220,7 +220,7 @@ Queues a review of a checkout or a pasted diff. The same body as `/estimates`. A
 
 Role: viewer.
 
-The newest 50, as `{"reviews": [Review]}`, each with `review`, `usage` and `prompts` null (the other keys as below).
+The newest 50, as `{"reviews": [Review], "limits": {…}}` (`limits`: the subscription's, as in `GET /api/settings`), each with `review`, `usage` and `prompts` null (the other keys as below).
 
 ### `GET /api/reviews/{id}`
 
@@ -289,7 +289,9 @@ One review:
 
 Errors: 404 for an id that is not a review.
 
-For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it.
+For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it (for one started by hand, without the automatic ones that wait for a limit).
+
+`waiting` (also in the list, and on a pull request's `review`): `{"why", "until", "read_at"}` for a queued automatic review held for the subscription's limit: a sentence, the time it goes on, and when the figure behind it was read; else null. The answer to `POST /api/reviews` and to a pull request's review has `limit_warning`, a sentence, when the subscription is near or past a limit; the review runs all the same.
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
@@ -441,6 +443,29 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
 
 When the stored choice cannot be read, `job_models` is `{"error": "<sentence>"}`.
 
+`limits` is what is known of the Claude subscription's limits (decision 0039), and `hold_auto_at_percent` the share that holds automatic reviews (null: off):
+
+```json
+"hold_auto_at_percent": 80,
+"limits": {
+  "provider": "claude-cli", "applies": true, "reported": true, "read_at": "2026-12-22T07:04:51Z", "extra_usage": false,
+  "windows": [
+    {"window": "five_hour", "label": "5-hour limit", "used_percent": 84, "resets_at": "2026-12-22T09:30:00Z",
+     "reset_since": false, "status": "allowed", "read_at": "2026-12-22T07:04:51Z"},
+    {"window": "seven_day", "label": "7-day limit", "used_percent": 34, "…": "…"}],
+  "hold": {"why": "The Claude subscription's 5-hour limit is 84% used; automatic reviews wait from 80%.", "until": "2026-12-22T09:30:00Z", "read_at": "2026-12-22T07:04:51Z"},
+  "problem": null,
+  "warning": "… A review started by hand still runs, and may fail if the limit is reached.",
+  "note": "Other use of the same Claude login counts too, …"}
+```
+
+- Read from the output of reviews that ran on Claude Code; nothing is asked only to read them. `read_at` says how old a figure is. `provider` is the review job's; `applies` is true when it is `claude-cli`, the only one automatic reviews are held for. OpenCode reports no limits, and `note` says so.
+- `reported` false: Claude Code has not said (an older version, or no review yet); `windows` is empty. `used_percent` (rounded down), `resets_at` and `status` (`allowed`, `allowed_warning`, `rejected`) are null when not reported: never read null as 0.
+- `reset_since` true: the window has reset since, so its share is not known.
+- `window` can be a name not listed here (`monthly`): its `label` is that name ("monthly limit"), and its share holds nothing.
+- `problem`: a sentence when the stored reading cannot be read, so nothing is held until a review brings a new one; else null.
+- `hold` is why automatic reviews wait now, until when, and when that figure was read, else null; `warning` what to know before starting one by hand, else null. `extra_usage`: calls run past the limits, on extra usage.
+
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 
 ### `PUT /api/settings`
@@ -450,6 +475,8 @@ Role: admin.
 Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`, and/or `{"max_cost": 0.5, "max_input_tokens": 500000}` (the ceilings for a review: from 0.001 to 10,000 US dollars, from 1,000 to 1,000,000,000 input tokens; 0: none; `null`: the default; one the environment sets is stored but not used); only the keys given change, all are checked first, and they are written together (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources, the ceilings and the models per job to the next review that starts (a running review keeps what it started with).
 
 `job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review or the summary job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` to this machine is taken only from the server's environment, never stored), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for, so a stored base URL can only name a place the server's environment already gave a key for: never a new host, nor an internal, loopback, link-local or metadata address the operator did not configure; `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, a job (the check; the summary, for `chat`) runs on the review's model with its effort and base URL, and one of these given with it is refused with a sentence, not ignored. A changed base URL receives the redacted diff and the findings.
+
+`{"hold_auto_at_percent": 80}`, a whole number from 1 to 100, keeps automatic reviews queued while a window of the Claude subscription is at least that full, until it resets; `null` switches it off. It applies at once, to queued reviews too. Whatever it is, they wait when Claude Code said a limit is reached and gave its reset time.
 
 Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; none of the keys given).
 
@@ -610,7 +637,53 @@ Queues a review of the pull request now (the Review and Review again buttons). W
 
 Request (all optional): `{"guidelines": "text that wins over the repository's own", "checks": true, "full": false}`. Answers `201` with the review (`trigger: "manual"`).
 
-Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see; 409 when a review of the pull request is queued or running ("A review of this pull request is queued or running already; …"), and when there are no new commits since the last review ("There are no new commits since the last review (c2bbbbb), so there is nothing to review again; send {"full": true} to review the whole pull request again.").
+Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see; 409 when a review of the pull request is queued or running ("A review of this pull request is queued or running already; …"; an automatic one that waits for the subscription's limit gives way instead: this one takes its row and its place), and when there are no new commits since the last review ("There are no new commits since the last review (c2bbbbb), so there is nothing to review again; send {"full": true} to review the whole pull request again.").
+
+## Code reviewer: webhooks
+
+Decision 0040. Where GitHub can reach the server, it says itself that a pull request opened or changed, and that one is looked at a few seconds later by the same rules as automatic review's polling. Off until `REVIEWER_WEBHOOK_SECRET` is set. The webhook is made on GitHub by hand; the server never does ([deploying.md](deploying.md#webhooks)).
+
+### `POST /api/webhooks/github`
+
+Signed.
+
+For GitHub only. The body is what GitHub sends (`application/json`, at most 1 MB), with `X-Hub-Signature-256: sha256=<64 hex digits>`, the HMAC-SHA256 of the raw body under `REVIEWER_WEBHOOK_SECRET` or `REVIEWER_WEBHOOK_SECRET_PREVIOUS`, `X-GitHub-Event` and `X-GitHub-Delivery` (a UUID). The signature is checked before the body is parsed; without one of the right form the body is not read at all. A cookie or a token changes nothing here, nor does the `Host`, the address or a proxy's headers.
+
+**202** `{"status": "accepted"}` for every delivery with a right signature that can be read, before anything is done with it: the same for a repository that is not connected, an event nothing depends on, and a delivery that came before (its id is kept 7 days; it is not acted on again). What came of it is in `GET /api/webhooks`.
+
+Of the payload only the event, its action, the repository's full name, the pull request's number and whether an edit changed the base branch are used, as a hint. `pull_request` with `opened`, `reopened`, `synchronize`, `ready_for_review`, or `edited` when the base branch changed, makes the server ask GitHub for that pull request and queue a review if automatic review would. It waits until the pull request has been quiet for 3 seconds (at most 10), so a burst of pushes is one review of the last head. Everything else, `ping` included, is only listed.
+
+| Answer | When |
+|---|---|
+| **400** | The signature is right, but the delivery cannot be used: a missing or malformed header, another content type (GitHub's form encoding), a payload without the fields above. |
+| **401** `"The signature is missing or not right."` | Also for GitHub's older SHA-1 header alone. Nothing is written down. |
+| **404** `"Webhooks are off on this server."` | No secret is set, whatever is sent. |
+| **408** | The body took longer than 10 seconds to arrive. |
+| **413** | The body is over 1 MB. Nothing is written down; the next poll sees the pull request. |
+| **429** with `Retry-After` | In place of the 401, after 30 wrong signatures from an address (an IPv6 /64) within a minute. A right signature is accepted all the same. |
+| **500** | The delivery could not be written down. GitHub lists it as failed and does not send it again by itself; the next poll sees the pull request. |
+
+### `GET /api/webhooks`
+
+Role: viewer.
+
+```json
+{
+  "secret_set": true, "previous_secret_set": false,
+  "path": "/api/webhooks/github", "address": "https://reviews.example.com/api/webhooks/github",
+  "polled_every_mins": 15, "kept_days": 7,
+  "refused": {"count": 0, "last_at": null},
+  "deliveries": [
+    {"id": "72d3162e-cc78-11e3-81ab-4c9367dc0958", "received_at": "2026-12-22T10:00:00Z", "event": "pull_request", "action": "opened",
+     "repository": "ann/shop", "number": 12, "outcome": "queued", "says": "Review queued", "review_id": "6f1c..."}
+  ]
+}
+```
+
+- `address` is null when `REVIEWER_PUBLIC_URL` is not set. The secrets are never given, only whether they are set.
+- `deliveries`: the last 30 with a right signature, newest first. No payload is kept.
+- `outcome`: `waiting` (being looked at), `queued` (with `review_id`), `in_flight` (a review of it is queued or running; what is new comes after it), either with "held until ..." and why in `says` when that review waits for the subscription's limit, as it was at that moment (`limits` in `GET /api/settings` is now), `nothing_new`, `skipped` (by a rule: draft, base branch, bot), `not_open`, `auto_off`, `not_connected`, `paused` (the budget), `failed`, `left_to_poll` (the server stopped first), `ignored`, `ping`. `says` is the same in words, with the reason.
+- `refused`: wrong signatures since the server started.
 
 ## Code reviewer: calibration
 
@@ -1047,7 +1120,9 @@ Every frame from the server is one JSON text message:
 | `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued), or a merge check of one was set on GitHub or refused. |
+| `limits.changed` | `{provider}` | The subscription's limits were read from a call's output, a window reset, or automatic reviews began or stopped waiting for one: read `GET /settings` (or `/reviews`). |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the ceilings or the models per job, which are not in the event: read `GET /settings`). |
+| `webhooks.changed` | `{outcome}` | A delivery with a right signature arrived (`waiting`, or `ping` or `ignored` when it asks for nothing), or was dealt with: an `outcome` as `GET /webhooks` lists them. Which one is not said: read `GET /webhooks`. |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null, marked_by}` | A person marked a finding, or took the mark back (`null`). `marked_by` is their name, null when not recorded or taken back. |
 | `insights.reactions` | `{review_id, findings}` | The reactions read on a posted review's comments changed (`findings`: how many findings' counts changed, or were read the first time). |

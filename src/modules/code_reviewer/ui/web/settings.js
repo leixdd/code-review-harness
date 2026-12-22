@@ -9,6 +9,8 @@
 // leaving it with another value keeps the person's text and says it is not
 // saved. The models per job are their own card (models-per-job.js): set in
 // the server's environment, or saved here where the environment sets nothing.
+// So are the subscription's limits (limits.js).
+// GitHub's webhooks are a card of their own too (webhooks.js), read only.
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
@@ -16,6 +18,8 @@ import { needs } from "../../shell/session.js";
 import { fallback, listen } from "./live.js";
 import { ceilingForm } from "./ceiling.js";
 import { modelsPerJob } from "./models-per-job.js";
+import { limitsCard } from "./limits.js";
+import { webhooksCard } from "./webhooks.js";
 
 export function drawSettings(main) {
   const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-unsaved max-concurrent-error" });
@@ -102,12 +106,15 @@ export function drawSettings(main) {
 
   const jobs = modelsPerJob((s) => show(s));
   const ceiling = ceilingForm((s) => show(s));
+  const limits = limitsCard((s) => show(s));
+  const webhooks = webhooksCard();
   let refreshes = 0; // the settings.changed refreshes asked for so far
 
   function show(s) {
     clear(queue).append(`${s.running} running, ${s.queued} waiting.`);
     if (s.job_models) jobs.show(s.job_models);
     if (s.ceiling) ceiling.show(s.ceiling);
+    if (s.limits) limits.show(s);
     // A queue event carries the counts only: the model line keeps what the
     // settings answer said.
     if (s.model_source) clear(model).append(`Reviews use ${s.model_source}.`, s.models ? h("span", { class: "block muted" }, `Per job: ${s.models}.`) : "");
@@ -147,18 +154,23 @@ export function drawSettings(main) {
     }
     if (!stopped) poll.arm();
   }
+  // The settings again; only the newest answer is shown, so a slow older
+  // one never lands last.
+  function again() {
+    const asked = ++refreshes;
+    get("/settings").then(
+      (s) => { if (!stopped && asked === refreshes) show(s); },
+      (err) => { if (!stopped && asked === refreshes) clear(queue).append(h("span", { class: "error" }, err.message)); });
+  }
   const unlisten = listen([
     ["queue.changed", show],
     ["settings.changed", (d) => {
       fromServer(d.max_concurrent_reviews);
       sourcesFromServer(null, d.vulnerability_sources);
-      // The models per job are not in the event: read them again. Only the
-      // newest answer is shown, so a slow older one never lands last.
-      const asked = ++refreshes;
-      get("/settings").then(
-        (s) => { if (!stopped && asked === refreshes) show(s); },
-        (err) => { if (!stopped && asked === refreshes) clear(queue).append(h("span", { class: "error" }, err.message)); });
+      // The models per job are not in the event: read them again.
+      again();
     }],
+    ["limits.changed", () => again()],
     ["live.resync", () => load()],
     ["live.state", poll.state],
   ]);
@@ -187,12 +199,16 @@ export function drawSettings(main) {
       h("h2", {}, "Model"),
       model,
       check,
-      h("p", { class: "help" }, "What reviews started now use, as set in the server's environment and in Models per job below. On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")),
-    jobs.el);
+      h("p", { class: "help" }, "What reviews started now use, as set in the server's environment and in Models per job below. On a subscription's login, its limits are below.")),
+    limits.el,
+    jobs.el,
+    webhooks.el);
   load();
   return () => {
     stopped = true;
+    limits.stop();
     poll.stop();
     unlisten();
+    webhooks.stop();
   };
 }

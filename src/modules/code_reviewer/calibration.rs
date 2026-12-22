@@ -230,7 +230,7 @@ where
 /// only over `running`, so a run failed meanwhile is never turned back.
 /// `_active` is held to the end. A run whose last write never goes in stays
 /// `running` with no task, and the next start marks it failed.
-async fn run(state: Arc<ReviewerState>, id: Uuid, config: Config, _active: Active) {
+async fn run(state: Arc<ReviewerState>, id: Uuid, mut config: Config, _active: Active) {
     let publish = |status: &str| state.events.publish("calibration.changed", notify::calibration(Some(id), Some(status), "run"));
     match db::set_calibration_running(&state.pool, id).await {
         Ok(true) => publish("running"),
@@ -246,6 +246,7 @@ async fn run(state: Arc<ReviewerState>, id: Uuid, config: Config, _active: Activ
         }
     }
     let dir = state.eval_dir.clone();
+    config.cli.on_limits = Some(super::limits::sink(&state, &config.model, Default::default()));
     let result = tokio::task::spawn_blocking(move || evaluate::evaluate(&dir, &[], &config, &|c| eprintln!("  calibration: {} done", c.name))).await;
     let (status, written) = match result {
         Ok(Ok(report)) if report.points.is_empty() => {

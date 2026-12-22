@@ -53,7 +53,7 @@ On `127.0.0.1` with no account it asks for no sign-in. To let others reach it, m
    **Merge check** (off by default, in the same rules) sets a status named `reviewer` on the reviewed commit that fails at a severity you choose, so branch protection can require it. The token needs to write commit statuses; the steps are in the [code reviewer's README](src/modules/code_reviewer/README.md#requiring-the-merge-check-on-github).
 4. A posted review is one GitHub review that only comments: a summary (how the review ended, what was not reviewed, the likely false positives) and one comment on the line of each finding, at most 30. Mentions and HTML in the model's or repository's text are neutralised. A review is posted at most once.
 
-Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.
+Automatic review polls, so the server needs no public address. Where GitHub can reach it, a webhook makes the review start seconds after a push instead ([docs/deploying.md](docs/deploying.md#webhooks)); polling goes on beside it, less often. One server process per database.
 
 ## Live updates
 
@@ -84,7 +84,7 @@ What the dependency check cannot see, since it reads only the diff: a lock file 
 
 ### Claude Code or OpenCode headless, on this machine's login
 
-`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format json`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed for the review; with `NOVITA_API_KEY` (or `REVIEWER_CLASSIFIER_KEY`) set, the second look still uses the decision model, billed per call, and the finding and the lines it points at are sent to `api.novita.ai` (see "The second look"; `REVIEWER_CHECK_WITH=chat` keeps everything on the login). Claude Code is asked for `opus` at `medium` effort unless `REVIEWER_MODEL` or `REVIEWER_CLI_EFFORT` (or the review job's own settings: "Models per job" below) say otherwise. It is meant for your own use on your own machine, not for a server others share.
+`--provider claude-cli` (or `REVIEWER_PROVIDER=claude-cli`) runs every model call through Claude Code (`claude -p --output-format stream-json --verbose`); `--provider opencode-cli` through OpenCode (`opencode run --format json --archived`). Each call runs the program once, on the login already on the machine that runs the reviewer (the CLI's machine, or the server's): install the tool there and log in there first. No API key is needed for the review; with `NOVITA_API_KEY` (or `REVIEWER_CLASSIFIER_KEY`) set, the second look still uses the decision model, billed per call, and the finding and the lines it points at are sent to `api.novita.ai` (see "The second look"; `REVIEWER_CHECK_WITH=chat` keeps everything on the login). Claude Code is asked for `opus` at `medium` effort unless `REVIEWER_MODEL` or `REVIEWER_CLI_EFFORT` (or the review job's own settings: "Models per job" below) say otherwise. It is meant for your own use on your own machine, not for a server others share.
 
 ```bash
 REVIEWER_PROVIDER=claude-cli ./target/release/reviewer <checkout> --base main
@@ -100,8 +100,8 @@ REVIEWER_PROVIDER=opencode-cli REVIEWER_OPENCODE_AGENT=review ./target/release/r
 
   (Check the exact keys against your OpenCode version's documentation; the empty folder is the other safeguard.)
 - **Cost.** A subscription has no per-call price, so no cost is worked out for the review and the configured prices do not apply; only the decision model's checks, if used, are a charge. The tokens each call used are recorded, with the dollar figure the tool itself reports, labelled as the tool's and never as a charge. The estimate gives the tokens and says it runs on the login.
-- **Limits.** A subscription's usage limits can throttle automatic reviews when many pull requests arrive. The control is the limit on reviews running at once on the **Settings** page; lower it to spread the calls out. A call that takes longer than `REVIEWER_CLI_TIMEOUT_SECS` (600 s) is stopped and counts as a failed attempt.
-- **Not built yet:** showing the subscription's remaining limits and when they reset, switching the provider from the page while the server runs, and a provider per tool.
+- **Limits.** A subscription's usage limits can throttle automatic reviews when many pull requests arrive. The **Settings** page shows how much of Claude's 5-hour and 7-day limits is used and when they reset, as Claude Code's own output said in the last review (nothing is asked only to read it, other use of the same login counts too, and OpenCode does not report its limits). There, **Hold automatic reviews from (% used)** keeps automatic reviews queued while a window is that full (off by default); when Claude Code says a limit is reached they wait for its reset in any case. Reviews started by hand always run. The limit on reviews running at once spreads the calls out. A call that takes longer than `REVIEWER_CLI_TIMEOUT_SECS` (600 s) is stopped and counts as a failed attempt.
+- **Not built yet:** switching the provider from the page while the server runs, and a provider per tool.
 
 ## How a review runs
 
@@ -261,13 +261,15 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
 | `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
 | `REVIEWER_PUBLIC_URL` | none | The address people open when a proxy is in front, `https://reviews.example.com` ([docs/deploying.md](docs/deploying.md)) (server). |
-| `REVIEWER_BEHIND_PROXY` | `off` | `on`: your proxy adds the caller's address as the last of `X-Forwarded-For` (server). |
+| `REVIEWER_BEHIND_PROXY` | `off` | `on`: every way to the server goes through a proxy that writes the caller's address into `X-Forwarded-For` (server). |
 | `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |
 | `REVIEWER_MAX_COST` | server: 1.00; CLI: `off` | The most one review may cost in US dollars, where its model has a price per call; `off` or 0: no ceiling. On the server it goes over the Settings page. |
 | `REVIEWER_MAX_INPUT_TOKENS` | server: 1000000; CLI: `off` | The same in input tokens, for a review on a login. |
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
+| `REVIEWER_WEBHOOK_SECRET` | none (webhooks off) | What GitHub signs its webhook deliveries with, at least 32 characters; environment only ([docs/deploying.md](docs/deploying.md#webhooks)) (server). |
+| `REVIEWER_WEBHOOK_SECRET_PREVIOUS` | none | The secret before it, accepted too while it is being changed (server). |
 | `REVIEWER_REACTIONS_MINS` | 60 (0: never) | How often the insights module reads the +1/-1 reactions on posted review comments (one list per posted review) (server). |
 | `REVIEWER_REACTIONS_DAYS` | 14 (1 to 90) | Reviews posted in the last this many days have their reactions read (server). |
 | `REVIEWER_PULL_STATES_MINS` | 60 (0: never) | How often the insights module reads whether reviewed pull requests are open, merged or closed, for what happened to their findings (server). |
