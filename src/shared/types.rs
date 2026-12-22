@@ -619,9 +619,9 @@ pub struct ReviewRules {
     pub summary: bool,
     /// Its own ceilings for a review (`shared::ceiling`, decision 0041), in
     /// US dollars and in input tokens; `None`: the server's; 0: none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_cost: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_input_tokens: Option<u64>,
 }
 

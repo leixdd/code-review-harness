@@ -1489,7 +1489,7 @@ fn review_prepared<'s>(
             match result {
                 Ok(reviewed) => {
                     if let Some(b) = budget {
-                        b.found(reviewed.findings.len());
+                        b.found(&reviewed.findings, batch);
                     }
                     findings.extend(reviewed.findings);
                     dropped += reviewed.dropped;

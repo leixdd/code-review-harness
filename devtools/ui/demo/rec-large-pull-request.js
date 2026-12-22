@@ -93,6 +93,10 @@ const CURSOR = () => {
     await p.waitForFunction(() => document.querySelector(".rules-status").textContent === "Saved.");
     await pause(1800);
 
+    // Put back before anything is reviewed: the rest runs under the ceiling
+    // the repository really has.
+    await api("PUT", `/repositories/${repo.id}`, { rules: { max_cost: repo.rules.max_cost } });
+
     if (review) {
       mark("a review its ceiling cut");
       await p.goto(`${base}/reviews/${review.id}`);

@@ -7,7 +7,7 @@
 
 use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision, GivenUp, Part, Stop, Thinking};
 use crate::shared::ceiling::Limit;
-use crate::shared::types::DiffFile;
+use crate::shared::types::{DiffFile, Finding, Hunk};
 use crate::tools::estimate::{decision_check_input_tokens, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, REVIEW_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS};
 use crate::tools::read_context::FINDING_BUDGET_CHARS;
 use anyhow::{Error, Result};
@@ -60,10 +60,12 @@ pub(super) struct Rates {
 }
 
 impl Rates {
-    /// One second look, as the estimate has it, with the context beyond the
-    /// diff at its most: room kept for it is better too much than too little.
-    fn one_check(&self) -> f64 {
-        let context = FINDING_BUDGET_CHARS as f64 / CHARS_PER_TOKEN;
+    /// One second look, as the estimate has it, with the hunk it is shown
+    /// (`hunk` characters: all of a new file is one hunk) and the context
+    /// beyond the diff at its most: room kept for it is better too much than
+    /// too little.
+    fn one_check(&self, hunk: usize) -> f64 {
+        let context = (FINDING_BUDGET_CHARS + hunk) as f64 / CHARS_PER_TOKEN;
         match (self.checks, self.decides) {
             (false, _) => 0.0,
             (_, true) => self.decision.call(decision_check_input_tokens() + context, 0.0),
@@ -80,6 +82,19 @@ impl Rates {
     pub(super) fn one_summary(&self, chars: usize) -> f64 {
         self.summary.call(chars as f64 / CHARS_PER_TOKEN, SUMMARY_OUTPUT_TOKENS)
     }
+}
+
+/// The characters a check is shown of this hunk.
+fn hunk_chars(h: &Hunk) -> usize {
+    h.lines.iter().map(|l| l.text.len() + 11).sum()
+}
+
+/// The hunk a finding in this batch is expected in: a long one has more
+/// lines a finding can be on, so it weighs more.
+fn expected_hunk(batch: &[DiffFile]) -> usize {
+    let sizes = || batch.iter().flat_map(|f| &f.hunks).map(hunk_chars);
+    let all: usize = sizes().sum();
+    sizes().map(|s| s * s).sum::<usize>().checked_div(all).unwrap_or(0)
 }
 
 /// Which files fit.
@@ -112,7 +127,7 @@ pub(super) fn choose(limit: Limit, rates: &Rates, batches: &[Vec<DiffFile>], cha
             }
         }
     }
-    let cost = |n: usize| rates.one_review(chars[n]) + FINDINGS_PER_BATCH * rates.one_check();
+    let cost = |n: usize| rates.one_review(chars[n]) + FINDINGS_PER_BATCH * rates.one_check(expected_hunk(&batches[n]));
     let mut out = Choice { expected: first, ..Choice::default() };
     let mut open = vec![false; batches.len()];
     for (file, needs) in of_file {
@@ -189,9 +204,10 @@ impl Budget {
         self.state().checks_refused
     }
 
-    /// Keeps room for the second look of `n` more findings.
-    pub(super) fn found(&self, n: usize) {
-        self.state().room += n as f64 * self.rates.one_check();
+    /// Keeps room for the second look of what a request on `batch` found.
+    pub(super) fn found(&self, findings: &[Finding], batch: &[DiffFile]) {
+        let hunk = |f: &Finding| batch.iter().filter(|b| b.path == f.file).find_map(|b| b.hunk_at(f.line)).map_or(0, hunk_chars);
+        self.state().room += findings.iter().map(|f| self.rates.one_check(hunk(f))).sum::<f64>();
     }
 
     /// The review's own requests are over: the room kept is for the checks.
@@ -200,12 +216,12 @@ impl Budget {
     }
 
     /// Holds what a call is expected to use, or refuses it. A review
-    /// request also needs room for the checks of what was found so far and
-    /// of what it is expected to find.
+    /// request also needs room for the checks of what was found so far and,
+    /// at their least, of what it is expected to find.
     fn ask(&self, job: Job, call: f64) -> Result<Held<'_>> {
         let mut s = self.state();
         let (held, room) = match job {
-            Job::Review => (call + FINDINGS_PER_BATCH * self.rates.one_check(), s.room),
+            Job::Review => (call + FINDINGS_PER_BATCH * self.rates.one_check(0), s.room),
             _ => (call, 0.0),
         };
         // A hair of tolerance: the plan's own sum must fit what it planned.
@@ -344,7 +360,7 @@ impl<'a> Metered<'a> {
 mod tests {
     use super::*;
     use crate::platform::usage::TokenUsage;
-    use crate::shared::types::FileStatus;
+    use crate::shared::types::{DiffLine, FileStatus, LineKind, Severity};
 
     fn file(path: &str) -> DiffFile {
         DiffFile { path: path.into(), old_path: None, status: FileStatus::Modified, binary: false, hunks: vec![] }
@@ -388,7 +404,14 @@ mod tests {
     fn the_second_look_of_what_is_expected_is_part_of_what_a_request_counts() {
         let rates = Rates { checks: true, ..plain() };
         let one = choose(tokens(1_000_000), &rates, &[vec![file("a")]], &chars(&[1000]), 0.0);
-        assert!((one.expected - 1000.0 - FINDINGS_PER_BATCH * rates.one_check()).abs() < 1.0 && rates.one_check() > CHECK_INPUT_TOKENS);
+        assert!((one.expected - 1000.0 - FINDINGS_PER_BATCH * rates.one_check(0)).abs() < 1.0 && rates.one_check(0) > CHECK_INPUT_TOKENS);
+        // A check is shown the whole hunk its finding is on: most findings are on the long one.
+        let line = |text: String| DiffLine { kind: LineKind::Added, old: None, new: Some(1), text };
+        let hunk = |chars: usize| Hunk { old_start: 1, new_start: 1, header: String::new(), lines: vec![line("x".repeat(chars - 11))] };
+        let long = vec![DiffFile { hunks: vec![hunk(20_000), hunk(100)], ..file("a") }];
+        assert!((19_000..=20_000).contains(&expected_hunk(&long)));
+        let more = choose(tokens(1_000_000), &rates, &[long], &chars(&[1000]), 0.0).expected - one.expected;
+        assert!((more - FINDINGS_PER_BATCH * expected_hunk(&[DiffFile { hunks: vec![hunk(20_000), hunk(100)], ..file("a") }]) as f64 / CHARS_PER_TOKEN).abs() < 1.0);
         // In dollars: input and output each at their price.
         let usd = Rate::usd((1.0, 2.0));
         assert!((usd.call(1_000_000.0, 500_000.0) - 2.0).abs() < 1e-9);
@@ -430,7 +453,7 @@ mod tests {
     #[test]
     fn calls_under_way_and_the_checks_of_what_was_found_are_kept_room_for() {
         let rates = Rates { checks: true, ..plain() };
-        let check = rates.one_check();
+        let check = rates.one_check(0);
         let limit = tokens((100.0 + (FINDINGS_PER_BATCH + 2.0) * check).ceil() as u64);
         let budget = Budget::new(limit, rates);
         // Two under way at once do not both fit; ended, its room is free again.
@@ -438,9 +461,10 @@ mod tests {
         assert!(budget.ask(Job::Review, 100.0).is_err());
         drop(held);
         // Two findings leave room for their checks and one request more; three do not.
-        budget.found(2);
+        let one = Finding { id: String::new(), file: "a".into(), line: 1, severity: Severity::Major, title: String::new(), comment: String::new(), suggestion: None, source: String::new(), check: None, owasp: None, cwe: None };
+        budget.found(&[one.clone(), one.clone()], &[file("a")]);
         drop(budget.ask(Job::Review, 100.0).unwrap());
-        budget.found(1);
+        budget.found(&[one], &[file("a")]);
         assert!(budget.ask(Job::Review, 100.0).is_err() && budget.checks_refused() == 0);
         // The checks themselves may use that room.
         budget.checking();

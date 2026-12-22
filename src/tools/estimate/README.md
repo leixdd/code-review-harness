@@ -26,6 +26,7 @@
 ## Limits
 
 - The constants come from one real run (2026-12-21). Recalibrate on stored reviews once there are some.
+- A check is counted at 650 input tokens; one on a long new file, whose whole text is one hunk, used about 10,000 on Claude Code (decision 0041). The ceiling counts the hunk; the checks' figure here does not.
 - The number of findings per batch is an assumption (4), so the checks' share can be well off.
 
 Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).
