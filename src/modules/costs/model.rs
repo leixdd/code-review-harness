@@ -9,7 +9,7 @@
 //! never added to it; a review whose bill is not known is counted and said,
 //! never added as 0.
 
-use crate::pipeline::record::ReviewRecord;
+use crate::pipeline::record::{Charges, ReviewRecord};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -117,6 +117,28 @@ pub struct Sums {
     pub reported_usd: f64,
     /// Login reviews with a reported figure.
     pub reported: u32,
+    /// Replies to posted comments a model was asked about (decision 0043),
+    /// and what they were billed: in `billed_usd`, `chat_usd` and
+    /// `decision_usd` too, never in the counts of reviews.
+    pub replies: u32,
+    pub replies_usd: f64,
+    /// Of them, those whose bill is not known: in no sum, never as 0.
+    pub replies_unknown: u32,
+    /// Of those with a known bill, the ones that gave up a call that may have
+    /// been billed: their part of the sums is the least it was.
+    pub replies_at_least: u32,
+    /// What the tool reported for replies answered on a login, and how many
+    /// had a figure: not a charge, and not in the reviews' `reported_usd`.
+    pub replies_reported_usd: f64,
+    pub replies_reported: u32,
+}
+
+/// One reply a model was asked about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub at: DateTime<Utc>,
+    pub repository: Option<String>,
+    pub charges: Charges,
 }
 
 impl Sums {
@@ -142,6 +164,24 @@ impl Sums {
                 self.billed_usd += chat + decision;
             }
             _ => self.unknown += 1,
+        }
+    }
+
+    pub fn add_reply(&mut self, r: &Reply) {
+        let c = &r.charges;
+        self.replies += 1;
+        if let Some(reported) = c.reported_usd {
+            self.replies_reported_usd += reported;
+            self.replies_reported += 1;
+        }
+        if let (Some(chat), Some(decision)) = (c.chat_usd, c.decision_usd) {
+            self.replies_at_least += u32::from(c.given_up > 0);
+            self.chat_usd += chat;
+            self.decision_usd += decision;
+            self.billed_usd += chat + decision;
+            self.replies_usd += chat + decision;
+        } else {
+            self.replies_unknown += 1;
         }
     }
 }
@@ -198,7 +238,7 @@ pub struct MonthCosts {
 }
 
 /// The month's costs from the records (others' months are left out).
-pub fn month_costs(records: &[ReviewRecord], month: Month, reviews_available: bool, truncated: bool) -> MonthCosts {
+pub fn month_costs(records: &[ReviewRecord], replies: &[Reply], month: Month, reviews_available: bool, truncated: bool) -> MonthCosts {
     let mut totals = Sums::default();
     let mut by: BTreeMap<Option<String>, Sums> = BTreeMap::new();
     let mut top = Vec::new();
@@ -225,6 +265,10 @@ pub fn month_costs(records: &[ReviewRecord], month: Month, reviews_available: bo
             }
         }
     }
+    for r in replies.iter().filter(|r| month.holds(r.at)) {
+        totals.add_reply(r);
+        by.entry(r.repository.clone()).or_default().add_reply(r);
+    }
     top.sort_by(|a, b| b.billed_usd.total_cmp(&a.billed_usd).then(a.id.cmp(&b.id)));
     top.truncate(TOP);
     let mut by_repository: Vec<RepositoryCosts> = by.into_iter().map(|(repository, sums)| RepositoryCosts { repository, sums }).collect();
@@ -244,13 +288,18 @@ pub struct MonthRow {
 
 /// The last `MONTHS` months, oldest first, the current one last; the months
 /// named in `cut` are marked as not read whole.
-pub fn months(records: &[ReviewRecord], now: DateTime<Utc>, cut: &[Month]) -> Vec<MonthRow> {
+pub fn months(records: &[ReviewRecord], replies: &[Reply], now: DateTime<Utc>, cut: &[Month]) -> Vec<MonthRow> {
     let current = Month::of(now);
     let list: Vec<Month> = (0..MONTHS).rev().map(|n| current.back(n)).collect();
     let mut sums: BTreeMap<Month, Sums> = list.iter().map(|m| (*m, Sums::default())).collect();
     for r in records {
         if let Some(s) = r.finished_at.and_then(|t| sums.get_mut(&Month::of(t))) {
             s.add(r);
+        }
+    }
+    for r in replies {
+        if let Some(s) = sums.get_mut(&Month::of(r.at)) {
+            s.add_reply(r);
         }
     }
     list.into_iter().map(|m| MonthRow { month: m.name(), truncated: cut.contains(&m), sums: sums.remove(&m).unwrap_or_default() }).collect()
@@ -595,14 +644,14 @@ mod tests {
             rec(5, "2026-11-30T23:59:59Z", Some("o/a"), api(9.0, 0.0)),
             rec(6, "2026-12-05T10:00:00Z", Some("o/b"), login(None, Some(0.5))),
         ];
-        let m = month_costs(&records, Month { year: 2026, month: 12 }, true, false);
+        let m = month_costs(&records, &[], Month { year: 2026, month: 12 }, true, false);
         let s = &m.totals;
         assert_eq!((s.reviews, s.known, s.unknown, s.api, s.login, s.reported), (5, 3, 2, 2, 2, 2));
         assert_eq!(s.at_least, 0);
         // A summary given up: the rest is known, the sum is the least it was.
         let mut least = Sums::default();
         least.add(&ReviewRecord { charges: Charges { summary_usd: None, given_up: 1, ..api(0.3, 0.02) }, ..records[0].clone() });
-        let top = |charges| month_costs(&[rec(1, "2026-12-01T10:00:00Z", None, charges)], Month { year: 2026, month: 12 }, true, false).top.remove(0);
+        let top = |charges| month_costs(&[rec(1, "2026-12-01T10:00:00Z", None, charges)], &[], Month { year: 2026, month: 12 }, true, false).top.remove(0);
         // The list says a call was given up only when one was.
         assert_eq!(top(Charges { summary_usd: None, given_up: 1, ..api(0.3, 0.02) }).given_up, 1);
         assert_eq!((top(Charges { summary_usd: Some(0.0), ..api(0.3, 0.02) }).given_up, m.top[0].given_up), (0, 0));
@@ -622,7 +671,7 @@ mod tests {
     #[test]
     fn twelve_months_end_with_the_current_one() {
         let records = vec![rec(1, "2026-01-15T00:00:00Z", None, api(1.0, 0.0)), rec(2, "2025-12-31T23:00:00Z", None, api(5.0, 0.0)), rec(3, "2026-12-01T00:00:00Z", None, unknown())];
-        let rows = months(&records, t("2026-12-21T00:00:00Z"), &[Month { year: 2026, month: 3 }]);
+        let rows = months(&records, &[], t("2026-12-21T00:00:00Z"), &[Month { year: 2026, month: 3 }]);
         assert_eq!((rows.len(), rows[0].month.as_str(), rows[11].month.as_str()), (12, "2026-01", "2026-12"));
         // Each month says whether it was read whole.
         assert_eq!(rows.iter().filter(|r| r.truncated).map(|r| r.month.as_str()).collect::<Vec<_>>(), ["2026-03"]);
@@ -715,5 +764,18 @@ mod tests {
         let j = budget_json(&b, t("2026-12-21T00:00:00Z"), &Spend::Failed("The month's spend could not be read.".into()), true);
         assert_eq!((j.state, j.spent_usd, j.percent_used, j.auto_paused, j.complete), (Level::Unknown, None, None, false, false));
         assert!(j.problem.unwrap().contains("could not be read"));
+    }
+
+    #[test]
+    fn answers_to_replies_are_billed_and_counted_apart_from_the_reviews() {
+        let at = t("2026-12-20T10:00:00Z");
+        let reply = |charges: Charges| Reply { at, repository: Some("o/a".into()), charges };
+        let replies = [reply(api(0.02, 0.01)), reply(login(Some(0.005), Some(0.4))), reply(unknown()), reply(Charges { given_up: 1, ..api(0.01, 0.0) })];
+        let m = month_costs(&[rec(1, "2026-12-20T09:00:00Z", Some("o/a"), api(0.1, 0.0))], &replies, Month { year: 2026, month: 12 }, true, false);
+        let s = &m.totals;
+        assert_eq!((s.reviews, s.known, s.unknown, s.replies, s.replies_unknown, s.replies_at_least, s.replies_reported, s.reported), (1, 1, 0, 4, 1, 1, 1, 0));
+        assert!((s.replies_usd - 0.045).abs() < 1e-9 && (s.billed_usd - 0.145).abs() < 1e-9 && (s.replies_reported_usd - 0.4).abs() < 1e-9 && s.reported_usd == 0.0);
+        // Another month's are in no sum of this one.
+        assert_eq!(month_costs(&[], &replies, Month { year: 2026, month: 11 }, true, false).totals.replies, 0);
     }
 }

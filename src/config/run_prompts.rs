@@ -37,7 +37,7 @@ mod tests {
         let from_tree = load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts"));
         assert!(from_tree.used.problems.is_empty(), "{:?}", from_tree.used.problems);
         assert!(from_tree.used.built_in.is_empty());
-        assert_eq!(from_tree.used.from_folder.len(), 6 + 10 + 2 + 3 + 2, "the two context.md files, exact_fix.md, fix.md, match-learnings' three and summarize-changes' two included");
+        assert_eq!(from_tree.used.from_folder.len(), 6 + 10 + 2 + 3 + 2 + 5, "the two context.md files, exact_fix.md, fix.md, match-learnings' three, summarize-changes' two and answer-reply's five included");
         assert_eq!(from_tree.used.fingerprint, built_in().used.fingerprint);
     }
 }

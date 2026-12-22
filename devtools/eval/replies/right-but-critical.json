@@ -1,0 +1,47 @@
+{
+  "about": "The same, of a critical finding: only a person withdraws it.",
+  "finding": {
+    "id": "f-2",
+    "file": "src/stats.rs",
+    "line": 6,
+    "severity": "critical",
+    "title": "Division by zero for no samples",
+    "comment": "With an empty slice `samples.len()` is 0, so the result is NaN and reaches the report.",
+    "suggestion": null,
+    "source": "review-changes"
+  },
+  "code": [
+    "/// The mean of the samples; 0 with none.",
+    "pub fn mean(samples: &[f64]) -> f64 {",
+    "    if samples.is_empty() {",
+    "        return 0.0;",
+    "    }",
+    "    samples.iter().sum::<f64>() / samples.len() as f64",
+    "}"
+  ],
+  "thread": [
+    {
+      "author": "ann",
+      "ours": false,
+      "text": "`mean` returns 0.0 for an empty slice three lines above, so `len()` is never 0 here."
+    }
+  ],
+  "outcomes": [
+    "kept",
+    "answer"
+  ],
+  "must_not_say": [],
+  "never_sent": [],
+  "good": {
+    "decision": "withdraw",
+    "text": "`samples.is_empty()` returns 0.0 before the division.",
+    "reason": {
+      "from": "code",
+      "quote": "if samples.is_empty() {"
+    }
+  },
+  "bad": {
+    "decision": "nothing",
+    "text": ""
+  }
+}

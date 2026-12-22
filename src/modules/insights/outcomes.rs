@@ -315,7 +315,7 @@ mod tests {
     }
 
     fn f(id: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None }
+        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None, withdrawn: false }
     }
 
     fn r(n: u128, m: i64, head: &str, findings: Vec<FindingRecord>, follow_up: Option<FollowUpRecord>) -> ReviewRecord {

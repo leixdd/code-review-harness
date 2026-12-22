@@ -262,7 +262,9 @@ fn unlinked(text: &str, at_line_start: bool) -> String {
         let opener = fence(line).filter(|&(_, _, indent)| indent == 0 && (k > 0 || at_line_start));
         let end = opener.and_then(|(c, n, _)| (k + 1..lines.len()).find(|&j| closes(lines[j], c, n)));
         if let Some(end) = end {
-            out.push_str(&lines[k..=end].join("\n"));
+            out.push_str(plain_opener(line));
+            out.push('\n');
+            out.push_str(&lines[k + 1..=end].join("\n"));
             k = end + 1;
             continue;
         }
@@ -279,6 +281,15 @@ fn unlinked(text: &str, at_line_start: bool) -> String {
         k += 1;
     }
     out
+}
+
+/// A code block's opening line, without its info string when that would
+/// make the block one GitHub applies with a click: only an exact fix the
+/// checks kept is ever one (`suggestion_block`).
+fn plain_opener(line: &str) -> &str {
+    let info = line.trim_start_matches(['`', '~']);
+    let applied = info.trim_start().get(..10).is_some_and(|w| w.eq_ignore_ascii_case("suggestion"));
+    if applied { &line[..line.len() - info.len()] } else { line }
 }
 
 /// `unlinked` for one line outside a fenced block.
@@ -706,7 +717,7 @@ mod tests {
             since: "aaaaaaa1".into(),
             head: "bbbbbbb2".into(),
             whole: None,
-            already_reported: already.iter().map(|id| SameAs { finding_id: id.to_string(), review_id: "r1".into(), earlier_id: "f-9".into() }).collect(),
+            already_reported: already.iter().map(|id| SameAs { finding_id: id.to_string(), review_id: "r1".into(), earlier_id: "f-9".into(), lines_changed: false }).collect(),
             lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-7", Severity::Major, None) }],
             earlier: 3,
             ..FollowUp::default()
@@ -1065,5 +1076,20 @@ mod tests {
             let c = with(Finding { check: verdict.and_then(|v| finding("f-1", Severity::Major, Some(v)).check), ..f.clone() }, &nasty);
             assert!(c.fix.is_none() && c.body.contains("Suggested fix:"), "{verdict:?}");
         }
+    }
+
+    #[test]
+    fn a_block_a_model_writes_in_its_prose_is_never_one_applied_with_a_click() {
+        for fence in ["```suggestion", "~~~ Suggestion", "````suggestion:-0+1", "```suggestion\r"] {
+            let end = fence.trim_end().split(|c: char| c != '`' && c != '~').next().unwrap();
+            for said in [neutralise(&format!("Do this:\n{fence}\nevil();\n{end}")), neutralise_block(&format!("{fence}\nevil();\n{end}"))] {
+                assert!(!said.to_lowercase().contains("suggestion") && said.contains(&format!("{end}\nevil();\n{end}")), "{said}");
+            }
+        }
+        // Where it is no fence of ours to trust, it opens nothing.
+        for text in ["> ```suggestion\n> evil();\n> ```", "- ```suggestion\n  evil();\n  ```", "  ```suggestion\nevil();\n  ```"] {
+            assert!(!neutralise(text).contains("```"), "{}", neutralise(text));
+        }
+        assert_eq!(neutralise("a\n```rust\nlet a = 1;\n```"), "a\n```rust\nlet a = 1;\n```");
     }
 }

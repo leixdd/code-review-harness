@@ -14,7 +14,7 @@
 //! the reason is kept and shown, and a person can set it again.
 
 use super::model::{self, NewPass, ReviewJson};
-use super::{api, db, notify, ReviewerState};
+use super::{api, db, notify, withdrawals, ReviewerState};
 use crate::platform::log::{self, Reason, Told, Why};
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
@@ -218,7 +218,7 @@ async fn judge(pool: &PgPool, id: Uuid, line: Option<Severity>, force: bool) -> 
     let Some(row) = db::get(pool, id).await?.filter(|r| matches!(r.status.as_str(), "done" | "failed")) else { return Ok(Vec::new()) };
     let Some((commit, number)) = commit_of(&row) else { return Ok(Vec::new()) };
     let mut o = match &row.result {
-        Some(r) if row.status == "done" => merge_check::outcome(&r.0, line, row.posted_at.is_some()),
+        Some(r) if row.status == "done" => merge_check::outcome_without(&r.0, &id.to_string(), &withdrawals::confirmed(pool, id, &r.0).await?, line, row.posted_at.is_some()),
         _ => merge_check::failed(),
     };
     // Passed by hand: this commit only, whatever it says.
@@ -399,7 +399,12 @@ pub async fn json(pool: &PgPool, row: &db::ReviewRow) -> sqlx::Result<Option<ser
     let later = later_review(pool, row).await?;
     // The earlier findings that still count, which this review's own list
     // does not show, and how many dismissed ones do not.
-    let counted = row.result.as_ref().zip(c.line()).map(|(r, line)| merge_check::counted(&r.0, line)).unwrap_or_default();
+    // Those a person agreed are withdrawn are not among them.
+    let judged = match &row.result {
+        Some(r) => Some(merge_check::without(&r.0, &row.id.to_string(), &withdrawals::confirmed(pool, row.id, &r.0).await?)),
+        None => None,
+    };
+    let counted = judged.as_ref().zip(c.line()).map(|(r, line)| merge_check::counted(r, line)).unwrap_or_default();
     let earlier: Vec<serde_json::Value> =
         counted.earlier.iter().map(|(review, f)| json!({ "review_id": review, "severity": f.severity, "file": f.file, "line": f.line, "title": f.title })).collect();
     Ok(Some(json!({
@@ -599,7 +604,7 @@ pub(super) mod tests {
         let nowhere = "http://127.0.0.1:9";
         let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, summary: false, jobs: Default::default() };
         let dir = std::env::temp_dir();
-        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default(), limits_outages: Default::default(), webhooks: Default::default(), counters: Default::default() })
+        Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), automatic: Arc::new(|_, _, _| Box::pin(async {})), check_locks: Default::default(), limits_outages: Default::default(), webhooks: Default::default(), counters: Default::default(), replies: Default::default() })
     }
 
     /// Runs `body` as its own task, so the schema goes away also when an
@@ -618,7 +623,7 @@ pub(super) mod tests {
         });
     }
 
-    async fn call(state: &Arc<ReviewerState>, method: &str, path: String, body: serde_json::Value) -> (u16, serde_json::Value) {
+    pub async fn call(state: &Arc<ReviewerState>, method: &str, path: String, body: serde_json::Value) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
         let req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
         let res = super::super::router(state.clone()).layer(axum::Extension(Actor { id: Some(Uuid::nil()), name: "ada".into(), role: crate::server::access::Role::Admin })).oneshot(req).await.unwrap();

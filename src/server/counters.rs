@@ -25,7 +25,9 @@ pub const OUTCOMES: [&str; 4] = ["complete", "incomplete", "nothing_to_review", 
 /// What a finding's second look may say; `unchecked`: it had none.
 const VERDICTS: [&str; 5] = ["confirmed", "unsure", "rejected", "not_checked", "unchecked"];
 /// What may come of a webhook delivery, and of a look for pull requests.
-const WEBHOOKS: [&str; 15] = ["queued", "in_flight", "nothing_new", "skipped", "not_open", "auto_off", "not_connected", "paused", "failed", "ping", "ignored", "repeated", "unreadable", "not_written", "refused"];
+const WEBHOOKS: [&str; 17] = ["queued", "in_flight", "reply", "replies_off", "nothing_new", "skipped", "not_open", "auto_off", "not_connected", "paused", "failed", "ping", "ignored", "repeated", "unreadable", "not_written", "refused"];
+/// How a reply to a review comment may end.
+const REPLIES: [&str; 6] = ["answered", "withdrawn", "nothing", "skipped", "failed", "dropped"];
 const POLLS: [&str; 4] = ["queued", "nothing_new", "failed", "paused"];
 /// The most repositories the setting may ask for.
 pub const MAX_REPOSITORIES: usize = 200;
@@ -64,12 +66,14 @@ pub struct Counted {
     pub durations: [u64; BUCKETS.len() + 1],
     pub duration_secs: f64,
     pub used: BTreeMap<Calls, Used>,
-    /// Reviews that made calls whose cost is not known.
+    /// Reviews, and tries at a reply, that made calls whose cost is not known.
     pub cost_unknown: u64,
     /// By severity and the second look's verdict.
     pub findings: BTreeMap<(&'static str, &'static str), u64>,
     pub webhooks: BTreeMap<&'static str, u64>,
     pub polls: BTreeMap<&'static str, u64>,
+    /// Replies to review comments dealt with, by what came of them.
+    pub replies: BTreeMap<&'static str, u64>,
     /// The model each job was last set to: configuration, never an answer.
     pub models: BTreeMap<Calls, String>,
 }
@@ -97,6 +101,7 @@ fn job_of(tool: &str) -> &'static str {
         "review-changes" => "review",
         "check-finding" => "check",
         "summarize-changes" => "summary",
+        "answer-reply" => "reply",
         "match-learnings" => "learnings",
         _ => "other",
     }
@@ -116,6 +121,7 @@ impl Counters {
             reviews: zeros(&OUTCOMES),
             webhooks: zeros(&WEBHOOKS),
             polls: zeros(&POLLS),
+            replies: zeros(&REPLIES),
             findings: Severity::ALL.iter().flat_map(|s| VERDICTS.iter().map(|v| ((s.name(), *v), 0))).collect(),
             ..Counted::default()
         };
@@ -166,7 +172,7 @@ impl Counters {
     }
 
     /// What a run's model calls used, however it ended (one put back in the
-    /// queue too).
+    /// queue too), or a try at a reply's.
     pub fn used(&self, u: &Usage) {
         let mut c = self.lock();
         let mut unknown = false;
@@ -201,7 +207,7 @@ impl Counters {
             }
         }
         c.cost_unknown += u64::from(unknown);
-        for job in ["review", "check", "summary"] {
+        for job in ["review", "check", "summary", "reply"] {
             if let Some(j) = u.jobs.get(job) {
                 c.models.retain(|k, _| k.job != job);
                 c.models.insert(Calls { job, provider: provider_of(&j.provider) }, j.model.clone());
@@ -211,6 +217,11 @@ impl Counters {
 
     pub fn webhook(&self, result: &'static str) {
         *self.lock().webhooks.entry(result).or_default() += 1;
+    }
+
+    /// A reply came to its end: once for each.
+    pub fn reply(&self, outcome: &'static str) {
+        *self.lock().replies.entry(outcome).or_default() += 1;
     }
 
     pub fn poll(&self, result: &'static str) {

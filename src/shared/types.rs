@@ -624,11 +624,14 @@ pub struct ReviewRules {
     /// Offers a small, exact fix as a block the author applies with one
     /// click (decision 0042).
     pub one_click_fixes: bool,
+    /// Replies to the harness's comments are read and answered in their
+    /// thread (decision 0043): a model call each.
+    pub answer_replies: bool,
 }
 
 impl Default for ReviewRules {
     fn default() -> ReviewRules {
-        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false, one_click_fixes: true }
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false, one_click_fixes: true, answer_replies: false }
     }
 }
 
@@ -666,6 +669,9 @@ impl ReviewRules {
         }
         if !self.one_click_fixes {
             parts.push("no one-click fixes".to_string());
+        }
+        if self.answer_replies {
+            parts.push("replies to review comments answered".to_string());
         }
         Some(format!("Review rules: {}.", parts.join("; ")))
     }
@@ -769,6 +775,10 @@ pub struct SameAs {
     /// The earlier review and its finding.
     pub review_id: String,
     pub earlier_id: String,
+    /// The new commits changed its lines, or the heads could not be
+    /// compared: what was agreed about it before no longer holds.
+    #[serde(default)]
+    pub lines_changed: bool,
 }
 
 /// An earlier finding whose line the new commits changed: a statement

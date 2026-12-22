@@ -7,7 +7,7 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{check, db, limits, model, notify, observed, ReviewerState};
+use super::{check, db, limits, model, notify, observed, withdrawals, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use crate::platform::log::{self, Reason, Told};
 use crate::platform::provider::Provider;
@@ -337,10 +337,20 @@ fn refused_for_good(ran: Ran) -> Ran {
 
 /// Posts a finished review as drafted, off the async runtime. The posted
 /// review, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
-    let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
+pub(super) async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
+    let mut draft = pipeline::draft(review);
+    // Not those found again on changed lines: they count again from now on.
+    let again = |r: &str, f: &str| review.follow_up.iter().flat_map(|u| &u.already_reported).any(|s| s.lines_changed && s.review_id == r && s.earlier_id == f);
+    let mut gone = withdrawals::confirmed(&state.pool, id, review).await.unwrap_or_else(|e| {
+        // The drafted line stays, which counts every finding.
+        log::warn("review.withdrawn_not_read", "reading the withdrawn findings for the posted summary failed, so it counts them all").review(id).reason(e).write();
+        Vec::new()
+    });
+    gone.retain(|(r, f)| !again(r, f));
+    model::with_check_line(review, &mut draft, None, id, &gone);
+    let (config, pull) = (state.config.clone(), pull.clone());
     let (pull_repo, pull_number) = (pull.repo.clone(), pull.number);
-    match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
+    match tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await {
         Ok(Ok(posted)) => {
             if let Some(note) = posted.note() {
                 log::warn("review.posted_with_note", "GitHub refused the review as it was, and took it in a simpler form").review(id).repository(&pull_repo).pull(pull_number).word("note", note).write();

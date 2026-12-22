@@ -54,12 +54,23 @@ function shortMonth(m) {
   return new Date(Date.UTC(y, mo - 1, 1)).toLocaleDateString(undefined, { month: "short", timeZone: "UTC" });
 }
 
-// What a sum leaves out, said in words: unknown costs and login reviews.
+// What a sum leaves out, said in words: unknown costs and login reviews,
+// and the same of the replies answered.
 function apart(s) {
   const parts = [];
   if (s.unknown) parts.push(`${plural(s.unknown, "review", "reviews")} with an unknown cost, not in this sum`);
   if (s.login) parts.push(`${plural(s.login, "review", "reviews")} on a login (no charge for the chat model)` + (s.reported ? `; ${money(s.reported_usd)} ${REPORTED}` : ""));
+  if (s.replies) parts.push(...repliesApart(s));
   return parts;
+}
+
+function repliesApart(s) {
+  const of = (n, words) => (n ? `${plural(n, "reply", "replies")} ${words}` : null);
+  return [
+    of(s.replies_unknown, "with an unknown cost, not in this sum"),
+    of(s.replies_at_least, "gave up a call that may have been billed, so in the sum with the least it was"),
+    of(s.replies_reported, `on a login: ${money(s.replies_reported_usd)} ${REPORTED}`),
+  ].filter(Boolean);
 }
 
 // This month against the budget.
@@ -192,10 +203,11 @@ function totals(m) {
   const s = m.totals;
   const tile = (label, value, sub) => h("div", { class: "cost-tile" }, h("p", { class: "cost-tile-label" }, label), h("p", { class: "cost-tile-value" }, value), sub ? h("p", { class: "cost-tile-sub" }, sub) : null);
   return h("div", { class: "cost-tiles" },
-    tile("Billed", money(s.billed_usd), `over ${plural(s.known, "review", "reviews")} with a known cost` + (s.at_least ? `; at least that: ${plural(s.at_least, "review", "reviews")} gave up a call that may have been billed` : "")),
+    tile("Billed", money(s.billed_usd), `over ${plural(s.known, "review", "reviews")} with a known cost` + (s.replies ? ` and ${plural(s.replies - s.replies_unknown, "reply", "replies")}` : "") + (s.at_least ? `; at least that: ${plural(s.at_least, "review", "reviews")} gave up a call that may have been billed` : "")),
     tile("Chat model", money(s.chat_usd), `${plural(s.api, "review", "reviews")} on the API` + (s.summary_usd ? `; of it, summaries of changes ${money(s.summary_usd)}` : "")),
     tile("Decision model", money(s.decision_usd), "the second look, billed per call"),
     tile("Reviews", String(s.reviews), s.unknown ? `${s.unknown} with an unknown cost, not in the sums` : "every cost known"),
+    s.replies ? tile("Answers to replies", money(s.replies_usd), `${plural(s.replies, "reply", "replies")} read by a model; what they cost is in the sums` + repliesApart(s).map((t) => `; ${t}`).join("")) : null,
     tile("On a login", String(s.login), s.reported ? `${money(s.reported_usd)} ${REPORTED}` : "no charge for the chat model"));
 }
 

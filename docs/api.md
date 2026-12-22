@@ -360,7 +360,7 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
                "fix": {"as": "one_click", "text": "  const start = page * size;"}}]}
 ```
 
-- `body`, when given, replaces the summary: not empty, at most 60,000 characters.
+- `body`, when given, replaces the summary: not empty, at most 60,000 characters. Its line on the merge check, when it stands there as drafted or as the preview showed it, is made true for what is ticked and confirmed now, and said once; one a person changed is left, and none is added.
 - `change_summary`: absent, the summary of the change is posted as drafted; `null` or blank, it is left out; text (at most 4,000 characters) replaces it. 400 for a text when the review has none.
 - `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's `comments` or `held_back`, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
 - `fix` of a comment: what to do with its one-click block. Absent, or `{"as": "one_click"}`: posted as drafted (400 for `one_click` on a comment that was drafted without a block). With `text`: posted with that text, which passes the same checks a model's does (400 with a sentence when it does not; nothing is posted). `{"as": "prose"}`: the fix in words. `{"as": "leave_out"}`: only `body`. The lines cannot be changed. 400 for a `text` when the comment has no fix.
@@ -408,7 +408,8 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
                   "line": "api deepseek/deepseek-v4.1-flash (effort low) at api.novita.ai"},
      "saved": null, "fixed": [], "fixed_by_provider": {"api": [], "claude-cli": [], "opencode-cli": []}, "problem": null},
     {"job": "check", "providers": ["auto", "decision", "chat", "api", "claude-cli", "opencode-cli"], "default_provider": "auto", "…": "…"},
-    {"job": "summary", "providers": ["chat", "api", "claude-cli", "opencode-cli"], "default_provider": "chat", "…": "…"}],
+    {"job": "summary", "providers": ["chat", "api", "claude-cli", "opencode-cli"], "default_provider": "chat", "…": "…"},
+    {"job": "reply", "providers": ["chat", "api", "claude-cli", "opencode-cli"], "default_provider": "chat", "…": "…"}],
   "providers": [
     {"name": "api", "efforts": ["minimal", "low", "medium", "high", "default"], "takes_base_url": true,
      "default_model": "deepseek/deepseek-v4.1-flash", "default_base_url": "https://api.novita.ai/openai/v1", "installed": null},
@@ -418,9 +419,9 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
     {"name": "decision", "efforts": [], "takes_base_url": true, "default_model": "autotrust/jev-27b-vl", "…": "…"}]}
 ```
 
-- `in_force.asked` is what was asked for (`auto`, the check's only, is the decision model when there is a key for it, else the review's model; `chat`, the check's or the summary's, is the review's model); `provider` what it resolves to. `effort` is null when none is sent. `from` says where each value comes from: `env` (a flag or environment variable, the job's own such as `REVIEWER_REVIEW_MODEL` or an older one such as `REVIEWER_MODEL`), `saved` (stored here) or `default`.
+- `in_force.asked` is what was asked for (`auto`, the check's only, is the decision model when there is a key for it, else the review's model; `chat`, the check's, the summary's or the reply's, is the review's model); `provider` what it resolves to. `effort` is null when none is sent. `from` says where each value comes from: `env` (a flag or environment variable, the job's own such as `REVIEWER_REVIEW_MODEL` or an older one such as `REVIEWER_MODEL`), `saved` (stored here) or `default`.
 - `saved` is the stored choice (`{provider, model, effort, base_url}`, each optional) or null. `fixed` lists the values the server's environment sets, which cannot be changed here; `fixed_by_provider` the same for each provider a person may choose.
-- `problem` is why the job cannot run, as a sentence (most often: no key in the environment for its base URL); null when it can. A review that needs it fails with that sentence; for the `summary` job, reviews are complete without a summary instead.
+- `problem` is why the job cannot run, as a sentence (most often: no key in the environment for its base URL); null when it can. A review that needs it fails with that sentence; for the `summary` job, reviews are complete without a summary instead; for `reply`, a reply is left unanswered and says why.
 - `installed` is whether a command-line agent's program was found on the server's machine (null for the others).
 - Never a key: keys come only from the server's environment.
 
@@ -487,9 +488,11 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
- "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
- "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null, "summary": false, "one_click_fixes": true}}
+ "last_polled_at": null, "last_error": null, "replies_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
+ "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null, "summary": false, "one_click_fixes": true, "answer_replies": false}}
 ```
+
+`replies_error`: why the replies to its review comments could not be read at the last try; null when they could, or when `rules.answer_replies` is off.
 
 `rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
 
@@ -513,6 +516,7 @@ One repository. 404 when there is none.
 
 With `rules.fail_check_at` set (decision 0037), the server sets a commit status named `reviewer` on the head of each pull request it reviews: `pending` when the review is queued; then, on the head it covered, `success` (complete, nothing at or above the line), `failure` (something is) or `error` (the review failed, was incomplete, or followed an incomplete one without reviewing the whole again). Its link is the posted review, when there is one.
 
+- **Withdrawn findings** (decision 0043) are counted like any other until an admin confirms the withdrawal; then the description ends with "; 1 withdrawn, confirmed by a person".
 - **Counted:** findings the second look did not reject, also those held back below the minimum severity, but not those held back as a kind dismissed before in the repository (decision 0035), unless a person posted one by hand; critical findings the second look did not reject, secrets and known vulnerabilities always. A finding an earlier review posted and that was dismissed since still counts until the check is passed or the whole pull request is reviewed again. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines still counts when it is now doubted or graded lower, at the graver of the two severities.
 - `check` on `GET /api/reviews/{id}`, null when there is none (the check off, no pull request) and always null in the list:
 
@@ -540,6 +544,57 @@ Role: admin.
 
 `{"reason": "a false alarm: the query is parameterised"}`: a person passes the failing check. The status becomes `success`, "Passed by hand. It was: …"; the reason (required, at most 300 characters) is kept in `check.passed` and not sent to GitHub. For this review's commit only: new commits, or another review of the same one, are judged anew. Who passed it is kept (`check.passed.by`, null when not recorded), and the audit log has it (the review and pull request, and that a reason was given, not the reason). Answers the review. Errors: 404; 400 for no reason or a long one; 409 when nothing is failing, while the review runs, or when a later review is of the same commit.
 
+### Replies to review comments
+
+With `rules.answer_replies` on (decision 0043), a reply on GitHub to one of the harness's own review comments is read, and answered in its thread, or the finding is withdrawn. Answered are the pull request's author and the people of the repository, those GitHub calls `OWNER`, `MEMBER` or `COLLABORATOR` (which does not say that they can write to it); never a bot, never the harness itself, nothing in a resolved thread or on a closed pull request, and each reply once (one edited later is not read again). After 3 answers in a thread, or 10 replies of a pull request read by the model within an hour, it says once that a person should take over. While the month's budget is spent with `pause_auto`, or automatic reviews wait for the subscription's limit, replies wait too. With the repository's `auto_post` off every answer is a draft.
+
+Withdrawn is a finding only when the model quotes a reason that is in the code or in a person's message and, with the check job on, the decision model agrees. A critical finding, a secret and a known vulnerability are never withdrawn by it. A withdrawn finding is not repeated by follow-ups while its lines stay as they are, and **still counts for the merge check until an admin confirms it**.
+
+### `GET /api/reviews/{id}/replies`
+
+Role: viewer.
+
+```json
+{"on": true, "held": null,
+ "replies": [{"id": "…", "finding_id": "f-1", "author": "ann", "body": "It is checked above.", "url": "https://github.com/…#discussion_r12", "written_at": "…",
+              "status": "answered", "why": null, "decision": "withdraw", "reason": "…", "evidence": "…",
+              "answer": "**Withdrawn.** …", "answer_url": "https://github.com/…#discussion_r13", "answered_at": "…", "handled_by": null}],
+ "withdrawn": [{"finding_id": "f-1", "first": {"review_id": "…", "finding_id": "f-1"}, "file": "src/a.rs", "line": 12, "title": "…", "severity": "major",
+                "reason": "…", "evidence": "…", "after": "ann", "url": "https://github.com/…#discussion_r13", "sent_by": null, "withdrawn_at": "…",
+                "confirmed_at": null, "confirmed_by": null, "counts": true}]}
+```
+
+- `status`: `waiting`, `working`, `posting`, `answered`, `draft` (for a person to send), `nothing` (it needs no answer), `skipped` (not one to answer), `dropped`, `failed`. `why` says why not, in words, or what the last try failed with. A reply that cannot be read or answered is tried 3 times and then `failed`; an answer that cannot be posted is tried 3 times and then a `draft`, for a person to send. GitHub's rate limit is waited out and is no try, for a day at most. `held`: why waiting replies wait, or null.
+- `decision`: `answer`, `withdraw`, `nothing`, `take_over`. `reason` is set only for a withdrawal, `evidence` what it stands on. `handled_by`: the person who sent or dropped a draft; null when nobody did.
+- `withdrawn`: every withdrawn finding this review knows of; `finding_id` is null for one an earlier review reported and this one did not find again. `counts`: the merge check still counts it. A finding found again on changed lines is no longer in it.
+- `body`, `answer`, `reason` and `evidence` are other people's or a model's text: show them as text.
+
+404 for no such review.
+
+### `PUT /api/replies/{id}`
+
+Role: reviewer.
+
+`{"text": "…", "withdraw": false}`: changes a draft. `text`: at most 10,000 characters, posted as written. `withdraw: false` makes a withdrawal an answer only; an answer cannot be made a withdrawal. Answers the reply. Errors: 400 for an empty or long text or an unknown key; 404; 409 when it is not a draft any more.
+
+### `POST /api/replies/{id}/send`
+
+Role: reviewer.
+
+Posts the draft in its thread, with the same optional body. Answers the reply, `answered`, with `handled_by`. Errors as above; 409 also when somebody else is sending it; 502 when it was not posted, with why: refused by GitHub, or the thread is resolved or gone, it is a draft again; with no response, or a rate limit, it stays `posting` and is tried again. An answer an earlier try posted, its response lost, is found in the thread and not posted twice (`answer` is then what is there). For a withdrawal 409 also when a later review found the finding again on changed lines: send it with `withdraw: false`, or drop it.
+
+### `POST /api/replies/{id}/drop`
+
+Role: reviewer.
+
+`{}`: the draft is not posted and the reply is not answered. Errors: 404; 409 when it is not a draft.
+
+### `POST /api/reviews/{id}/findings/{finding}/withdrawal/confirm`
+
+Role: admin.
+
+`{}`: a person agrees that a withdrawn finding does not hold. The merge check no longer counts it and is worked out and sent again for this review and the pull request's newest. There is no way back but a new review of the whole pull request. Answers `{"withdrawn": […]}` as above. Errors: 404 for a finding that is not withdrawn; 409 when it is confirmed already.
+
 ### `PUT /api/repositories/{id}`
 
 Role: admin.
@@ -549,7 +604,7 @@ Changes its settings; only the keys given change.
 ```json
 {"auto_review": true, "auto_post": false, "review_new_commits": true,
  "rules": {"base_branches": ["main", "release/*"], "skip_drafts": true, "skip_bots": true,
-           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical", "summary": true, "one_click_fixes": true}}
+           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major", "fail_check_at": "critical", "summary": true, "one_click_fixes": true, "answer_replies": true}}
 ```
 
 - `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
@@ -563,8 +618,9 @@ Changes its settings; only the keys given change.
   - `fail_check_at`: `critical`, `major`, `minor` or `null` (off, the default). The merge check: a commit status named `reviewer` on the reviewed head that fails when a finding is at that severity or above ([below](#the-merge-check)). Set whether or not reviews are posted.
   - `summary` (off by default): each review adds a short summary of the change, one more model call (decision 0038): `change_summary` on the review, and a folded section of the post.
   - `one_click_fixes` (on by default): the reviewer is asked for an exact fix where one is possible, and those that pass the checks are posted as a block the author applies with one click (decision 0042). Off: nothing is asked for, and every fix is in words.
+  - `answer_replies` (off by default): replies to the harness's review comments are read and answered ([below](#replies-to-review-comments), decision 0043). Off, neither GitHub nor a model is asked anything for them. Replies written before it was switched on are not answered.
   - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
-  - `ignore_paths`, `min_severity`, `fail_check_at`, `summary` and `one_click_fixes` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
+  - `ignore_paths`, `min_severity`, `fail_check_at`, `summary` and `one_click_fixes` are read when a review starts; `base_branches`, `skip_drafts` and `skip_bots` when the server looks for pull requests to queue, and a manual review is never held to those. `answer_replies` is read when a reply is seen, when its turn comes and before anything is posted; it holds for the comments of every posted review, manual ones too.
 
 Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
@@ -633,7 +689,7 @@ For GitHub only. The body is what GitHub sends (`application/json`, at most 1 MB
 
 **202** `{"status": "accepted"}` for every delivery with a right signature that can be read, before anything is done with it: the same for a repository that is not connected, an event nothing depends on, and a delivery that came before (its id is kept 7 days; it is not acted on again). What came of it is in `GET /api/webhooks`.
 
-Of the payload only the event, its action, the repository's full name, the pull request's number and whether an edit changed the base branch are used, as a hint. `pull_request` with `opened`, `reopened`, `synchronize`, `ready_for_review`, or `edited` when the base branch changed, makes the server ask GitHub for that pull request and queue a review if automatic review would. It waits until the pull request has been quiet for 3 seconds (at most 10), so a burst of pushes is one review of the last head. Everything else, `ping` included, is only listed.
+Of the payload only the event, its action, the repository's full name, the pull request's number and whether an edit changed the base branch are used, as a hint. `pull_request` with `opened`, `reopened`, `synchronize`, `ready_for_review`, or `edited` when the base branch changed, makes the server ask GitHub for that pull request and queue a review if automatic review would. It waits until the pull request has been quiet for 3 seconds (at most 10), so a burst of pushes is one review of the last head. `pull_request_review_comment` with `created`, on a comment that answers another, makes the server ask GitHub for that one comment and take it up as a [reply](#replies-to-review-comments), when the repository's rules ask for that; of it only the comment's id is used besides. Everything else, `ping` included, is only listed.
 
 | Answer | When |
 |---|---|
@@ -664,7 +720,7 @@ Role: viewer.
 
 - `address` is null when `REVIEWER_PUBLIC_URL` is not set. The secrets are never given, only whether they are set.
 - `deliveries`: the last 30 with a right signature, newest first. No payload is kept.
-- `outcome`: `waiting` (being looked at), `queued` (with `review_id`), `in_flight` (a review of it is queued or running; what is new comes after it), either with "held until ..." and why in `says` when that review waits for the subscription's limit, as it was at that moment (`limits` in `GET /api/settings` is now), `nothing_new`, `skipped` (by a rule: draft, base branch, bot), `not_open`, `auto_off`, `not_connected`, `paused` (the budget), `failed`, `left_to_poll` (the server stopped first), `ignored`, `ping`. `says` is the same in words, with the reason.
+- `outcome`: `waiting` (being looked at), `queued` (with `review_id`), `in_flight` (a review of it is queued or running; what is new comes after it), either with "held until ..." and why in `says` when that review waits for the subscription's limit, as it was at that moment (`limits` in `GET /api/settings` is now), `nothing_new`, `skipped` (by a rule: draft, base branch, bot), `not_open`, `auto_off`, `not_connected`, `paused` (the budget), `failed`, `left_to_poll` (the server stopped first), `reply` (a reply to be read), `replies_off`, `ignored`, `ping`. `says` is the same in words, with the reason.
 - `refused`: wrong signatures since the server started.
 
 ## Code reviewer: calibration
@@ -750,6 +806,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "verdicts": {"confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
             "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
             "held_back": {"findings": 0, "dismissed": {"findings": 0, "useful": 0, "wrong": 0}, "below_severity": {"findings": 0, "useful": 0, "wrong": 0}},
+            "withdrawn": 0, "withdrawn_dismissed": 0,
             "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3,
             "reactions": {"read": 2, "useful": 1, "wrong": 0, "even": 0, "none": 1, "up": 2, "down": 1},
             "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "dismissed": 0, "dismissed_marked_wrong": 0, "unknown": 1, "known": 2},
@@ -764,6 +821,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
 
 - `outcomes`: the findings of the group's pull request reviews, each once as first reported (in the example, the three findings are of pull request reviews: the confirmed one addressed, the rejected one left as is, and the one never sent to the second look unknown, which `outcomes_by_verdict` has no row for) (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is + dismissed` (so turning a finding down never raises the acted-on rate); `dismissed_marked_wrong` is how many of `dismissed` also have the page's mark `wrong`, and so are in `feedback.wrong` too: take it off once when adding the two; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
 - `held_back`: findings held back from posting (decisions 0034 and 0035), each under one reason, and the marks on them. They are in `findings` and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
+- `withdrawn`: findings the model withdrew after a reply (decision 0043), each once as first reported, confirmed or not. A count beside the others, which it does not change: a withdrawn finding is in `findings`, `verdicts`, `outcomes`, `feedback` and `reactions` as any other, and the withdrawal itself is no mark of a person's in `feedback`. `withdrawn_dismissed`: those of them a person also dismissed, in `outcomes.dismissed` too: take them off once when adding the two.
 - `reactions` (source `github`, apart from `feedback`, source `page`): of the `read` findings whose posted comment's reactions were read, `useful` with more `+1` than `-1`, `wrong` with more `-1`, `even` with as many (at least one), `none` with neither; `up` and `down` the reactions themselves.
 - `github_reads`: how often GitHub is read for them (0: never; all 0 with the code reviewer off).
 
@@ -841,10 +899,10 @@ Each finding of the reviews finished in the period, newest review first, by ids 
 ```json
 {"days": 30, "reviews_available": true, "truncated": false,
  "findings": [{"review_id": "...", "finding_id": "f-1", "finished_at": "...", "repository": "ann/shop", "pull_number": 7, "severity": "major", "tool": "review-changes",
-               "verdict": "confirmed", "chance": 0.97, "held_back": false, "posted_by_hand": false, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
+               "verdict": "confirmed", "chance": 0.97, "held_back": false, "posted_by_hand": false, "withdrawn": false, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
 ```
 
-`held_back` and `posted_by_hand` mean what they do in the list of reviews, but are always there. `chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
+`held_back` and `posted_by_hand` mean what they do in the list of reviews, but are always there. `withdrawn`: by the model after a reply. `chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
 
 ### `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
 
@@ -872,13 +930,14 @@ The server's health now, as JSON; there in API-only mode too. The same figures a
  "github": {"rate_limit": {"remaining": 4321, "limit": 5000, "resets_at": "2026-12-21T12:40:00Z", "seen_at": "2026-12-21T11:59:02Z"}},
  "subscription": {"windows": [{"window": "five_hour", "used": 0.24}], "automatic_reviews_held": {"subscription": false, "budget": false}},
  "started_at": "2026-12-20T08:00:00Z",
- "since_start": {"reviews": {"complete": 40, "incomplete": 3, "nothing_to_review": 1, "failed": 2}, "review_secs": 3120.5, "reviews_cost_unknown": 0,
+ "since_start": {"reviews": {"complete": 40, "incomplete": 3, "nothing_to_review": 1, "failed": 2}, "review_secs": 3120.5, "cost_unknown": 0,
                  "models": [{"job": "review", "provider": "api", "answered": 180, "no_answer": 6, "out_of_tokens": 1, "unusable": 2, "given_up": 0, "retries": 8, "input_tokens": 900000, "output_tokens": 61000, "cost_usd": 0.21}],
                  "findings": [{"severity": "major", "verdict": "confirmed", "count": 21}, "..."],
-                 "webhook_deliveries": {"queued": 12, "refused": 0, "...": 0}, "polls": {"queued": 3, "nothing_new": 900, "failed": 1, "paused": 0}}}
+                 "webhook_deliveries": {"queued": 12, "refused": 0, "...": 0}, "polls": {"queued": 3, "nothing_new": 900, "failed": 1, "paused": 0},
+                 "replies": {"answered": 4, "withdrawn": 1, "nothing": 2, "skipped": 3, "failed": 0, "dropped": 1}}}
 ```
 
-`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery.
+`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery, and `replies` one for each reply to a review comment once it is dealt with (a draft when a person sends or drops it).
 
 ### `GET /api/metrics/prometheus`
 
@@ -900,17 +959,18 @@ The same figures in Prometheus's text format (version 0.0.4), there in API-only 
 | `model_requests_total` | counter | `model_job`, `provider`, `outcome` (`answered`, `no_answer`, `out_of_tokens`, `unusable`, `given_up`) | memory |
 | `model_retries_total` | counter | `model_job`, `provider` | memory |
 | `model_tokens_total` | counter | `model_job`, `provider`, `direction` (`input`, `output`) | memory |
-| `model_cost_usd_total` | counter | `model_job`, `provider` | memory; the least it was when `reviews_cost_unknown_total` grew |
-| `reviews_cost_unknown_total` | counter | | memory |
-| `model_info` | gauge | `model_job`, `provider`, `model` | the settings of the last review |
+| `model_cost_usd_total` | counter | `model_job`, `provider` | memory; the least it was when `model_cost_unknown_total` grew |
+| `model_cost_unknown_total` | counter | | memory; reviews, and tries at a reply, with calls whose cost is not known |
+| `model_info` | gauge | `model_job`, `provider`, `model` | the settings of the last review, or the last reply |
 | `findings_total` | counter | `severity`, `verdict` | memory |
 | `webhook_deliveries_total` | counter | `result` | memory |
 | `polls_total` | counter | `result` (`queued`, `nothing_new`, `failed`, `paused`) | memory |
+| `replies_total` | counter | `outcome` (`answered`, `withdrawn`, `nothing`, `skipped`, `failed`, `dropped`) | memory; each reply once, when it is dealt with |
 | `github_rate_limit_remaining`, `github_rate_limit`, `github_rate_limit_reset_time_seconds` | gauge | | GitHub's last answer; not there before one |
 | `subscription_used_ratio` | gauge | `window` | the last review on the subscription; not there when not reported |
 | `automatic_reviews_held` | gauge | `reason` (`subscription`, `budget`) | the database, and the last poll |
 
-What comes from memory starts at 0 with the server, which `rate()` and `increase()` expect; a review's model calls are added when it ends. No label holds a review, a pull request, a person, a file or a text.
+What comes from memory starts at 0 with the server, which `rate()` and `increase()` expect; a review's model calls are added when it ends, a reply's after each try. `model_job` is `review`, `check`, `summary`, `reply`, `learnings` or `other`. No label holds a review, a pull request, a person, a file or a text.
 
 ## Costs
 
@@ -920,7 +980,7 @@ The costs module (decision 0030): what the reviews cost and one monthly budget. 
 
 **What is billed.** `billed_usd` = `chat_usd` + `decision_usd` (`summary_usd` is the part of `chat_usd` that summaries of changes cost; `at_least` counts the known reviews that gave up a call that may have been billed, so the sums are the least it was; in `top`, `given_up` is the number of those calls, and `summary_usd` is null when the summary was one of them or its model has no price), over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
 
-A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, at_least, unknown, api, login, reported_usd, reported}`.
+A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, at_least, unknown, api, login, reported_usd, reported, replies, replies_usd, replies_unknown, replies_at_least, replies_reported_usd, replies_reported}`. `replies`: the replies to review comments a model was asked about (decision 0043), by when, with `replies_usd` what of `billed_usd` they cost, `replies_unknown` how many have no known cost (in no sum), `replies_at_least` how many of the others gave up a call that may have been billed (in the sums with the least it was), and `replies_reported_usd` what the tool reported for the `replies_reported` of them on a login (not a charge). They are in none of the counts of reviews, `reported_usd` and `reported` included.
 
 ### `GET /api/costs?month=YYYY-MM`
 
@@ -930,7 +990,7 @@ One month; the current one without `month`. 400 for a month that is not `YYYY-MM
 
 ```json
 {"month": "2026-12", "timezone": "UTC", "reviews_available": true, "truncated": false,
- "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "at_least": 0, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1},
+ "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "at_least": 0, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1, "replies": 0, "replies_usd": 0.0, "replies_unknown": 0, "replies_at_least": 0, "replies_reported_usd": 0.0, "replies_reported": 0},
  "by_repository": [{"repository": "ann/shop", "reviews": 6, "billed_usd": 0.96, "...": "the same sums"}],
  "top": [{"id": "…", "finished_at": "…", "status": "done", "repository": "ann/shop", "pull_number": 4, "trigger": "auto",
           "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "summary_usd": 0.01, "given_up": 0, "decision_usd": 0.0, "reported_usd": null}],
@@ -1145,6 +1205,8 @@ Every frame from the server is one JSON text message:
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `webhooks.changed` | `{outcome}` | A delivery with a right signature arrived (`waiting`, or `ping` or `ignored` when it asks for nothing), or was dealt with: an `outcome` as `GET /webhooks` lists them. Which one is not said: read `GET /webhooks`. |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
+| `reply.changed` | `{id, review_id, finding_id, status}` | A reply to a review comment was taken up, answered, left as a draft or alone, or a person changed, sent or dropped its draft: read `GET /reviews/{review_id}/replies`. |
+| `finding.withdrawn` | `{review_id, finding_id, confirmed}` | The model withdrew a finding after a reply (`false`), or an admin confirmed it (`true`). The ids are those it was first reported under; every review of the pull request may show it. |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null, marked_by}` | A person marked a finding, or took the mark back (`null`). `marked_by` is their name, null when not recorded or taken back. |
 | `insights.reactions` | `{review_id, findings}` | The reactions read on a posted review's comments changed (`findings`: how many findings' counts changed, or were read the first time). |
 | `insights.outcomes` | `{repository, pull_number, state: "open" \| "closed" \| "merged"}` | A reviewed pull request's state, as read from GitHub, changed (outcomes worked out from it change). |

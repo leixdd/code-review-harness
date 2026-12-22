@@ -190,7 +190,7 @@ pub fn complete_parsed_within<T>(
         match answer {
             Ok(v) => return Ok(v),
             Err(e) if attempt < attempts && !stopped() => {
-                log::warn("model.request_failed", "a model request failed and is asked again").one_of("job", what, &["review", "check", "summary"]).attempt(attempt).reason(&e).say(|| format!("  {what} request failed (attempt {attempt}), retrying: {e:#}"));
+                log::warn("model.request_failed", "a model request failed and is asked again").one_of("job", what, &["review", "check", "summary", "reply"]).attempt(attempt).reason(&e).say(|| format!("  {what} request failed (attempt {attempt}), retrying: {e:#}"));
                 usage.retries += 1;
                 attempt += 1;
             }

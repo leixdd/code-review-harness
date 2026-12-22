@@ -24,6 +24,10 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 
 **Events.** A mark set or taken back is published as `insights.feedback` `{review_id, finding_id, mark}` (`mark` null when taken back), right after it is written. Reactions whose counts changed: `insights.reactions` `{review_id, findings}`. A reviewed pull request's state changed: `insights.outcomes` `{repository, pull_number, state}`. A follow-up that changes outcomes is announced by its own `review.finished`.
 
+## Findings withdrawn (decision 0043)
+
+`withdrawn` counts the findings the model withdrew after a reply, each once as first reported. It is the model's word about itself, so it is in no mark, outcome or false-alarm figure: the finding keeps the outcome it has, and is counted there once. `withdrawn_dismissed` says how many of them a person dismissed as well.
+
 ## Findings held back (decisions 0034 and 0035)
 
 A finding held back (below the repository's minimum severity, or the same kind as one its team dismissed) was not posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, dismissed, below_severity}` counts them apart, each under one reason with the marks on them (`{findings, useful, wrong}`). A `useful` one there means a real problem was hidden. One a person posted by hand counts like any other. Dismissing a finding that was itself held back changes none of this: it keeps `unknown`.
@@ -67,7 +71,7 @@ Outcomes are not stored. Nothing about a review is copied here: the records are 
 
 ## Metrics (`metrics.rs`, decision 0044)
 
-`GET /metrics` and `GET /metrics/prometheus` are two writings of one `Figures`. Counted since the start (`server/counters`, in memory, `_total`): reviews by outcome and duration, model requests, tokens and cost, findings, webhook deliveries, polls. Read (gauges): the queue (at most every 5 s), the last day's reviews (every minute), the subscription's windows and what holds automatic reviews, GitHub's rate limit as last seen. However many scrape at once, one reads and the others wait for it; a failed reading is kept 5 s too, leaves out its own gauges and is said (`reviewer_metrics_read_failed`, `database_reads_failed`); the rest is answered all the same. The tests read the text back with a strict parser; `promtool check metrics` had no complaint on a real scrape.
+`GET /metrics` and `GET /metrics/prometheus` are two writings of one `Figures`. Counted since the start (`server/counters`, in memory, `_total`): reviews by outcome and duration, model requests, tokens and cost, findings, webhook deliveries, polls, replies by what came of them. Read (gauges): the queue (at most every 5 s), the last day's reviews (every minute), the subscription's windows and what holds automatic reviews, GitHub's rate limit as last seen. However many scrape at once, one reads and the others wait for it; a failed reading is kept 5 s too, leaves out its own gauges and is said (`reviewer_metrics_read_failed`, `database_reads_failed`); the rest is answered all the same. The tests read the text back with a strict parser; `promtool check metrics` had no complaint on a real scrape.
 
 ## With other modules
 

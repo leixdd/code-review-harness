@@ -95,6 +95,18 @@ pub fn calibration(id: Option<Uuid>, status: Option<&str>, what: &str) -> Value 
     json!({ "id": id, "status": status, "what": what })
 }
 
+/// `reply.changed`: a reply to one of a review's comments was seen, answered,
+/// drafted, dropped or left.
+pub fn reply(review_id: Uuid, id: Uuid, finding_id: &str, status: &str) -> Value {
+    json!({ "id": id, "review_id": review_id, "finding_id": finding_id, "status": status })
+}
+
+/// `finding.withdrawn`: the model withdrew a finding, or a person confirmed
+/// it; the review is the one that first reported it.
+pub fn withdrawn(review_id: Uuid, finding_id: &str, confirmed: bool) -> Value {
+    json!({ "review_id": review_id, "finding_id": finding_id, "confirmed": confirmed })
+}
+
 /// `queue.changed` with the counts now (the settings query). A failed
 /// count publishes nothing: the next change will.
 pub async fn queue_changed(pool: &PgPool, events: &Events) {

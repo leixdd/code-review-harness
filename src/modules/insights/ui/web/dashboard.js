@@ -85,6 +85,7 @@ function tiles(t) {
     tile("Marked useful", rateValue(t.feedback.useful, t.feedback.marked), `of the findings marked; ${t.feedback.marked} of the ${t.findings - t.held_back.findings} findings not held back have a mark`),
     tile("Marked wrong", rateValue(t.feedback.wrong, t.feedback.marked), "of the findings marked"),
     tile("Held back", rateValue(t.held_back.findings, t.findings), `not posted: ${heldFor(t.held_back.dismissed, "dismissed before")}; ${heldFor(t.held_back.below_severity, "below the minimum severity")}. These marks are counted only here`),
+    t.withdrawn ? tile("Withdrawn", rateValue(t.withdrawn, t.findings), `by the model, after a reply on GitHub${t.withdrawn_dismissed ? `; ${t.withdrawn_dismissed} of them also dismissed by a person` : ""}. Not a mark or an outcome: each keeps its own below`) : null,
     tile("Second look", `${v.confirmed} confirmed`, `${v.unsure} unsure, ${v.rejected} rejected, ${v.not_checked} not checked, ${v.unchecked} not sent, of ${t.findings}`),
     tile("Cost", money(t.cost_usd), `of ${t.cost_known} of ${t.reviews} reviews with a known cost`),
     tile("Cost per useful finding", money(t.cost_per_useful_usd), `over ${plural(t.feedback.useful, "finding", "findings")} marked useful`),
@@ -156,6 +157,12 @@ const OUTCOMES = [
 ];
 const VERDICTS = [["confirmed", "Confirmed"], ["unsure", "Unsure"], ["rejected", "Rejected"]];
 
+// Beside the outcomes, not one of them: the model's word about its own
+// finding, which keeps the outcome it has.
+function withdrawn(g) {
+  return g.withdrawn_dismissed ? `${g.withdrawn} (${g.withdrawn_dismissed} also dismissed)` : String(g.withdrawn);
+}
+
 function shares(o) {
   return OUTCOMES.slice(0, 4).map(([k]) => rate(o[k], o.known));
 }
@@ -181,6 +188,7 @@ function afterwards(d) {
     h("h2", {}, "What happened afterwards"),
     h("p", { class: "muted small" }, "Findings of pull request reviews, each counted once as first reported. Shares are of the findings with a known outcome; acted on is addressed of those. Nothing here is a model's guess."),
     h("ul", { class: "muted small oc-legend" }, OUTCOMES.map(([, n, what]) => h("li", {}, h("strong", {}, n), `: ${what}.`))),
+    t.withdrawn ? h("p", { class: "muted small" }, `Withdrawn by the model after a reply on GitHub: ${withdrawn(t)}. Each is counted below once, under the outcome it has.`) : null,
     readsNote(d.github_reads),
     h("div", { class: "ins-table-box", role: "region", tabindex: "0", "aria-label": "Outcomes by the second look's verdict, scrolls sideways on a narrow screen" }, h("table", { class: "ins-table oc-table" },
       h("caption", { class: "sr-only" }, "Outcomes in total and by the second look's verdict"),
@@ -198,7 +206,7 @@ function breakdown(d, dim, choose) {
     ? "Counted per finding: a review shows under each of its findings' kinds. Cost and time belong to a whole review, so they are not split here."
     : key === "stack" ? "A review of two stacks counts under each." : null;
   const head = ["Name", "Reviews", "Incomplete", "Findings", "Marked useful", "Marked wrong", "+1 / −1 on GitHub", "Second look: confirmed / unsure / rejected",
-    "Acted on", "Still there / left as is / dismissed", "Acted on: confirmed / unsure / rejected", "Cost", "Per useful finding", "Per addressed finding", "Median time"];
+    "Acted on", "Still there / left as is / dismissed", "Withdrawn by the model", "Acted on: confirmed / unsure / rejected", "Cost", "Per useful finding", "Per addressed finding", "Median time"];
   const rows = groups.map((g) => {
     const v = g.verdicts;
     const cells = [
@@ -212,6 +220,7 @@ function breakdown(d, dim, choose) {
       `${v.confirmed} / ${v.unsure} / ${v.rejected}`,
       rate(g.outcomes.addressed, g.outcomes.known),
       shares(g.outcomes).slice(1).join(" / "),
+      withdrawn(g),
       VERDICTS.map(([k]) => `${g.outcomes_by_verdict[k].addressed} of ${g.outcomes_by_verdict[k].known}`).join(" / "),
       findingLevel ? "—" : g.cost_known ? `${money(g.cost_usd)} (${g.cost_known} of ${g.reviews})` : "—",
       findingLevel ? "—" : money(g.cost_per_useful_usd),

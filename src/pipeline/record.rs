@@ -278,6 +278,10 @@ pub struct FindingRecord {
     /// without, a critical finding only labelled, or one posted by hand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub learning: Option<String>,
+    /// The model withdrew it after a reply (decision 0043): no mark of a
+    /// person's, and never counted as one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 /// The row's facts the caller knows.
@@ -319,6 +323,12 @@ fn with_ticked(draft: super::Draft, review: &Review) -> Vec<super::DraftComment>
         }
     }
     comments
+}
+
+/// The line comments a review is posted with, as drafted, to know them
+/// again on the host.
+pub fn posted_lines(review: &Review) -> Vec<super::DraftComment> {
+    with_ticked(super::draft(review), review)
 }
 
 /// Where a comment may stand on the host: on its finding's line, and on
@@ -382,6 +392,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
             owasp: f.owasp.clone(),
             // `held` leaves out one posted by hand.
             held_back: review.is_some_and(|r| r.held(&f.id).is_some()),
+            withdrawn: false,
             posted_by_hand: review.is_some_and(|r| r.held_back.iter().any(|h| h.finding_id == f.id && h.posted_by_hand)),
             learning: review.and_then(|r| r.learnings.as_ref()?.of(&f.id)).map(|m| m.learning.clone()),
         });
@@ -476,6 +487,20 @@ mod tests {
             posted_at: None,
             posted_url: None,
         }
+    }
+
+    /// A record is written out and never read back: it is made each time from
+    /// the stored review, so it is that which has to load, however old.
+    #[test]
+    fn a_review_stored_before_there_were_withdrawals_makes_a_record() {
+        let old = json!({"status": "complete", "scope": "x", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes"}]});
+        let review: Review = serde_json::from_value(old).unwrap();
+        let r = record(row("done"), Some(&review), None, None);
+        assert!(r.findings.len() == 1 && !r.findings[0].withdrawn);
+        let written = serde_json::to_value(&r.findings[0]).unwrap();
+        assert!(written.get("withdrawn").is_none(), "{written}");
     }
 
     fn review() -> Review {

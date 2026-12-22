@@ -10,12 +10,15 @@
 //! one look of a repository at a time, so the two can neither judge
 //! differently nor review one head twice.
 //!
+//! A review comment named by a `pull_request_review_comment` delivery is
+//! looked at the same way for the answers to replies (`replies::named`).
+//!
 //! Beside a repository's webhook the poller goes on, less often
 //! (`left_out`). Nothing here has to survive a stop: the first look after a
 //! start leaves no repository out.
 
 use super::signed::{self, Asks, Delivery, Secrets, Signature};
-use super::{api, db, limits, model, notify, poller, ReviewerState};
+use super::{api, db, limits, model, notify, poller, replies, ReviewerState};
 use crate::platform::log;
 use crate::server::access::ClientAddress;
 use crate::server::counters::Counters;
@@ -151,6 +154,11 @@ impl Refusals {
 }
 
 impl Webhooks {
+    /// Whether this server takes them.
+    pub fn on(&self) -> bool {
+        self.setup.secrets.any()
+    }
+
     pub fn new(setup: Setup) -> Webhooks {
         Webhooks {
             setup,
@@ -283,6 +291,9 @@ enum Outcome {
     NotConnected,
     Paused(String),
     Failed(String),
+    /// A reply to one of our comments, to be answered.
+    Reply,
+    RepliesOff,
 }
 
 impl Outcome {
@@ -297,6 +308,8 @@ impl Outcome {
             Outcome::NotConnected => "not_connected",
             Outcome::Paused(_) => "paused",
             Outcome::Failed(_) => "failed",
+            Outcome::Reply => "reply",
+            Outcome::RepliesOff => "replies_off",
         }
     }
 
@@ -330,6 +343,8 @@ fn says(outcome: &str, detail: Option<&str>) -> String {
         "paused" => "Automatic review is paused",
         "failed" => "Could not be looked at; left to the next poll",
         "left_to_poll" => "The server stopped first; left to the next poll",
+        "reply" => "A reply to one of our comments",
+        "replies_off" => "Replies are not answered in this repository",
         "ping" => "GitHub reached this server",
         _ => "Nothing to do for this event",
     };
@@ -342,11 +357,15 @@ fn says(outcome: &str, detail: Option<&str>) -> String {
 /// The work a new delivery asks for, after it was answered.
 async fn dealt_with(state: &Arc<ReviewerState>, delivery: Delivery) {
     state.events.publish("webhooks.changed", notify::webhooks(first_outcome(delivery.asks)));
-    if delivery.asks != Asks::Look {
+    // The others are counted once it is known what came of them (`settle`).
+    if matches!(delivery.asks, Asks::Ping | Asks::Nothing) {
         state.counters.webhook(first_outcome(delivery.asks));
     }
     remove_old(state).await;
     let (Some(name), Some(number)) = (&delivery.repository, delivery.number) else { return };
+    if delivery.event == "pull_request_review_comment" {
+        return comment(state, &delivery, name).await;
+    }
     if let Err(e) = sqlx::query("UPDATE repositories SET webhook_at = now() WHERE lower(full_name) = lower($1)").bind(name).execute(&state.pool).await {
         log::warn("webhook.note_failed", "noting that a repository has a webhook failed").repository(name).reason(e).write();
     }
@@ -375,6 +394,36 @@ async fn dealt_with(state: &Arc<ReviewerState>, delivery: Delivery) {
     let outcome = looked_at(state, key).await;
     settle(state, Some(key.0), &deliveries, outcome).await;
     drop(look);
+}
+
+/// A review comment a delivery named: asked of GitHub and taken up as the
+/// poller would (`replies::named`).
+async fn comment(state: &Arc<ReviewerState>, delivery: &Delivery, name: &str) {
+    let Asks::Reply(id) = delivery.asks else { return };
+    let repository = match db::repository_named(&state.pool, name).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return settle(state, None, &[delivery.id], Outcome::NotConnected).await,
+        Err(e) => {
+            log::error("webhook.look_failed", "a repository's settings could not be read").repository(name).reason(e).write();
+            return settle(state, None, &[delivery.id], Outcome::Failed("its settings could not be read".into())).await;
+        }
+    };
+    let _slot = state.webhooks.at_once.acquire().await;
+    let outcome = match replies::named(state, &repository, id).await {
+        Ok(replies::Named::TakenUp) => Outcome::Reply,
+        Ok(replies::Named::Off) => Outcome::RepliesOff,
+        Ok(replies::Named::Nothing) => Outcome::NothingNew(Some("it is no reply to one of our comments, or it was seen before")),
+        Err(e) => {
+            log::error("webhook.look_failed", "looking at the comment a delivery named failed").repository(name).reason(&e).write();
+            Outcome::Failed(format!("{e:#}"))
+        }
+    };
+    // Its webhook works, unless this one is left to the poller.
+    let works = !matches!(outcome, Outcome::Failed(_));
+    if let Err(e) = sqlx::query("UPDATE repositories SET reply_webhook_at = CASE WHEN $2 THEN now() END WHERE id = $1").bind(repository.id).bind(works).execute(&state.pool).await {
+        log::warn("webhook.note_failed", "noting that a repository's webhook tells of comments failed").repository(name).reason(e).write();
+    }
+    settle(state, None, &[delivery.id], outcome).await;
 }
 
 /// Why a review the poller or a webhook queued does not run yet. A record
@@ -479,7 +528,7 @@ async fn settle(state: &ReviewerState, repository: Option<Uuid>, deliveries: &[U
 /// What is written of a delivery as it arrives.
 fn first_outcome(asks: Asks) -> &'static str {
     match asks {
-        Asks::Look => "waiting",
+        Asks::Look | Asks::Reply(_) => "waiting",
         Asks::Ping => "ping",
         Asks::Nothing => "ignored",
     }
@@ -518,6 +567,8 @@ async fn remove_old(state: &ReviewerState) {
 /// first poll's.
 pub async fn left_over(state: &ReviewerState) -> sqlx::Result<()> {
     let n = sqlx::query("UPDATE webhook_deliveries SET outcome = 'left_to_poll' WHERE outcome = 'waiting'").execute(&state.pool).await?.rows_affected();
+    // The poller reads every repository's comments once, too.
+    sqlx::query("UPDATE repositories SET reply_webhook_at = NULL").execute(&state.pool).await?;
     if n > 0 {
         log::info("webhook.left_over", "deliveries were not looked at before the server stopped; the first poll does").count("deliveries", n).write();
     }
@@ -740,7 +791,11 @@ mod tests {
     }
 
     async fn send(state: &Arc<ReviewerState>, id: Uuid, signature: Option<&str>, body: String) -> (u16, Value) {
-        let mut req = axum::http::Request::post("/webhooks/github").header("content-type", "application/json").header("x-github-event", "pull_request").header("x-github-delivery", id.to_string());
+        send_as(state, "pull_request", id, signature, body).await
+    }
+
+    async fn send_as(state: &Arc<ReviewerState>, event: &str, id: Uuid, signature: Option<&str>, body: String) -> (u16, Value) {
+        let mut req = axum::http::Request::post("/webhooks/github").header("content-type", "application/json").header("x-github-event", event).header("x-github-delivery", id.to_string());
         if let Some(s) = signature {
             req = req.header("x-hub-signature-256", s);
         }
@@ -1072,6 +1127,13 @@ mod tests {
             sqlx::query("ALTER TABLE webhook_deliveries_away RENAME TO webhook_deliveries").execute(&state.pool).await.unwrap();
             assert_eq!(hooks(&state).get("not_written"), Some(&1));
             assert!(polls(&state).is_empty(), "a webhook's look is no poll");
+            // A comment's delivery is counted by what came of it, never as one that waits.
+            let named = json!({"action": "created", "comment": {"id": 9, "in_reply_to_id": 5}, "pull_request": {"number": 1}, "repository": {"full_name": "o/r"}}).to_string();
+            let sent = Uuid::new_v4();
+            assert_eq!(send_as(&state, "pull_request_review_comment", sent, Some(&signed::sign(KEY, named.as_bytes())), named).await.0, 202);
+            assert_eq!(came_of(&state, sent).await.0, "replies_off");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!((hooks(&state).get("replies_off"), hooks(&state).get("waiting"), hooks(&state).values().sum::<u64>()), (Some(&1), None, 8));
         });
     }
 

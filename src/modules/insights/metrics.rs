@@ -164,11 +164,12 @@ impl Figures {
             "since_start": self.counted.as_ref().map(|c| json!({
                 "reviews": c.reviews,
                 "review_secs": c.duration_secs,
-                "reviews_cost_unknown": c.cost_unknown,
+                "cost_unknown": c.cost_unknown,
                 "models": c.used.iter().map(|(k, u)| used_json(u, k.job, k.provider)).collect::<Vec<_>>(),
                 "findings": c.findings.iter().map(|((severity, verdict), n)| json!({"severity": severity, "verdict": verdict, "count": n})).collect::<Vec<_>>(),
                 "webhook_deliveries": c.webhooks,
                 "polls": c.polls,
+                "replies": c.replies,
             })),
         })
     }
@@ -256,17 +257,17 @@ fn counted_lines(t: &mut Text, c: &Counted) {
     t.line("_sum", &[], c.duration_secs);
     t.line("_count", &[], so_far as f64);
     if !c.used.is_empty() {
-        t.counter("reviewer_model_tokens_total", "Tokens the reviews' model calls used since the server started, by job, kind of provider and direction. Counted when a review ends.");
+        t.counter("reviewer_model_tokens_total", "Tokens the reviews' and replies' model calls used since the server started, by job, kind of provider and direction. Counted when a review, or a try at a reply, ends.");
         for (k, u) in &c.used {
             for (direction, n) in [("input", u.input_tokens), ("output", u.output_tokens)] {
                 t.line("", &[("model_job", k.job), ("provider", k.provider), ("direction", direction)], n as f64);
             }
         }
-        t.counter("reviewer_model_cost_usd_total", "US dollars the reviews' model calls were billed since the server started, as far as it is known; calls on a subscription's login are not billed. Counted when a review ends.");
+        t.counter("reviewer_model_cost_usd_total", "US dollars the reviews' and replies' model calls were billed since the server started, as far as it is known; calls on a subscription's login are not billed. Counted when a review, or a try at a reply, ends.");
         for (k, u) in &c.used {
             t.line("", &[("model_job", k.job), ("provider", k.provider)], u.cost_usd);
         }
-        t.counter("reviewer_model_requests_total", "Requests the reviews made to a model since the server started, by what came of each: answered, no_answer (the provider's error), out_of_tokens, unusable, given_up. Counted when a review ends.");
+        t.counter("reviewer_model_requests_total", "Requests the reviews and replies made to a model since the server started, by what came of each: answered, no_answer (the provider's error), out_of_tokens, unusable, given_up. Counted when a review, or a try at a reply, ends.");
         for (k, u) in &c.used {
             for (outcome, n) in [("answered", u.answered), ("no_answer", u.no_answer), ("out_of_tokens", u.out_of_tokens), ("unusable", u.unusable), ("given_up", u.given_up)] {
                 t.line("", &[("model_job", k.job), ("provider", k.provider), ("outcome", outcome)], n as f64);
@@ -277,10 +278,10 @@ fn counted_lines(t: &mut Text, c: &Counted) {
             t.line("", &[("model_job", k.job), ("provider", k.provider)], u.retries as f64);
         }
     }
-    t.counter("reviewer_reviews_cost_unknown_total", "Reviews since the server started with calls whose cost is not known, so reviewer_model_cost_usd_total is the least it was.");
+    t.counter("reviewer_model_cost_unknown_total", "Reviews, and tries at a reply, since the server started with calls whose cost is not known, so reviewer_model_cost_usd_total is the least it was.");
     t.line("", &[], c.cost_unknown as f64);
     if !c.models.is_empty() {
-        t.gauge("reviewer_model_info", "The model each job of the last review was set to use (a setting, not a model's answer; empty: the agent's own default); always 1.");
+        t.gauge("reviewer_model_info", "The model each job of the last review, or the last reply, was set to use (a setting, not a model's answer; empty: the agent's own default); always 1.");
         for (k, model) in &c.models {
             let model: String = model.chars().take(MODEL_CHARS).collect();
             t.line("", &[("model_job", k.job), ("provider", k.provider), ("model", &model)], 1.0);
@@ -297,6 +298,10 @@ fn counted_lines(t: &mut Text, c: &Counted) {
     t.counter("reviewer_polls_total", "Looks for new pull requests by the poller since the server started: one for each repository in each round, by result (queued: at least one review was; paused: left out for the budget).");
     for (result, n) in &c.polls {
         t.line("", &[("result", result)], *n as f64);
+    }
+    t.counter("reviewer_replies_total", "Replies on GitHub to the reviewer's comments dealt with since the server started, by what came of each, once: answered, withdrawn (answered, and the finding withdrawn), nothing (nothing to say), skipped (not one to answer), failed, dropped (a person dropped the draft). A draft waiting for a person is counted when it is sent or dropped.");
+    for (outcome, n) in &c.replies {
+        t.line("", &[("outcome", outcome)], *n as f64);
     }
 }
 
@@ -446,7 +451,7 @@ mod tests {
         let (_, f) = full("m");
         let text = f.prometheus();
         let families = read(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        for name in ["build_info", "queue_reviews", "queue_running_limit", "queue_oldest_wait_seconds", "reviews_finished_total", "review_duration_seconds", "model_tokens_total", "model_cost_usd_total", "model_requests_total", "findings_total", "webhook_deliveries_total", "polls_total", "github_rate_limit_remaining", "subscription_used_ratio", "automatic_reviews_held"] {
+        for name in ["build_info", "queue_reviews", "queue_running_limit", "queue_oldest_wait_seconds", "reviews_finished_total", "review_duration_seconds", "model_tokens_total", "model_cost_usd_total", "model_requests_total", "findings_total", "webhook_deliveries_total", "polls_total", "replies_total", "model_cost_unknown_total", "github_rate_limit_remaining", "subscription_used_ratio", "automatic_reviews_held"] {
             assert!(families.contains_key(&format!("reviewer_{name}")), "{name}\n{text}");
         }
         let of = |family: &str, label: &str, value: &str| families[&format!("reviewer_{family}")].1.iter().find(|s| s.1.get(label).is_some_and(|v| v == value)).map(|s| s.2);

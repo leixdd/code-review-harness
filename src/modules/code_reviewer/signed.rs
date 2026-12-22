@@ -3,8 +3,9 @@
 //! from a body whose signature is right. No request, no table, no clock.
 //!
 //! A payload is only ever a hint: which event, which repository, which pull
-//! request. Everything a review depends on is asked of GitHub again, so
-//! nothing here reads a title, a branch, a commit or an author.
+//! request, which comment answers another. Everything a review or an answer
+//! depends on is asked of GitHub again, so nothing here reads a title, a
+//! branch, a commit, a comment's text or an author.
 
 use anyhow::{bail, Result};
 use axum::http::HeaderMap;
@@ -120,6 +121,8 @@ fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 pub enum Asks {
     /// To look at the pull request it names now.
     Look,
+    /// To look at the review comment with this id, written in a thread.
+    Reply(i64),
     /// Nothing: GitHub trying the address out.
     Ping,
     /// Nothing: an event or an action no review depends on.
@@ -132,9 +135,9 @@ pub struct Delivery {
     pub id: Uuid,
     pub event: String,
     pub action: Option<String>,
-    /// `owner/name`, checked; always there with `Look`.
+    /// `owner/name`, checked; always there with `Look` and `Reply`.
     pub repository: Option<String>,
-    /// Always there with `Look`.
+    /// Always there with `Look` and `Reply`.
     pub number: Option<i32>,
     pub asks: Asks,
 }
@@ -158,6 +161,26 @@ struct PullRequestEvent {
 }
 
 #[derive(Deserialize)]
+struct ReviewCommentEvent {
+    action: String,
+    repository: Named,
+    pull_request: Numbered,
+    comment: Comment,
+}
+
+#[derive(Deserialize)]
+struct Numbered {
+    number: i64,
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    id: i64,
+    /// There when it was written in a thread.
+    in_reply_to_id: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
 struct Changes {
     /// There when the branch the pull request merges into was changed.
     base: Option<IgnoredAny>,
@@ -173,6 +196,14 @@ fn word(s: &str) -> Option<String> {
     (!s.is_empty() && s.len() <= 60 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then(|| s.to_string())
 }
 
+fn number(n: i64) -> Option<i32> {
+    i32::try_from(n).ok().filter(|n| *n > 0)
+}
+
+const NO_REPOSITORY: &str = "The payload's repository is not owner/name.";
+const NO_NUMBER: &str = "The payload's pull request number is not one.";
+const NO_ACTION: &str = "The payload's action is not one.";
+
 /// A delivery whose signature is right, read. An error is a sentence for
 /// GitHub's own list of deliveries, where whoever sets the webhook up sees it.
 pub fn read(headers: &HeaderMap, body: &[u8]) -> Result<Delivery, &'static str> {
@@ -183,6 +214,17 @@ pub fn read(headers: &HeaderMap, body: &[u8]) -> Result<Delivery, &'static str> 
         return Err("Set this webhook's content type to application/json.");
     }
     let mut delivery = Delivery { id, event, action: None, repository: None, number: None, asks: Asks::Nothing };
+    if delivery.event == "pull_request_review_comment" {
+        let e: ReviewCommentEvent = serde_json::from_slice(body).map_err(|_| "The payload is not a pull_request_review_comment event.")?;
+        delivery.repository = Some(repository(&e.repository.full_name).ok_or(NO_REPOSITORY)?);
+        delivery.number = Some(number(e.pull_request.number).ok_or(NO_NUMBER)?);
+        let action = word(&e.action).ok_or(NO_ACTION)?;
+        if action == "created" && e.comment.in_reply_to_id.is_some() && e.comment.id > 0 {
+            delivery.asks = Asks::Reply(e.comment.id);
+        }
+        delivery.action = Some(action);
+        return Ok(delivery);
+    }
     if delivery.event != "pull_request" {
         match serde_json::from_slice::<AnyEvent>(body) {
             Ok(e) => delivery.repository = e.repository.and_then(|r| repository(&r.full_name)),
@@ -196,9 +238,9 @@ pub fn read(headers: &HeaderMap, body: &[u8]) -> Result<Delivery, &'static str> 
         return Ok(delivery);
     }
     let e: PullRequestEvent = serde_json::from_slice(body).map_err(|_| "The payload is not a pull_request event.")?;
-    delivery.repository = Some(repository(&e.repository.full_name).ok_or("The payload's repository is not owner/name.")?);
-    delivery.number = Some(i32::try_from(e.number).ok().filter(|n| *n > 0).ok_or("The payload's pull request number is not one.")?);
-    let action = word(&e.action).ok_or("The payload's action is not one.")?;
+    delivery.repository = Some(repository(&e.repository.full_name).ok_or(NO_REPOSITORY)?);
+    delivery.number = Some(number(e.number).ok_or(NO_NUMBER)?);
+    let action = word(&e.action).ok_or(NO_ACTION)?;
     let look = match action.as_str() {
         "opened" | "reopened" | "synchronize" | "ready_for_review" => true,
         "edited" => e.changes.is_some_and(|c| c.base.is_some()),
@@ -371,5 +413,17 @@ mod tests {
             assert!(read(&h(ID, name, "application/json"), b"{}").is_err(), "{name}");
         }
         assert!(read(&h(ID, "ping", "application/json"), b"zen=x").is_err());
+    }
+
+    #[test]
+    fn a_comment_event_names_a_reply_and_nothing_it_says_is_used() {
+        let body = |action: &str, comment: serde_json::Value| json!({"action": action, "comment": comment, "pull_request": {"number": 12}, "repository": {"full_name": "ann/shop"}});
+        let reply = json!({"id": 77, "in_reply_to_id": 5, "body": "BODY"});
+        let d = event("pull_request_review_comment", body("created", reply.clone())).unwrap();
+        assert_eq!((d.asks, d.number, d.repository.as_deref()), (Asks::Reply(77), Some(12), Some("ann/shop")));
+        for (action, comment) in [("edited", reply.clone()), ("deleted", reply), ("created", json!({"id": 77})), ("created", json!({"id": 77, "in_reply_to_id": null}))] {
+            assert_eq!(event("pull_request_review_comment", body(action, comment)).unwrap().asks, Asks::Nothing, "{action}");
+        }
+        assert!(event("pull_request_review_comment", body("created", json!({"in_reply_to_id": 5}))).map_or(true, |d| d.asks == Asks::Nothing));
     }
 }

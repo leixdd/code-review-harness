@@ -207,6 +207,12 @@ pub struct Group {
     /// (decisions 0034 and 0035): they are in `findings`
     /// and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
     pub held_back: HeldBackCounts,
+    /// Findings the model withdrew after a reply (decision 0043), apart
+    /// from people's marks: never in `feedback`.
+    pub withdrawn: u32,
+    /// Of `withdrawn`, those a person also dismissed: in both counts, so
+    /// whoever adds the two takes these off once.
+    pub withdrawn_dismissed: u32,
     /// What the reviews were billed, summed over the `cost_known` reviews
     /// whose cost is known.
     pub cost_usd: Option<f64>,
@@ -327,6 +333,7 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
     for &(i, k) in findings {
         let (r, f) = (&records[i], &records[i].findings[k]);
         g.findings += 1;
+        g.withdrawn += u32::from(f.withdrawn);
         match f.verdict.as_deref() {
             Some("confirmed") => g.verdicts.confirmed += 1,
             Some("unsure") => g.verdicts.unsure += 1,
@@ -368,6 +375,7 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
             if o.outcome == Outcome::Dismissed && known.marks.get(&key) == Some(&Mark::Wrong) {
                 g.outcomes.dismissed_marked_wrong += 1;
             }
+            g.withdrawn_dismissed += u32::from(o.outcome == Outcome::Dismissed && f.withdrawn);
             if let Some(c) = f.verdict.as_deref().and_then(|v| VERDICTS.iter().find(|x| **x == v)).and_then(|v| g.outcomes_by_verdict.get_mut(v)) {
                 c.add(o.outcome);
             }
@@ -529,7 +537,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: &str, tool: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None }
+        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None, withdrawn: false }
     }
 
     #[test]
@@ -708,6 +716,24 @@ mod tests {
         assert_eq!((got.dismissed, got.dismissed_marked_wrong, got.still_there, got.known), (3, 1, 1, 4));
         assert_eq!(d.totals.outcomes_by_verdict["confirmed"].dismissed, 3);
         assert_eq!(d.totals.feedback.wrong, 3);
+    }
+
+    /// One the model withdrew stays the one finding it is: in `withdrawn`
+    /// beside the outcome it has, and the overlap with the dismissed is said.
+    #[test]
+    fn a_withdrawn_finding_stands_beside_the_dismissed_and_is_counted_once() {
+        use super::super::outcomes::{FindingOutcome, Outcome};
+        let mut all = ["f-1", "f-2", "f-3"].map(|id| finding(id, "major", "review-changes", Some("confirmed"))).to_vec();
+        (all[0].withdrawn, all[1].withdrawn) = (true, true);
+        let records = vec![rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), None, None, all)];
+        let o = |id: &str, outcome| ((Uuid::from_u128(1), id.to_string()), FindingOutcome { finding_id: id.into(), outcome, why: String::new(), told_by: None, dismissed: None, held_back: false, first: None });
+        // Withdrawn and dismissed; withdrawn only; dismissed only.
+        let with: Outcomes = [o("f-1", Outcome::Dismissed), o("f-2", Outcome::StillThere), o("f-3", Outcome::Dismissed)].into_iter().collect();
+        let d = dashboard(&records, Facts { feedback: &[], reactions: &[], outcomes: &with }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let g = &d.totals;
+        assert_eq!((g.findings, g.withdrawn, g.outcomes.dismissed, g.withdrawn_dismissed), (3, 2, 2, 1));
+        assert_eq!((g.outcomes.still_there, g.outcomes.known, g.outcomes.unknown, g.feedback.wrong), (1, 3, 0, 0));
+        assert_eq!((d.by["severity"][0].withdrawn, d.by["severity"][0].withdrawn_dismissed), (2, 1));
     }
 
     #[test]

@@ -248,7 +248,7 @@ mod tests {
             since: "1111111aaa".into(),
             head: "2222222bbb".into(),
             whole: None,
-            already_reported: vec![SameAs { finding_id: "f-2".into(), review_id: "r1".into(), earlier_id: "f-5".into() }],
+            already_reported: vec![SameAs { finding_id: "f-2".into(), review_id: "r1".into(), earlier_id: "f-5".into(), lines_changed: false }],
             lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-9", Severity::Critical, Verdict::Confirmed) }],
             earlier: 4,
             ..FollowUp::default()

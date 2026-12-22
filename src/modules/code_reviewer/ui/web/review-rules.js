@@ -10,7 +10,7 @@ import { field } from "./parts.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
-const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), one_click_fixes: r.one_click_fixes !== false });
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), one_click_fixes: r.one_click_fixes !== false, answer_replies: Boolean(r.answer_replies) });
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));
@@ -60,6 +60,7 @@ export function rulesCard(id, first, saved) {
   const bots = h("input", { id: "rules-bots", type: "checkbox", "aria-describedby": "rules-bots-help" });
   const summary = h("input", { id: "rules-summary", type: "checkbox", "aria-describedby": "rules-summary-help" });
   const fixes = h("input", { id: "rules-fixes", type: "checkbox", "aria-describedby": "rules-fixes-help" });
+  const replies = h("input", { id: "rules-replies", type: "checkbox", "aria-describedby": "rules-replies-help" });
   const severity = h("select", { id: "rules-severity", "aria-describedby": "rules-severity-help" },
     h("option", { value: "" }, "Post every finding"),
     // "Info" is the least: the same as every finding.
@@ -83,6 +84,7 @@ export function rulesCard(id, first, saved) {
     fail_check_at: check_at.value || null,
     summary: summary.checked,
     one_click_fixes: fixes.checked,
+    answer_replies: replies.checked,
   });
   // A check stricter than what is posted fails for findings the author
   // does not see on the pull request.
@@ -111,6 +113,7 @@ export function rulesCard(id, first, saved) {
     bots.checked = server.skip_bots;
     summary.checked = Boolean(server.summary);
     fixes.checked = server.one_click_fixes !== false;
+    replies.checked = Boolean(server.answer_replies);
     severity.value = minimum(server) || "";
     check_at.value = server.fail_check_at || "";
     elsewhere.hidden = true;
@@ -182,6 +185,9 @@ export function rulesCard(id, first, saved) {
       h("p", { class: "help", id: "rules-severity-help" }, "Findings below this stay in the review and are held back from the pull request. Secrets and known vulnerabilities are always posted."),
       check(fixes, "Offer one-click fixes", "A small, exact fix of a confirmed finding is posted as a block the author commits with one click; every other fix stays in words. Never in files that decide what runs, who may approve or what is installed. Read one before you commit it: a model wrote it."),
       check(summary, "Add a summary of the change", "A few sentences on what the pull request does and a line per file, at the top of the review and folded in its post. One more model call per review; it changes no finding. A follow-up summarises only its new commits, and none under 10 changed lines. Its model is chosen on the Settings page.")),
+    h("fieldset", { class: "plain" },
+      h("legend", { class: "rules-legend" }, "Replies"),
+      check(replies, "Answer replies to review comments", "When one of the people of the repository (its owner, a member of the organisation, a collaborator), or the pull request's author, replies to a comment posted from here, a model reads the reply with the code and answers in the thread, or withdraws the finding when the code or the thread shows that it does not hold. One model call per reply, at most three answers in a thread. Replies written before this is switched on are not answered. With automatic posting off, an answer waits as a draft on the review's page. A withdrawn finding still counts for the merge check until an admin confirms it there.")),
     h("fieldset", { class: "plain" },
       h("legend", { class: "rules-legend" }, "Merge check"),
       h("div", { class: "rules-severity" }, field("rules-check", "Set a status on the reviewed commit", check_at)),
