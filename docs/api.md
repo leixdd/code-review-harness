@@ -125,7 +125,7 @@ Removes it with its sessions and tokens. 204. The audit log keeps its name. **40
 
 Role: admin.
 
-Who did what, when, to what, newest first. Filters: `who` (a name, or `automatic`), `action` (one of `actions`), `about` (part of the target), `before` (an entry's id), `limit` (50, at most 200).
+Who did what, when, to what, newest first. Filters: `who` (a name, or `automatic`), `action` (one of `actions`), `about` (part of the target or the detail), `before` (an entry's id), `limit` (50, at most 200).
 
 ```json
 {"entries": [{"id": 812, "at": "2026-12-22T05:49:10Z", "actor": "ada", "how": "session", "token": null, "action": "review.posted",
