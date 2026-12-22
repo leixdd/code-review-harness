@@ -144,7 +144,7 @@ export function askAgain() {
     });
     document.body.append(dialog);
     dialog.showModal();
-    [...f.querySelectorAll("input")].find((input) => !input.value).focus();
+    [...f.querySelectorAll("input")].find((input) => !input.value)?.focus();
   });
   return asking;
 }

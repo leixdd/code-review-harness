@@ -231,9 +231,9 @@ pub async fn remember_device(pool: &PgPool, hash: &[u8], account: Uuid) -> sqlx:
 }
 
 /// The browser's cookie changes from `old` to `new`: the accounts it was
-/// known to know it still.
+/// known to know it still, and the old one is known no more.
 pub async fn device_renewed(pool: &PgPool, old: &[u8], new: &[u8]) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO account_devices (hash, account_id, last_used_at) SELECT $2, account_id, last_used_at FROM account_devices WHERE hash = $1 ON CONFLICT DO NOTHING").bind(old).bind(new).execute(pool).await.map(|_| ())
+    sqlx::query("UPDATE account_devices SET hash = $2 WHERE hash = $1").bind(old).bind(new).execute(pool).await.map(|_| ())
 }
 
 // ---------- The audit log ----------

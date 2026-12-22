@@ -332,7 +332,9 @@ mod tests {
         let long = Duration::from_secs(60);
         let open = ended_within(&state, Some(caller.clone()), look, long);
         tokio::pin!(open);
-        state.ended.send(Uuid::from_u128(2)).unwrap_or_default();
+        // It listens from its first poll on.
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut open).await.is_err());
+        state.ended.send(Uuid::from_u128(2)).unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(300), &mut open).await.is_err(), "another's ending closes nothing");
         state.ended.send(caller.id).unwrap();
         tokio::time::timeout(Duration::from_secs(5), open).await.expect("closed at once");

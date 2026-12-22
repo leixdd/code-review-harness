@@ -40,10 +40,18 @@ async function putBack(browser) {
     return method === "GET" ? r.json() : null;
   };
   await signIn(ctx, base);
-  for (const t of (await api("GET", "/account/tokens")).tokens) if (t.name === TOKEN) await api("DELETE", `/account/tokens/${t.id}`);
-  for (const a of (await api("GET", "/accounts")).accounts) if (a.name === DEMO) await api("DELETE", `/accounts/${a.id}`);
-  await api("DELETE", "/session");
+  // Each step is tried whatever became of the one before.
+  const failed = [];
+  const attempt = (step) => step().catch((e) => failed.push(e.message));
+  await attempt(async () => {
+    for (const t of (await api("GET", "/account/tokens")).tokens) if (t.name === TOKEN) await api("DELETE", `/account/tokens/${t.id}`);
+  });
+  await attempt(async () => {
+    for (const a of (await api("GET", "/accounts")).accounts) if (a.name === DEMO) await api("DELETE", `/accounts/${a.id}`);
+  });
+  await attempt(() => api("DELETE", "/session"));
   await ctx.close();
+  if (failed.length) throw new Error(failed.join("; "));
 }
 async function record(browser) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light", recordVideo: { dir: out, size: { width: 1280, height: 800 } } });
