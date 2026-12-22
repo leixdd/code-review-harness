@@ -66,8 +66,11 @@ pipeline/jobs 3      # a model choice per job: provider, model, effort, base URL
 
 # 4. What the modules stand on: the API's error answer and JSON extractor
 # (src/server/http.rs); what a module says about itself (src/server/module.rs);
-# the in-process event bus a module publishes to (src/server/events.rs).
+# the in-process event bus a module publishes to (src/server/events.rs);
+# the roles, who a request comes from and what a route needs
+# (src/server/access.rs).
 server/http 4
+server/access 4
 server/module 4
 server/events 4
 
@@ -81,6 +84,7 @@ modules/code_reviewer 5  # reviews: the queue, the workers, the API, the page
 modules/insights 5       # how the reviewer is doing: records added up, feedback, metrics
 modules/costs 5          # what reviews cost, the monthly budget, the auto-review pause
 modules/guidelines 5     # the review guidelines kept on the server: overrides, a repository's own, a preview
+modules/accounts 5       # accounts, sessions, API tokens, the sign-in throttle, the audit log
 
 # Module-to-module imports allowed: none.
 
@@ -90,5 +94,7 @@ modules/guidelines 5     # the review guidelines kept on the server: overrides, 
 # event bus over a WebSocket at /api/events (server/live).
 server 6
 server/live 6
+server/guard 6           # around every /api route: who asks, and whether they may
+server/sign_in_tests 6   # tests only: every route against every role, and the attacks
 server/pages 6
 server/migrate 6

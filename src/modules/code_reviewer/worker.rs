@@ -191,7 +191,13 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 // either. One window is left, and accepted: a removal after
                 // this read and before GitHub answers; that review is posted.
                 (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
-                    Ok(Ok(())) => Some(post_now(state, &done.review, pull).await),
+                    Ok(Ok(())) => {
+                        let posted = post_now(state, &done.review, pull).await;
+                        if let Ok(url) = &posted {
+                            (state.automatic)("review.posted", format!("review {id}"), url.clone()).await;
+                        }
+                        Some(posted)
+                    }
                     Ok(Err(why)) => Some(Err(why.to_string())),
                     Err(e) => {
                         eprintln!("review {id}: reading its repository before posting failed: {e}");

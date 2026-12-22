@@ -31,6 +31,8 @@ pub struct DefaultView {
     /// Whether the text a review is told differs from the file's.
     pub differs: bool,
     pub updated_at: Option<DateTime<Utc>>,
+    /// Who stored it; `null`: not recorded.
+    pub updated_by: Option<String>,
     /// The fingerprint of the text a review is told now (as recorded in a
     /// review's `guidelines.texts`), and of the file's.
     pub fingerprint: String,
@@ -49,6 +51,7 @@ pub fn default_view(d: &DefaultFile, built_in: &str, stored: Option<&Stored>) ->
         overridden: sent.is_some(),
         differs: in_force != built_in,
         updated_at: stored.map(|s| s.updated_at),
+        updated_by: stored.and_then(|s| s.updated_by.clone()),
         fingerprint: text_fingerprint(&in_force),
         built_in_fingerprint: text_fingerprint(built_in),
         limit_chars: MAX_CHARS,
@@ -78,6 +81,8 @@ pub struct RepositoryView {
     pub text: Option<String>,
     pub stored: bool,
     pub updated_at: Option<DateTime<Utc>>,
+    /// Who stored it; `null`: not recorded.
+    pub updated_by: Option<String>,
     pub fingerprint: Option<String>,
     pub limit_chars: usize,
 }
@@ -89,6 +94,7 @@ pub fn repository_view(repository: &str, connected: Option<bool>, stored: Option
         text: stored.map(|s| s.text.clone()),
         stored: stored.is_some(),
         updated_at: stored.map(|s| s.updated_at),
+        updated_by: stored.and_then(|s| s.updated_by.clone()),
         fingerprint: stored.and_then(|s| as_sent(None, &s.text)).map(|t| text_fingerprint(&t)),
         limit_chars: MAX_CHARS,
     }
@@ -123,7 +129,7 @@ mod tests {
     use crate::config::guidelines::default_file;
 
     fn stored(text: &str) -> Stored {
-        Stored { key: "react".into(), text: text.into(), updated_at: Utc::now() }
+        Stored { key: "react".into(), text: text.into(), updated_at: Utc::now(), updated_by: None }
     }
 
     #[test]

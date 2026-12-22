@@ -1,0 +1,709 @@
+//! The sign-in, seen from outside: every registered route against every
+//! role, and the attacks the guard and the accounts module must stop
+//! (decision 0036), through the same `router` the server runs. Those with
+//! accounts need `REVIEWER_TEST_DATABASE_URL`; each uses a schema of its own
+//! there, emptied first.
+
+use super::access::{Need, Role, Route};
+use super::*;
+use crate::pipeline;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tower::ServiceExt;
+
+/// Every module on, over a database that is not there: enough to route.
+fn everything(door: Door) -> Parts {
+    let pool = PgPoolOptions::new().acquire_timeout(Duration::from_millis(50)).connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+    let events = events::Events::new();
+    let dir = std::env::temp_dir();
+    let config = pipeline::tests_config();
+    let reviewer = code_reviewer::ReviewerState {
+        pool: pool.clone(),
+        config: config.clone(),
+        repos_dir: dir.clone(),
+        diffs_dir: dir.clone(),
+        queued: Default::default(),
+        github_source: None,
+        posting: Default::default(),
+        events: events.clone(),
+        eval_dir: dir.clone(),
+        calibrating: Default::default(),
+        auto_gate: None,
+        auto_paused: Default::default(),
+        automatic: Arc::new(|_, _, _| Box::pin(async {})),
+    };
+    Parts {
+        enabled: Enabled::parse(DEFAULT_MODULES).unwrap(),
+        events: events.clone(),
+        code_reviewer: Some(Arc::new(reviewer)),
+        insights: Some(insights::start(pool.clone(), events.clone(), None, None)),
+        costs: Some(costs::start(pool.clone(), events.clone(), None)),
+        guidelines: Some(guidelines::start(pool.clone(), events, config, None)),
+        accounts: Some(accounts::state(pool, false)),
+        door,
+        front: Front::default(),
+        web_dir: None,
+        modules_dir: dir,
+    }
+}
+
+/// Every method of every path a router has, read from its `Debug` (axum
+/// has no list): `PathRouter { routes: {RouteId(n): MethodRouter(...)},
+/// node: Node { paths: {RouteId(n): "/path"} } }`.
+fn registered(router: &Router) -> BTreeSet<(String, String)> {
+    let text = format!("{router:?}");
+    let text = &text[text.find("path_router: ").expect("axum's Debug changed: read its routes another way")..];
+    // The fallback's own router comes after it.
+    let text = &text[..text.find("fallback_router: ").or_else(|| text.find("default_fallback: ")).unwrap_or(text.len())];
+    let mut paths = std::collections::HashMap::new();
+    let listed = &text[text.find("paths: {").expect("no paths")..];
+    let mut rest = listed;
+    while let Some(at) = rest.find("RouteId(") {
+        rest = &rest[at + 8..];
+        let id = rest[..rest.find(')').unwrap()].to_string();
+        let from = rest.find('"').unwrap() + 1;
+        let to = from + rest[from..].find('"').unwrap();
+        paths.insert(id, rest[from..to].to_string());
+        rest = &rest[to..];
+    }
+    let mut found = BTreeSet::new();
+    for part in text[..text.find("paths: {").unwrap()].split("RouteId(").skip(1) {
+        let id = &part[..part.find(')').unwrap()];
+        let Some(path) = paths.get(id) else { continue };
+        for method in ["get", "head", "delete", "options", "patch", "post", "put", "trace", "connect"] {
+            let set = [format!(" {method}: Route"), format!(" {method}: BoxedHandler")];
+            if set.iter().any(|s| part.contains(s.as_str())) {
+                found.insert((method.to_uppercase(), path.clone()));
+            }
+        }
+    }
+    found
+}
+
+fn at(path: &str) -> String {
+    path.replace("{id}", "00000000-0000-0000-0000-000000000001").replace("{number}", "1").replace("{finding}", "f-1").replace("{key}", "k").replace("{name}", "react").replace("{owner}", "o")
+}
+
+#[tokio::test]
+async fn every_registered_route_is_declared_and_every_declared_one_registered() {
+    let parts = everything(Door::As(None));
+    let declared: BTreeSet<(String, String)> = declared(&parts.enabled).map(|r| (r.method.to_string(), format!("/api{}", r.path))).collect();
+    let mut routes = registered(&api(parts));
+    // Not a route: the 404 of `/api/` itself.
+    routes.retain(|(_, path)| path != "/api/");
+    assert!(routes.len() > 50, "the routes were not read from axum: {routes:?}");
+    assert_eq!(routes.difference(&declared).collect::<Vec<_>>(), Vec::<&(String, String)>::new(), "registered and not declared in Module.routes");
+    assert_eq!(declared.difference(&routes).collect::<Vec<_>>(), Vec::<&(String, String)>::new(), "declared and not registered");
+}
+
+#[test]
+fn only_signing_in_and_the_health_check_are_open_and_every_write_is_logged_or_says_why() {
+    let all: Vec<Route> = declared(&Enabled::parse(DEFAULT_MODULES).unwrap()).collect();
+    let open: Vec<_> = all.iter().filter(|r| r.need == Need::Open).map(|r| (r.method, r.path)).collect();
+    assert_eq!(open, [("GET", "/health"), ("GET", "/session"), ("POST", "/session")]);
+    let mut seen = BTreeSet::new();
+    let mut actions: BTreeSet<&str> = ["sign_in.done", "sign_in.failed"].into();
+    for r in &all {
+        assert!(seen.insert((r.method, r.path)), "{} {} is declared twice", r.method, r.path);
+        // A viewer only reads, except what is their own.
+        if r.need == Need::Role(Role::Viewer) && r.method != "GET" {
+            assert!(r.path.starts_with("/account/") || r.path == "/session", "{} {}", r.method, r.path);
+        }
+        match r.log {
+            Log::As(action) => {
+                assert_ne!(r.method, "GET");
+                actions.insert(action);
+            }
+            Log::No(why) => assert!(!why.is_empty()),
+        }
+    }
+    // What the audit page offers to filter by is what is written.
+    assert_eq!(accounts::model::ACTIONS.iter().copied().collect::<BTreeSet<_>>(), actions);
+}
+
+/// Every route as each role and as nobody, through the guard, with the
+/// handlers replaced by a 299 so nothing runs.
+#[tokio::test]
+async fn every_route_answers_only_the_roles_it_declares() {
+    async fn reached(_: axum::extract::Request, _: middleware::Next) -> Response {
+        Response::builder().status(299).body(Body::empty()).unwrap()
+    }
+    for who in [None, Some(Role::Viewer), Some(Role::Reviewer), Some(Role::Admin)] {
+        let parts = everything(Door::As(who));
+        let all: Vec<Route> = declared(&parts.enabled).collect();
+        let guard = Guard::new(parts.door.clone(), Front::default(), all.clone());
+        let app = api(parts).layer(middleware::from_fn(reached)).layer(middleware::from_fn_with_state(guard, guard::check));
+        for r in all {
+            for method in [r.method, "HEAD"].into_iter().filter(|m| *m != "HEAD" || r.method == "GET") {
+                let req = Request::builder().method(method).uri(format!("/api{}", at(r.path))).body(Body::empty()).unwrap();
+                let got = app.clone().oneshot(req).await.unwrap().status().as_u16();
+                let want = match (r.need, who) {
+                    (Need::Open, _) => 299,
+                    (Need::Role(_), None) => 401,
+                    (Need::Role(needs), Some(role)) if role >= needs => 299,
+                    _ => 403,
+                };
+                assert_eq!(got, want, "{method} {} as {who:?}", r.path);
+            }
+        }
+    }
+}
+
+/// The same refusals through the router the server runs, not a copy of how
+/// it is put together.
+#[tokio::test]
+async fn the_servers_own_router_refuses_whoever_may_not() {
+    for who in [None, Some(Role::Viewer), Some(Role::Reviewer)] {
+        let app = router(everything(Door::As(who)));
+        for r in declared(&Enabled::parse(DEFAULT_MODULES).unwrap()) {
+            let Need::Role(needs) = r.need else { continue };
+            if who.is_some_and(|w| w >= needs) {
+                continue;
+            }
+            let req = Request::builder().method(r.method).uri(format!("/api{}", at(r.path))).body(Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status().as_u16(), if who.is_none() { 401 } else { 403 }, "{} {} as {who:?}", r.method, r.path);
+            assert_eq!(res.headers()["cache-control"], "no-store");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_route_nobody_declared_is_refused_even_to_an_admin() {
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler = {
+        let ran = ran.clone();
+        move || async move { ran.store(true, std::sync::atomic::Ordering::Relaxed) }
+    };
+    let guard = Guard::new(Door::As(Some(Role::Admin)), Front::default(), [Route::get("/known", Role::Viewer)]);
+    let app = Router::new()
+        .nest("/api", Router::new().route("/forgotten", get(handler.clone())).route("/known", get(|| async {}).post(handler)))
+        .layer(middleware::from_fn_with_state(guard, guard::check));
+    let status = |method: Method, path: &'static str| {
+        let app = app.clone();
+        async move { app.oneshot(Request::builder().method(method).uri(path).body(Body::empty()).unwrap()).await.unwrap().status().as_u16() }
+    };
+    assert_eq!(status(Method::GET, "/api/known").await, 200);
+    assert_eq!(status(Method::GET, "/api/forgotten").await, 403);
+    // A method the module registered and did not declare.
+    assert_eq!(status(Method::POST, "/api/known").await, 405);
+    assert!(!ran.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn nobody_learns_which_routes_exist_and_no_page_shows_the_app_in_a_frame() {
+    let app = router(everything(Door::As(None)));
+    for path in ["/api/nothing", "/api/", "/api/reviews/x/y/z"] {
+        let res = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!((&res.headers()["x-frame-options"], &res.headers()["content-security-policy"]), (&HeaderValue::from_static("DENY"), &HeaderValue::from_static("frame-ancestors 'none'")));
+    }
+    let res = app.oneshot(Request::get("/api/health").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// A database that cannot be read lets nobody in.
+#[tokio::test]
+async fn when_the_accounts_cannot_be_read_nothing_is_answered() {
+    let mut parts = everything(Door::As(None));
+    parts.door = Door::Accounts(parts.accounts.clone().unwrap());
+    let res = router(parts).oneshot(Request::get("/api/reviews").header("host", "127.0.0.1").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+// ---------- With accounts, on a real database ----------
+
+const PASSWORD: &str = "made up for tests";
+
+/// A server with every table, its accounts in a schema of its own.
+struct Server {
+    app: Router,
+    accounts: Arc<accounts::AccountsState>,
+    pool: sqlx::PgPool,
+}
+
+struct Answer {
+    status: u16,
+    body: Value,
+    /// The cookies set, as a browser would send them back.
+    cookies: Vec<String>,
+    headers: axum::http::HeaderMap,
+}
+
+impl Answer {
+    fn session(&self) -> String {
+        self.cookies.iter().find(|c| c.contains("reviewer_session=")).cloned().unwrap_or_default()
+    }
+    fn device(&self) -> String {
+        self.cookies.iter().find(|c| c.contains("reviewer_device=")).cloned().unwrap_or_default()
+    }
+}
+
+impl Server {
+    async fn new(schema: &'static str, front: Front) -> Option<Server> {
+        let pool = accounts::pool_in(schema).await?;
+        sqlx::query("TRUNCATE accounts, account_sessions, account_tokens, account_devices, sign_in_throttle, audit_log").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE audit_settings SET keep_days = NULL").execute(&pool).await.unwrap();
+        // The rest of the server in the same schema, so a route can be used for real.
+        migrate::run(&pool, MODULES.as_slice()).await.unwrap();
+        let secure = front.public_url.as_ref().is_some_and(|p| p.https);
+        let state = accounts::state(pool.clone(), secure);
+        let events = events::Events::new();
+        let mut parts = everything(Door::Accounts(state.clone()));
+        parts.costs = Some(costs::start(pool.clone(), events.clone(), None));
+        parts.guidelines = Some(guidelines::start(pool.clone(), events, pipeline::tests_config(), None));
+        parts.accounts = Some(state.clone());
+        parts.front = front;
+        Some(Server { app: router(parts), accounts: state, pool })
+    }
+
+    async fn with_everyone(schema: &'static str) -> Option<Server> {
+        let s = Server::new(schema, Front::default()).await?;
+        for (name, role) in [("ada", Role::Admin), ("rex", Role::Reviewer), ("vic", Role::Viewer)] {
+            accounts::command::add_for_tests(&s.pool, name, role, PASSWORD).await;
+        }
+        Some(s)
+    }
+
+    async fn call(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Answer {
+        self.call_from("198.51.100.1", method, path, headers, body).await
+    }
+
+    async fn call_from(&self, ip: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Answer {
+        let mut req = Request::builder().method(method).uri(path);
+        if !headers.iter().any(|(k, _)| *k == "host") {
+            req = req.header("host", "127.0.0.1:8088");
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let mut req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(ip.parse().unwrap(), 5000)));
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (res.status().as_u16(), res.headers().clone());
+        let cookies = headers.get_all("set-cookie").iter().map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string()).collect();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 22).await.unwrap();
+        Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), cookies, headers }
+    }
+
+    async fn sign_in(&self, name: &str) -> String {
+        let a = self.call("POST", "/api/session", &[], Some(json!({"name": name, "password": PASSWORD}))).await;
+        assert_eq!(a.status, 200, "{}", a.body);
+        a.session()
+    }
+
+    async fn token(&self, name: &str) -> String {
+        let cookie = self.sign_in(name).await;
+        let a = self.call("POST", "/api/account/tokens", &[("cookie", &cookie)], Some(json!({"name": "script"}))).await;
+        assert_eq!(a.status, 201, "{}", a.body);
+        format!("Bearer {}", a.body["token"].as_str().unwrap())
+    }
+
+    async fn audit(&self) -> Vec<(String, Option<String>, String, String, String)> {
+        sqlx::query_as("SELECT how, actor_name, action, target, detail FROM audit_log ORDER BY id").fetch_all(&self.pool).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn each_role_by_cookie_and_by_token_does_what_it_may() {
+    let Some(s) = Server::with_everyone("si_roles").await else { return };
+    // Nobody.
+    let a = s.call("GET", "/api/costs/budget", &[], None).await;
+    assert_eq!((a.status, a.body["error"].as_str(), a.headers["www-authenticate"].to_str().unwrap()), (401, Some("Sign in first."), "Bearer"));
+    let a = s.call("GET", "/api/session", &[], None).await;
+    assert_eq!((a.status, a.body["sign_in"].as_bool(), a.body["account"].is_null(), a.body["role"].is_null()), (200, Some(true), true, true));
+    for (name, budget, list) in [("vic", 403, 403), ("rex", 403, 403), ("ada", 200, 200)] {
+        let (cookie, token) = (s.sign_in(name).await, s.token(name).await);
+        for by in [("cookie", cookie.as_str()), ("authorization", token.as_str())] {
+            assert_eq!(s.call("GET", "/api/costs/budget", &[by], None).await.status, 200, "{name}");
+            let a = s.call("PUT", "/api/costs/budget", &[by], Some(json!({"budget_usd": 50}))).await;
+            assert_eq!(a.status, budget, "{name} {}", a.body);
+            if budget == 403 {
+                assert!(a.body["error"].as_str().unwrap().starts_with(&format!("This needs an admin: {name} is a")), "{}", a.body);
+            }
+            assert_eq!(s.call("GET", "/api/accounts", &[by], None).await.status, list, "{name}");
+            assert_eq!(s.call("GET", "/api/session", &[by], None).await.body["account"]["name"], name);
+        }
+    }
+    // Who did it is kept, by session and by token, with the token's name.
+    let log = s.audit().await;
+    let budget: Vec<_> = log.iter().filter(|e| e.2 == "budget.changed").map(|e| (e.0.as_str(), e.1.as_deref(), e.3.as_str(), e.4.as_str())).collect();
+    let detail = "$50.00, warn at 80%, warn";
+    assert_eq!(budget, [("session", Some("ada"), "monthly budget", detail), ("token", Some("ada"), "monthly budget", detail)]);
+}
+
+#[tokio::test]
+async fn an_unknown_name_and_a_wrong_password_get_the_same_answer() {
+    let Some(s) = Server::with_everyone("si_same").await else { return };
+    let cookie = s.sign_in("ada").await;
+    let id = s.call("GET", "/api/accounts", &[("cookie", &cookie)], None).await.body["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "vic").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(s.call("PUT", &format!("/api/accounts/{id}"), &[("cookie", &cookie)], Some(json!({"enabled": false}))).await.status, 200);
+    let mut answers = Vec::new();
+    for (name, password) in [("ada", "wrong wrong wrong"), ("nobody", "wrong wrong wrong"), ("no body/../", "wrong wrong wrong"), ("vic", PASSWORD), ("ada", &"x".repeat(500))] {
+        let a = s.call("POST", "/api/session", &[], Some(json!({"name": name, "password": password}))).await;
+        assert!(a.cookies.is_empty());
+        answers.push((a.status, a.body.to_string()));
+    }
+    assert_eq!(answers[0].0, 401);
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    // What was typed is nowhere: people type a password in the name's field.
+    let log = s.audit().await;
+    let failed: Vec<_> = log.iter().filter(|e| e.2 == "sign_in.failed").map(|e| (e.1.clone(), e.3.as_str())).collect();
+    assert_eq!(failed, [(None, "ada"), (None, "a name that is no account's"), (None, "a name that is no account's"), (None, "vic"), (None, "ada")]);
+    assert!(!format!("{log:?}").contains("wrong wrong") && !format!("{log:?}").contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn guessing_is_slowed_survives_a_restart_and_does_not_lock_the_owner_out() {
+    let Some(s) = Server::with_everyone("si_throttle").await else { return };
+    let home = s.call_from("203.0.113.5", "POST", "/api/session", &[], Some(json!({"name": "ada", "password": PASSWORD}))).await;
+    let (session, device) = (home.session(), home.device());
+    let bad = json!({"name": "ada", "password": "wrong wrong wrong"});
+    let mut last = 0;
+    for n in 0..7 {
+        // From many addresses: the name is counted by itself.
+        let a = s.call_from(&format!("198.51.100.{n}"), "POST", "/api/session", &[], Some(bad.clone())).await;
+        last = a.status;
+        if last == 429 {
+            assert!(a.headers["retry-after"].to_str().unwrap().parse::<i64>().unwrap() > 0);
+            break;
+        }
+    }
+    assert_eq!(last, 429);
+    // The right password from a stranger's browser waits too, else it would tell.
+    let right = json!({"name": "ada", "password": PASSWORD});
+    assert_eq!(s.call_from("192.0.2.9", "POST", "/api/session", &[], Some(right.clone())).await.status, 429);
+    // A restart (a new state on the same database) forgets nothing.
+    let mut parts = everything(Door::As(None));
+    let state = accounts::state(s.pool.clone(), false);
+    (parts.door, parts.accounts) = (Door::Accounts(state.clone()), Some(state.clone()));
+    let again = Server { app: router(parts), accounts: state, pool: s.pool.clone() };
+    assert_eq!(again.call_from("192.0.2.9", "POST", "/api/session", &[], Some(right.clone())).await.status, 429);
+    // The owner's open session goes on, and their browser still signs in.
+    assert_eq!(s.call("GET", "/api/account", &[("cookie", &session)], None).await.status, 200);
+    assert_eq!(s.call_from("192.0.2.9", "POST", "/api/session", &[("cookie", &device)], Some(right.clone())).await.status, 200);
+    // One address against many names is slowed as well.
+    let mut waits = 0;
+    for n in 0..25 {
+        let a = s.call_from("192.0.2.77", "POST", "/api/session", &[], Some(json!({"name": format!("someone{n}"), "password": "wrong wrong wrong"}))).await;
+        waits += usize::from(a.status == 429);
+    }
+    assert_eq!(waits, 5);
+    // Others' addresses are free, and a device's own guesses are counted.
+    assert_eq!(s.call_from("192.0.2.78", "POST", "/api/session", &[], Some(json!({"name": "rex", "password": PASSWORD}))).await.status, 200);
+    let mut from_device = 0;
+    for _ in 0..12 {
+        from_device = s.call_from("192.0.2.79", "POST", "/api/session", &[("cookie", &device)], Some(bad.clone())).await.status;
+    }
+    assert_eq!(from_device, 429);
+}
+
+#[tokio::test]
+async fn another_sites_page_can_neither_write_nor_sign_anyone_in() {
+    let Some(s) = Server::with_everyone("si_cross").await else { return };
+    let (cookie, token) = (s.sign_in("ada").await, s.token("ada").await);
+    let put = Some(json!({"budget_usd": 5}));
+    let ours = [("cookie", cookie.as_str()), ("origin", "http://127.0.0.1:8088"), ("sec-fetch-site", "same-origin")];
+    assert_eq!(s.call("PUT", "/api/costs/budget", &ours, put.clone()).await.status, 200);
+    for theirs in [
+        &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")][..],
+        &[("origin", "https://evil.example")],
+        &[("sec-fetch-site", "cross-site")],
+        &[("sec-fetch-site", "same-site"), ("origin", "http://127.0.0.1:3000")],
+        &[("origin", "null")],
+    ] {
+        let mut with = vec![("cookie", cookie.as_str())];
+        with.extend_from_slice(theirs);
+        assert_eq!(s.call("PUT", "/api/costs/budget", &with, put.clone()).await.status, 403, "{theirs:?}");
+        assert_eq!(s.call("DELETE", "/api/session", &with, None).await.status, 403);
+        // Signing someone in as somebody else is an attack too.
+        assert_eq!(s.call("POST", "/api/session", theirs, Some(json!({"name": "ada", "password": PASSWORD}))).await.status, 403);
+        // A token is no cookie: a page elsewhere that has one was given it.
+        let mut with = vec![("authorization", token.as_str())];
+        with.extend_from_slice(theirs);
+        assert_eq!(s.call("PUT", "/api/costs/budget", &with, put.clone()).await.status, 200);
+    }
+    // A wrong token never falls back to a good cookie.
+    for wrong in ["Bearer rvw_0000", "Basic YWRhOng=", "Bearer"] {
+        assert_eq!(s.call("GET", "/api/account", &[("cookie", &cookie), ("authorization", wrong)], None).await.status, 401, "{wrong}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_id_is_new_at_sign_in_hashed_in_the_table_and_its_cookie_is_closed() {
+    let Some(s) = Server::with_everyone("si_fixation").await else { return };
+    // One an attacker planted never becomes a session.
+    let planted = format!("reviewer_session={}", "ab".repeat(32));
+    let a = s.call("POST", "/api/session", &[("cookie", &planted)], Some(json!({"name": "ada", "password": PASSWORD}))).await;
+    let first = a.session();
+    assert_ne!(first, planted);
+    assert_eq!(s.call("GET", "/api/account", &[("cookie", &planted)], None).await.status, 401);
+    let set = a.headers.get_all("set-cookie").iter().find(|c| c.to_str().unwrap().contains("session")).unwrap().to_str().unwrap().to_string();
+    assert!(set.contains("; HttpOnly; SameSite=Strict") && !set.contains("Secure"), "{set}");
+    // Signing in again ends the session the browser came with.
+    let second = s.call("POST", "/api/session", &[("cookie", &first)], Some(json!({"name": "ada", "password": PASSWORD}))).await.session();
+    assert_ne!(first, second);
+    assert_eq!(s.call("GET", "/api/account", &[("cookie", &first)], None).await.status, 401);
+    let id = second.split_once('=').unwrap().1;
+    let (stored,): (Vec<u8>,) = sqlx::query_as("SELECT hash FROM account_sessions").fetch_one(&s.pool).await.unwrap();
+    assert_eq!(stored.len(), 32);
+    assert!(!stored.iter().map(|b| format!("{b:02x}")).collect::<String>().contains(id));
+    // Limits: idle, then absolute.
+    for (sql, back) in [("last_used_at = now() - interval '73 hours'", "last_used_at = now()"), ("expires_at = now() - interval '1 second'", "expires_at = now() + interval '1 day'")] {
+        for (set, want) in [(sql, 401), (back, 200)] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE account_sessions SET {set}"))).execute(&s.pool).await.unwrap();
+            assert_eq!(s.call("GET", "/api/account", &[("cookie", &second)], None).await.status, want, "{set}");
+        }
+    }
+    // Used, it slides.
+    sqlx::query("UPDATE account_sessions SET last_used_at = now() - interval '70 hours'").execute(&s.pool).await.unwrap();
+    s.call("GET", "/api/account", &[("cookie", &second)], None).await;
+    let (fresh,): (bool,) = sqlx::query_as("SELECT last_used_at > now() - interval '1 minute' FROM account_sessions").fetch_one(&s.pool).await.unwrap();
+    assert!(fresh);
+    // Reached over https: Secure, and only the name browsers hold to it.
+    let https = Front { public_url: Some(guard::PublicUrl::parse("https://reviews.example.com").unwrap()), behind_proxy: true };
+    let t = Server::new("si_https", https).await.unwrap();
+    accounts::command::add_for_tests(&t.pool, "ada", Role::Admin, PASSWORD).await;
+    let a = t.call("POST", "/api/session", &[("origin", "https://reviews.example.com"), ("x-forwarded-for", "9.9.9.9, 203.0.113.7")], Some(json!({"name": "ada", "password": PASSWORD}))).await;
+    assert_eq!(a.status, 200);
+    for c in a.headers.get_all("set-cookie") {
+        assert!(c.to_str().unwrap().starts_with("__Host-") && c.to_str().unwrap().ends_with("; Secure"), "{c:?}");
+    }
+    // The proxy's word for the address counts, as configured; the caller's own does not.
+    let (address,): (String,) = sqlx::query_as("SELECT address FROM audit_log WHERE action = 'sign_in.done'").fetch_one(&t.pool).await.unwrap();
+    assert_eq!(address, "203.0.113.7");
+}
+
+#[tokio::test]
+async fn a_new_password_or_disabling_ends_everything_at_once() {
+    let Some(s) = Server::with_everyone("si_ends").await else { return };
+    let (one, two, token) = (s.sign_in("rex").await, s.sign_in("rex").await, s.token("rex").await);
+    let good = |by: (&'static str, String)| {
+        let s = &s;
+        async move { s.call("GET", "/api/account", &[(by.0, &by.1)], None).await.status == 200 }
+    };
+    let change = |current: &str, new: &str| Some(json!({"current": current, "new": new}));
+    let c = [("cookie", one.as_str())];
+    assert_eq!(s.call("PUT", "/api/account/password", &c, change("wrong wrong wrong", "another made up one")).await.status, 400);
+    assert_eq!(s.call("PUT", "/api/account/password", &c, change(PASSWORD, "short")).await.status, 400);
+    assert!(good(("cookie", two.clone())).await && good(("authorization", token.clone())).await);
+    let a = s.call("PUT", "/api/account/password", &c, change(PASSWORD, "another made up one")).await;
+    assert_eq!(a.status, 204);
+    for by in [("cookie", one.clone()), ("cookie", two), ("authorization", token)] {
+        assert!(!good(by).await);
+    }
+    // Who changed it goes on, with a new id.
+    assert!(!a.session().is_empty() && a.session() != one);
+    assert!(good(("cookie", a.session())).await);
+    // An admin disables the account: that one ends too, and it cannot sign in.
+    let ada = s.sign_in("ada").await;
+    let accounts = s.call("GET", "/api/accounts", &[("cookie", &ada)], None).await.body;
+    let id = |name: &str| accounts["accounts"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    let rex = format!("/api/accounts/{}", id("rex"));
+    assert_eq!(s.call("PUT", &rex, &[("cookie", &ada)], Some(json!({"enabled": false}))).await.status, 200);
+    assert!(!good(("cookie", a.session())).await);
+    // Enabled again, the old sign-ins stay ended.
+    assert_eq!(s.call("PUT", &rex, &[("cookie", &ada)], Some(json!({"enabled": true}))).await.status, 200);
+    assert!(!good(("cookie", a.session())).await);
+    // A role taken away counts on the next request.
+    let vic = format!("/api/accounts/{}", id("vic"));
+    s.call("PUT", &vic, &[("cookie", &ada)], Some(json!({"role": "admin"}))).await;
+    let v = s.sign_in("vic").await;
+    assert_eq!(s.call("GET", "/api/audit", &[("cookie", &v)], None).await.status, 200);
+    s.call("PUT", &vic, &[("cookie", &ada)], Some(json!({"role": "viewer"}))).await;
+    assert_eq!(s.call("GET", "/api/audit", &[("cookie", &v)], None).await.status, 403);
+    // Sign out everywhere ends the sessions and leaves the tokens.
+    let (x, y, t) = (s.sign_in("ada").await, s.sign_in("ada").await, s.token("ada").await);
+    assert_eq!(s.call("DELETE", "/api/account/sessions", &[("cookie", &x)], None).await.status, 204);
+    assert!(!good(("cookie", x)).await && !good(("cookie", y)).await && good(("authorization", t)).await);
+}
+
+#[tokio::test]
+async fn tokens_are_shown_once_end_and_cannot_make_more() {
+    let Some(s) = Server::with_everyone("si_tokens").await else { return };
+    let cookie = s.sign_in("rex").await;
+    let c = [("cookie", cookie.as_str())];
+    let made = s.call("POST", "/api/account/tokens", &c, Some(json!({"name": "ci", "expires_in_days": 7}))).await;
+    let (token, id) = (made.body["token"].as_str().unwrap().to_string(), made.body["id"].as_str().unwrap().to_string());
+    assert!(token.starts_with("rvw_") && token.len() == 68);
+    let listed = s.call("GET", "/api/account/tokens", &c, None).await.body.to_string();
+    assert!(listed.contains("\"ci\"") && !listed.contains(&token[4..]), "{listed}");
+    let bearer = format!("Bearer {token}");
+    let t = [("authorization", bearer.as_str())];
+    assert_eq!(s.call("GET", "/api/account", &t, None).await.status, 200);
+    assert_eq!(s.call("POST", "/api/account/tokens", &t, Some(json!({"name": "more"}))).await.status, 403);
+    sqlx::query("UPDATE account_tokens SET expires_at = now() - interval '1 second'").execute(&s.pool).await.unwrap();
+    assert_eq!(s.call("GET", "/api/account", &t, None).await.status, 401);
+    sqlx::query("UPDATE account_tokens SET expires_at = NULL").execute(&s.pool).await.unwrap();
+    assert_eq!(s.call("GET", "/api/account", &t, None).await.status, 200);
+    // Another person's token is not there to be revoked.
+    let vic = s.sign_in("vic").await;
+    assert_eq!(s.call("DELETE", &format!("/api/account/tokens/{id}"), &[("cookie", &vic)], None).await.status, 404);
+    assert_eq!(s.call("DELETE", &format!("/api/account/tokens/{id}"), &c, None).await.status, 204);
+    assert_eq!(s.call("GET", "/api/account", &t, None).await.status, 401);
+    assert!(!format!("{:?}", s.audit().await).contains(&token[4..]));
+}
+
+#[tokio::test]
+async fn the_last_enabled_admin_stays_even_when_two_go_at_once() {
+    let Some(s) = Server::with_everyone("si_last").await else { return };
+    let cookie = s.sign_in("ada").await;
+    let c = [("cookie", cookie.as_str())];
+    let list = s.call("GET", "/api/accounts", &c, None).await.body;
+    let id = |name: &str| format!("/api/accounts/{}", list["accounts"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap()["id"].as_str().unwrap());
+    let (ada, rex) = (id("ada"), id("rex"));
+    for body in [json!({"role": "viewer"}), json!({"enabled": false})] {
+        let a = s.call("PUT", &ada, &c, Some(body)).await;
+        assert_eq!(a.status, 409, "{}", a.body);
+    }
+    assert_eq!(s.call("DELETE", &ada, &c, None).await.status, 409);
+    for _ in 0..5 {
+        assert_eq!(s.call("PUT", &rex, &c, Some(json!({"role": "admin"}))).await.status, 200);
+        let (a, b) = tokio::join!(s.call("PUT", &ada, &c, Some(json!({"role": "viewer"}))), s.call("PUT", &rex, &c, Some(json!({"role": "viewer"}))));
+        let mut got = [a.status, b.status];
+        got.sort();
+        assert!(got == [200, 409] || got == [200, 403], "{got:?}");
+        sqlx::query("UPDATE accounts SET role = 'admin' WHERE name = 'ada'").execute(&s.pool).await.unwrap();
+    }
+    // An own password is changed only with the current one.
+    assert_eq!(s.call("PUT", &ada, &c, Some(json!({"password": "another made up one"}))).await.status, 400);
+    // Added, named twice, removed.
+    let new = json!({"name": "New.One", "role": "viewer", "password": "another made up one"});
+    let a = s.call("POST", "/api/accounts", &c, Some(new.clone())).await;
+    assert_eq!(a.status, 201);
+    assert!(!a.body.to_string().contains("argon2") && !a.body.to_string().contains("another made"));
+    assert_eq!(s.call("POST", "/api/accounts", &c, Some(json!({"name": "new.one", "role": "admin", "password": "another made up one"}))).await.status, 409);
+    assert_eq!(s.call("DELETE", &format!("/api/accounts/{}", a.body["id"].as_str().unwrap()), &c, None).await.status, 204);
+}
+
+#[tokio::test]
+async fn without_an_account_only_this_machine_is_answered_and_none_is_made_over_http() {
+    let Some(s) = Server::new("si_open", Front::default()).await else { return };
+    let put = Some(json!({"budget_usd": 9}));
+    assert_eq!(s.call("PUT", "/api/costs/budget", &[], put.clone()).await.status, 200);
+    let me = s.call("GET", "/api/session", &[], None).await.body;
+    assert_eq!((me["sign_in"].as_bool(), me["role"].as_str()), (Some(false), Some("admin")));
+    // DNS rebinding: the page's own name is in Host, reads included.
+    for (host, origin) in [("evil.example:8088", "http://evil.example:8088"), ("192.168.1.4:8088", "http://192.168.1.4:8088")] {
+        assert_eq!(s.call("GET", "/api/costs/budget", &[("host", host), ("origin", origin), ("sec-fetch-site", "same-origin")], None).await.status, 403);
+    }
+    // A page elsewhere that posts to 127.0.0.1, and a proxy in front.
+    assert_eq!(s.call("PUT", "/api/costs/budget", &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")], put.clone()).await.status, 403);
+    assert_eq!(s.call("GET", "/api/costs/budget", &[("x-forwarded-for", "198.51.100.9")], None).await.status, 403);
+    // The first admin is not made here.
+    for path in ["/api/accounts", "/api/session"] {
+        let a = s.call("POST", path, &[], Some(json!({"name": "eve", "role": "admin", "password": PASSWORD}))).await;
+        assert_eq!(a.status, 409, "{path}");
+        assert!(a.body["error"].as_str().unwrap().contains("reviewer-server account add <name> --role admin"), "{}", a.body);
+    }
+    assert!(!accounts::sign_in_needed(&s.accounts).await.unwrap());
+    // Recorded with no name, as there is none.
+    assert_eq!(s.audit().await.iter().map(|e| (e.0.as_str(), e.1.clone(), e.2.as_str())).collect::<Vec<_>>(), [("open", None, "budget.changed")]);
+    // Made by the command while it runs: from the next request on, sign in.
+    accounts::command::add_for_tests(&s.pool, "ada", Role::Admin, PASSWORD).await;
+    assert_eq!(s.call("GET", "/api/costs/budget", &[], None).await.status, 401);
+}
+
+#[tokio::test]
+async fn the_audit_log_says_who_did_what_filters_and_forgets_only_as_told() {
+    let Some(s) = Server::with_everyone("si_audit").await else { return };
+    let cookie = s.sign_in("ada").await;
+    let c = [("cookie", cookie.as_str())];
+    let text = "- A guideline whose words must not be in the log.";
+    let a = s.call("PUT", "/api/guidelines/defaults/react", &c, Some(json!({"text": text}))).await;
+    assert_eq!((a.status, a.body["updated_by"].as_str()), (200, Some("ada")));
+    assert_eq!(s.call("DELETE", "/api/guidelines/defaults/react", &c, None).await.status, 200);
+    // Nothing to remove, a refusal, a mistake: nothing happened, no entry.
+    s.call("DELETE", "/api/guidelines/defaults/react", &c, None).await;
+    s.call("PUT", "/api/costs/budget", &c, Some(json!({"budget_usd": -4}))).await;
+    automatic(s.accounts.clone())("review.posted", "review 1".into(), "https://example.com/pull/1".into()).await;
+    let log = s.audit().await;
+    assert!(!format!("{log:?}").contains("must not be in the log"));
+    let seen: Vec<_> = log.iter().map(|e| (e.0.as_str(), e.1.as_deref(), e.2.as_str(), e.3.as_str())).collect();
+    assert_eq!(
+        seen,
+        [
+            ("command", None, "account.added", "ada"),
+            ("command", None, "account.added", "rex"),
+            ("command", None, "account.added", "vic"),
+            ("sign_in", Some("ada"), "sign_in.done", "ada"),
+            ("session", Some("ada"), "guidelines.changed", "default react"),
+            ("session", Some("ada"), "guidelines.removed", "default react"),
+            ("automatic", None, "review.posted", "review 1"),
+        ]
+    );
+    let get = |q: &'static str| {
+        let (s, c) = (&s, &c);
+        async move { s.call("GET", &format!("/api/audit{q}"), c.as_slice(), None).await }
+    };
+    let n = |a: &Answer| a.body["entries"].as_array().unwrap().len();
+    assert_eq!(n(&get("?who=ADA").await), 3);
+    assert_eq!(n(&get("?who=automatic").await), 1);
+    assert_eq!(n(&get("?action=account.added&about=re").await), 1);
+    // Paging: older than the last one seen.
+    let first = get("?limit=4").await;
+    assert_eq!((n(&first), first.body["next"].is_i64()), (4, true));
+    let rest = s.call("GET", &format!("/api/audit?limit=4&before={}", first.body["next"]), &c, None).await;
+    assert_eq!((n(&rest), rest.body["next"].is_null()), (3, true));
+    assert_eq!(get("?limit=x").await.status, 400);
+    // No route changes an entry; the retention removes the old ones only when set.
+    for m in ["PUT", "DELETE", "POST", "PATCH"] {
+        assert_eq!(s.call(m, "/api/audit", &c, None).await.status, 405, "{m}");
+    }
+    sqlx::query("UPDATE audit_log SET at = now() - interval '40 days' WHERE action = 'account.added'").execute(&s.pool).await.unwrap();
+    assert_eq!(get("/retention").await.body, json!({"keep_days": null}));
+    let a = s.call("PUT", "/api/audit/retention", &c, Some(json!({"keep_days": 30}))).await;
+    assert_eq!((a.status, a.body["removed"].as_i64()), (200, Some(3)));
+    let log = s.audit().await;
+    assert_eq!((log.len(), log.last().unwrap().2.as_str(), log.last().unwrap().4.as_str()), (5, "audit.retention_changed", "keep 30 days; 3 older entries removed"));
+}
+
+#[tokio::test]
+async fn the_websocket_checks_the_sign_in_and_the_page_and_ends_with_the_session() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error, Message as Ws};
+    let Some(s) = Server::with_everyone("si_ws").await else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = s.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let open = |headers: Vec<(&'static str, String)>| async move {
+        let mut req = format!("ws://{addr}/api/events").into_client_request().unwrap();
+        for (k, v) in headers {
+            req.headers_mut().insert(k, v.parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(req).await.map(|(ws, _)| ws)
+    };
+    let refused = |r: Result<_, Error>| match r {
+        Err(Error::Http(res)) => res.status().as_u16(),
+        Err(e) => panic!("{e}"),
+        Ok(_) => 0,
+    };
+    let ours = format!("http://{addr}");
+    let cookie = s.sign_in("vic").await;
+    assert_eq!(refused(open(vec![("origin", ours.clone())]).await), 401);
+    assert_eq!(refused(open(vec![("origin", "https://evil.example".into()), ("cookie", cookie.clone())]).await), 403);
+    let token = s.token("rex").await;
+    let mut by_cookie = open(vec![("origin", ours.clone()), ("cookie", cookie.clone())]).await.unwrap();
+    let mut by_token = open(vec![("authorization", token)]).await.unwrap();
+    for ws in [&mut by_cookie, &mut by_token] {
+        assert!(matches!(ws.next().await, Some(Ok(Ws::Text(_)))));
+    }
+    // Signing out closes that person's, at once and as "signed out".
+    assert_eq!(s.call("DELETE", "/api/session", &[("cookie", &cookie)], None).await.status, 204);
+    let closed = tokio::time::timeout(Duration::from_secs(2), by_cookie.next()).await.expect("closed in time");
+    assert!(matches!(&closed, Some(Ok(Ws::Close(Some(f)))) if u16::from(f.code) == 4401), "{closed:?}");
+    assert!(tokio::time::timeout(Duration::from_millis(300), by_token.next()).await.is_err(), "another person's stays open");
+    // Disabled behind this process's back (the command): noticed within seconds.
+    sqlx::query("UPDATE accounts SET enabled = false WHERE name = 'rex'").execute(&s.pool).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(8), by_token.next()).await.expect("closed in time");
+    assert!(matches!(closed, Some(Ok(Ws::Close(_)))), "{closed:?}");
+}

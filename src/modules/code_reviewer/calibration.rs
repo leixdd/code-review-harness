@@ -9,6 +9,7 @@
 use super::model::{self, NewLabel, NewLines};
 use super::{db, notify, ReviewerState};
 use crate::pipeline::{self, evaluate, CheckLines, Checker, Config, LinesSource};
+use crate::server::access::Note;
 use crate::server::http::{ApiError, ApiJson};
 use crate::shared::types::CalibrationPoint;
 use crate::tools::score_review::EvalReport;
@@ -129,7 +130,7 @@ fn not_the_decision_model(config: &Config) -> Option<ApiError> {
 
 /// `POST /api/calibration/runs`: queues a run of the evaluation set on the
 /// server's own models and starts it off the request; one at a time.
-pub async fn start_run(State(state): AppState) -> Result<(StatusCode, Json<Value>), ApiError> {
+pub async fn start_run(State(state): AppState, note: Note) -> Result<(StatusCode, Json<Value>), ApiError> {
     let config = config_now(&state, true).await?;
     if let Some(e) = not_the_decision_model(&config) {
         return Err(e);
@@ -170,6 +171,7 @@ pub async fn start_run(State(state): AppState) -> Result<(StatusCode, Json<Value
         }
     };
     state.events.publish("calibration.changed", notify::calibration(Some(id), Some("queued"), "run"));
+    note.target(format!("calibration run {id}"));
     tokio::spawn(run(state.clone(), id, config, active));
     let mut answer = run_json(&row);
     answer["notice"] = json!(COST_NOTICE);
@@ -274,7 +276,7 @@ async fn run(state: Arc<ReviewerState>, id: Uuid, config: Config, _active: Activ
 /// as a run of the current decision model (source `import`). A run stored
 /// before points were recorded is scored again with the server's
 /// evaluation set to make them (no model).
-pub async fn import(State(state): AppState, ApiJson(report): ApiJson<EvalReport>) -> Result<(StatusCode, Json<Value>), ApiError> {
+pub async fn import(State(state): AppState, note: Note, ApiJson(report): ApiJson<EvalReport>) -> Result<(StatusCode, Json<Value>), ApiError> {
     let now = config_now(&state, false).await?;
     if let Some(e) = not_the_decision_model(&now) {
         return Err(e);
@@ -305,6 +307,7 @@ pub async fn import(State(state): AppState, ApiJson(report): ApiJson<EvalReport>
     .await?
     .ok_or_else(|| ApiError::internal("storing the run", "the insert was refused"))?;
     state.events.publish("calibration.changed", notify::calibration(Some(id), Some("done"), "run"));
+    note.target(format!("calibration run {id}"));
     let mut answer = run_json(&row);
     answer["calibration"] = calibration_of(&row);
     Ok((StatusCode::CREATED, Json(answer)))
@@ -312,31 +315,39 @@ pub async fn import(State(state): AppState, ApiJson(report): ApiJson<EvalReport>
 
 /// `PUT /api/calibration/lines`: stores the lines as the current decision
 /// model's profile; reviews started from now on use them.
-pub async fn put_lines(State(state): AppState, ApiJson(new): ApiJson<NewLines>) -> Result<Json<Value>, ApiError> {
+pub async fn put_lines(State(state): AppState, note: Note, ApiJson(new): ApiJson<NewLines>) -> Result<Json<Value>, ApiError> {
     let (confirm, reject) = model::check_lines(&new).map_err(ApiError::bad_request)?;
     let now = config_now(&state, false).await?;
     db::set_decision_profile(&state.pool, &now.classifier.model, confirm, reject).await?;
+    note.target(&now.classifier.model);
+    note.detail(format!("confirm at {confirm}, reject below {reject}"));
+    note.happened();
     state.events.publish("calibration.changed", notify::calibration(None, None, "lines"));
     calibration_json_with(&state, &now).await.map(Json)
 }
 
 /// `DELETE /api/calibration/lines`: back to the instruction file's lines.
-pub async fn delete_lines(State(state): AppState) -> Result<Json<Value>, ApiError> {
+pub async fn delete_lines(State(state): AppState, note: Note) -> Result<Json<Value>, ApiError> {
     let now = config_now(&state, false).await?;
     db::delete_decision_profile(&state.pool, &now.classifier.model).await?;
+    note.target(&now.classifier.model);
+    note.happened();
     state.events.publish("calibration.changed", notify::calibration(None, None, "lines"));
     calibration_json_with(&state, &now).await.map(Json)
 }
 
 /// `PUT /api/calibration/runs/{id}/points/{key}`: a person labels a point
 /// of a finished run; the answer is the run's calibration worked out again.
-pub async fn label_point(State(state): AppState, Path((id, key)): Path<(String, String)>, ApiJson(new): ApiJson<NewLabel>) -> Result<Json<Value>, ApiError> {
+pub async fn label_point(State(state): AppState, note: Note, Path((id, key)): Path<(String, String)>, ApiJson(new): ApiJson<NewLabel>) -> Result<Json<Value>, ApiError> {
     let id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("calibration run"))?;
     let label = model::check_label(&new).map_err(ApiError::bad_request)?;
     match db::relabel_point(&state.pool, id, &key, label, model::calibration_summary).await? {
         None => Err(ApiError::not_found("finished calibration run")),
         Some(None) => Err(ApiError::not_found("point")),
         Some(Some(_)) => {
+            note.target(format!("calibration run {id}"));
+            note.detail(format!("point {key}"));
+            note.happened();
             state.events.publish("calibration.changed", notify::calibration(Some(id), Some("done"), "labels"));
             let row = db::calibration_run(&state.pool, id).await?.ok_or_else(|| ApiError::not_found("calibration run"))?;
             Ok(Json(calibration_of(&row)))

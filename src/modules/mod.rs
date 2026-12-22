@@ -5,3 +5,4 @@ pub mod code_reviewer;
 pub mod insights;
 pub mod costs;
 pub mod guidelines;
+pub mod accounts;

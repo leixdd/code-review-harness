@@ -56,6 +56,8 @@ pub struct Feedback {
     pub finding_id: String,
     pub mark: Mark,
     pub marked_at: DateTime<Utc>,
+    /// Who marked it; `null`: not recorded (no sign-in then).
+    pub marked_by: Option<String>,
 }
 
 /// A finding id as a review gives them: `f-` and a number.
@@ -540,7 +542,7 @@ mod tests {
     }
 
     fn marked(n: u128, f: &str, m: Mark) -> Feedback {
-        Feedback { review_id: Uuid::from_u128(n), finding_id: f.into(), mark: m, marked_at: t("2026-12-20T00:00:00Z") }
+        Feedback { review_id: Uuid::from_u128(n), finding_id: f.into(), mark: m, marked_at: t("2026-12-20T00:00:00Z"), marked_by: None }
     }
 
     #[test]

@@ -2,13 +2,15 @@
 //! On connect a `hello` frame, then every event as one JSON text frame
 //! (`{"kind","data","at"}`), a ping every 25 s, and a `resync` frame when
 //! this listener fell behind and missed events. What the client sends is
-//! ignored, apart from closing. A plain GET without the upgrade is a 426 in
+//! ignored, apart from closing. The socket is closed (4401) as soon as the
+//! sign-in it was opened with has ended. A plain GET without the upgrade is a 426 in
 //! the API's error shape.
 
+use super::access::Until;
 use super::events::{Event, Events, Received};
 use super::http::ApiError;
-use axum::extract::ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::ws::{rejection::WebSocketUpgradeRejection, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -24,13 +26,13 @@ pub fn router(events: Events) -> Router {
     Router::new().route("/events", get(upgrade)).with_state(events)
 }
 
-async fn upgrade(State(events): State<Events>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
+async fn upgrade(State(events): State<Events>, until: Option<Extension<Until>>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
     match ws {
         Ok(ws) => {
             // Subscribed before the upgrade, so nothing published from the
             // answer on is missed.
             let sub = events.subscribe();
-            ws.on_upgrade(move |socket| session(socket, sub)).into_response()
+            ws.on_upgrade(move |socket| session(socket, sub, until.map(|Extension(u)| u))).into_response()
         }
         Err(e) => ApiError::new(StatusCode::UPGRADE_REQUIRED, format!("This is a WebSocket: connect with an upgrade request ({}).", e.body_text())).into_response(),
     }
@@ -40,7 +42,18 @@ async fn send(socket: &mut WebSocket, event: &Event) -> bool {
     socket.send(Message::Text(event.to_json().into())).await.is_ok()
 }
 
-async fn session(mut socket: WebSocket, mut sub: super::events::Subscription) {
+/// The close code when the sign-in has ended (4000-4999 are an
+/// application's own; 401 is HTTP's "sign in").
+const SIGNED_OUT: u16 = 4401;
+
+async fn session(mut socket: WebSocket, mut sub: super::events::Subscription, until: Option<Until>) {
+    let ended = async move {
+        match until {
+            Some(Until(ended)) => ended().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(ended);
     let hello = Event::new("hello", serde_json::json!({ "server_time": chrono::Utc::now() }));
     if !send(&mut socket, &hello).await {
         return;
@@ -49,6 +62,12 @@ async fn session(mut socket: WebSocket, mut sub: super::events::Subscription) {
     ping.tick().await;
     loop {
         tokio::select! {
+            // First, so nothing more is sent once the sign-in has ended.
+            biased;
+            _ = &mut ended => {
+                let _ = socket.send(Message::Close(Some(CloseFrame { code: SIGNED_OUT, reason: "signed out".into() }))).await;
+                return;
+            }
             received = sub.next() => {
                 let sent = match received {
                     Received::Event(e) => send(&mut socket, &e).await,
