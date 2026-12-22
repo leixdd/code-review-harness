@@ -45,6 +45,6 @@ From the brief: `POST /api/webhooks/github` is the only write open without sign-
 
 ## More Information
 
-The signature check is tested with GitHub's published example ("Validating webhook deliveries"). Run against stand-ins only: no delivery of GitHub's own has been received. The routes are in [api.md](../api.md#code-reviewer-webhooks), setting it up in [deploying.md](../deploying.md#webhooks).
+The signature check is tested with GitHub's published example ("Validating webhook deliveries"). Run against stand-ins only: no delivery of GitHub's own has been received. The nginx and Caddy examples of deploying.md were run as written (nginx 1.24, Caddy 2.6; only ports and certificates changed). The routes are in [api.md](../api.md#code-reviewer-webhooks), setting it up in [deploying.md](../deploying.md#webhooks).
 
 To revisit: a GitHub App would bring its own webhook for all repositories; several server processes would need the waiting deliveries and the one-look lock in Postgres (B-25).

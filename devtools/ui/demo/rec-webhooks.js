@@ -41,6 +41,7 @@ const CURSOR = () => {
     const click = async (loc) => {
       await loc.scrollIntoViewIfNeeded();
       const b = await loc.boundingBox();
+      if (!b) throw new Error(`not visible, so not clicked: ${loc}`);
       await p.mouse.move(b.x + Math.min(b.width / 2, 60), b.y + b.height / 2, { steps: 15 });
       await pause(350);
       await loc.click();

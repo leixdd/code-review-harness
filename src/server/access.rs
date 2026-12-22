@@ -135,9 +135,11 @@ impl Route {
     pub const fn delete(path: &'static str, role: Role, log: Log) -> Route {
         Route { method: "DELETE", path, need: Need::Role(role), log }
     }
-    /// For a program that signs its requests (`Need::Signed`).
-    pub const fn signed(path: &'static str, log: Log) -> Route {
-        Route { method: "POST", path, need: Need::Signed, log }
+    /// For a program that signs its requests (`Need::Signed`). Never in the
+    /// audit log, which says what people did; `why` says where to look
+    /// instead. The guard writes nothing for it, so no action can be named.
+    pub const fn signed(path: &'static str, why: &'static str) -> Route {
+        Route { method: "POST", path, need: Need::Signed, log: Log::No(why) }
     }
     /// Reachable by anyone, signed in or not.
     pub const fn open(method: &'static str, path: &'static str, log: Log) -> Route {

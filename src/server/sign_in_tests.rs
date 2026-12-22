@@ -123,6 +123,8 @@ fn only_signing_in_and_the_health_check_are_open_and_every_write_is_logged_or_sa
     // The one write nobody signs in for, but signs.
     let signed: Vec<_> = all.iter().filter(|r| r.need == Need::Signed).map(|r| (r.method, r.path)).collect();
     assert_eq!(signed, [("POST", "/webhooks/github")]);
+    // The guard writes no entry for it, so none may be promised.
+    assert!(all.iter().all(|r| r.need != Need::Signed || matches!(r.log, Log::No(_))));
     // Written out here too, so a role lowered in a module's ROUTES is seen:
     // what a reviewer may write; every other write is an admin's.
     let reviewer: BTreeSet<_> = all.iter().filter(|r| r.need == Need::Role(Role::Reviewer) && r.method != "GET").map(|r| (r.method, r.path)).collect();

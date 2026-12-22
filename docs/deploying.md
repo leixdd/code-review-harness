@@ -19,10 +19,10 @@ Out of the box the server listens on `127.0.0.1:8090`, has no account, and does 
    | Variable | Value |
    |---|---|
    | `REVIEWER_PUBLIC_URL` | The address people open, `https://reviews.example.com`: a scheme and a host, not a path. With https the cookies are `Secure`. |
-   | `REVIEWER_BEHIND_PROXY` | `on` when your proxy adds the caller's address as the last of `X-Forwarded-For`. Failed sign-ins are then counted per caller, and the audit log shows the caller's address. **Never on without such a proxy**: anyone could write any address there. |
+   | `REVIEWER_BEHIND_PROXY` | `on` when your proxy writes the caller's address into `X-Forwarded-For`; the last address there is the one read. Failed sign-ins, and wrong webhook signatures, are then counted per caller, and the audit log shows the caller's address. **On only when every way to the server goes through such a proxy**: anyone who reaches it past the proxy could write any address there. |
    | `REVIEWER_BIND` | Where the proxy reaches it, `127.0.0.1:8090`. If it must be another address, let only the proxy through to it. |
 
-   The proxy must pass WebSocket upgrades on `/api/events`. For example, Caddy does all of this with:
+   The proxy must pass WebSocket upgrades on `/api/events`, and must write `X-Forwarded-For` itself, dropping what the caller sent. Caddy does both unasked (unless `trusted_proxies` is set):
 
    ```
    reviews.example.com {
@@ -30,7 +30,30 @@ Out of the box the server listens on `127.0.0.1:8090`, has no account, and does 
    }
    ```
 
-   nginx needs `proxy_http_version 1.1`, the `Upgrade` and `Connection` headers, `proxy_set_header Host $host` and `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`.
+   nginx, with `$remote_addr` rather than the often seen `$proxy_add_x_forwarded_for`, which passes on what the caller wrote:
+
+   ```
+   server {
+       listen 443 ssl;
+       server_name reviews.example.com;
+       ssl_certificate     /etc/ssl/reviews.example.com.pem;
+       ssl_certificate_key /etc/ssl/reviews.example.com.key;
+       client_max_body_size 6m;
+       location / {
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-For $remote_addr;
+           proxy_pass http://127.0.0.1:8090;
+       }
+       location = /api/events {
+           proxy_http_version 1.1;
+           proxy_set_header Upgrade $http_upgrade;
+           proxy_set_header Connection "upgrade";
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-For $remote_addr;
+           proxy_pass http://127.0.0.1:8090;
+       }
+   }
+   ```
 
 4. **Add the others** on the Accounts page, or with `reviewer-server account add`. Scripts and other programs use an API token of an account of their own, with the lowest role that does.
 
@@ -57,9 +80,6 @@ hooks.example.com {
         path /api/webhooks/github
     }
     handle @github {
-        request_body {
-            max_size 1MB
-        }
         reverse_proxy 127.0.0.1:8090
     }
     handle {
@@ -68,17 +88,25 @@ hooks.example.com {
 }
 ```
 
-nginx, in the public `server` block:
+nginx:
 
 ```
-location = /api/webhooks/github {
-    limit_except POST { deny all; }
-    client_max_body_size 1m;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_pass http://127.0.0.1:8090;
+server {
+    listen 443 ssl;
+    server_name hooks.example.com;
+    ssl_certificate     /etc/ssl/hooks.example.com.pem;
+    ssl_certificate_key /etc/ssl/hooks.example.com.key;
+    location = /api/webhooks/github {
+        limit_except POST { deny all; }
+        client_max_body_size 1m;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_pass http://127.0.0.1:8090;
+    }
+    location / { return 404; }
 }
-location / { return 404; }
 ```
+
+Both write the caller's address into `X-Forwarded-For` and drop what the caller sent. With `REVIEWER_BEHIND_PROXY=on` wrong signatures are then counted per caller; with it off they all count as the proxy's. Neither blocks a delivery that is signed right.
 
 The Settings page shows the address made from `REVIEWER_PUBLIC_URL`; when the public name is another one, as here, give GitHub that one. Make the first admin before the proxy all the same: a rule mistyped there would otherwise open the whole server. The path itself needs no account and no sign-in, only the signature.
 

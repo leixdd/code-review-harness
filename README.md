@@ -253,7 +253,7 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
 | `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
 | `REVIEWER_PUBLIC_URL` | none | The address people open when a proxy is in front, `https://reviews.example.com` ([docs/deploying.md](docs/deploying.md)) (server). |
-| `REVIEWER_BEHIND_PROXY` | `off` | `on`: your proxy adds the caller's address as the last of `X-Forwarded-For` (server). |
+| `REVIEWER_BEHIND_PROXY` | `off` | `on`: every way to the server goes through a proxy that writes the caller's address into `X-Forwarded-For` (server). |
 | `REVIEWER_WEB_DIR` | `web` | The page's files; `none` serves only the API. |
 | `REVIEWER_GITHUB_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`) | none | The GitHub token, for pull requests. Never in a committed file. |
 | `REVIEWER_GITHUB_API_URL` | `https://api.github.com` | GitHub's API (GitHub Enterprise's, or a stand-in for tests). |

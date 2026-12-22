@@ -91,7 +91,7 @@ export function webhooksCard() {
       const w = await get("/webhooks");
       if (stopped || mine !== asked) return;
       error.textContent = "";
-      const now = JSON.stringify([w.secret_set, w.previous_secret_set, w.address]);
+      const now = JSON.stringify([w.secret_set, w.previous_secret_set, w.address, w.path]);
       if (now !== shown) {
         shown = now;
         clear(setup).append(...setUp(w));

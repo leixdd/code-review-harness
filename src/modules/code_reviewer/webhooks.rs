@@ -2,7 +2,7 @@
 //! outside, a pull request is looked at as soon as GitHub says it changed,
 //! instead of at the poller's next look.
 //!
-//! `POST /webhooks/github` checks the signature over the raw body, reads
+//! `POST /api/webhooks/github` checks the signature over the raw body, reads
 //! which pull request is meant (`signed`), writes the delivery down and
 //! answers; the work comes after. Every delivery with a right signature gets
 //! the same answer, whatever it names. The work is the poller's own
@@ -329,7 +329,7 @@ fn says(outcome: &str, detail: Option<&str>) -> String {
 
 /// The work a new delivery asks for, after it was answered.
 async fn dealt_with(state: &Arc<ReviewerState>, delivery: Delivery) {
-    state.events.publish("webhooks.changed", notify::webhooks(if delivery.asks == Asks::Look { "waiting" } else { "received" }));
+    state.events.publish("webhooks.changed", notify::webhooks(first_outcome(delivery.asks)));
     remove_old(state).await;
     let (Some(name), Some(number)) = (&delivery.repository, delivery.number) else { return };
     if let Err(e) = sqlx::query("UPDATE repositories SET webhook_at = now() WHERE lower(full_name) = lower($1)").bind(name).execute(&state.pool).await {
@@ -439,20 +439,24 @@ async fn settle(state: &ReviewerState, repository: Option<Uuid>, deliveries: &[U
     state.events.publish("webhooks.changed", notify::webhooks(outcome.name()));
 }
 
-/// Writes a delivery down; false when it came before.
-async fn record(pool: &PgPool, d: &Delivery) -> sqlx::Result<bool> {
-    let outcome = match d.asks {
+/// What is written of a delivery as it arrives.
+fn first_outcome(asks: Asks) -> &'static str {
+    match asks {
         Asks::Look => "waiting",
         Asks::Ping => "ping",
         Asks::Nothing => "ignored",
-    };
+    }
+}
+
+/// Writes a delivery down; false when it came before.
+async fn record(pool: &PgPool, d: &Delivery) -> sqlx::Result<bool> {
     Ok(sqlx::query("INSERT INTO webhook_deliveries (id, event, action, repository, pr_number, outcome) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING")
         .bind(d.id)
         .bind(&d.event)
         .bind(&d.action)
         .bind(&d.repository)
         .bind(d.number)
-        .bind(outcome)
+        .bind(first_outcome(d.asks))
         .execute(pool)
         .await?
         .rows_affected()
@@ -828,6 +832,35 @@ mod tests {
             db::update_settings(&state.pool, repo, &off, None).await.unwrap();
             let off = deliver(&state, "o/r", 1).await;
             assert_eq!(came_of(&state, off).await.0, "auto_off");
+        });
+    }
+
+    /// Off, a repository costs GitHub nothing: no poll, and no delivery for
+    /// it, asks anything, whichever way it was switched off.
+    #[test]
+    fn a_repository_with_automatic_review_off_is_never_asked_about() {
+        with_hooks(|state, hub, repo| async move {
+            let asked = || (hub.listed.load(Ordering::Relaxed), hub.asked.load(Ordering::Relaxed));
+            let on = db::get_repository(&state.pool, repo).await.unwrap().unwrap();
+            let switch = |on: bool| model::RepositorySettings { auto_review: Some(on), ..Default::default() };
+            db::update_settings(&state.pool, repo, &switch(false), None).await.unwrap();
+            db::insert_repository(&state.pool, Uuid::new_v4(), "o/never").await.unwrap().unwrap();
+            for _ in 0..3 {
+                poller::poll_once(&state).await;
+            }
+            let off = db::get_repository(&state.pool, repo).await.unwrap().unwrap();
+            assert!(on.auto_since.is_some() && off.auto_since.is_none());
+            assert_eq!(poller::one(&state, &off).await.unwrap().queued.len(), 0);
+            for name in ["o/r", "o/never"] {
+                let id = deliver(&state, name, 1).await;
+                assert_eq!(came_of(&state, id).await.0, "auto_off");
+            }
+            assert_eq!(asked(), (0, 0));
+            assert!(sqlx::query_scalar::<_, bool>("SELECT bool_and(looked_at IS NULL AND last_polled_at IS NULL) FROM repositories").fetch_one(&state.pool).await.unwrap());
+            // On again, one poll is one request.
+            db::update_settings(&state.pool, repo, &switch(true), None).await.unwrap();
+            poller::poll_once(&state).await;
+            assert_eq!(asked(), (1, 0));
         });
     }
 

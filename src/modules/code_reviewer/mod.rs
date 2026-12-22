@@ -110,7 +110,7 @@ const ROUTES: &[Route] = &[
     Route::get("/repositories/{id}/pulls/{number}/reviews", Role::Viewer),
     Route::post("/repositories/{id}/pulls/{number}/reviews", Role::Reviewer, Log::As("review.started")),
     // GitHub's, by its signature: the only write open without sign-in.
-    Route::signed("/webhooks/github", Log::No("each delivery is listed by GET /webhooks, and GitHub sends many")),
+    Route::signed("/webhooks/github", "each delivery is listed by GET /webhooks, and GitHub sends many"),
     Route::get("/webhooks", Role::Viewer),
     Route::get("/calibration", Role::Viewer),
     Route::post("/calibration/runs", Role::Admin, Log::As("calibration.run_started")),

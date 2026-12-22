@@ -99,7 +99,12 @@ pub async fn poll_once(state: &Arc<ReviewerState>) {
 
 /// Queues what is new in one repository; what, or why it could not look,
 /// as a sentence.
-async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Result<Found, String> {
+pub(super) async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Result<Found, String> {
+    // Automatic review off: GitHub is not asked (`poll_once` leaves such a
+    // repository out already).
+    if repository.auto_since.is_none() {
+        return Ok(Found::default());
+    }
     let (host, name) = (state.config.github(), repository.full_name.clone());
     let pulls = tokio::task::spawn_blocking(move || list_pull_requests::list(&host, &name))
         .await
