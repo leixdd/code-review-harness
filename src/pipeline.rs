@@ -17,6 +17,9 @@ mod exact_fixes;
 mod follow_up;
 pub mod jobs;
 pub mod record;
+pub mod reply;
+#[cfg(test)]
+mod reply_cases;
 mod summary;
 #[cfg(test)]
 mod fix_cases;
@@ -1083,7 +1086,8 @@ fn settle(usage: &mut Usage, models: Models, config: &Config) {
     // What each job used and where each value came from.
     for j in &config.jobs.resolved {
         // No summary was asked of a model: its job is not one of the run's.
-        if j.job == Job::Summary && !usage.by_tool.contains_key(summary::TOOL) {
+        // Replies are never answered in a run.
+        if j.job == Job::Reply || (j.job == Job::Summary && !usage.by_tool.contains_key(summary::TOOL)) {
             continue;
         }
         usage.jobs.insert(j.job.name().to_string(), j.used());
@@ -1979,6 +1983,7 @@ diff --git a/package-lock.json b/package-lock.json
         // Reviews are compared by the jobs that bear on the findings.
         assert!(usage_combination(&u).unwrap().contains(" · summary: ") && !finding_models(&u).unwrap().contains("summary"));
         u.jobs.remove("summary");
+        u.jobs.remove("reply");
         assert_eq!(models_used(&u).unwrap(), "Models: review: api r (effort low) at api.novita.ai (provider: default, model: environment, effort: default, base url: default); check: decision autotrust/jev-27b-vl at api.novita.ai (all default, asked as auto)");
         // A job recorded with no sources, or one this build does not know, is shown, never a panic.
         u.jobs.insert("summary".into(), crate::platform::usage::JobUsed { provider: "api".into(), model: "s".into(), ..Default::default() });

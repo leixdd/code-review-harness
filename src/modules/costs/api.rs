@@ -6,7 +6,7 @@
 //! cannot be made.
 
 use super::model::{self, Month, Spend};
-use super::{db, read_month, save_and_check, CostsState};
+use super::{db, read_month, read_replies, save_and_check, CostsState};
 use crate::server::access::Note;
 use crate::server::http::{ApiError, ApiJson};
 use axum::extract::{Query, State};
@@ -26,9 +26,10 @@ fn upstream(context: &str, e: anyhow::Error) -> ApiError {
 /// `GET /api/costs?month=YYYY-MM`: one month (the current one by default).
 pub async fn month(State(state): AppState, Query(q): Params) -> Result<Json<model::MonthCosts>, ApiError> {
     let month = model::month_asked(q.get("month").map(String::as_str), Utc::now()).map_err(ApiError::bad_request)?;
+    let replies = read_replies(&state, month, month).await.map_err(|e| upstream("reading the replies", e))?;
     match read_month(&state, month).await.map_err(|e| upstream("reading the reviews", e))? {
-        Some((records, complete)) => Ok(Json(model::month_costs(&records, month, true, !complete))),
-        None => Ok(Json(model::month_costs(&[], month, false, false))),
+        Some((records, complete)) => Ok(Json(model::month_costs(&records, &replies, month, true, !complete))),
+        None => Ok(Json(model::month_costs(&[], &[], month, false, false))),
     }
 }
 
@@ -38,6 +39,7 @@ pub async fn months(State(state): AppState) -> Result<Json<Value>, ApiError> {
     let now = Utc::now();
     let mut records = Vec::new();
     let mut cut = Vec::new();
+    let replies = read_replies(&state, Month::of(now).back(model::MONTHS - 1), Month::of(now)).await.map_err(|e| upstream("reading the replies", e))?;
     for n in (0..model::MONTHS).rev() {
         let m = Month::of(now).back(n);
         if let Some((list, complete)) = read_month(&state, m).await.map_err(|e| upstream("reading the reviews", e))? {
@@ -51,7 +53,7 @@ pub async fn months(State(state): AppState) -> Result<Json<Value>, ApiError> {
         "timezone": "UTC",
         "reviews_available": state.reviews.is_some(),
         "truncated": !cut.is_empty(),
-        "months": model::months(&records, now, &cut),
+        "months": model::months(&records, &replies, now, &cut),
         "reported_note": model::REPORTED_NOTE,
     })))
 }

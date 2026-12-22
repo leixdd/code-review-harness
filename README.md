@@ -124,6 +124,9 @@ you ask for a review  (a checkout + base, a pasted diff, or a pull request; opti
                                  model]
     Summary    summarize_changes [AI model]  beside 3 and 4, when switched on: what the change does
  5. Report     report                        the review as JSON, Markdown and on the page
+
+afterwards, when switched on, for each reply to a posted comment:
+    Reply      answer_reply     [AI model]    an answer in the thread, or the finding withdrawn
 ```
 
 Only stages 3 and 4, the comparison with learnings and the summary call a model, and only after stage 2 has taken out anything that looks like a secret. Posting to the pull request (`post_review`) is a step after the run, taken by the CLI with `--post` or by the server as the repository's setting says. A review ends as `complete`, `incomplete` or `nothing_to_review`; only `complete` with no findings means the code came back clean.
@@ -151,6 +154,14 @@ A review has a ceiling: US dollars where its model has a price per call, input t
 The files that fit are chosen from the estimate before the first request, the riskiest first ([the rules](src/tools/split_diff/README.md#the-order-of-risk)), and a running total stops new calls if the estimate was too low. The review then says "Reviewed 40 of 120 files: the ceiling of $0.50 was reached" and lists the others: it is `incomplete`, never clean, and its merge check does not pass. Secrets and known vulnerabilities are looked for in every file all the same. An estimate says all this beforehand.
 
 On a pull request's review, **Review the rest** reviews only the files left out, under a new ceiling; the two together then count as one whole review. Until that is done, later reviews of new commits go on listing them.
+
+### Answering replies
+
+Off by default. Switch on **Answer replies to review comments** under a repository's Review rules, and when somebody replies to one of the reviewer's comments it reads the thread and the code as it is now and answers there, withdraws the finding when the code or a stated reason shows it is wrong, or stays silent (a thank-you). It answers the pull request's author and the people of the repository (its owner, members of the organisation, collaborators), at most 3 times in a thread, never in a resolved one or on a closed pull request. With automatic posting off the answer is a draft on the review's page.
+
+Being told to withdraw is not a reason. The model never withdraws a critical finding, a secret or a known vulnerability, and **a withdrawn finding goes on counting for the merge check until an admin confirms it on the review's page**, so nobody can talk the check green. What each reply costs is on the Costs page. The model is the review's unless you give the job its own (`REVIEWER_REPLY_PROVIDER`, `_MODEL`, `_EFFORT`, `_BASE_URL`, `_API_KEY`, or Settings).
+
+The token needs what posting reviews needs (**Pull requests: Read and write**, **Contents: Read**); whether a thread is resolved is read over GitHub's GraphQL API with the same token.
 
 ## Context beyond the diff
 
@@ -185,6 +196,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
 | [`summarize_changes`](src/tools/summarize_changes/README.md) | Say what a change does, in a few sentences and a line per file. | yes, once, when switched on |
+| [`answer_reply`](src/tools/answer_reply/README.md) | Answer a reply to a finding, or withdraw the finding. | yes, once per reply, when switched on |
 | [`match_learnings`](src/tools/match_learnings/README.md) | Say which findings are the same kind as one the repository's team dismissed. | yes, the decision model |
 | [`score_review`](src/tools/score_review/README.md) | Score a review of an evaluation case: caught, missed, invented; the calibration points of its findings. | no |
 | [`calibrate_checks`](src/tools/calibrate_checks/README.md) | Say what a pair of decision lines does to labelled findings, and which pair to use. | no |

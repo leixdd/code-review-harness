@@ -2,7 +2,7 @@
 //! per calendar month in UTC; billed, split into the chat model and the
 //! decision model; reviews on a login counted apart with the tool's own
 //! figure, which is not a charge; reviews whose bill is not known counted
-//! and said, never as 0) and one monthly budget that warns at a threshold
+//! and said, never as 0), what answering replies to their comments cost, and one monthly budget that warns at a threshold
 //! and when over, and can pause automatic review while over.
 //!
 //! Routes (under `/api`): `GET /costs?month=YYYY-MM`, `GET /costs/months`,
@@ -73,6 +73,9 @@ pub type Answer<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 /// more were left out (ask again with the second time at the oldest one).
 pub type FinishedBetween = Arc<dyn Fn(DateTime<Utc>, Option<DateTime<Utc>>) -> Answer<(Vec<ReviewRecord>, bool)> + Send + Sync>;
 
+/// The replies answered from a time until another, with what each was billed.
+pub type RepliesBetween = Arc<dyn Fn(DateTime<Utc>, DateTime<Utc>) -> Answer<Vec<model::Reply>> + Send + Sync>;
+
 /// How long a "may automatic reviews be queued?" answer is reused.
 const PAUSE_TTL: Duration = Duration::from_secs(10);
 /// How often the month is checked without a review finishing (a new month,
@@ -88,6 +91,8 @@ pub struct CostsState {
     pub events: Events,
     /// `None` when no module that runs reviews is on.
     pub reviews: Option<FinishedBetween>,
+    /// The same.
+    pub replies: Option<RepliesBetween>,
     /// One check of the month, or one save of the budget with its check, at
     /// a time: a crossing is published once, and a check never stores an
     /// answer from settings that a save has replaced.
@@ -98,8 +103,8 @@ pub struct CostsState {
 
 /// Starts the module and its watcher (a check of the month now, after
 /// every finished review and every few minutes).
-pub fn start(pool: PgPool, events: Events, reviews: Option<FinishedBetween>) -> Arc<CostsState> {
-    let state = Arc::new(CostsState { pool, events, reviews, checking: tokio::sync::Mutex::new(()), paused: Mutex::new(None) });
+pub fn start(pool: PgPool, events: Events, reviews: Option<FinishedBetween>, replies: Option<RepliesBetween>) -> Arc<CostsState> {
+    let state = Arc::new(CostsState { pool, events, reviews, replies, checking: tokio::sync::Mutex::new(()), paused: Mutex::new(None) });
     tokio::spawn(watch(state.clone()));
     state
 }
@@ -154,6 +159,19 @@ pub(crate) async fn read_month(state: &CostsState, month: Month) -> anyhow::Resu
     Ok(Some((all, false)))
 }
 
+/// The replies a model was asked about in these months, `first` to `last`.
+pub(crate) async fn read_replies(state: &CostsState, first: Month, last: Month) -> anyhow::Result<Vec<model::Reply>> {
+    match &state.replies {
+        Some(between) => between(first.start(), last.next().start()).await,
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn read_both(state: &CostsState, month: Month) -> anyhow::Result<Option<(Vec<ReviewRecord>, bool, Vec<model::Reply>)>> {
+    let Some((records, whole)) = read_month(state, month).await? else { return Ok(None) };
+    Ok(Some((records, whole, read_replies(state, month, month).await?)))
+}
+
 /// The current month as it stands: the budget, the highest level already
 /// published, and what it spent as read.
 pub(crate) struct Now {
@@ -167,10 +185,11 @@ pub(crate) struct Now {
 /// The spend of a month: its sums and whether it was read whole, or why it
 /// could not be read (said, never taken as $0).
 pub(crate) async fn spend(state: &CostsState, month: Month) -> Spend {
-    match read_month(state, month).await {
-        Ok(Some((records, complete))) => {
+    match read_both(state, month).await {
+        Ok(Some((records, complete, replies))) => {
             let mut sums = Sums::default();
             records.iter().for_each(|r| sums.add(r));
+            replies.iter().for_each(|r| sums.add_reply(r));
             Spend::Read { sums, complete }
         }
         Ok(None) => Spend::Read { sums: Sums::default(), complete: true },
@@ -266,7 +285,8 @@ pub async fn auto_paused(state: &CostsState) -> Option<String> {
     }
 }
 
-/// Checks the month at start, after each finished review and every few
+/// Checks the month at start, after each finished review or answered reply
+/// and every few
 /// minutes, until the bus closes.
 async fn watch(state: Arc<CostsState>) {
     let mut heard = state.events.subscribe();
@@ -275,7 +295,7 @@ async fn watch(state: Arc<CostsState>) {
         tokio::select! {
             _ = tick.tick() => {}
             got = heard.next() => match got {
-                Received::Event(e) if e.kind == "review.finished" || e.kind == "review.failed" => {}
+                Received::Event(e) if matches!(e.kind.as_str(), "review.finished" | "review.failed" | "reply.changed") => {}
                 Received::Resync => {}
                 Received::Event(_) => continue,
                 Received::Closed => return,
@@ -312,7 +332,7 @@ mod tests {
             })
         });
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
-        CostsState { pool, events: Events::new(), reviews: Some(f), checking: tokio::sync::Mutex::new(()), paused: Mutex::new(None) }
+        CostsState { pool, events: Events::new(), reviews: Some(f), replies: None, checking: tokio::sync::Mutex::new(()), paused: Mutex::new(None) }
     }
 
     #[tokio::test]

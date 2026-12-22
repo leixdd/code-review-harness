@@ -128,6 +128,67 @@ pub fn counted(review: &Review, line: Severity) -> Counted<'_> {
     Counted { here, earlier, unposted, no_longer, dismissed }
 }
 
+/// A finding a review knows of, by the review and id it was first reported
+/// under (follow-ups find it again under other ids).
+#[derive(Debug, Clone, PartialEq)]
+pub struct First {
+    pub review_id: String,
+    /// With its first id.
+    pub finding: Finding,
+    /// Its id among this review's own; `None` for an earlier one not found
+    /// again.
+    pub here: Option<String>,
+}
+
+/// Every finding a review knows of, its own (`id`: the review's) and the
+/// earlier ones that stand.
+pub fn first_reported(review: &Review, id: &str) -> Vec<First> {
+    let mut out: Vec<First> = Vec::new();
+    let again = review.follow_up.iter().flat_map(|u| &u.already_reported);
+    for f in &review.findings {
+        let first = again.clone().find(|s| s.finding_id == f.id);
+        let (review_id, first_id) = first.map_or((id, f.id.as_str()), |s| (s.review_id.as_str(), s.earlier_id.as_str()));
+        out.push(First { review_id: review_id.into(), finding: Finding { id: first_id.into(), ..f.clone() }, here: Some(f.id.clone()) });
+    }
+    if let Some(u) = &review.follow_up {
+        let earlier = u.carried.iter().map(|c| (&c.review_id, &c.finding)).chain(u.still_open.iter().map(|o| (&o.review_id, &o.finding)));
+        for (review_id, f) in earlier {
+            if !out.iter().any(|x| x.review_id == *review_id && x.finding.id == f.id) {
+                out.push(First { review_id: review_id.clone(), finding: f.clone(), here: None });
+            }
+        }
+    }
+    out
+}
+
+/// The review as the check judges it once a person confirmed that these
+/// findings, `(the review that first reported it, its id there)`, do not
+/// hold (decision 0043). A withdrawal nobody confirmed is not among them.
+pub fn without(review: &Review, id: &str, confirmed: &[(String, String)]) -> Review {
+    let mut out = review.clone();
+    if confirmed.is_empty() {
+        return out;
+    }
+    let gone = |r: &str, f: &str| confirmed.iter().any(|(a, b)| a == r && b == f);
+    let here: Vec<String> = first_reported(review, id).into_iter().filter(|x| gone(&x.review_id, &x.finding.id)).filter_map(|x| x.here).collect();
+    out.findings.retain(|f| !here.contains(&f.id));
+    if let Some(u) = &mut out.follow_up {
+        u.carried.retain(|c| !gone(&c.review_id, &c.finding.id));
+        u.still_open.retain(|o| !gone(&o.review_id, &o.finding.id));
+    }
+    out
+}
+
+/// `outcome` of a review `without` those, saying how many are left out.
+pub fn outcome_without(review: &Review, id: &str, confirmed: &[(String, String)], line: Severity, posted: bool) -> Outcome {
+    let judged = without(review, id, confirmed);
+    let o = outcome(&judged, line, posted);
+    match counted(review, line).total().saturating_sub(counted(&judged, line).total()) {
+        0 => o,
+        n => Outcome { state: o.state, description: fitted(o.description, &[format!("; {n} withdrawn, confirmed by a person")]) },
+    }
+}
+
 fn findings(n: usize) -> String {
     format!("{n} {}", if n == 1 { "finding" } else { "findings" })
 }
@@ -483,5 +544,24 @@ mod tests {
         assert_eq!(of_pull(7, "No findings at or above major"), "#7: No findings at or above major");
         use CheckState::*;
         assert_eq!((standing(&[Success, Failure, Error]), standing(&[Success, Pending]), standing(&[Success]), standing(&[])), (Some(1), Some(1), Some(0), None));
+    }
+
+    #[test]
+    fn a_confirmed_withdrawal_is_left_out_by_the_review_that_first_reported_it() {
+        let mut r = review("complete", vec![finding("f-1", "major", "review-changes", None), finding("f-2", "major", "review-changes", None)]);
+        // f-2 is an earlier review's f-1, and another one of it stands.
+        r.follow_up = follow_up(json!({"already_reported": [{"finding_id": "f-2", "review_id": "old", "earlier_id": "f-1"}],
+            "still_open": [{"review_id": "old", "finding": finding("f-7", "major", "review-changes", None)}]}));
+        let firsts = first_reported(&r, "new");
+        assert_eq!(firsts.iter().map(|f| (f.review_id.as_str(), f.finding.id.as_str(), f.here.as_deref())).collect::<Vec<_>>(), [("new", "f-1", Some("f-1")), ("old", "f-1", Some("f-2")), ("old", "f-7", None)]);
+        let gone = |list: &[(&str, &str)]| list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let left = without(&r, "new", &gone(&[("old", "f-1")]));
+        assert_eq!(left.findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["f-1"]);
+        let o = outcome_without(&r, "new", &gone(&[("old", "f-1"), ("old", "f-7")]), Severity::Major, true);
+        assert!(o.state == CheckState::Failure && o.description.ends_with("; 2 withdrawn, confirmed by a person"), "{}", o.description);
+        let all = outcome_without(&r, "new", &gone(&[("new", "f-1"), ("old", "f-1"), ("old", "f-7")]), Severity::Major, true);
+        assert!(all.state == CheckState::Success && all.description.chars().count() <= MAX_DESCRIPTION, "{}", all.description);
+        // Nothing confirmed: as before, to the letter.
+        assert_eq!(outcome_without(&r, "new", &[], Severity::Major, true).description, outcome(&r, Severity::Major, true).description);
     }
 }

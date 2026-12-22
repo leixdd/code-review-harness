@@ -11,7 +11,7 @@ import { typed } from "./ceiling-value.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
 const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
-const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), one_click_fixes: r.one_click_fixes !== false, max_cost: r.max_cost ?? null, max_input_tokens: r.max_input_tokens ?? null });
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r), fail_check_at: r.fail_check_at ?? null, summary: Boolean(r.summary), one_click_fixes: r.one_click_fixes !== false, answer_replies: Boolean(r.answer_replies), max_cost: r.max_cost ?? null, max_input_tokens: r.max_input_tokens ?? null });
 // The rules as text to compare: the API's routes do not all give the keys
 // in the same order.
 export const rulesText = (r) => JSON.stringify(kept(r));
@@ -61,6 +61,7 @@ export function rulesCard(id, first, saved) {
   const bots = h("input", { id: "rules-bots", type: "checkbox", "aria-describedby": "rules-bots-help" });
   const summary = h("input", { id: "rules-summary", type: "checkbox", "aria-describedby": "rules-summary-help" });
   const fixes = h("input", { id: "rules-fixes", type: "checkbox", "aria-describedby": "rules-fixes-help" });
+  const replies = h("input", { id: "rules-replies", type: "checkbox", "aria-describedby": "rules-replies-help" });
   const severity = h("select", { id: "rules-severity", "aria-describedby": "rules-severity-help" },
     h("option", { value: "" }, "Post every finding"),
     // "Info" is the least: the same as every finding.
@@ -95,6 +96,7 @@ export function rulesCard(id, first, saved) {
     fail_check_at: check_at.value || null,
     summary: summary.checked,
     one_click_fixes: fixes.checked,
+    answer_replies: replies.checked,
     max_cost: number(cost_limit),
     max_input_tokens: number(token_limit),
   });
@@ -125,6 +127,7 @@ export function rulesCard(id, first, saved) {
     bots.checked = server.skip_bots;
     summary.checked = Boolean(server.summary);
     fixes.checked = server.one_click_fixes !== false;
+    replies.checked = Boolean(server.answer_replies);
     cost_limit.value = server.max_cost ?? "";
     token_limit.value = server.max_input_tokens ?? "";
     severity.value = minimum(server) || "";
@@ -209,6 +212,9 @@ export function rulesCard(id, first, saved) {
         text(cost_limit, "Ceiling per review, in US dollars", "For a model priced per call. Empty: the server's, from Settings. 0: none."),
         text(token_limit, "Ceiling per review, in input tokens", "For a Claude Code or OpenCode login. Empty: the server's. 0: none.")),
       h("p", { class: "help" }, "When a change does not fit, the riskiest files are reviewed and the others listed as not reviewed.")),
+    h("fieldset", { class: "plain" },
+      h("legend", { class: "rules-legend" }, "Replies"),
+      check(replies, "Answer replies to review comments", "When one of the people of the repository (its owner, a member of the organisation, a collaborator), or the pull request's author, replies to a comment posted from here, a model reads the reply with the code and answers in the thread, or withdraws the finding when the code or the thread shows that it does not hold. One model call per reply, at most three answers in a thread. Replies written before this is switched on are not answered. With automatic posting off, an answer waits as a draft on the review's page. A withdrawn finding still counts for the merge check until an admin confirms it there.")),
     h("fieldset", { class: "plain" },
       h("legend", { class: "rules-legend" }, "Merge check"),
       h("div", { class: "rules-severity" }, field("rules-check", "Set a status on the reviewed commit", check_at)),

@@ -8,6 +8,7 @@
 //! in an error or a log line.
 
 use super::merge_check::{CommitStatus, MAX_DESCRIPTION};
+use super::threads::{Heard, ReviewComment, Thread, ThreadMessage};
 use super::types::{InlineComment, short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -82,6 +83,38 @@ pub trait GitHost: Sync {
     fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
         let _ = (full_name, sha, status);
         bail!("this git host cannot set a commit's status")
+    }
+    /// The login this host is asked and posted to as.
+    fn login(&self) -> Result<String> {
+        bail!("this git host cannot say whose login it is asked with")
+    }
+    /// The line comments of one posted review, with their ids and texts.
+    fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
+        let _ = (full_name, number, review_id);
+        bail!("this git host cannot list a review's comments")
+    }
+    /// The repository's line comments written or edited since a time, of
+    /// all its pull requests. With the tag of the last answer to the same
+    /// question, a host answers `Unchanged` at no cost.
+    fn comments_since(&self, full_name: &str, since: chrono::DateTime<chrono::Utc>, tag: Option<&str>) -> Result<Heard> {
+        let _ = (full_name, since, tag);
+        bail!("this git host cannot list a repository's comments")
+    }
+    /// One line comment; `None` when it is not there (removed).
+    fn comment(&self, full_name: &str, id: i64) -> Result<Option<ReviewComment>> {
+        let _ = (full_name, id);
+        bail!("this git host cannot give a comment")
+    }
+    /// The thread whose first comment is `root`; `None` when the pull
+    /// request has none (its comments were removed).
+    fn thread(&self, full_name: &str, number: u64, root: i64) -> Result<Option<Thread>> {
+        let _ = (full_name, number, root);
+        bail!("this git host cannot give a thread")
+    }
+    /// Posts a reply in the thread whose first comment is `root`.
+    fn reply(&self, full_name: &str, number: u64, root: i64, body: &str) -> Result<ReviewComment> {
+        let _ = (full_name, number, root, body);
+        bail!("this git host cannot post a reply")
     }
 }
 
@@ -329,6 +362,72 @@ fn review_comments_of(v: &Value) -> Result<Vec<CommentReactions>> {
         .collect()
 }
 
+/// A line comment from GitHub's JSON.
+fn comment_of(v: &Value) -> Result<ReviewComment> {
+    let pull = v["pull_request_url"].as_str().and_then(|u| u.rsplit('/').next()).and_then(|n| n.parse().ok());
+    let author = v["user"]["login"].as_str().unwrap_or("someone").to_string();
+    Ok(ReviewComment {
+        id: v["id"].as_i64().ok_or_else(|| anyhow!("GitHub's answer is not a review comment"))?,
+        in_reply_to: v["in_reply_to_id"].as_i64(),
+        pull: pull.ok_or_else(|| anyhow!("GitHub's review comment did not say its pull request"))?,
+        path: str_of(v, "path"),
+        line: v["original_line"].as_u64().or(v["line"].as_u64()).and_then(|n| u32::try_from(n).ok()),
+        body: str_of(v, "body"),
+        author_is_bot: v["user"]["type"].as_str() == Some("Bot") || author.ends_with("[bot]"),
+        author,
+        association: str_of(v, "author_association"),
+        html_url: str_of(v, "html_url"),
+        created_at: time_of(v, "created_at")?,
+        updated_at: time_of(v, "updated_at")?,
+    })
+}
+
+fn comments_of(v: &Value) -> Result<Vec<ReviewComment>> {
+    v.as_array().ok_or_else(|| anyhow!("GitHub's list of review comments could not be read"))?.iter().map(comment_of).collect()
+}
+
+/// Whether a thread is resolved is only in GitHub's GraphQL API. A comment's
+/// id is read from its address: `databaseId` does not hold today's ids.
+const THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50,after:$after){pageInfo{hasNextPage endCursor}nodes{isResolved line root:comments(first:1){nodes{url}}newest:comments(last:20){nodes{url body author{login __typename}}}}}}}}";
+
+/// `…#discussion_r123`: 123.
+fn comment_id(v: &Value) -> Option<i64> {
+    v["url"].as_str()?.rsplit_once("#discussion_r")?.1.parse().ok()
+}
+
+/// The thread whose first comment is `root` in one page of GitHub's answer,
+/// and where the next page starts when there is one.
+fn thread_of(v: &Value, root: i64) -> Result<(Option<Thread>, Option<String>)> {
+    if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
+        bail!("GitHub would not give the pull request's threads: {}", e["message"].as_str().unwrap_or("no reason given").chars().take(300).collect::<String>());
+    }
+    let threads = &v["data"]["repository"]["pullRequest"]["reviewThreads"];
+    let nodes = threads["nodes"].as_array().ok_or_else(|| anyhow!("GitHub's answer has no review threads"))?;
+    let found = nodes.iter().find(|t| comment_id(&t["root"]["nodes"][0]) == Some(root));
+    let thread = found
+        .map(|t| -> Result<Thread> {
+            let messages = t["newest"]["nodes"].as_array().into_iter().flatten();
+            Ok(Thread {
+                // Not said is not "open": an answer must not go to a resolved thread.
+                resolved: t["isResolved"].as_bool().ok_or_else(|| anyhow!("GitHub did not say whether the thread is resolved"))?,
+                line: t["line"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                messages: messages
+                    .filter_map(|m| {
+                        Some(ThreadMessage {
+                            id: comment_id(m)?,
+                            author: m["author"]["login"].as_str().unwrap_or("someone").to_string(),
+                            author_is_bot: m["author"]["__typename"].as_str() == Some("Bot"),
+                            body: str_of(m, "body"),
+                        })
+                    })
+                    .collect(),
+            })
+        })
+        .transpose()?;
+    let next = threads["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false).then(|| threads["pageInfo"]["endCursor"].as_str().map(str::to_owned)).flatten();
+    Ok((thread, next))
+}
+
 /// What GitHub's commit status API takes.
 fn status_body(s: &CommitStatus) -> Value {
     let mut body = json!({"state": s.state.name(), "context": s.context, "description": s.description.chars().take(MAX_DESCRIPTION).collect::<String>()});
@@ -465,6 +564,13 @@ impl GitHubApi {
         let resp = self.send(Self::client()?.get(self.url(path)), "application/vnd.github+json", what)?;
         resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))
     }
+
+    /// GraphQL's address: beside the REST API's, `/api/graphql` on GitHub
+    /// Enterprise (whose REST API is at `/api/v3`).
+    fn graphql_url(&self) -> String {
+        let api = self.api_url.trim_end_matches('/');
+        format!("{}/graphql", api.strip_suffix("/v3").unwrap_or(api))
+    }
 }
 
 impl GitHost for GitHubApi {
@@ -565,6 +671,104 @@ impl GitHost for GitHubApi {
         Ok(PostedReview { html_url: str_of(&v, "html_url") })
     }
 
+    fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
+        let what = format!("the comments of review {review_id} on pull request #{number} of {full_name}");
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let items = comments_of(&self.json(&format!("/repos/{full_name}/pulls/{number}/reviews/{review_id}/comments?per_page=100&page={page}"), &what)?)?;
+            let full = items.len() >= 100;
+            out.extend(items);
+            if !full {
+                return Ok(out);
+            }
+        }
+        bail!("{what} are more than are read ({})", out.len())
+    }
+
+    fn login(&self) -> Result<String> {
+        let what = "whose the token is";
+        let resp = self.send(Self::client()?.post(self.graphql_url()).json(&json!({"query": "query{viewer{login}}"})), "application/vnd.github+json", what)?;
+        let v: Value = resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))?;
+        v["data"]["viewer"]["login"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("GitHub did not say {what}"))
+    }
+
+    fn comments_since(&self, full_name: &str, since: chrono::DateTime<chrono::Utc>, tag: Option<&str>) -> Result<Heard> {
+        let what = format!("the review comments of {full_name}");
+        // Each page is asked for from the newest change of the one before: by
+        // number, one edited meanwhile would move another off its page unseen.
+        let (mut from, mut page) = (since, 1);
+        let mut out: Vec<ReviewComment> = Vec::new();
+        for n in 1..=MAX_PAGES {
+            let at = from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut req = Self::client()?.get(self.url(&format!("/repos/{full_name}/pulls/comments?sort=updated&direction=asc&since={at}&per_page=100&page={page}")));
+            if let (1, Some(tag)) = (n, tag) {
+                req = req.header("If-None-Match", tag);
+            }
+            let resp = match self.send(req, "application/vnd.github+json", &what) {
+                Err(e) if n == 1 && host_status(&e) == Some(304) => return Ok(Heard::Unchanged),
+                other => other?,
+            };
+            let tag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let items = comments_of(&resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))?)?;
+            let full = items.len() >= 100;
+            // One second back: more may have been written in the last one's.
+            let next = items.iter().map(|c| c.updated_at - chrono::Duration::seconds(1)).max();
+            for c in items {
+                out.retain(|o| o.id != c.id);
+                out.push(c);
+            }
+            if !full {
+                // The first answer's tag says nothing of further pages.
+                return Ok(Heard::New(out, tag.filter(|_| n == 1)));
+            }
+            (from, page) = match next {
+                Some(t) if t > from => (t, 1),
+                _ => (from, page + 1),
+            };
+        }
+        // Not all: the caller goes on from the newest of these. From nowhere,
+        // it would read the same ones for ever.
+        if from == since {
+            bail!("{what} changed within one second are more than are read ({})", out.len());
+        }
+        Ok(Heard::New(out, None))
+    }
+
+    fn comment(&self, full_name: &str, id: i64) -> Result<Option<ReviewComment>> {
+        match self.json(&format!("/repos/{full_name}/pulls/comments/{id}"), &format!("review comment {id} of {full_name}")) {
+            Ok(v) => comment_of(&v).map(Some),
+            Err(e) if host_status(&e) == Some(404) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn thread(&self, full_name: &str, number: u64, root: i64) -> Result<Option<Thread>> {
+        let (owner, name) = full_name.split_once('/').ok_or_else(|| anyhow!("\"{full_name}\" is not owner/name"))?;
+        let what = format!("the review threads of pull request #{number} of {full_name}");
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let body = json!({"query": THREADS_QUERY, "variables": {"owner": owner, "name": name, "number": number, "after": after}});
+            let resp = self.send(Self::client()?.post(self.graphql_url()).json(&body), "application/vnd.github+json", &what)?;
+            let v: Value = resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))?;
+            match thread_of(&v, root)? {
+                (Some(t), _) => return Ok(Some(t)),
+                (None, None) => return Ok(None),
+                (None, next) => after = next,
+            }
+        }
+        bail!("pull request #{number} of {full_name} has more review threads than are read")
+    }
+
+    fn reply(&self, full_name: &str, number: u64, root: i64, body: &str) -> Result<ReviewComment> {
+        if self.token.is_none() {
+            bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+        }
+        let what = format!("a reply on pull request #{number} of {full_name}");
+        let url = self.url(&format!("/repos/{full_name}/pulls/{number}/comments/{root}/replies"));
+        let resp = self.send(Self::client()?.post(url).json(&json!({ "body": body })), "application/vnd.github+json", &what)?;
+        comment_of(&resp.json().context("GitHub's answer to the posted reply could not be read")?)
+    }
+
     fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
         if !crate::shared::git::is_commit_id(sha) {
             bail!("\"{}\" is not a full commit id, so no status can be set on it.", sha.chars().take(80).collect::<String>());
@@ -597,7 +801,113 @@ fn comment_body(c: &InlineComment) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::threads::of_the_repository;
     use super::*;
+
+    #[test]
+    fn a_reply_and_its_thread_are_read_from_githubs_json() {
+        let c = |more: Value| {
+            let mut v = json!({"id": 3_000_000_001i64, "in_reply_to_id": 5, "pull_request_url": "https://api.github.com/repos/o/r/pulls/12", "path": "a.rs", "original_line": 7, "line": null, "body": "why?",
+                "user": {"login": "ann", "type": "User"}, "author_association": "MEMBER", "html_url": "https://github.com/o/r/pull/12#discussion_r3000000001", "created_at": "2026-12-22T00:00:00Z", "updated_at": "2026-12-22T00:00:01Z"});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            comment_of(&v)
+        };
+        let r = c(json!({})).unwrap();
+        assert_eq!((r.id, r.in_reply_to, r.pull, r.line, of_the_repository(&r.association), r.author_is_bot), (3_000_000_001, Some(5), 12, Some(7), true, false));
+        for other in [json!("CONTRIBUTOR"), Value::Null] {
+            assert!(!of_the_repository(&c(json!({ "author_association": other })).unwrap().association));
+        }
+        assert!(c(json!({"user": {"login": "x[bot]", "type": "User"}})).unwrap().author_is_bot);
+        assert!(c(json!({"user": null})).is_ok());
+        assert!(c(json!({"pull_request_url": null})).is_err());
+        let url = |id: i64| format!("https://github.com/o/r/pull/12#discussion_r{id}");
+        let page = |resolved: Value, more: bool| {
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": more, "endCursor": "c"}, "nodes": [{"isResolved": resolved, "line": 9,
+                "root": {"nodes": [{"url": url(5)}]}, "newest": {"nodes": [{"url": url(5), "body": "b", "author": {"login": "ann", "__typename": "User"}}, {"url": url(3_000_000_001), "body": "why?", "author": null}]}}]}}}}})
+        };
+        let (t, next) = thread_of(&page(json!(false), true), 5).unwrap();
+        let t = t.unwrap();
+        assert_eq!((t.resolved, t.line, t.messages[1].id, t.messages[1].author.as_str(), next.as_deref()), (false, Some(9), 3_000_000_001, "someone", Some("c")));
+        assert_eq!(thread_of(&page(json!(false), false), 6).unwrap(), (None, None));
+        // Not said, or refused: never taken for an open thread.
+        assert!(thread_of(&page(Value::Null, false), 5).is_err());
+        assert!(thread_of(&json!({"data": null, "errors": [{"message": "nope"}]}), 5).unwrap_err().to_string().ends_with("nope"));
+        let at = |u: &str| GitHubApi { api_url: u.into(), token: None }.graphql_url();
+        assert_eq!((at("https://api.github.com"), at("https://git.example.com/api/v3/")), ("https://api.github.com/graphql".into(), "https://git.example.com/api/graphql".into()));
+    }
+
+    /// GitHub's lists of review comments over HTTP: `n` of them, a second
+    /// apart unless `at_once`, with a tag and a 304 for it; what was asked.
+    fn listed(n: usize, at_once: bool) -> (GitHubApi, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::extract::Query;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let list = move |Query(q): Query<std::collections::HashMap<String, String>>, headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(format!("{} p{}", q.get("since").cloned().unwrap_or_default(), q["page"]));
+                if headers.get("if-none-match").is_some_and(|t| t == "\"t\"") {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+                let since: chrono::DateTime<chrono::Utc> = q.get("since").map_or(start, |s| s.parse().unwrap());
+                let all: Vec<Value> = (0..n)
+                    .map(|i| (i, start + chrono::Duration::seconds(if at_once { 0 } else { i as i64 })))
+                    .filter(|(_, at)| *at >= since)
+                    .map(|(i, at)| json!({"id": i + 1, "pull_request_url": "https://api.github.com/repos/o/r/pulls/1", "path": "a.rs", "original_line": 1, "body": "b", "user": {"login": "ann", "type": "User"}, "author_association": "OWNER", "html_url": "https://github.com/x", "created_at": at, "updated_at": at}))
+                    .collect();
+                let page: usize = q["page"].parse().unwrap();
+                ([("etag", "\"t\"")], axum::Json(all.into_iter().skip((page - 1) * 100).take(100).collect::<Vec<_>>())).into_response()
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(l.local_addr().unwrap()).unwrap();
+                let app = axum::Router::new().route("/repos/o/r/pulls/comments", axum::routing::get(list.clone())).route("/repos/o/r/pulls/1/reviews/7/comments", axum::routing::get(list));
+                axum::serve(l, app).await.unwrap();
+            });
+        });
+        (GitHubApi { api_url: format!("http://{}", rx.recv().unwrap()), token: None }, asked)
+    }
+
+    #[test]
+    fn comments_are_read_over_every_page_and_nothing_new_is_a_304() {
+        let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let heard = |n: usize, at_once: bool, tag: Option<&str>| {
+            let (host, asked) = listed(n, at_once);
+            let got = host.comments_since("o/r", start, tag);
+            let asked = asked.lock().unwrap().clone();
+            (got, asked)
+        };
+        let ids = |h: Heard| match h {
+            Heard::New(c, tag) => (c.iter().map(|c| c.id).collect::<Vec<_>>(), tag),
+            Heard::Unchanged => panic!("unchanged"),
+        };
+        let all = |n: i64| (1..=n).collect::<Vec<_>>();
+        // The tag asked with is known: nothing is new, in one request.
+        let (h, asked) = heard(3, false, Some("\"t\""));
+        assert_eq!((h.unwrap(), asked.len()), (Heard::Unchanged, 1));
+        // One page, an old tag: its new tag.
+        assert_eq!(ids(heard(3, false, Some("\"old\"")).0.unwrap()), (all(3), Some("\"t\"".into())));
+        // More: each page goes on from the newest of the one before; one
+        // page's tag says nothing of the others.
+        let (h, asked) = heard(250, false, None);
+        assert_eq!(ids(h.unwrap()), (all(250), None));
+        assert_eq!(asked, ["2027-01-15T08:00:00Z p1", "2027-01-15T08:01:38Z p1", "2027-01-15T08:03:16Z p1"]);
+        // All of one second: by number.
+        assert_eq!(ids(heard(150, true, None).0.unwrap()).0, all(150));
+        // More than are read: the caller goes on from the newest of these.
+        let (some, tag) = ids(heard(1_500, false, None).0.unwrap());
+        assert!(some.len() > 900 && some == all(some.len() as i64) && tag.is_none());
+        // From which it could not go on: said, never as all there is.
+        assert!(heard(1_001, true, None).0.unwrap_err().to_string().contains("more than are read"));
+        assert_eq!(listed(230, false).0.posted_comments("o/r", 1, 7).unwrap().len(), 230);
+        assert!(listed(1_001, false).0.posted_comments("o/r", 1, 7).unwrap_err().to_string().contains("more than are read"));
+    }
 
     #[test]
     fn a_comment_on_several_lines_names_the_first_and_one_on_a_line_does_not() {

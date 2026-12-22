@@ -85,6 +85,7 @@ function tiles(t) {
     tile("Marked useful", rateValue(t.feedback.useful, t.feedback.marked), `of the findings marked; ${t.feedback.marked} of the ${t.findings - t.held_back.findings} findings not held back have a mark`),
     tile("Marked wrong", rateValue(t.feedback.wrong, t.feedback.marked), "of the findings marked"),
     tile("Held back", rateValue(t.held_back.findings, t.findings), `not posted: ${heldFor(t.held_back.dismissed, "dismissed before")}; ${heldFor(t.held_back.below_severity, "below the minimum severity")}. These marks are counted only here`),
+    t.withdrawn ? tile("Withdrawn", rateValue(t.withdrawn, t.findings), "by the model, after a reply on GitHub. Not a mark: apart from the marks people give") : null,
     tile("Second look", `${v.confirmed} confirmed`, `${v.unsure} unsure, ${v.rejected} rejected, ${v.not_checked} not checked, ${v.unchecked} not sent, of ${t.findings}`),
     tile("Cost", money(t.cost_usd), `of ${t.cost_known} of ${t.reviews} reviews with a known cost`),
     tile("Cost per useful finding", money(t.cost_per_useful_usd), `over ${plural(t.feedback.useful, "finding", "findings")} marked useful`),

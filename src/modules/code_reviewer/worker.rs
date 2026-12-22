@@ -7,7 +7,7 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{check, db, limits, model, notify, ReviewerState};
+use super::{check, db, limits, model, notify, withdrawals, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use crate::platform::provider::Provider;
 use crate::shared::types::{Review, Since};
@@ -237,7 +237,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 // this read and before GitHub answers; that review is posted.
                 (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
                     Ok(Ok(())) => {
-                        let posted = post_now(state, &done.review, pull).await;
+                        let posted = post_now(state, id, &done.review, pull).await;
                         if let Ok(p) = &posted {
                             (state.automatic)("review.posted", format!("review {id}"), p.html_url.clone()).await;
                         }
@@ -338,9 +338,19 @@ fn refused_for_good(ran: Ran) -> Ran {
 
 /// Posts a finished review as drafted, off the async runtime. The posted
 /// review, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, review: &Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
-    let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
-    match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
+pub(super) async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
+    let mut draft = pipeline::draft(review);
+    // Not those found again on changed lines: they count again from now on.
+    let again = |r: &str, f: &str| review.follow_up.iter().flat_map(|u| &u.already_reported).any(|s| s.lines_changed && s.review_id == r && s.earlier_id == f);
+    let mut gone = withdrawals::confirmed(&state.pool, id, review).await.unwrap_or_else(|e| {
+        // The drafted line stays, which counts every finding.
+        eprintln!("review {id}: reading the withdrawn findings for its summary failed, so it counts them all: {e}");
+        Vec::new()
+    });
+    gone.retain(|(r, f)| !again(r, f));
+    model::with_check_line(review, &mut draft, None, id, &gone);
+    let (config, pull) = (state.config.clone(), pull.clone());
+    match tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await {
         Ok(Ok(posted)) => {
             if let Some(note) = posted.note() {
                 eprintln!("posted {}: {note}", posted.html_url);

@@ -88,7 +88,7 @@ impl Pending {
         let already_reported = m
             .same
             .iter()
-            .map(|&(i, j)| SameAs { finding_id: findings[i].id.clone(), review_id: self.since.earlier[j].review_id.clone(), earlier_id: earlier[j].id.clone() })
+            .map(|&(i, j)| SameAs { finding_id: findings[i].id.clone(), review_id: self.since.earlier[j].review_id.clone(), earlier_id: earlier[j].id.clone(), lines_changed: self.whole.is_some() || m.moved[j].changed })
             .collect();
         let lines_changed = m.lines_changed.iter().map(|&j| LinesChanged { review_id: self.since.earlier[j].review_id.clone(), finding: earlier[j].clone() }).collect();
         // Carried: an earlier finding not found again whose line the new

@@ -4,8 +4,8 @@
 //! (`symbols`), name patterns (`globs`), what a team turned down
 //! (`learnings`), comparing short texts by their words (`words`), an exact
 //! fix (`exact_fix`), the characters a reader does not see (`unseen`), what
-//! a review may use (`ceiling`), and what a merge check says of a review
-//! (`merge_check`).
+//! a review may use (`ceiling`), what a merge check says of a review
+//! (`merge_check`), and the thread under a line comment (`threads`).
 
 pub mod ceiling;
 pub mod change_summary;
@@ -17,6 +17,7 @@ pub mod learnings;
 pub mod merge_check;
 pub mod sources;
 pub mod symbols;
+pub mod threads;
 pub mod types;
 pub mod unseen;
 pub mod vulns;

@@ -476,7 +476,7 @@ impl RepositorySettings {
             .collect();
         if let Some(r) = &self.rules {
             // Taken apart whole: a rule left out here does not compile.
-            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes, max_cost, max_input_tokens } = r;
+            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes, answer_replies, max_cost, max_input_tokens } = r;
             let given = [
                 ("base_branches", base_branches.is_some()),
                 ("skip_drafts", skip_drafts.is_some()),
@@ -486,6 +486,8 @@ impl RepositorySettings {
                 ("fail_check_at", fail_check_at.is_some()),
                 ("summary", summary.is_some()),
                 ("one_click_fixes", one_click_fixes.is_some()),
+                // Said with its value: switched on, it writes to GitHub.
+                (if *answer_replies == Some(true) { "answer_replies on" } else { "answer_replies off" }, answer_replies.is_some()),
                 ("max_cost", max_cost.is_some()),
                 ("max_input_tokens", max_input_tokens.is_some()),
             ];
@@ -514,6 +516,8 @@ pub struct RulesChange {
     pub summary: Option<bool>,
     /// Whether small, exact fixes are offered with one click (decision 0042).
     pub one_click_fixes: Option<bool>,
+    /// Whether replies to the harness's comments are answered (decision 0043).
+    pub answer_replies: Option<bool>,
     /// Its own ceilings for a review (decision 0041): absent: kept; `null`:
     /// the server's; 0: none; else US dollars, or input tokens.
     #[serde(deserialize_with = "given_or_null")]
@@ -556,6 +560,7 @@ pub struct CheckedRules {
     pub fail_check_at: Option<Option<Severity>>,
     pub summary: Option<bool>,
     pub one_click_fixes: Option<bool>,
+    pub answer_replies: Option<bool>,
     pub max_cost: CheckedCost,
     pub max_input_tokens: CheckedTokens,
 }
@@ -592,11 +597,12 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
         fail_check_at,
         summary: c.summary,
         one_click_fixes: c.one_click_fixes,
+        answer_replies: c.answer_replies,
         max_cost,
         max_input_tokens,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes, max_cost, max_input_tokens.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes, answer_replies, max_cost, max_input_tokens.".into());
     }
     Ok(checked)
 }
@@ -678,6 +684,9 @@ pub struct RepositoryJson {
     pub review_new_commits: bool,
     /// Its review rules (decision 0034), every one with its value now.
     pub rules: ReviewRules,
+    /// With answers to replies on: why the review comments could not be
+    /// read last time; `null` when they were.
+    pub replies_error: Option<String>,
     /// With automatic review on: why nothing is queued automatically now
     /// (the monthly budget is spent); `null` when it is not paused.
     pub auto_paused: Option<String>,
@@ -704,6 +713,7 @@ impl From<RepositoryRow> for RepositoryJson {
             created_at: r.created_at,
             reviews: r.reviews,
             review_new_commits: r.review_new_commits,
+            replies_error: r.replies_error.filter(|_| r.rules.0.answer_replies),
             rules: r.rules.0,
             auto_paused: None,
         }
@@ -1433,13 +1443,31 @@ pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<Vec<HeldFinding>> {
     review.held_back.iter().any(ticked).then(|| review.held_back.iter().map(|h| HeldFinding { posted_by_hand: h.posted_by_hand || ticked(h), ..h.clone() }).collect())
 }
 
-/// The summary's lines on the merge check made true for what a person
-/// ticked: a dismissed finding posted all the same counts. Lines a person
-/// changed are left as written.
-pub fn with_check_line(review: &Review, sent: &mut Draft, ticked: Option<&[HeldFinding]>) {
-    let (Some(line), Some(ticked)) = (review.rules.as_ref().and_then(|r| r.fail_check_at), ticked) else { return };
-    let after = Review { held_back: ticked.to_vec(), ..review.clone() };
-    sent.body = sent.body.replacen(&merge_check::summary(review, line), &merge_check::summary(&after, line), 1);
+/// The summary's line on the merge check made true for what a person
+/// ticked (a dismissed finding posted all the same counts) and for the
+/// withdrawals a person confirmed (they do not; decision 0043), in the order
+/// they were confirmed. The line is ours when it is, whole, one we drafted or
+/// a preview showed: then it is replaced where it stands, and said once. One a
+/// person changed is left as written, and none is ever added.
+pub fn with_check_line(review: &Review, sent: &mut Draft, ticked: Option<&[HeldFinding]>, id: Uuid, confirmed: &[(String, String)]) {
+    let Some(line) = review.rules.as_ref().and_then(|r| r.fail_check_at) else { return };
+    let said = |r: &Review, gone: &[(String, String)]| merge_check::summary(&merge_check::without(r, &id.to_string(), gone), line);
+    let after = ticked.map_or_else(|| review.clone(), |t| Review { held_back: t.to_vec(), ..review.clone() });
+    let now = said(&after, confirmed);
+    // As drafted, and as a preview said it when fewer were confirmed.
+    let ours: Vec<String> = (0..=confirmed.len()).map(|n| said(review, &confirmed[..n])).chain([now.clone()]).collect();
+    let mut there = false;
+    let lines: Vec<&str> = sent
+        .body
+        .split('\n')
+        .filter_map(|l| {
+            if !ours.iter().any(|o| o == l.trim()) {
+                return Some(l);
+            }
+            (!std::mem::replace(&mut there, true)).then_some(now.as_str())
+        })
+        .collect();
+    sent.body = lines.join("\n");
 }
 
 /// The lines a review started now uses: the server's flag or environment
@@ -1658,7 +1686,7 @@ mod tests {
         assert!(change(serde_json::json!({"review": null})).is_ok());
         assert!(saved_jobs(&serde_json::json!({"review": null, "check": {"provider": "chat"}})).unwrap().len() == 1);
         assert!(saved_jobs(&serde_json::json!([{"review": {}}, null])).is_err());
-        assert!(names_every_job(&serde_json::json!({"review": null, "check": null, "summary": null})) && !names_every_job(&serde_json::json!({"review": null, "check": null})));
+        assert!(names_every_job(&serde_json::json!({"review": null, "check": null, "summary": null, "reply": null})) && !names_every_job(&serde_json::json!({"review": null, "check": null})));
     }
 
     #[test]
@@ -1735,6 +1763,7 @@ mod tests {
             created_at: Utc::now(),
             reviews: 0,
             review_new_commits: true,
+            replies_error: None,
             rules: Default::default(),
         }
     }
@@ -1968,7 +1997,7 @@ mod tests {
                 since: "a".into(),
                 head: "b".into(),
                 whole: None,
-                already_reported: vec![SameAs { finding_id: "f-3".into(), review_id: "first".into(), earlier_id: "f-9".into() }],
+                already_reported: vec![SameAs { finding_id: "f-3".into(), review_id: "first".into(), earlier_id: "f-9".into(), lines_changed: false }],
                 lines_changed: Vec::new(),
                 earlier: 2,
                 carried: vec![carried.clone()],
@@ -2178,7 +2207,7 @@ mod tests {
     #[test]
     fn auto_paused_is_said_only_for_a_repository_with_automatic_review_on() {
         let now = Utc::now();
-        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
+        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, replies_error: None, rules: Default::default() };
         let why = Some("Automatic review is paused: over budget.".to_string());
         assert_eq!(RepositoryJson::from(row(true)).paused(why.clone()).auto_paused, why);
         assert_eq!(RepositoryJson::from(row(false)).paused(why).auto_paused, None);
@@ -2428,11 +2457,53 @@ mod tests {
             assert!(d.body.contains("`reviewer` passes") && d.body.contains("1 finding at or above major is not counted"), "{}", d.body);
             d.comments.push(d.held_back[0].comment.clone());
             let ticked = mark_ticked(&r, &d);
-            with_check_line(&r, &mut d, ticked.as_deref());
+            with_check_line(&r, &mut d, ticked.as_deref(), Uuid::nil(), &[]);
             assert!(d.body.contains("`reviewer` fails: 1 finding at or above major.") && !d.body.contains("not counted"), "{}", d.body);
             d.body = "Mine.".into();
-            with_check_line(&r, &mut d, ticked.as_deref());
+            with_check_line(&r, &mut d, ticked.as_deref(), Uuid::nil(), &[]);
             assert_eq!(d.body, "Mine.");
+        }
+        // Withdrawals a person confirmed (B-14): neither counted nor said
+        // twice, however often the text goes from the preview to the post.
+        {
+            let id = Uuid::from_u128(7);
+            let mut r = Review { rules: Some(ReviewRules { fail_check_at: Some(Severity::Minor), ..ReviewRules::default() }), held_back: vec![], ..review.clone() };
+            let gone: Vec<(String, String)> = ["f-1", "f-2"].map(|f| (id.to_string(), f.to_string())).into();
+            let says = |d: &Draft| d.body.lines().filter(|l| l.starts_with("Merge check")).map(str::to_owned).collect::<Vec<_>>();
+            let drafted = crate::pipeline::draft(&r);
+            let shown = |gone: &[(String, String)]| {
+                let mut d = drafted.clone();
+                with_check_line(&r, &mut d, None, id, gone);
+                d
+            };
+            assert_eq!(says(&shown(&[])), ["Merge check `reviewer` fails: 2 findings at or above minor."]);
+            assert_eq!(says(&shown(&gone[..1])), ["Merge check `reviewer` fails: 1 finding at or above minor."]);
+            assert!(says(&shown(&gone))[0].starts_with("Merge check `reviewer` passes: "));
+            // Previewed with none, one or both confirmed, edited around the
+            // line, in a browser's or Windows' line breaks, even pasted twice.
+            for seen in 0..=2 {
+                let text = shown(&gone[..seen]).body;
+                let line = says(&shown(&gone[..seen]))[0].clone();
+                for body in [text.clone(), format!("Hello.\n{text}\nBye."), text.replace('\n', "\r\n"), format!("{text}\n\n{line}")] {
+                    let mut d = apply_edit(drafted.clone(), Some(PostEdit { body: Some(body), ..PostEdit::default() })).unwrap();
+                    with_check_line(&r, &mut d, None, id, &gone);
+                    assert_eq!(says(&d), says(&shown(&gone)), "{seen}");
+                }
+            }
+            // Ticked by hand as well.
+            let mut d = shown(&gone[..1]);
+            with_check_line(&r, &mut d, Some(&[]), id, &gone[..1]);
+            assert_eq!(says(&d), ["Merge check `reviewer` fails: 1 finding at or above minor."]);
+            // A person's own line, or none, stays so.
+            for own in ["Merge check `reviewer` fails: see me.", "No word on it."] {
+                let mut d = Draft { body: own.into(), ..drafted.clone() };
+                with_check_line(&r, &mut d, None, id, &gone);
+                assert_eq!(d.body, own);
+            }
+            r.rules = None;
+            let mut d = crate::pipeline::draft(&r);
+            with_check_line(&r, &mut d, None, id, &gone);
+            assert!(says(&d).is_empty());
         }
         review.held_back = mark_ticked(&review, &sent).unwrap();
         assert_eq!(review.held_back.iter().map(|h| h.posted_by_hand).collect::<Vec<_>>(), [true, false]);

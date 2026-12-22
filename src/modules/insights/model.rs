@@ -207,6 +207,9 @@ pub struct Group {
     /// (decisions 0034 and 0035): they are in `findings`
     /// and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
     pub held_back: HeldBackCounts,
+    /// Findings the model withdrew after a reply (decision 0043), apart
+    /// from people's marks: never in `feedback`.
+    pub withdrawn: u32,
     /// What the reviews were billed, summed over the `cost_known` reviews
     /// whose cost is known.
     pub cost_usd: Option<f64>,
@@ -327,6 +330,7 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
     for &(i, k) in findings {
         let (r, f) = (&records[i], &records[i].findings[k]);
         g.findings += 1;
+        g.withdrawn += u32::from(f.withdrawn);
         match f.verdict.as_deref() {
             Some("confirmed") => g.verdicts.confirmed += 1,
             Some("unsure") => g.verdicts.unsure += 1,
@@ -526,7 +530,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: &str, tool: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None }
+        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None, withdrawn: false }
     }
 
     #[test]
