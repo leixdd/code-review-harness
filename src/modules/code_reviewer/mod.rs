@@ -251,3 +251,10 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
 pub async fn connected_repositories(pool: &PgPool) -> sqlx::Result<Vec<String>> {
     Ok(db::repositories(pool).await?.into_iter().map(|r| r.full_name).collect())
 }
+
+/// The same, each with whether its reviews offer one-click fixes: what a
+/// request to the reviewer says depends on it, and the guidelines module's
+/// preview shows that request.
+pub async fn connected_fixes(pool: &PgPool) -> sqlx::Result<Vec<(String, bool)>> {
+    Ok(db::repositories(pool).await?.into_iter().map(|r| (r.full_name, r.rules.0.one_click_fixes)).collect())
+}

@@ -9,7 +9,7 @@ use crate::platform::provider::{spent, Ask, ChatModel, ChatReply, Classifier, De
 use crate::platform::usage::TokenUsage;
 use crate::shared::ceiling::Limit;
 use crate::shared::types::{DiffFile, Finding, Hunk};
-use crate::tools::estimate::{decision_check_input_tokens, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, REVIEW_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS};
+use crate::tools::estimate::{decision_check_input_tokens, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, review_output_tokens, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, SUMMARY_OUTPUT_TOKENS};
 use crate::tools::read_context::FINDING_BUDGET_CHARS;
 use anyhow::{Error, Result};
 use std::collections::HashSet;
@@ -69,7 +69,14 @@ pub(super) struct Rates {
     pub(super) decides: bool,
     /// Findings are checked at all.
     pub(super) checks: bool,
+    /// Exact fixes are asked for (decision 0042): a longer reply, and more
+    /// for the second look to read.
+    pub(super) fixes: bool,
 }
+
+/// What an exact fix and the words around it add to a second look: they
+/// are a few lines, though up to 2,000 characters are allowed.
+const FIX_CHARS: usize = 1_200;
 
 impl Rates {
     /// One second look, as the estimate has it, with the hunk it is shown
@@ -77,7 +84,7 @@ impl Rates {
     /// beyond the diff at its most: room kept for it is better too much than
     /// too little.
     fn one_check(&self, hunk: usize) -> f64 {
-        let context = (FINDING_BUDGET_CHARS + hunk) as f64 / CHARS_PER_TOKEN;
+        let context = (FINDING_BUDGET_CHARS + hunk + if self.fixes { FIX_CHARS } else { 0 }) as f64 / CHARS_PER_TOKEN;
         match (self.checks, self.decides) {
             (false, _) => 0.0,
             (_, true) => self.decision.call(decision_check_input_tokens() + context, 0.0),
@@ -87,7 +94,7 @@ impl Rates {
 
     /// One review request of `chars` characters.
     fn one_review(&self, chars: usize) -> f64 {
-        self.review.call(chars as f64 / CHARS_PER_TOKEN, REVIEW_OUTPUT_TOKENS)
+        self.review.call(chars as f64 / CHARS_PER_TOKEN, review_output_tokens(self.fixes))
     }
 
     /// The characters of diff the summary may be shown when its request of
@@ -349,7 +356,7 @@ impl MeteredChat<'_> {
         let (rate, output) = match self.job {
             Job::Check => (r.check, CHECK_OUTPUT_TOKENS),
             Job::Summary => (r.summary, SUMMARY_OUTPUT_TOKENS),
-            _ => (r.review, REVIEW_OUTPUT_TOKENS),
+            _ => (r.review, review_output_tokens(r.fixes)),
         };
         let input = (system.len() + user.len()) as f64 / CHARS_PER_TOKEN;
         let held = self.budget.ask(self.job, rate.call(input, output), self.kept.as_ref())?;
@@ -469,7 +476,7 @@ mod tests {
     /// Input tokens, no second look: a batch of n characters counts n / 4.
     fn plain() -> Rates {
         let r = Rate::tokens(false);
-        Rates { review: r, check: r, summary: r, decision: r, decides: false, checks: false }
+        Rates { review: r, check: r, summary: r, decision: r, decides: false, checks: false, fixes: false }
     }
 
     fn tokens(n: u64) -> Limit {
@@ -620,6 +627,33 @@ mod tests {
             }
             assert_eq!(budget.checks_refused(), 0);
         }
+    }
+
+    /// Exact fixes make a request's reply and its second looks larger; the
+    /// room kept says so.
+    #[test]
+    fn exact_fixes_asked_for_are_reckoned_with() {
+        let usd = Rate::usd((1.0, 10.0));
+        let off = Rates { review: usd, check: usd, summary: usd, decision: usd, checks: true, ..plain() };
+        let on = Rates { fixes: true, ..off };
+        let output = |r: &Rates| (r.one_review(4_000) * 1e6 - 1_000.0) / 10.0;
+        assert_eq!((output(&off).round(), output(&on).round()), (2_600.0, 3_198.0));
+        assert_eq!(((on.one_check(0) - off.one_check(0)) * 1e6).round(), 300.0);
+        assert!((on.one_summary(4_000) - off.one_summary(4_000)).abs() < 1e-12);
+        // A call holds as much as the plan reckoned with.
+        let budget = Budget::new(Limit::Usd(1.0), on);
+        let held_by_a_call = Mutex::new(0.0);
+        struct Looks<'a>(&'a Budget, &'a Mutex<f64>);
+        impl ChatModel for Looks<'_> {
+            fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+                *self.1.lock().unwrap() = held(self.0).0;
+                Err(anyhow::anyhow!("x"))
+            }
+        }
+        let model = Looks(&budget, &held_by_a_call);
+        let _ = Metered::new(&budget, &model, None, None, None).review().complete_json("", &"x".repeat(4_000));
+        let was = *held_by_a_call.lock().unwrap();
+        assert!((was - on.one_review(4_000)).abs() < 1e-9, "{was}");
     }
 
     /// Fails with what it is given.

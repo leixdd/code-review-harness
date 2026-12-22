@@ -70,9 +70,18 @@ static MIGRATIONS: Migrator = sqlx::migrate!("src/modules/guidelines/migrations"
 /// A future the handed functions answer with.
 pub type Answer<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 
-/// The connected repositories' full names (`owner/name`), handed over by
-/// the shell when the module that connects them is on.
-pub type Connected = Arc<dyn Fn() -> Answer<Vec<String>> + Send + Sync>;
+/// A connected repository, as much of it as this module needs.
+#[derive(Debug, Clone)]
+pub struct Repository {
+    /// `owner/name`.
+    pub full_name: String,
+    /// Its rule "Offer one-click fixes": with it, a request asks for them.
+    pub one_click_fixes: bool,
+}
+
+/// The connected repositories, handed over by the shell when the module
+/// that connects them is on.
+pub type Connected = Arc<dyn Fn() -> Answer<Vec<Repository>> + Send + Sync>;
 
 /// The module's own state.
 pub struct GuidelinesState {
@@ -168,7 +177,7 @@ mod tests {
             async move {
                 let events = Events::new();
                 let mut heard = events.subscribe();
-                let connected: Connected = Arc::new(|| Box::pin(async { Ok(vec!["Ann/Shop".to_string()]) }));
+                let connected: Connected = Arc::new(|| Box::pin(async { Ok(vec![Repository { full_name: "Ann/Shop".into(), one_click_fixes: false }]) }));
                 let app = router(start(pool.clone(), events, config(), Some(connected))).layer(axum::Extension(Actor::local()));
                 let call = |method: &'static str, path: &'static str, body: Option<String>| {
                     let app = app.clone();
@@ -221,6 +230,10 @@ mod tests {
                 let (_, p) = call("GET", "/guidelines/preview?stacks=&repository=ann/shop", None).await;
                 assert_eq!(p["guidelines"]["source"].as_str(), Some("repository_override"));
                 assert!(p["note"].as_str().unwrap().contains(".reviewer/guidelines.md"));
+                // As its own rules have it: this one's one-click fixes are off.
+                assert!(!p["user"].as_str().unwrap().contains("exact_fix") && p["one_click_fixes"] == false);
+                let (_, p) = call("GET", "/guidelines/preview?stacks=", None).await;
+                assert!(p["user"].as_str().unwrap().contains("exact_fix") && p["one_click_fixes"] == true);
                 assert_eq!(call("GET", "/guidelines/preview?stacks=cobol", None).await.0, 400);
                 // The same text as the file's is no override; reset goes back.
                 let built = react["built_in"].as_str().unwrap().to_string();

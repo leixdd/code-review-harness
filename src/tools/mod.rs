@@ -11,6 +11,7 @@ use crate::shared::types::Material;
 
 pub mod calibrate_checks;
 pub mod check_finding;
+pub mod check_fix;
 pub mod detect_stack;
 pub mod estimate;
 pub mod fetch_diff;
@@ -31,7 +32,7 @@ pub mod summarize_changes;
 
 /// Every tool: its folder, what it works on and its descriptive name, as
 /// each declares them in its `mod.rs`; `docs/tools.md` lists the same.
-pub const TOOLS: [(&str, Material, &str); 19] = [
+pub const TOOLS: [(&str, Material, &str); 20] = [
     ("fetch_diff", fetch_diff::CATEGORY, fetch_diff::NAME),
     ("split_diff", split_diff::CATEGORY, split_diff::NAME),
     ("detect_stack", detect_stack::CATEGORY, detect_stack::NAME),
@@ -39,6 +40,7 @@ pub const TOOLS: [(&str, Material, &str); 19] = [
     ("scan_dependencies", scan_dependencies::CATEGORY, scan_dependencies::NAME),
     ("review_changes", review_changes::CATEGORY, review_changes::NAME),
     ("check_finding", check_finding::CATEGORY, check_finding::NAME),
+    ("check_fix", check_fix::CATEGORY, check_fix::NAME),
     ("estimate", estimate::CATEGORY, estimate::NAME),
     ("report", report::CATEGORY, report::NAME),
     ("list_pull_requests", list_pull_requests::CATEGORY, list_pull_requests::NAME),

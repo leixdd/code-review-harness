@@ -1,0 +1,2 @@
+# Test data with line endings of its own: never converted.
+devtools/eval/fixes/** -text

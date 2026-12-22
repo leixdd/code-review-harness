@@ -9,7 +9,7 @@
 
 mod cost;
 
-pub use cost::{decision_check_input_tokens, estimate, estimate_with, CeilingEstimate, Estimate, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, REVIEW_OUTPUT_TOKENS, SUMMARY_OUTPUT_TOKENS};
+pub use cost::{decision_check_input_tokens, estimate, estimate_with, review_output_tokens, CeilingEstimate, Estimate, CHARS_PER_TOKEN, CHECK_INPUT_TOKENS, CHECK_OUTPUT_TOKENS, FINDINGS_PER_BATCH, SUMMARY_OUTPUT_TOKENS};
 
 use crate::shared::types::Material;
 

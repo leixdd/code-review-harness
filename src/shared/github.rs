@@ -8,7 +8,7 @@
 //! in an error or a log line.
 
 use super::merge_check::{CommitStatus, MAX_DESCRIPTION};
-use super::types::{short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
+use super::types::{InlineComment, short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Serialize;
@@ -557,7 +557,7 @@ impl GitHost for GitHubApi {
         if self.token.is_none() {
             bail!("No GitHub token is set, so nothing can be posted: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
         }
-        let comments: Vec<Value> = review.comments.iter().map(|c| json!({"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body})).collect();
+        let comments: Vec<Value> = review.comments.iter().map(comment_body).collect();
         let body = json!({"commit_id": review.commit_id, "body": review.body, "event": "COMMENT", "comments": comments});
         let what = format!("pull request #{number} of {full_name}");
         let resp = self.send(Self::client()?.post(self.url(&format!("/repos/{full_name}/pulls/{number}/reviews"))).json(&body), "application/vnd.github+json", &what)?;
@@ -584,9 +584,28 @@ impl GitHost for GitHubApi {
     }
 }
 
+/// A line comment as GitHub takes it, on the new side; one on several
+/// lines names the first of them too.
+fn comment_body(c: &InlineComment) -> Value {
+    let mut v = json!({"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body});
+    if let Some(first) = c.start_line.filter(|first| *first < c.line) {
+        v["start_line"] = first.into();
+        v["start_side"] = "RIGHT".into();
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_on_several_lines_names_the_first_and_one_on_a_line_does_not() {
+        let c = |start_line, line| comment_body(&InlineComment { path: "a.ts".into(), start_line, line, body: "b".into() });
+        let one = json!({"path": "a.ts", "line": 7, "side": "RIGHT", "body": "b"});
+        assert_eq!((c(None, 7), c(Some(7), 7)), (one.clone(), one));
+        assert_eq!(c(Some(5), 7), json!({"path": "a.ts", "start_line": 5, "start_side": "RIGHT", "line": 7, "side": "RIGHT", "body": "b"}));
+    }
 
     #[test]
     fn the_rate_limit_is_read_from_the_headers_or_not_at_all() {

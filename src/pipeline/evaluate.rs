@@ -130,9 +130,9 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     let check_watch = models.check_chat.map(|inner| Watch { inner, never: &case.expect.never_sent, sent: Mutex::new(false) });
     let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier), check_chat: check_watch.as_ref().map(|w| w as &dyn ChatModel), summary_chat: None };
     let outcome = run_with_models(&req, config, watched, &config.github(), &mut |_| {}, &|_| {});
-    let (score, findings, error, usage, fingerprint) = match outcome {
-        Ok(done) => (score_review::score(&done.review, &case.expect), done.review.findings, None, done.usage, Some(done.prompts.fingerprint)),
-        Err(failure) => (CaseScore::failed(&case.expect), Vec::new(), Some(failure.error), *failure.usage, None),
+    let (score, findings, exact_fixes, error, usage, fingerprint) = match outcome {
+        Ok(done) => (score_review::score(&done.review, &case.expect), done.review.findings, done.review.exact_fixes, None, done.usage, Some(done.prompts.fingerprint)),
+        Err(failure) => (CaseScore::failed(&case.expect), Vec::new(), Vec::new(), Some(failure.error), *failure.usage, None),
     };
     let total = usage.total();
     let decided = usage.classifier_total();
@@ -142,6 +142,7 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
         kind: case.expect.kind,
         score,
         findings,
+        exact_fixes,
         error,
         secret_sent,
         calls: total.calls,
@@ -251,7 +252,9 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     learnings: None,
                     rules: None,
                     held_back: Vec::new(),
-                    change_summary: None, cut: None,
+                    change_summary: None,
+                    exact_fixes: old.exact_fixes.clone(),
+                    cut: None,
                 };
                 score_review::score(&review, &case.expect)
             }
@@ -299,6 +302,7 @@ fn run_case_failed(case: &Case) -> CaseResult {
         kind: case.expect.kind,
         score: CaseScore::failed(&case.expect),
         findings: Vec::new(),
+        exact_fixes: Vec::new(),
         error: None,
         secret_sent: false,
         calls: 0,

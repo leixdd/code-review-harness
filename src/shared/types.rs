@@ -3,6 +3,7 @@
 //! logic that belongs to one tool lives here.
 
 use super::ceiling::{named, Cut, Limit, RankedFile};
+use super::exact_fix::FindingFix;
 use super::learnings::LearningsApplied;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -585,6 +586,10 @@ pub struct Review {
     /// before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<Cut>,
+    /// What became of each exact fix the reviewer proposed (decision 0042);
+    /// empty when none was, and in reviews stored before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_fixes: Vec<FindingFix>,
 }
 
 impl Review {
@@ -592,6 +597,11 @@ impl Review {
     /// once a person posted it by hand.
     pub fn held(&self, finding_id: &str) -> Option<&HeldBack> {
         self.held_back.iter().find(|h| h.finding_id == finding_id && !h.posted_by_hand).map(|h| &h.reason)
+    }
+
+    /// What became of the exact fix proposed with this finding, if one was.
+    pub fn exact_fix(&self, finding_id: &str) -> Option<&FindingFix> {
+        self.exact_fixes.iter().find(|x| x.finding_id == finding_id)
     }
 }
 
@@ -623,11 +633,14 @@ pub struct ReviewRules {
     pub max_cost: Option<f64>,
     #[serde(default)]
     pub max_input_tokens: Option<u64>,
+    /// Offers a small, exact fix as a block the author applies with one
+    /// click (decision 0042).
+    pub one_click_fixes: bool,
 }
 
 impl Default for ReviewRules {
     fn default() -> ReviewRules {
-        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false, max_cost: None, max_input_tokens: None }
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None, fail_check_at: None, summary: false, one_click_fixes: true, max_cost: None, max_input_tokens: None }
     }
 }
 
@@ -662,6 +675,9 @@ impl ReviewRules {
         }
         if self.summary {
             parts.push("a summary of the change added".to_string());
+        }
+        if !self.one_click_fixes {
+            parts.push("no one-click fixes".to_string());
         }
         for (own, unit) in [(self.max_cost.map(Limit::Usd), "US dollars"), (self.max_input_tokens.map(Limit::InputTokens), "input tokens")] {
             match own {
@@ -1176,6 +1192,10 @@ pub struct PullRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InlineComment {
     pub path: String,
+    /// The first line, for a comment on more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    /// The line, or the last of several.
     pub line: u32,
     pub body: String,
 }

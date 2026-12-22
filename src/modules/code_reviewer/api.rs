@@ -547,7 +547,7 @@ where
 }
 
 /// `POST /api/reviews/{id}/post`: posts a finished pull request review now,
-/// as drafted or as edited (`{body?, comments?: [{finding_id, body}]}`). A
+/// as drafted or as edited (`{body?, comments?: [{finding_id, body, fix?}]}`). A
 /// review is posted at most once: the guard for the review is taken first,
 /// then the row is read and checked (`posted_at`), posted, and written, so
 /// two requests can never both pass the check. The post runs in a task the
@@ -571,10 +571,12 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
         model::with_check_line(&review, &mut draft, ticked.as_deref());
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
+        let mut refused = None;
         let attempt = match sent {
             Ok(Ok(posted)) => {
-                if !posted.inline {
-                    eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+                refused = posted.note();
+                if let Some(note) = refused {
+                    eprintln!("posted {}: {note}", posted.html_url);
                 }
                 // It is on GitHub now, whatever comes after.
                 note.target(format!("review {}", row.id));
@@ -588,7 +590,7 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
         // Written while the guard is still held: the review is free to be
         // posted again only once this is stored.
         let changed = match &attempt {
-            Ok(url) => db::set_posted(&state.pool, row.id, url, ticked.as_deref()).await,
+            Ok(url) => db::set_posted(&state.pool, row.id, url, refused, ticked.as_deref()).await,
             Err(sentence) => db::set_post_error(&state.pool, row.id, sentence).await,
         }?;
         match post_event(row.id, attempt.as_deref().map_err(|_| ()), changed) {
@@ -607,6 +609,7 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
                 row.posted_at = Some(chrono::Utc::now());
                 row.posted_url = Some(url);
                 row.post_error = None;
+                row.post_note = refused.map(str::to_string);
                 Ok(Some(row))
             }
             (false, _) => Ok(None),

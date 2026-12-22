@@ -9,4 +9,7 @@ pub static TASK: InstructionFile = InstructionFile { name: "task.md", placeholde
 /// The context beyond the diff, sent only when there is some.
 pub static CONTEXT: InstructionFile = InstructionFile { name: "context.md", placeholders: &["context"], built_in: include_str!("prompts/context.md"), kind: FileKind::Sent };
 
-pub static DECLARATION: Declaration = Declaration { folder: "tools/review-changes", home: "src/tools/review_changes/prompts", files: &[&SYSTEM, &TASK, &CONTEXT] };
+/// When to give an exact fix, sent only when they are offered.
+pub static EXACT_FIX: InstructionFile = InstructionFile { name: "exact_fix.md", placeholders: &[], built_in: include_str!("prompts/exact_fix.md"), kind: FileKind::Sent };
+
+pub static DECLARATION: Declaration = Declaration { folder: "tools/review-changes", home: "src/tools/review_changes/prompts", files: &[&SYSTEM, &TASK, &CONTEXT, &EXACT_FIX] };

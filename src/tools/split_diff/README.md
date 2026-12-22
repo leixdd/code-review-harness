@@ -12,7 +12,7 @@
 
 ## How it works
 
-- `parse` reads git's unified diff. Inside a hunk the header's line counts decide what is content, so a removed line starting with `-- ` is never taken for a file header.
+- `parse` reads git's unified diff. Inside a hunk the header's line counts decide what is content, so a removed line starting with `-- ` is never taken for a file header. `parse_whole` also names the files that are not plain lines (a carriage return in a line, a symbolic link, a submodule), read in the same pass.
 - Left out on purpose: binary files, deleted files, lock files, minified and generated files, vendored and build folders, and files that usually hold secrets (`.env`, `*.pem`, `id_rsa`).
 - Also left out on purpose, first of all: a file whose path a rule of the repository ignores, with the pattern in its reason (decision 0034). The caller scans the whole diff for secrets and dependencies before planning.
 - A file over the budget is split by hunk into parts, and a hunk over the budget (a long new file is one hunk) is cut by lines into numbered parts. Only a single line over the budget is skipped and marked `by_design: false`, which makes the review incomplete.
@@ -34,6 +34,8 @@ When a review has a ceiling (decision 0041) `rank` puts the riskiest files first
 | 15 or 8 | how many lines changed | from 400, from 100 |
 | 2 | a new file | |
 
+- **A renamed file is judged by both its paths**, the riskier one counting, and what was found under either is about it; its reason says so when the old path decided.
+- **Documentation** is a text by its extension, or a file under `docs/` that is neither code nor configuration: `docs/auth/middleware.ts` is code.
 - A word counts only whole (`auth` in `src/auth/login.ts` and `userAuth.ts`, not in `authors.ts`), and not for a test or a document: what those are about does not make them risky.
 - **The same diff gives the same order**: files with equal points keep the diff's order.
 - **What a change says cannot move a file down.** Only paths, counts of lines and what our own checks found are used, never the text of a line. A change can still name its own files harmlessly, or add many risky-looking ones that use the ceiling up: the review therefore always lists every file it left out, with its reason, and is not complete until they are reviewed.
@@ -43,7 +45,7 @@ When a review has a ceiling (decision 0041) `rank` puts the riskiest files first
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `parse.rs` | `parse`: diff text to `Vec<DiffFile>`. |
+| `parse.rs` | `parse`: diff text to `Vec<DiffFile>`; `parse_whole`: that and the files that are not plain lines. |
 | `rank.rs` | `rank`, `Facts`: the order of risk and each file's reason. |
 | `plan.rs` | `plan`, `Plan`, `DEFAULT_BATCH_CHARS`. The skip rule by path is `shared::sources::skip_reason`, shared with the context beyond the diff, so a file left out of the diff is never read as context either. |
 

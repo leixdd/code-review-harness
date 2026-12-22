@@ -13,7 +13,7 @@ use reviewer::platform::provider::{
 use reviewer::shared::ceiling::{self, Ceiling};
 use reviewer::shared::github::{self, DEFAULT_API_URL};
 use reviewer::shared::vulns;
-use reviewer::shared::types::{Status, Verdict};
+use reviewer::shared::types::{ReviewRules, Status, Verdict};
 use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
 use reviewer::tools::{calibrate_checks, report, score_review};
 use reviewer::tools::split_diff::DEFAULT_BATCH_CHARS;
@@ -152,6 +152,9 @@ pub struct ModelArgs {
     /// Give the reviewer unchanged code from the repository beside the diff (the rest of the definitions the change is in, the definitions of names it uses, the files that import a dependency it adds): on or off. A pasted diff has no repository, so no context.
     #[arg(long, env = "REVIEWER_CONTEXT", default_value = "on", value_parser = pipeline::parse_on_off, action = clap::ArgAction::Set)]
     context: bool,
+    /// Do not ask for exact fixes the author can apply with one click; fixes are in words only (as a repository's "Offer one-click fixes" switched off).
+    #[arg(long)]
+    no_one_click_fixes: bool,
     /// The most characters of that context per batch.
     #[arg(long, env = "REVIEWER_CONTEXT_CHARS", default_value_t = DEFAULT_BUDGET_CHARS)]
     context_chars: usize,
@@ -294,7 +297,7 @@ impl ModelArgs {
             guidelines: None,
             // Nor what a repository's team dismissed (decision 0035).
             learnings: None,
-            rules: None,
+            rules: self.no_one_click_fixes.then(|| ReviewRules { one_click_fixes: false, ..ReviewRules::default() }),
             // `--summary`: put in by `main`.
             summary: false,
             ceiling: Ceiling { max_cost: self.max_cost, max_input_tokens: self.max_input_tokens },
@@ -438,6 +441,7 @@ fn run_set(dir: &Path, only: &[String], config: &Config) -> Result<score_review:
         eprintln!("Models per job: {m}.");
     }
     eprintln!("Context beyond the diff: {} (cases with a repo/ folder).", if config.context.on { "on" } else { "off" });
+    eprintln!("One-click fixes: {}.", if config.rules.as_ref().is_none_or(|r| r.one_click_fixes) { "asked for" } else { "not asked for" });
     eprintln!("{}.", pipeline::describe_checks(config));
     evaluate::evaluate(dir, only, config, &|c| {
         let s = &c.score;
@@ -573,6 +577,9 @@ fn main() -> Result<()> {
     if let Some(c) = &done.review.context {
         println!("{}", c.line());
     }
+    if let Some(line) = reviewer::shared::exact_fix::line(&done.review.exact_fixes) {
+        println!("{line}");
+    }
     for f in &done.review.findings {
         let check = f.check.as_ref().map(|c| format!(" [{}]", c.verdict.name().replace('_', " "))).unwrap_or_default();
         let doubt = if f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected) { " (likely a false positive)" } else { "" };
@@ -598,10 +605,12 @@ fn main() -> Result<()> {
     if args.post {
         let pull = done.pull.as_ref().context("the review has no pull request to post to")?;
         let posted = pipeline::post(&pipeline::draft(&done.review), pull, &config).context("posting the review to the pull request")?;
-        if posted.inline {
-            eprintln!("Posted to the pull request: {}", posted.html_url);
-        } else {
-            eprintln!("Posted to the pull request, with the line comments in the summary (GitHub would not take them on lines): {}", posted.html_url);
+        eprintln!("Posted to the pull request: {}", posted.html_url);
+        if let Some(note) = posted.note() {
+            eprintln!("{note}");
+        }
+        if posted.one_click > 0 {
+            eprintln!("Fixes the author can apply with one click: {}", posted.one_click);
         }
     }
     // A review that is not complete must not look like a pass to a script.

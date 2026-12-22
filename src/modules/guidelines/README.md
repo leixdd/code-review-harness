@@ -39,7 +39,7 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#guidelines).
 
 ## With other modules
 
-It imports none. The shell hands it the code reviewer's connected repositories (`Connected`), so it lists them and refuses to store guidelines for one that is not connected; with the code reviewer off it lists only the repositories with stored texts and stores none (409), since it cannot tell which are connected. It offers every run its texts through `store`, which the shell puts in the pipeline's `Config`: the code reviewer's reviews, estimates and calibration runs read them without knowing this module.
+It imports none. The shell hands it the code reviewer's connected repositories (`Connected`), each with whether its reviews offer one-click fixes (the preview asks for them or not, as a review would), so it lists them and refuses to store guidelines for one that is not connected; with the code reviewer off it lists only the repositories with stored texts and stores none (409), since it cannot tell which are connected. It offers every run its texts through `store`, which the shell puts in the pipeline's `Config`: the code reviewer's reviews, estimates and calibration runs read them without knowing this module.
 
 ## Page (`ui/web/`)
 

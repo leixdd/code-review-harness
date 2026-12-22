@@ -2,13 +2,14 @@
 //! finding, answered with the chance that it is a real problem. The verdict
 //! follows from that chance and the lines in `prompts/settings.md`.
 
-use super::check::{context_block, hunk_for, said};
+use super::check::{blocks, hunk_for, said, Beside};
 use super::instructions::{DECLARATION, QUESTION, SHOWN};
 use super::settings::DecisionSettings;
 use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, GivenUp, Part, Thinking};
 use crate::platform::usage::ClassifierUsage;
 use crate::shared::types::{render_hunks, Check, CheckedBy, DiffFile, Finding, Verdict};
+use crate::shared::unseen::cleared;
 
 /// How many times a decision is asked before the check is `not_checked`.
 pub const DECISION_ATTEMPTS: u32 = 2;
@@ -30,16 +31,17 @@ pub struct DecisionRequest {
 /// The request for one finding; `None` when its line is in no hunk that
 /// was reviewed.
 pub fn decision_request(prompts: &Prompts, settings: &DecisionSettings, finding: &Finding, files: &[DiffFile]) -> Option<DecisionRequest> {
-    decision_request_with_context(prompts, settings, finding, files, None)
+    decision_request_beside(prompts, settings, finding, files, Beside::default())
 }
 
-/// `decision_request` with the finding's context beyond the diff at the end
-/// of what the model is shown; with none, exactly `decision_request`'s.
-pub fn decision_request_with_context(prompts: &Prompts, settings: &DecisionSettings, finding: &Finding, files: &[DiffFile], context: Option<&str>) -> Option<DecisionRequest> {
+/// `decision_request` with the finding's context beyond the diff and its
+/// exact fix at the end of what the model is shown; with neither, exactly
+/// `decision_request`'s. The question is the same either way.
+pub fn decision_request_beside(prompts: &Prompts, settings: &DecisionSettings, finding: &Finding, files: &[DiffFile], beside: Beside) -> Option<DecisionRequest> {
     let (file, hunk) = hunk_for(finding, files)?;
     let diff = render_hunks(&file.path, file.status, &[hunk]);
     let mut shown = fill(prompts.text(&DECLARATION, &SHOWN), &[("finding", &said(finding)), ("diff", diff.trim_end())]);
-    if let Some(block) = context_block(prompts, context) {
+    for block in blocks(prompts, beside) {
         shown = format!("{shown}\n\n{block}");
     }
     Some(DecisionRequest {
@@ -103,7 +105,7 @@ pub fn numeric_reason(p: f64, s: &DecisionSettings) -> String {
 /// The model's reasoning as a reason: one line, control characters gone,
 /// at most `REASON_CHARS` (the end kept).
 fn reasoning_reason(text: &str) -> Option<String> {
-    let one_line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let one_line: String = cleared(text).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words: Vec<&str> = one_line.split_whitespace().collect();
     let joined = words.join(" ");
     if joined.is_empty() {
@@ -115,9 +117,9 @@ fn reasoning_reason(text: &str) -> Option<String> {
 
 /// Checks one finding: asks up to `DECISION_ATTEMPTS` times, counting every
 /// call; with no usable answer the check is `not_checked`.
-pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &DecisionSettings, finding: &Finding, files: &[DiffFile], context: Option<&str>, usage: &mut ClassifierUsage) -> Check {
+pub fn decide_one(classifier: &dyn Classifier, prompts: &Prompts, settings: &DecisionSettings, finding: &Finding, files: &[DiffFile], beside: Beside, usage: &mut ClassifierUsage) -> Check {
     let not_checked = |why: String| Check { verdict: Verdict::NotChecked, confidence: None, reason: why, probability: None, by: CheckedBy::Decision };
-    let Some(req) = decision_request_with_context(prompts, settings, finding, files, context) else {
+    let Some(req) = decision_request_beside(prompts, settings, finding, files, beside) else {
         return not_checked("The line this finding points at is not in the diff parts that were reviewed.".into());
     };
     let mut last_error = String::new();
@@ -197,8 +199,8 @@ mod tests {
         assert!(decision_request(&prompts, &s, &finding("f-1", 99, "review-changes"), &files()).is_none());
         // With context: the same text, then the context block at the end; blank is none.
         let f = finding("f-1", 51, "review-changes");
-        assert_eq!(decision_request_with_context(&prompts, &s, &f, &files(), Some("")), decision_request(&prompts, &s, &f, &files()));
-        let with = decision_request_with_context(&prompts, &s, &f, &files(), Some("      7 | pub fn later() -> u8")).unwrap();
+        assert_eq!(decision_request_beside(&prompts, &s, &f, &files(), Beside { context: Some(""), fix: None }), decision_request(&prompts, &s, &f, &files()));
+        let with = decision_request_beside(&prompts, &s, &f, &files(), Beside { context: Some("      7 | pub fn later() -> u8"), fix: None }).unwrap();
         let [Part::Text(with)] = with.content.as_slice() else { panic!("one text part") };
         assert!(with.starts_with(shown.as_str()) && with.ends_with("<context>\n      7 | pub fn later() -> u8\n</context>"), "{with}");
     }
@@ -229,13 +231,13 @@ mod tests {
         let mut usage = ClassifierUsage::default();
         let s = built_in();
         let f = finding("f-1", 11, "review-changes");
-        let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
+        let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
         assert_eq!((c.verdict, c.probability, c.confidence, c.by), (Verdict::Unsure, Some(0.55), None, CheckedBy::Decision));
         assert_eq!(c.reason, "The value is checked two lines above.");
-        let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
+        let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
         assert_eq!((c.verdict, c.reason.as_str()), (Verdict::Confirmed, "The decision model put the chance that this is a real problem at 91%, above the 70% line."));
         // Blank reasoning is no reasoning.
-        let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
+        let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
         assert_eq!((c.verdict, c.reason.starts_with("The decision model put")), (Verdict::Rejected, true));
         assert_eq!((usage.calls, usage.prompt_tokens, usage.completion_tokens, usage.failed_calls), (3, 1800, 601, 0));
         let long = "x".repeat(4_000) + " the end.";
@@ -250,13 +252,13 @@ mod tests {
         // A failure, then an answer: it is used.
         let cls = canned(vec![Err(anyhow!("HTTP 503")), yes(0.1, None)]);
         let mut usage = ClassifierUsage::default();
-        let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
+        let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
         assert_eq!((c.verdict, usage.calls, usage.failed_calls), (Verdict::Rejected, 1, 1));
         // An unusable reply, then a failure: two attempts, no third.
         let unusable = Ok(Decision { probabilities: Err("the decision reply does not match the options asked".into()), prompt_tokens: Some(500), completion_tokens: None, thought: false, reasoning: None });
         let cls = canned(vec![unusable, Err(anyhow!("timed out")), yes(0.9, None)]);
         let mut usage = ClassifierUsage::default();
-        let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
+        let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
         assert_eq!((c.verdict, c.probability, c.by), (Verdict::NotChecked, None, CheckedBy::Decision));
         assert_eq!(c.reason, "The check could not be made: timed out");
         assert_eq!((usage.calls, usage.failed_calls, usage.prompt_tokens, usage.retries), (1, 1, 500, 1));
@@ -273,12 +275,12 @@ mod tests {
             // Unusable twice: not checked, both calls counted, nothing indexed blindly.
             let cls = canned(vec![reply(bad.clone()), reply(bad.clone())]);
             let mut usage = ClassifierUsage::default();
-            let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut usage);
+            let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut usage);
             assert_eq!((c.verdict, c.probability, usage.calls), (Verdict::NotChecked, None, 2), "{bad:?}");
             assert!(c.reason.contains("not two chances from 0 to 1"), "{}", c.reason);
             // Unusable once, then a good answer: used.
             let cls = canned(vec![reply(bad.clone()), yes(0.2, None)]);
-            let c = decide_one(&cls, &prompts, &s, &f, &files(), None, &mut ClassifierUsage::default());
+            let c = decide_one(&cls, &prompts, &s, &f, &files(), Beside::default(), &mut ClassifierUsage::default());
             assert_eq!((c.verdict, c.probability), (Verdict::Rejected, Some(0.2)), "{bad:?}");
         }
     }

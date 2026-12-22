@@ -238,8 +238,8 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
                     Ok(Ok(())) => {
                         let posted = post_now(state, &done.review, pull).await;
-                        if let Ok(url) = &posted {
-                            (state.automatic)("review.posted", format!("review {id}"), url.clone()).await;
+                        if let Ok(p) = &posted {
+                            (state.automatic)("review.posted", format!("review {id}"), p.html_url.clone()).await;
                         }
                         Some(posted)
                     }
@@ -252,8 +252,8 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 _ => None,
             };
             let posting = match &posted {
-                Some(Ok(url)) => db::Posting { url: Some(url), error: None },
-                Some(Err(e)) => db::Posting { url: None, error: Some(e) },
+                Some(Ok(p)) => db::Posting { url: Some(&p.html_url), note: p.note(), error: None },
+                Some(Err(e)) => db::Posting { error: Some(e), ..db::Posting::default() },
                 None => db::Posting::default(),
             };
             ended.push(("review.finished", notify::finished(id, &stored, &done.review, posting.url)));
@@ -337,15 +337,15 @@ fn refused_for_good(ran: Ran) -> Ran {
 }
 
 /// Posts a finished review as drafted, off the async runtime. The posted
-/// review's address, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, review: &Review, pull: &pipeline::PullInfo) -> Result<String, String> {
+/// review, or why it could not be posted, as a sentence.
+async fn post_now(state: &ReviewerState, review: &Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
     let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
     match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
         Ok(Ok(posted)) => {
-            if !posted.inline {
-                eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);
+            if let Some(note) = posted.note() {
+                eprintln!("posted {}: {note}", posted.html_url);
             }
-            Ok(posted.html_url)
+            Ok(posted)
         }
         Ok(Err(e)) => Err(format!("Posting to the pull request failed: {e:#}")),
         Err(e) => Err(format!("Posting to the pull request stopped unexpectedly: {e}")),

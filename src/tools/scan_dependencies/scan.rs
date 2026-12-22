@@ -1,5 +1,6 @@
 use super::extract::Found;
 use crate::shared::types::{owasp_full_id, Finding, Severity};
+use crate::shared::unseen::cleared;
 use crate::shared::vulns::{Package, Vulnerability, VulnSource};
 
 /// The `source` of this tool's findings.
@@ -119,7 +120,7 @@ fn merged(vulns: Vec<Vulnerability>) -> Vec<Vulnerability> {
 /// Text from a source, as a finding holds it: no control characters, at
 /// most `max` characters (then `…`).
 fn clean(s: &str, max: usize) -> String {
-    let s: String = s.trim().chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
+    let s: String = cleared(s).trim().chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect();
     if s.chars().count() > max {
         s.chars().take(max).collect::<String>().trim_end().to_string() + "…"
     } else {

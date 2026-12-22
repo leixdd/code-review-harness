@@ -4,6 +4,7 @@ use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{complete_parsed_within, json_object, ChatModel, Stop};
 use crate::platform::usage::ChatUsage;
 use crate::shared::change_summary::{ChangeSummary, SummaryLine};
+use crate::shared::unseen::cleared;
 use anyhow::{bail, Result};
 
 /// The longest overview, line and list kept; a reply is cut to them.
@@ -27,7 +28,7 @@ pub fn request(prompts: &Prompts, shown: &Shown) -> (String, String) {
 /// a mark when it was cut.
 fn one_line(v: &serde_json::Value, max: usize) -> String {
     let text = v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    let text: String = cleared(&text).chars().filter(|c| !c.is_control()).collect();
     if text.chars().count() <= max {
         return text;
     }

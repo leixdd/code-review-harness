@@ -12,10 +12,13 @@
 
 mod budget;
 pub mod evaluate;
+mod exact_fixes;
 mod follow_up;
 pub mod jobs;
 pub mod record;
 mod summary;
+#[cfg(test)]
+mod fix_cases;
 #[cfg(test)]
 mod summary_cases;
 
@@ -641,7 +644,8 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, HeldComment, Posted, Section, MAX_SECTION_CHARS};
+pub use exact_fixes::{edit_fix, no_fix};
+pub use post_review::{held_back_line, with_held_back, Draft, DraftComment, DraftFix, HeldComment, Posted, Section, MAX_SECTION_CHARS};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]
@@ -671,6 +675,8 @@ struct Prepared {
     follow: Option<follow_up::Pending>,
     /// What a summary of the change is written from, when one is asked for.
     summary: Option<summary::Input>,
+    /// Files whose lines no one-click fix can replace as they are.
+    not_plain: std::collections::BTreeSet<String>,
 }
 
 impl Prepared {
@@ -770,16 +776,17 @@ fn ceiling_of(config: &Config) -> Option<Limit> {
 fn ceiling_rates(limit: Limit, config: &Config, models: Models, checks: bool) -> budget::Rates {
     let (check_job, summary_job) = (own_check_chat(config), own_summary_chat(config));
     let decides = checker(config) == Checker::Decision;
+    let fixes = exact_fixes::wanted(config.rules.as_ref());
     match limit {
         Limit::InputTokens(_) => {
             let of = |job: Option<&JobModel>| Rate::tokens(matches!(job.and_then(JobModel::chat).unwrap_or(config.provider).route(), Route::Login(_)));
-            budget::Rates { review: of(None), check: of(check_job), summary: of(summary_job), decision: Rate::tokens(false), decides, checks }
+            budget::Rates { review: of(None), check: of(check_job), summary: of(summary_job), decision: Rate::tokens(false), decides, checks, fixes }
         }
         Limit::Usd(_) => {
             let usd = |p: Prices| Rate::usd((p.input_per_m, p.output_per_m));
             let review = usd(prices(models.chat, config));
             let of = |job: Option<&JobModel>, own: Option<&dyn ChatModel>| job.zip(own).map_or(review, |(j, own)| usd(job_prices(j, Some(own), config)));
-            budget::Rates { review, check: of(check_job, models.check_chat), summary: of(summary_job, models.summary_chat), decision: Rate::usd((config.classifier.price, 0.0)), decides, checks }
+            budget::Rates { review, check: of(check_job, models.check_chat), summary: of(summary_job, models.summary_chat), decision: Rate::usd((config.classifier.price, 0.0)), decides, checks, fixes }
         }
     }
 }
@@ -837,7 +844,7 @@ fn instructions_fingerprint(used: &PromptsUsed, g: &GuidelinesUsed) -> PromptsUs
 pub fn preview(config: &Config, stacks: &[crate::shared::types::Stack], repository: Option<&str>) -> Result<Preview> {
     let (prompts, stored) = instructions(config, repository)?;
     let (text, used) = guidelines::resolve_with(&prompts, None, None, stored.as_deref(), stacks, repository.is_some());
-    let (system, user) = review_changes::request(&prompts, &[], &text);
+    let (system, user) = review_changes::request_with_context(&prompts, &[], &text, None, exact_fixes::wanted(config.rules.as_ref()));
     let instructions = instructions_fingerprint(&prompts.used, &used).fingerprint;
     Ok(Preview { system, user, guidelines: used, instructions })
 }
@@ -901,7 +908,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
         }
     };
     on_fetched();
-    let mut files = split_diff::parse(&diff);
+    let (mut files, not_plain) = split_diff::parse_whole(&diff);
     // Before anything else sees the diff: what looks like a secret goes.
     let mut secrets = scan_secrets::scan_and_redact(&mut files, 1);
     if let Some(f) = &mut follow {
@@ -939,7 +946,7 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
         earlier: follow.iter().flat_map(follow_up::Pending::found_in).map(str::to_owned).collect(),
         ..Facts::default()
     };
-    Ok(Prepared { scope, changed: files, ignore, facts, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary })
+    Ok(Prepared { scope, changed: files, ignore, facts, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow, summary, not_plain })
 }
 
 /// The files a review's context is read from: the ones given (the tests'
@@ -1130,10 +1137,10 @@ fn job_prices(job: &JobModel, llm: Option<&dyn ChatModel>, config: &Config) -> P
 }
 
 /// The characters of each batch's whole request.
-fn request_chars(prompts: &Prompts, batches: &[Vec<DiffFile>], guidelines: &str, context: Option<&RunContext>) -> Vec<usize> {
+fn request_chars(prompts: &Prompts, batches: &[Vec<DiffFile>], guidelines: &str, context: Option<&RunContext>, fixes: bool) -> Vec<usize> {
     let of = |(n, batch): (usize, &Vec<DiffFile>)| {
         let c = context.and_then(|c| c.per_batch.get(n)).and_then(|c| c.as_deref());
-        let (system, user) = review_changes::request_with_context(prompts, batch, guidelines, c);
+        let (system, user) = review_changes::request_with_context(prompts, batch, guidelines, c, fixes);
         system.len() + user.len()
     };
     batches.iter().enumerate().map(of).collect()
@@ -1165,18 +1172,19 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
     }
     let (plan, ranked) = p.plan(config);
     let context = preview_context(&p, &plan, config, &host);
-    let chars = request_chars(&prompts, &plan.batches, &p.guidelines, context.as_ref());
+    let chars = request_chars(&prompts, &plan.batches, &p.guidelines, context.as_ref(), exact_fixes::wanted(config.rules.as_ref()));
     let decision = checker(config) == Checker::Decision;
+    let fixes = exact_fixes::wanted(config.rules.as_ref());
     let mut e = match config.provider.route() {
         Route::Api => {
             let price = prices(model(config).as_ref(), config);
-            estimate::estimate_with(&chars, req.checks, (price.input_per_m, price.output_per_m), decision.then_some(config.classifier.price))
+            estimate::estimate_with(&chars, req.checks, (price.input_per_m, price.output_per_m), decision.then_some(config.classifier.price), fixes)
         }
         Route::Login(_) => {
             // The chat calls have no per-call price, so every dollar field
             // is 0; the decision model's checks are billed per call even
             // then, and keep their figure in `checks_billed_usd`.
-            let mut e = estimate::estimate_with(&chars, req.checks, (0.0, 0.0), decision.then_some(config.classifier.price));
+            let mut e = estimate::estimate_with(&chars, req.checks, (0.0, 0.0), decision.then_some(config.classifier.price), fixes);
             (e.review_usd, e.checks_usd, e.total_usd, e.up_to_usd) = (0.0, 0.0, 0.0, 0.0);
             e.priced = false;
             e.no_price = Some(format!("Runs on the {} login: no per-call price.", config.provider.tool().unwrap_or("command-line agent's")));
@@ -1215,7 +1223,7 @@ pub fn show_prompt_with(req: &Request, config: &Config, host: &dyn GitHost) -> R
     let Some(first) = plan.batches.first() else { return Ok(format!("No review request would be sent: the diff holds no reviewable changes.\n{summary}")) };
     let context = preview_context(&p, &plan, config, host);
     let c = context.as_ref().and_then(|c| c.per_batch[0].as_deref());
-    let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c);
+    let (system, user) = review_changes::request_with_context(&prompts, first, &p.guidelines, c, exact_fixes::wanted(config.rules.as_ref()));
     let said = context.map(|c| format!(" {}", c.used.line())).unwrap_or_default();
     let fingerprint = instructions_fingerprint(&prompts.used, &p.guidelines_used).fingerprint;
     Ok(format!("Request 1 of {} (instructions {fingerprint}).{said}\n\n--- system ---\n{system}\n\n--- user ---\n{user}\n{summary}", plan.batches.len()))
@@ -1476,7 +1484,7 @@ fn review_prepared<'s>(
 
     prepared.facts.vulnerable = findings.iter().filter(|f| f.source == DEPENDENCY_SOURCE).map(|f| f.file.clone()).collect();
     let (mut plan, ranked) = prepared.plan(config);
-    let Prepared { scope, guidelines, guidelines_used, pull, files: files_from, follow, .. } = prepared;
+    let Prepared { scope, guidelines, guidelines_used, pull, files: files_from, follow, not_plain, .. } = prepared;
     skipped.splice(0..0, std::mem::take(&mut plan.skipped));
 
     // The context beyond the diff: the repository indexed, each batch's
@@ -1502,7 +1510,7 @@ fn review_prepared<'s>(
     let all_files = unique_files(&plan.batches).len();
     let mut left_out: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(b) = budget {
-        let chars = request_chars(prompts, &plan.batches, &guidelines, context.as_ref());
+        let chars = request_chars(prompts, &plan.batches, &guidelines, context.as_ref(), exact_fixes::wanted(config.rules.as_ref()));
         let choice = budget::choose(b.limit, &b.rates, &plan.batches, &chars, summary_cost);
         if !choice.left_out.is_empty() {
             let mut batches: Vec<Option<Vec<DiffFile>>> = plan.batches.into_iter().map(Some).collect();
@@ -1523,6 +1531,8 @@ fn review_prepared<'s>(
     on_stage(Stage::Reviewing);
     let total = plan.batches.len();
     let mut dropped = 0;
+    let ask_fixes = exact_fixes::wanted(config.rules.as_ref());
+    let mut proposed = exact_fixes::Proposed::new();
     let mut answered = 0;
     let mut done = 0;
     for (g, group) in plan.batches.chunks(BATCHES_AT_ONCE).enumerate() {
@@ -1539,7 +1549,7 @@ fn review_prepared<'s>(
                         // Keeps room for its findings' second look, from its
                         // request until they are known.
                         let own = metered.map(budget::Metered::batch);
-                        let r = review_changes::review_with_context(own.as_ref().map_or(llm, budget::Batch::model), prompts, batch, guidelines, batch_context, 0, &mut used);
+                        let r = review_changes::review_with_context(own.as_ref().map_or(llm, budget::Batch::model), prompts, batch, guidelines, batch_context, ask_fixes, 0, &mut used);
                         if let (Some(own), Ok(reviewed)) = (own, &r) {
                             own.found(&reviewed.findings, batch);
                         }
@@ -1553,6 +1563,10 @@ fn review_prepared<'s>(
             usage.tool("review-changes").add(&used);
             match result {
                 Ok(reviewed) => {
+                    if ask_fixes {
+                        let from = findings.len();
+                        proposed.extend(reviewed.fixes.into_iter().map(|(n, fix)| (from + n, fix)));
+                    }
                     findings.extend(reviewed.findings);
                     dropped += reviewed.dropped;
                     answered += 1;
@@ -1576,6 +1590,8 @@ fn review_prepared<'s>(
     lap(usage, Stage::Reviewing.name());
 
     let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
+    // Which exact fixes may be offered: code decides, before the second look.
+    let mut fixes = exact_fixes::judge(proposed, &findings, &sent, &not_plain);
     if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
         on_stage(Stage::Checking);
         if let Some(b) = budget {
@@ -1596,7 +1612,7 @@ fn review_prepared<'s>(
             (Some(RunContext { index: Some(index), .. }), Some(files)) => finding_contexts(&findings, &sent, index, files),
             _ => Contexts::new(),
         };
-        check_finding::check_all_with_context(with, prompts, &decision, &mut findings, &sent, review_changes::SOURCE, &contexts, &mut used, &|done, total| on_progress(Progress::Check { done, total }));
+        check_finding::check_all_beside(with, prompts, &decision, &mut findings, &sent, review_changes::SOURCE, &contexts, &exact_fixes::for_the_check(&fixes), &mut used, &|done, total| on_progress(Progress::Check { done, total }));
         match with {
             CheckWith::Decision(_) => {
                 usage.classifier_model = config.classifier.model.clone();
@@ -1607,6 +1623,7 @@ fn review_prepared<'s>(
         }
         lap(usage, Stage::Checking.name());
     }
+    exact_fixes::only_confirmed(&mut fixes, &findings);
 
     let unchecked = budget.map_or(0, budget::Budget::checks_refused);
 
@@ -1691,6 +1708,7 @@ fn review_prepared<'s>(
         held_back,
         change_summary,
         cut,
+        exact_fixes: fixes,
     };
     Ok((review, pull))
 }
@@ -2112,7 +2130,7 @@ diff --git a/package-lock.json b/package-lock.json
                 let usage = Some(TokenUsage { prompt_tokens: 500, completion_tokens: 0 });
                 return Ok(ChatReply { content: Some(r#"{"verdict": "confirmed", "confidence": 0.9, "reason": "yes"}"#.into()), usage, cost_usd: None });
             }
-            let found: Vec<String> = ["src/auth/login.js", "src/list.js", "docs/a.md", "docs/b.md"].iter().filter(|f| user.contains(*f)).map(|f| format!(r#"{{"file": "{f}", "line": 2, "severity": "major", "title": "T in {f}", "comment": "c", "suggestion": null}}"#)).collect();
+            let found: Vec<String> = ["src/auth/login.js", "src/list.js", "docs/a.md", "docs/b.md"].iter().filter(|f| user.contains(*f)).map(|f| format!(r#"{{"file": "{f}", "line": 2, "severity": "major", "title": "T in {f}", "comment": "c", "suggestion": null, "exact_fix": {{"first_line": 2, "last_line": 2, "replacement": "const b = 2;"}}}}"#)).collect();
             Ok(ChatReply { content: Some(format!(r#"{{"findings": [{}]}}"#, found.join(", "))), usage: Some(TokenUsage { prompt_tokens: self.used, completion_tokens: 0 }), cost_usd: None })
         }
     }
@@ -2199,10 +2217,41 @@ diff --git a/package-lock.json b/package-lock.json
             assert_eq!(check.verdict, Verdict::NotChecked);
             assert!(check.reason.contains("ceiling of $"), "{}", check.reason);
         }
+        // And none of them gets a one-click block: only a confirmed one does.
+        assert_eq!(r.review.exact_fixes.len(), reviews);
+        assert!(r.review.exact_fixes.iter().all(|x| x.outcome == Err(crate::shared::exact_fix::FixDropped::NotConfirmed)), "{:?}", r.review.exact_fixes);
+        assert!(draft(&r.review).comments.iter().all(|c| c.fix.is_none()));
         assert!(cut.used >= c.ceiling.max_cost.unwrap());
         // Refused calls were never made: none counts as failed.
         assert!(r.usage.by_tool.values().all(|t| t.failed_calls == 0), "{:?}", r.usage.by_tool);
         assert!(r.review.skipped.is_empty());
+    }
+
+    /// The fixes a review offers, and the files its post has blocks in.
+    fn offered(r: &Review) -> (Vec<String>, Vec<String>) {
+        let file = |id: &str| r.findings.iter().find(|f| f.id == id).unwrap().file.clone();
+        let mut out = (r.exact_fixes.iter().filter(|x| x.fix().is_some()).map(|x| file(&x.finding_id)).collect::<Vec<_>>(), draft(r).comments.iter().filter(|c| c.fix.is_some()).map(|c| c.path.clone()).collect::<Vec<_>>());
+        out.0.sort();
+        out.1.sort();
+        out
+    }
+
+    #[test]
+    fn each_part_of_a_cut_review_offers_the_fixes_of_its_own_files() {
+        let pull = |since| Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since }, guidelines: None, checks: true };
+        let need = estimate(&request(&change(&FOUR)), &with_ceiling(5.0)).unwrap().0.ceiling.unwrap().expected;
+        let run = |since, c: &Config| run_with_host(&pull(since), c, &Finds::new(1000), &Large(""), &mut |_| {}, &|_| {}).unwrap().review;
+        let first = run(None, &with_ceiling(need * 0.6));
+        let left: Vec<String> = first.not_yet_reviewed().iter().map(|f| f.file.clone()).collect();
+        let code: Vec<String> = vec!["src/auth/login.js".into(), "src/list.js".into()];
+        assert_eq!((left.clone(), offered(&first)), (vec!["docs/a.md".to_string(), "docs/b.md".into()], (code.clone(), code)));
+        // The rest, from what the first part found.
+        let earlier = first.findings.iter().map(|f| crate::shared::types::EarlierFinding { review_id: "r1".into(), finding: f.clone() }).collect();
+        let since = Since { head: "head1".into(), rest: Some(crate::shared::types::Rest { files: left.clone(), before: 2 }), earlier, ..Since::default() };
+        let rest = run(Some(since), &with_ceiling(5.0));
+        assert_eq!((rest.status, offered(&rest)), (Status::Complete, (left.clone(), left)));
+        // The first part's findings stand beside them, still its own to post.
+        assert_eq!(rest.follow_up.unwrap().carried.len(), 2);
     }
 
     /// Fails every request, after it was sent.
@@ -2863,7 +2912,7 @@ diff --git a/Cargo.lock b/Cargo.lock
         // guidelines `prepare` chooses for a pasted diff of this file.
         let stacks = detect_stack::detect(&["src/pay.ts"], &Manifests::default());
         let (guidelines, _) = guidelines::resolve(&prompts, None, None, &stacks, false);
-        let (_, expected_user) = review_changes::request(&prompts, &files, &guidelines);
+        let (_, expected_user) = review_changes::request_with_context(&prompts, &files, &guidelines, None, true);
         // Context off, with files: no stage, no record, the request as before.
         for (c, files) in [(Config { context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() }, Some(&Repo { fail: false } as &dyn SourceFiles)), (config(), None)] {
             let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(PAY_FINDING) };

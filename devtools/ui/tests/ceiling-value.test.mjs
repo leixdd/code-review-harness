@@ -1,5 +1,5 @@
 // The two ceiling fields of the page (decision 0041).
-// Run: node --test devtools/ui/tests/
+// Run: node --test devtools/ui/tests/*.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fixed, shown, typed } from "../../../src/modules/code_reviewer/ui/web/ceiling-value.js";

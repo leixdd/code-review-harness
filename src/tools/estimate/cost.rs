@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 pub const CHARS_PER_TOKEN: f64 = 4.0;
 /// Output tokens per review request, thinking included.
 pub const REVIEW_OUTPUT_TOKENS: f64 = 2_600.0;
+/// How much longer a reply is when exact fixes are asked for: measured on
+/// six runs of the evaluation set (decision 0042). What the request itself
+/// grows by is in its characters.
+pub const EXACT_FIX_OUTPUT_FACTOR: f64 = 1.23;
 /// Findings expected from one batch, each checked once. An assumption: the
 /// one run, on a change written to be full of bugs, had nine.
 pub const FINDINGS_PER_BATCH: f64 = 4.0;
@@ -22,8 +26,10 @@ pub const FINDINGS_PER_BATCH: f64 = 4.0;
 pub const CHECK_INPUT_TOKENS: f64 = 650.0;
 pub const CHECK_OUTPUT_TOKENS: f64 = 350.0;
 /// Output tokens of the summary of the change, thinking included.
-/// PROVISIONAL: seven real calls wrote 190 to 1,351 (decision 0038).
-pub const SUMMARY_OUTPUT_TOKENS: f64 = 1_000.0;
+/// PROVISIONAL: seven real calls of up to 24,000 characters wrote 190 to
+/// 1,351, one of 100,000 characters 2,579 (decision 0038). The most of
+/// them: too much for a small change, which costs little either way.
+pub const SUMMARY_OUTPUT_TOKENS: f64 = 2_600.0;
 /// Every request is asked at most this many times (the summary's once).
 pub const MAX_ATTEMPTS: f64 = 3.0;
 /// A decision check is asked at most this many times.
@@ -39,6 +45,11 @@ pub const DECISION_REASONING_SHARE: f64 = 0.15;
 /// thinking against 726 for the same check without; the marketing harness
 /// measured about 4x.
 pub const DECISION_REASONING_INPUT_FACTOR: f64 = 4.6;
+
+/// Output tokens of one review request; `fixes`: exact fixes are asked for.
+pub fn review_output_tokens(fixes: bool) -> f64 {
+    REVIEW_OUTPUT_TOKENS * if fixes { EXACT_FIX_OUTPUT_FACTOR } else { 1.0 }
+}
 
 /// The input tokens expected for one decision check, reasoning included on
 /// average.
@@ -149,15 +160,16 @@ fn chat() -> String {
 /// task, guidelines and diff). `prices`: US dollars per million input and
 /// output tokens.
 pub fn estimate(request_chars: &[usize], checks: bool, prices: (f64, f64)) -> Estimate {
-    estimate_with(request_chars, checks, prices, None)
+    estimate_with(request_chars, checks, prices, None, false)
 }
 
 /// `estimate`, with the checks on the decision model when `decision_price`
-/// (US dollars per million input tokens) is given.
-pub fn estimate_with(request_chars: &[usize], checks: bool, prices: (f64, f64), decision_price: Option<f64>) -> Estimate {
+/// (US dollars per million input tokens) is given; `fixes`: exact fixes
+/// are asked for.
+pub fn estimate_with(request_chars: &[usize], checks: bool, prices: (f64, f64), decision_price: Option<f64>, fixes: bool) -> Estimate {
     let batches = request_chars.len();
     let input: f64 = request_chars.iter().map(|c| *c as f64 / CHARS_PER_TOKEN).sum();
-    let output = batches as f64 * REVIEW_OUTPUT_TOKENS;
+    let output = batches as f64 * review_output_tokens(fixes);
     let check_calls = if checks { batches as f64 * FINDINGS_PER_BATCH } else { 0.0 };
     let usd = |i: f64, o: f64| (i * prices.0 + o * prices.1) / 1_000_000.0;
     let review_usd = usd(input, output);
@@ -187,6 +199,14 @@ pub fn estimate_with(request_chars: &[usize], checks: bool, prices: (f64, f64), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_for_exact_fixes_makes_the_reply_longer_and_nothing_else() {
+        let (off, on) = (estimate_with(&[4_000; 2], true, (1.0, 10.0), None, false), estimate_with(&[4_000; 2], true, (1.0, 10.0), None, true));
+        assert_eq!((off.review_output_tokens, on.review_output_tokens), (5_200, 6_396));
+        assert_eq!((off.review_input_tokens, off.checks_usd), (on.review_input_tokens, on.checks_usd));
+        assert!(on.total_usd > off.total_usd);
+    }
 
     #[test]
     fn the_estimate_follows_the_batches_and_the_prices() {
@@ -221,7 +241,7 @@ mod tests {
     #[test]
     fn decision_checks_are_priced_on_input_only_at_the_decision_price() {
         let chat = estimate(&[40_000], true, (0.3, 1.2));
-        let d = estimate_with(&[40_000], true, (0.3, 1.2), Some(0.03));
+        let d = estimate_with(&[40_000], true, (0.3, 1.2), Some(0.03), false);
         assert_eq!((chat.checks_by.as_str(), d.checks_by.as_str()), ("chat", "decision"));
         // 650 tokens a check, and 15% of checks reasoning at 4.6 times that.
         assert!((decision_check_input_tokens() - 650.0 * 1.54).abs() < 1e-9);

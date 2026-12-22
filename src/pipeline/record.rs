@@ -315,10 +315,18 @@ fn with_ticked(draft: super::Draft, review: &Review) -> Vec<super::DraftComment>
     let mut comments = draft.comments;
     for h in review.held_back.iter().filter(|h| h.posted_by_hand) {
         if let Some(f) = review.findings.iter().find(|f| f.id == h.finding_id && !comments.iter().any(|c| c.finding_id == f.id)) {
-            comments.push(super::DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: String::new() });
+            comments.push(super::DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: String::new(), fix: None });
         }
     }
     comments
+}
+
+/// Where a comment may stand on the host: on its finding's line, and on
+/// the last line of its one-click block when it was posted with one
+/// (whether it was is not stored).
+fn at_lines(review: &Review, c: super::DraftComment) -> Vec<(String, String, u32)> {
+    let block = review.exact_fix(&c.finding_id).and_then(|x| x.fix()).map(|f| f.last).filter(|l| *l != c.line);
+    std::iter::once(c.line).chain(block).map(|line| (c.finding_id.clone(), c.path.clone(), line)).collect()
 }
 
 /// The record of one review from what was stored with it.
@@ -402,7 +410,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
     let posted = match (row.posted_at, review) {
         (Some(_), Some(r)) if row.source == "pull" => Some(PostedComments {
             host_review_id: row.posted_url.as_deref().and_then(host_review_id),
-            comments: with_ticked(super::draft(r), r).into_iter().map(|c| (c.finding_id, c.path, c.line)).collect(),
+            comments: with_ticked(super::draft(r), r).into_iter().flat_map(|c| at_lines(r, c)).collect(),
         }),
         _ => None,
     };

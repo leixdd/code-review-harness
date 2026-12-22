@@ -99,6 +99,17 @@ table.pulls { width: 100%; border-collapse: collapse; background: var(--card); b
 .post-comment label { display: block; font-weight: 600; margin: 8px 0 4px; }
 .post-comment label.check { font-weight: normal; }
 .post-comment.left-out { opacity: 0.6; }
+/* An exact fix: the lines before and after. */
+.exact-fix { margin: 8px 0; }
+.fix-diff { background: var(--code-bg); border-radius: 6px; padding: 8px 0; margin: 4px 0; }
+.fix-diff p { margin: 4px 12px; }
+.fix-line { display: grid; grid-template-columns: 1.2em 3em minmax(0, 1fr); padding: 0 10px; border-left: 3px solid transparent; }
+.fix-line.gone { border-left-color: var(--critical); }
+.fix-line.new { border-left-color: var(--ok); }
+.fix-line code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fix-mark, .fix-no { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--muted); user-select: none; }
+.post-fix legend { font-weight: 600; }
+.post-panel textarea.fix-text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 .pull-card { margin-bottom: 16px; }
 .pull-card p { margin: 6px 0; overflow-wrap: anywhere; }
 @media (max-width: 600px) {

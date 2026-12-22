@@ -16,6 +16,7 @@ import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
 import { ceilingCard, rankedFiles } from "./ceiling.js";
 import { changeSummary } from "./change-summary.js";
+import { labelFix } from "./exact-fix.js";
 import { checkCard } from "./merge-check.js";
 import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
 import { waitingWords } from "./limits.js";
@@ -124,6 +125,7 @@ function pullCard(r, reload) {
   ];
   if (r.posted_url) {
     lines.push(h("p", {}, "Posted to the pull request: ", h("a", { href: r.posted_url, target: "_blank", rel: "noopener" }, r.posted_url)));
+    if (r.post_note) lines.push(h("p", { class: "notice post-note" }, r.post_note));
   } else if (r.status === "done") {
     if (r.post_error) lines.push(h("p", { class: "error" }, r.post_error));
     else lines.push(h("p", { class: "muted" }, "Not posted: this repository's reviews wait to be posted with the Post button."));
@@ -201,7 +203,7 @@ function done(r, marks, dismiss, go) {
   const card = followsCard(r);
   if (card) out.push(card);
   // One turned down already is not offered again.
-  const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, follow), f, r.held_back), f, review, Boolean(dismiss));
+  const findingOf = (f) => learningLabel(labelHeld(labelFinding(labelFix(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, r.exact_fixes), f, follow), f, r.held_back), f, review, Boolean(dismiss));
   // One held back is counted too, and said to be (shared::types::owasp_counts).
   const security = byOwasp(listed);
   if (security.length) {

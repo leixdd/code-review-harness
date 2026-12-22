@@ -1,7 +1,9 @@
 use super::expect::Kind;
 use super::score::{CaseScore, CaseStatus, CheckCounts};
+use crate::shared::exact_fix::FindingFix;
 use crate::shared::types::{CalibrationPoint, Finding};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// One case of an evaluation run: its score and what the run used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,6 +13,10 @@ pub struct CaseResult {
     pub score: CaseScore,
     /// The review's findings, as reported.
     pub findings: Vec<Finding>,
+    /// What became of the exact fixes proposed; empty in a run stored
+    /// before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_fixes: Vec<FindingFix>,
     /// Why the run failed, when it did.
     pub error: Option<String>,
     /// A `never_sent` value was found in a request sent to the model.
@@ -60,6 +66,14 @@ pub struct Totals {
     pub secrets_sent: u32,
     pub checks: CheckCounts,
     pub check_accuracy: Option<f64>,
+    /// Exact fixes proposed, those offered with one click, and the others
+    /// by why (`FixDropped::name`).
+    #[serde(default)]
+    pub fixes_proposed: u32,
+    #[serde(default)]
+    pub fixes_kept: u32,
+    #[serde(default)]
+    pub fixes_dropped: BTreeMap<String, u32>,
     pub incomplete: u32,
     pub failed: u32,
     pub calls: u64,
@@ -154,6 +168,11 @@ pub fn totals(cases: &[CaseResult]) -> Totals {
         }
         t.secrets_sent += u32::from(c.secret_sent);
         t.checks.add(&s.checks);
+        t.fixes_proposed += c.exact_fixes.len() as u32;
+        t.fixes_kept += c.exact_fixes.iter().filter(|x| x.fix().is_some()).count() as u32;
+        for d in c.exact_fixes.iter().filter_map(FindingFix::dropped) {
+            *t.fixes_dropped.entry(d.name().to_string()).or_default() += 1;
+        }
         match s.status {
             CaseStatus::Failed => t.failed += 1,
             CaseStatus::Incomplete => t.incomplete += 1,
@@ -227,6 +246,13 @@ impl Summary {
     }
 }
 
+/// The exact fixes in one line: proposed, offered, dropped by reason.
+fn fixes(t: &Totals) -> String {
+    let why: Vec<String> = t.fixes_dropped.iter().map(|(d, n)| format!("{} {n}", d.replace('_', " "))).collect();
+    let dropped: u32 = t.fixes_dropped.values().sum();
+    format!("{} proposed, {} offered with one click, {dropped} dropped{}", t.fixes_proposed, t.fixes_kept, if why.is_empty() { String::new() } else { format!(" ({})", why.join(", ")) })
+}
+
 /// The run's headline and measures.
 pub fn summary(r: &EvalReport) -> Summary {
     let t = &r.totals;
@@ -262,6 +288,7 @@ pub fn summary(r: &EvalReport) -> Summary {
                 c.unsure
             ),
         ),
+        ("Exact fixes", fixes(t)),
         ("Incomplete / failed reviews", format!("{} / {}", t.incomplete, t.failed)),
         ("Calls, tokens", format!("{} calls, {} in, {} out", t.calls, t.prompt_tokens, t.completion_tokens)),
         ("Cost", cost(r)),
@@ -352,6 +379,7 @@ pub fn markdown(r: &EvalReport) -> String {
 mod tests {
     use super::super::score::FalseAlarm;
     use super::*;
+    use crate::shared::exact_fix::{ExactFix, FixDropped};
     use crate::shared::types::Severity;
 
     fn case(name: &str, kind: Kind, found: &[&str], missed: &[&str], status: CaseStatus) -> CaseResult {
@@ -372,6 +400,7 @@ mod tests {
                 checks: CheckCounts { confirmed_true: found.len() as u32, ..Default::default() },
             },
             findings: Vec::new(),
+            exact_fixes: Vec::new(),
             error: (status == CaseStatus::Failed).then(|| "the model | broke".into()),
             secret_sent: false,
             calls: 2,
@@ -411,7 +440,14 @@ mod tests {
         // table holds the same measures.
         let lines = summary(&report).lines();
         assert!(lines[0].starts_with("Evaluation run 2026-12-21T10:00:00Z: provider api, m") && lines.contains(&"  Recall (must-find problems found): 2 of 5 (40%)".to_string()), "{lines:?}");
-        assert_eq!(lines.len(), 11);
+        assert_eq!(lines.len(), 12);
+        // Exact fixes are counted apart and change no other number.
+        let mut with_fixes = report.cases.clone();
+        let dropped = |d| FindingFix { finding_id: "f-1".into(), outcome: Err(d) };
+        with_fixes[0].exact_fixes = vec![dropped(FixDropped::TooLong), dropped(FixDropped::NotConfirmed), dropped(FixDropped::TooLong), FindingFix { finding_id: "f-1".into(), outcome: Ok(ExactFix { first: 1, last: 1, before: vec![], after: vec![] }) }];
+        let t = totals(&with_fixes);
+        assert_eq!(fixes(&t), "4 proposed, 1 offered with one click, 3 dropped (not confirmed 1, too long 2)");
+        assert_eq!(Totals { fixes_proposed: 0, fixes_kept: 0, fixes_dropped: BTreeMap::new(), ..t }, report.totals);
         // On a login there is no dollar figure but the tool's, and it says
         // how many cases had one.
         // The models of each job, when recorded, so runs of different combinations can be told apart.

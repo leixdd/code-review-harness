@@ -12,7 +12,7 @@ mod parse;
 mod plan;
 mod rank;
 
-pub use parse::parse;
+pub use parse::{parse, parse_whole};
 pub use plan::{plan, Plan, DEFAULT_BATCH_CHARS};
 pub use rank::{rank, Facts};
 

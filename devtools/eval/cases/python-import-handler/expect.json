@@ -33,6 +33,7 @@
       "lines": [27, 27],
       "about": [
         "bare except",
+        "bare `except`",
         "except:",
         "swallow",
         "all exceptions",

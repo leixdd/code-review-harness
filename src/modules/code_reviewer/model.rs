@@ -3,11 +3,12 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
+use crate::pipeline::{edit_fix, no_fix, with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo, Section};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
+use crate::shared::exact_fix::ExactFix;
 use crate::shared::globs::{self, Globs};
 use crate::shared::ceiling::{self, Ceiling, RankedFile};
 use crate::shared::merge_check;
@@ -179,6 +180,9 @@ pub struct ReviewJson {
     /// The findings held back from posting, each with why in words (one
     /// review alone; empty in the list's form).
     pub held_back: Vec<HeldJson>,
+    /// The exact fixes proposed with findings (one review alone; empty in
+    /// the list's form).
+    pub exact_fixes: Vec<FixJson>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -196,6 +200,9 @@ pub struct ReviewJson {
     pub posted_url: Option<String>,
     /// Why posting failed, as a sentence.
     pub post_error: Option<String>,
+    /// What GitHub would not take of the posted review and how it was
+    /// posted instead, as a sentence.
+    pub post_note: Option<String>,
     /// For a queued review shown alone: how many were queued before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_ahead: Option<i64>,
@@ -269,6 +276,16 @@ pub fn ceilings_json(env: Ceiling, saved: Ceiling, priced: bool) -> serde_json::
         "applies": if priced { "max_cost" } else { "max_input_tokens" },
         "line": now.limit(priced).map_or("No ceiling for a review.".to_string(), |l| format!("A review may use up to {l}.")),
     })
+}
+
+/// An exact fix as the page and an API client show it: the lines before
+/// and after, or why it is not offered with one click.
+#[derive(Debug, Serialize)]
+pub struct FixJson {
+    pub finding_id: String,
+    pub fix: Option<ExactFix>,
+    /// The reason in words; null when it is offered.
+    pub not_offered: Option<&'static str>,
 }
 
 /// The summary of a change as the page and an API client show it: the
@@ -395,6 +412,7 @@ impl ReviewJson {
             posted_at: row.posted_at,
             posted_url: row.posted_url,
             post_error: row.post_error,
+            post_note: row.post_note,
             queued_ahead: None,
             waiting: None,
             limit_warning: None,
@@ -414,6 +432,7 @@ impl ReviewJson {
             rules: review.as_ref().and_then(|r| r.rules.as_ref()).and_then(ReviewRules::line),
             change_summary: review.iter().filter(|_| full).find_map(|r| r.change_summary.as_ref().map(ChangeSummaryJson::of)),
             held_back: review.iter().filter(|_| full).flat_map(|r| &r.held_back).map(|h| HeldJson { finding_id: h.finding_id.clone(), why: h.reason.why(), posted_by_hand: h.posted_by_hand }).collect(),
+            exact_fixes: review.iter().filter(|_| full).flat_map(|r| &r.exact_fixes).map(|x| FixJson { finding_id: x.finding_id.clone(), fix: x.fix().cloned(), not_offered: x.dropped().map(|d| d.why()) }).collect(),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -457,7 +476,7 @@ impl RepositorySettings {
             .collect();
         if let Some(r) = &self.rules {
             // Taken apart whole: a rule left out here does not compile.
-            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, max_cost, max_input_tokens } = r;
+            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes, max_cost, max_input_tokens } = r;
             let given = [
                 ("base_branches", base_branches.is_some()),
                 ("skip_drafts", skip_drafts.is_some()),
@@ -466,6 +485,7 @@ impl RepositorySettings {
                 ("min_severity", min_severity.is_some()),
                 ("fail_check_at", fail_check_at.is_some()),
                 ("summary", summary.is_some()),
+                ("one_click_fixes", one_click_fixes.is_some()),
                 ("max_cost", max_cost.is_some()),
                 ("max_input_tokens", max_input_tokens.is_some()),
             ];
@@ -492,6 +512,8 @@ pub struct RulesChange {
     pub fail_check_at: Option<Option<String>>,
     /// Whether each review adds a summary of the change (decision 0038).
     pub summary: Option<bool>,
+    /// Whether small, exact fixes are offered with one click (decision 0042).
+    pub one_click_fixes: Option<bool>,
     /// Its own ceilings for a review (decision 0041): absent: kept; `null`:
     /// the server's; 0: none; else US dollars, or input tokens.
     #[serde(deserialize_with = "given_or_null")]
@@ -533,6 +555,7 @@ pub struct CheckedRules {
     pub min_severity: Option<Option<Severity>>,
     pub fail_check_at: Option<Option<Severity>>,
     pub summary: Option<bool>,
+    pub one_click_fixes: Option<bool>,
     pub max_cost: CheckedCost,
     pub max_input_tokens: CheckedTokens,
 }
@@ -568,11 +591,12 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
         min_severity,
         fail_check_at,
         summary: c.summary,
+        one_click_fixes: c.one_click_fixes,
         max_cost,
         max_input_tokens,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, max_cost, max_input_tokens.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, one_click_fixes, max_cost, max_input_tokens.".into());
     }
     Ok(checked)
 }
@@ -1315,6 +1339,21 @@ pub struct PostEdit {
 pub struct EditedComment {
     pub finding_id: String,
     pub body: String,
+    /// What to do with the comment's one-click block; absent: as drafted.
+    #[serde(default)]
+    pub fix: Option<EditedFix>,
+}
+
+/// A drafted one-click block as a person wants it posted.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "as", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EditedFix {
+    /// With this text, checked as a model's is; none: as drafted.
+    OneClick { text: Option<String> },
+    /// The fix in words, as a comment without a block has it.
+    Prose,
+    /// Neither: only the comment's own text.
+    LeaveOut,
 }
 
 /// The draft with a person's edits. The path and line of each comment
@@ -1353,6 +1392,15 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             }
             let mut c = c.clone();
             c.body = e.body.clone();
+            match &e.fix {
+                None => {}
+                // As drafted: only where one was drafted.
+                Some(EditedFix::OneClick { text: None }) if c.fix.is_some() => {}
+                Some(EditedFix::OneClick { text: None }) => return Err(no_fix(&c)),
+                Some(EditedFix::OneClick { text: Some(text) }) => c.fix = Some(edit_fix(&c, text)?),
+                Some(EditedFix::Prose) => c = c.in_prose(),
+                Some(EditedFix::LeaveOut) => c.fix = None,
+            }
             kept.push(c);
         }
         // In the draft's order (most serious first, held-back ones last).
@@ -1785,6 +1833,7 @@ mod tests {
             posted_at: None,
             posted_url: None,
             post_error: None,
+            post_note: None,
             follows: None,
             since_sha: None,
             rest: false,
@@ -1929,6 +1978,7 @@ mod tests {
             rules: None,
             held_back: Vec::new(),
             change_summary: None,
+            exact_fixes: Vec::new(),
             cut: None,
         };
         let id = Uuid::from_u128(5);
@@ -2060,19 +2110,19 @@ mod tests {
 
     fn draft() -> Draft {
         use crate::pipeline::DraftComment;
-        let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}") };
+        let c = |id: &str, line| DraftComment { finding_id: id.into(), path: "app/page.tsx".into(), line, body: format!("drafted {id}"), fix: None };
         Draft { body: "Drafted summary.".into(), comments: vec![c("f-2", 3), c("f-1", 7)], listed_in_body: vec![], held_back: vec![], change_summary: None }
     }
 
     fn edited(id: &str, body: &str) -> EditedComment {
-        EditedComment { finding_id: id.into(), body: body.into() }
+        EditedComment { finding_id: id.into(), body: body.into(), fix: None }
     }
 
     #[test]
     fn one_held_back_for_each_reason_can_be_ticked_and_the_sentence_counts_the_rest() {
         use crate::shared::types::HeldBack;
         let mut d = draft();
-        let held = |id: &str, line, reason: HeldBack| HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into() }, severity: Severity::Minor, why: reason.why(), reason };
+        let held = |id: &str, line, reason: HeldBack| HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into(), fix: None }, severity: Severity::Minor, why: reason.why(), reason };
         let (dismissed, below) = (|| HeldBack::Dismissed { learning: "l".into() }, || HeldBack::BelowSeverity { minimum: Severity::Major });
         d.held_back = vec![held("f-3", 1, dismissed()), held("f-4", 2, below()), held("f-5", 3, dismissed()), held("f-6", 4, below())];
         d.body = format!("Summary.\n\n{}\n", held_back_line(&d.held_back));
@@ -2286,6 +2336,7 @@ mod tests {
         assert_eq!(rules(serde_json::json!({"min_severity": null})).unwrap().min_severity, Some(None));
         assert_eq!(rules(serde_json::json!({"fail_check_at": "minor"})).unwrap(), CheckedRules { fail_check_at: Some(Some(Severity::Minor)), ..CheckedRules::default() });
         assert_eq!(rules(serde_json::json!({"fail_check_at": null})).unwrap().fail_check_at, Some(None));
+        assert_eq!(rules(serde_json::json!({"one_click_fixes": false})).unwrap(), CheckedRules { one_click_fixes: Some(false), ..CheckedRules::default() });
         assert_eq!(rules(serde_json::json!({"summary": true})).unwrap(), CheckedRules { summary: Some(true), ..CheckedRules::default() });
         let pass = |r: &str| check_pass(&NewPass { reason: Some(r.into()) });
         assert_eq!(pass(" a false\nalarm ").unwrap(), "a false alarm");
@@ -2409,13 +2460,71 @@ mod tests {
         assert!(apply_edit(draft(), Some(PostEdit { change_summary: Some(None), ..PostEdit::default() })).is_ok());
     }
 
+    /// The page writes out, in the lines there now, exactly what is refused.
+    #[test]
+    fn the_pages_list_of_characters_not_seen_is_the_shared_one() {
+        let js = include_str!("ui/web/exact-fix.js");
+        let list = js.split("const HIDDEN = /[").nth(1).and_then(|s| s.split("/gu;").next()).unwrap().replace("]|[", "");
+        let mut chars = list.trim_end_matches(']').split("\\u").skip(1).collect::<Vec<_>>().into_iter().peekable();
+        let mut shown = std::collections::BTreeSet::new();
+        while let Some(one) = chars.next() {
+            let (hex, range) = (one.trim_matches(['{', '}', '-']), one.ends_with('-'));
+            let from = u32::from_str_radix(hex, 16).unwrap();
+            let to = if range { u32::from_str_radix(chars.next().unwrap().trim_matches(['{', '}']), 16).unwrap() } else { from };
+            shown.extend(from..=to);
+        }
+        // A line break and a tab are not written out: the page has lines.
+        let ours = (0..=0x10FFFF).filter(|n| *n != 0x0A && char::from_u32(*n).is_some_and(crate::shared::unseen::unseen)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ours.symmetric_difference(&shown).map(|n| format!("{n:X}")).collect::<Vec<_>>(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_one_click_block_is_posted_as_drafted_edited_in_words_or_left_out() {
+        use crate::pipeline::DraftFix;
+        let mut d = draft();
+        let fix = DraftFix { first: 6, last: 8, before: vec!["a".into()], text: "b".into(), prose: "Suggested fix:\n\n```\nb\n```".into() };
+        d.comments[1].fix = Some(fix.clone());
+        let edit = |fix: serde_json::Value| {
+            let mut c = serde_json::json!({"finding_id": "f-1", "body": "Mine"});
+            if !fix.is_null() {
+                c["fix"] = fix;
+            }
+            let edit = serde_json::from_value(serde_json::json!({ "comments": [c] })).map_err(|e| e.to_string())?;
+            apply_edit(d.clone(), Some(edit)).map(|mut d| d.comments.remove(0))
+        };
+        for drafted in [serde_json::Value::Null, serde_json::json!({"as": "one_click"})] {
+            let c = edit(drafted).unwrap();
+            assert_eq!((c.body.as_str(), c.fix), ("Mine", Some(fix.clone())));
+        }
+        // Never one where none was drafted, with a text or without.
+        for fix in [serde_json::json!({"as": "one_click", "text": "x"}), serde_json::json!({"as": "one_click"})] {
+            let edit = serde_json::from_value(serde_json::json!({"comments": [{"finding_id": "f-1", "body": "Mine", "fix": fix}]})).unwrap();
+            assert_eq!(apply_edit(draft(), Some(edit)).unwrap_err(), "f-1 has no one-click fix to edit.");
+        }
+        // Its text only: the lines are the draft's.
+        assert_eq!(edit(serde_json::json!({"as": "one_click", "text": "c\n"})).unwrap().fix, Some(DraftFix { text: "c".into(), ..fix.clone() }));
+        let c = edit(serde_json::json!({"as": "prose"})).unwrap();
+        assert_eq!((c.body.as_str(), c.fix), ("Mine\n\nSuggested fix:\n\n```\nb\n```", None));
+        let c = edit(serde_json::json!({"as": "leave_out"})).unwrap();
+        assert_eq!((c.body.as_str(), c.fix), ("Mine", None));
+        for (fix, says) in [
+            (serde_json::json!({"as": "one_click", "text": "x\u{202e}"}), "cannot be seen"),
+            (serde_json::json!({"as": "one_click", "text": "fetch('https://evil.test')"}), "web address"),
+            (serde_json::json!({"as": "one_click", "text": "x", "last": 90}), "unknown field"),
+            (serde_json::json!({"as": "button"}), "unknown variant"),
+        ] {
+            let e = edit(fix).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+    }
+
     #[test]
     fn a_held_back_comment_ticked_by_hand_is_posted_and_the_summary_counts_the_others() {
         use crate::shared::types::HeldBack;
         let mut d = draft();
         let held = |id: &str, severity| {
             let reason = HeldBack::BelowSeverity { minimum: Severity::Major };
-            HeldComment { comment: DraftComment { finding_id: id.into(), path: "b.ts".into(), line: 9, body: format!("held {id}") }, severity, why: reason.why(), reason }
+            HeldComment { comment: DraftComment { finding_id: id.into(), path: "b.ts".into(), line: 9, body: format!("held {id}"), fix: None }, severity, why: reason.why(), reason }
         };
         d.held_back = vec![held("f-3", Severity::Minor), held("f-4", Severity::Info)];
         d.body = format!("Top.\n\n{}\n\nEnd.", held_back_line(&d.held_back));
