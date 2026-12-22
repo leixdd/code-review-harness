@@ -94,6 +94,11 @@ pub enum Need {
     /// Anyone. Only for signing in, asking whether that is needed, and the
     /// health check: a test holds the list.
     Open,
+    /// Nobody signed in: another program whose request carries a signature
+    /// made with a secret it shares with this server. The handler checks the
+    /// signature over the raw body before anything else, and is given no
+    /// `Actor`. A test holds the list, and that each refuses what is unsigned.
+    Signed,
     Role(Role),
 }
 
@@ -129,6 +134,10 @@ impl Route {
     }
     pub const fn delete(path: &'static str, role: Role, log: Log) -> Route {
         Route { method: "DELETE", path, need: Need::Role(role), log }
+    }
+    /// For a program that signs its requests (`Need::Signed`).
+    pub const fn signed(path: &'static str, log: Log) -> Route {
+        Route { method: "POST", path, need: Need::Signed, log }
     }
     /// Reachable by anyone, signed in or not.
     pub const fn open(method: &'static str, path: &'static str, log: Log) -> Route {

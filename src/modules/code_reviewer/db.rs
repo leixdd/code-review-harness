@@ -131,6 +131,19 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
     if busy {
         return Ok(Queued::InFlight);
     }
+    if q.trigger == super::model::Trigger::Auto {
+        // The poller and a webhook may both have decided on what was true a
+        // moment ago: a head tried already is not reviewed again by itself,
+        // nor a first review made twice.
+        let newest: Option<Option<String>> = sqlx::query_scalar("SELECT head_sha FROM reviews WHERE repository_id = $1 AND pr_number = $2 ORDER BY created_at DESC LIMIT 1")
+            .bind(q.repository_id)
+            .bind(q.number)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if newest.is_some_and(|head| !q.follow || head.as_deref() == Some(q.head_sha.as_str())) {
+            return Ok(Queued::NothingNew("This pull request was reviewed at this head already.".into()));
+        }
+    }
     let (follows, since_sha) = if q.follow {
         let latest: Option<(Uuid, Option<String>)> =
             sqlx::query_as("SELECT id, head_sha FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'done' ORDER BY created_at DESC LIMIT 1")
@@ -249,6 +262,9 @@ pub async fn update_settings(pool: &PgPool, id: Uuid, s: &RepositorySettings, ru
     if let Some(rules) = rules {
         set_rules(&mut *tx, id, rules).await?;
     }
+    // What they let through is looked for at once, also in a repository the
+    // poller leaves out while its webhook works (`webhooks`).
+    sqlx::query("UPDATE repositories SET look_wanted_at = clock_timestamp() WHERE id = $1").bind(id).execute(&mut *tx).await?;
     tx.commit().await
 }
 

@@ -9,12 +9,14 @@
 // leaving it with another value keeps the person's text and says it is not
 // saved. The models per job are their own card (models-per-job.js): set in
 // the server's environment, or saved here where the environment sets nothing.
+// GitHub's webhooks are a card of their own too (webhooks.js), read only.
 
 import { get, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { needs } from "../../shell/session.js";
 import { fallback, listen } from "./live.js";
 import { modelsPerJob } from "./models-per-job.js";
+import { webhooksCard } from "./webhooks.js";
 
 export function drawSettings(main) {
   const input = h("input", { id: "max-concurrent", type: "number", min: "1", max: "16", step: "1", inputmode: "numeric", "aria-describedby": "max-concurrent-help max-concurrent-unsaved max-concurrent-error" });
@@ -100,6 +102,7 @@ export function drawSettings(main) {
   const check = h("p", { id: "check-source" }, "");
 
   const jobs = modelsPerJob((s) => show(s));
+  const webhooks = webhooksCard();
   let refreshes = 0; // the settings.changed refreshes asked for so far
 
   function show(s) {
@@ -184,11 +187,13 @@ export function drawSettings(main) {
       model,
       check,
       h("p", { class: "help" }, "What reviews started now use, as set in the server's environment and in Models per job below. On a subscription's login, its usage limits can slow automatic reviews: the limit above is the control.")),
-    jobs.el);
+    jobs.el,
+    webhooks.el);
   load();
   return () => {
     stopped = true;
     poll.stop();
     unlisten();
+    webhooks.stop();
   };
 }

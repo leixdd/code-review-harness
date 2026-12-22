@@ -131,6 +131,8 @@ pub struct Settings {
     pub pull_states_mins: u64,
     /// Where the GitHub token in `Config` came from (never the token).
     pub github_source: Option<crate::shared::github::TokenSource>,
+    /// What GitHub signs its webhooks with; none: webhooks are off.
+    pub webhook_secrets: code_reviewer::WebhookSecrets,
     pub modules: Enabled,
     /// The folder that holds the modules' folders: each module's web files
     /// are in `<dir>/<id>/ui/web/`.
@@ -296,7 +298,8 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone()))));
     let code_reviewer = if reviews_on {
         let gate = costs.clone().map(auto_gate);
-        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir, gate, automatic(accounts.clone())).await?;
+        let webhooks = code_reviewer::WebhookSetup { secrets: settings.webhook_secrets, public_origin: front.public_url.as_ref().map(|p| p.origin.clone()) };
+        let state = code_reviewer::start(pool.clone(), config, settings.github_source, &settings.data_dir, &settings.repos_dir, settings.poll_secs, events.clone(), &settings.eval_dir, gate, automatic(accounts.clone()), webhooks).await?;
         Some(state)
     } else {
         None

@@ -37,6 +37,7 @@ fn everything(door: Door) -> Parts {
         auto_paused: Default::default(),
         automatic: Arc::new(|_, _, _| Box::pin(async {})),
         check_locks: Default::default(),
+        webhooks: Default::default(),
     };
     Parts {
         enabled: Enabled::parse(DEFAULT_MODULES).unwrap(),
@@ -119,6 +120,9 @@ fn only_signing_in_and_the_health_check_are_open_and_every_write_is_logged_or_sa
     let all: Vec<Route> = declared(&Enabled::parse(DEFAULT_MODULES).unwrap()).collect();
     let open: Vec<_> = all.iter().filter(|r| r.need == Need::Open).map(|r| (r.method, r.path)).collect();
     assert_eq!(open, [("GET", "/health"), ("GET", "/session"), ("POST", "/session")]);
+    // The one write nobody signs in for, but signs.
+    let signed: Vec<_> = all.iter().filter(|r| r.need == Need::Signed).map(|r| (r.method, r.path)).collect();
+    assert_eq!(signed, [("POST", "/webhooks/github")]);
     // Written out here too, so a role lowered in a module's ROUTES is seen:
     // what a reviewer may write; every other write is an admin's.
     let reviewer: BTreeSet<_> = all.iter().filter(|r| r.need == Need::Role(Role::Reviewer) && r.method != "GET").map(|r| (r.method, r.path)).collect();
@@ -153,6 +157,7 @@ fn the_api_document_says_the_role_of_every_route() {
         let section = section.unwrap_or_else(|| panic!("docs/api.md has no {} {}", r.method, r.path));
         let says = match r.need {
             Need::Open => "\n\nOpen.".to_string(),
+            Need::Signed => "\n\nSigned.".to_string(),
             Need::Role(role) => format!("\n\nRole: {}.\n", role.name()),
         };
         assert!(section.contains(&says), "docs/api.md does not say who may {} {}: {says:?}", r.method, r.path);
@@ -176,7 +181,8 @@ async fn every_route_answers_only_the_roles_it_declares() {
                 let req = Request::builder().method(method).uri(format!("/api{}", at(r.path))).body(Body::empty()).unwrap();
                 let got = app.clone().oneshot(req).await.unwrap().status().as_u16();
                 let want = match (r.need, who) {
-                    (Need::Open, _) => 299,
+                    // The signature is the handler's: the guard asks nobody to sign in.
+                    (Need::Open | Need::Signed, _) => 299,
                     (Need::Role(_), None) => 401,
                     (Need::Role(needs), Some(role)) if role >= needs => 299,
                     _ => 403,
@@ -203,6 +209,44 @@ async fn the_servers_own_router_refuses_whoever_may_not() {
             assert_eq!(res.status().as_u16(), if who.is_none() { 401 } else { 403 }, "{} {} as {who:?}", r.method, r.path);
             assert_eq!(res.headers()["cache-control"], "no-store");
         }
+    }
+}
+
+/// A server's own router, `door` and address taken from `parts`: what a
+/// request to the signed route is answered, and that one to its neighbours
+/// is not let through with it.
+#[tokio::test]
+async fn the_signed_route_is_the_handlers_from_anywhere_and_nothing_beside_it_is() {
+    let from = |app: &Router, method: &str, path: &str| {
+        let mut req = Request::builder().method(method).uri(path);
+        // By a proxy, for another host, from another site's page, with a
+        // cookie: none of it is this route's business.
+        for (k, v) in [("host", "evil.example"), ("x-forwarded-for", "198.51.100.9"), ("origin", "https://evil.example"), ("sec-fetch-site", "cross-site"), ("cookie", "reviewer_session=x")] {
+            req = req.header(k, v);
+        }
+        let mut req = req.body(Body::from("{}")).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 1], 4000))));
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            (status, String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+        }
+    };
+    let off = router(everything(Door::As(None)));
+    assert_eq!(from(&off, "POST", "/api/webhooks/github").await, (404, r#"{"error":"Webhooks are off on this server."}"#.into()));
+    let mut parts = everything(Door::As(None));
+    let env = |name: &str| (name == "REVIEWER_WEBHOOK_SECRET").then(|| std::ffi::OsString::from("a secret made up for these tests only"));
+    let setup = code_reviewer::WebhookSetup { secrets: code_reviewer::WebhookSecrets::from_env(&env).unwrap(), public_origin: None };
+    let mut state = Arc::try_unwrap(parts.code_reviewer.take().unwrap()).ok().unwrap();
+    state.webhooks = code_reviewer::Webhooks::new(setup);
+    parts.code_reviewer = Some(Arc::new(state));
+    let on = router(parts);
+    let (status, body) = from(&on, "POST", "/api/webhooks/github").await;
+    assert_eq!((status, body.as_str()), (401, r#"{"error":"The signature is missing or not right."}"#));
+    for (method, path) in [("GET", "/api/webhooks/github"), ("PUT", "/api/webhooks/github"), ("DELETE", "/api/webhooks/github"), ("POST", "/api/webhooks/github/"), ("POST", "/api/webhooks"), ("GET", "/api/webhooks"), ("POST", "/api/webhooks/github/x"), ("POST", "/api//webhooks/github"), ("POST", "/api/webhooks/%67ithub"), ("POST", "/api/settings")] {
+        let (status, body) = from(&on, method, path).await;
+        assert_eq!((status, body.contains("Sign in first")), (401, true), "{method} {path}: {body}");
     }
 }
 
