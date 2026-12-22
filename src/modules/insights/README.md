@@ -23,6 +23,10 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 
 **Events.** A mark set or taken back is published as `insights.feedback` `{review_id, finding_id, mark}` (`mark` null when taken back), right after it is written. Reactions whose counts changed: `insights.reactions` `{review_id, findings}`. A reviewed pull request's state changed: `insights.outcomes` `{repository, pull_number, state}`. A follow-up that changes outcomes is announced by its own `review.finished`.
 
+## Findings withdrawn (decision 0043)
+
+`withdrawn` counts the findings the model withdrew after a reply, each once as first reported. It is the model's word about itself, so it is in no mark, outcome or false-alarm figure.
+
 ## Findings held back (decisions 0034 and 0035)
 
 A finding held back (below the repository's minimum severity, or the same kind as one its team dismissed) was not posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, dismissed, below_severity}` counts them apart, each under one reason with the marks on them (`{findings, useful, wrong}`). A `useful` one there means a real problem was hidden. One a person posted by hand counts like any other.

@@ -28,6 +28,7 @@ shared/learnings 1     # what a team turned down: Learning, its scope, the Store
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
 shared/globs 1         # name patterns for branches and paths: Globs
 shared/change_summary 1  # a short summary of a change as a review keeps it, and its words
+shared/threads 1       # the conversation under a line comment of a pull request
 shared/merge_check 1   # what a commit status says of a review: which findings count, the state, the words
 
 # 2. Tools (src/tools/<tool>/): one job each.
@@ -51,6 +52,7 @@ tools/read_context 2     # the unchanged code a batch needs: enclosing definitio
 tools/match_findings 2   # the same finding across two reviews of a pull request
 tools/match_learnings 2  # findings compared with what the team dismissed
 tools/summarize_changes 2  # what a change does, in a few sentences and a line per file
+tools/answer_reply 2     # one reply to a review comment answered: the answer, or the finding withdrawn
 
 # Tool-to-tool imports allowed: none. The pipeline puts the tools together.
 
@@ -69,6 +71,8 @@ pipeline 3       # a review: the stages in order, usage, the result
 pipeline/evaluate 3  # the evaluation set run through the review, scored
 pipeline/follow_up 3  # a follow-up review: the earlier findings matched, what changed said
 pipeline/summary 3   # the summary of the change: what it is given, the one call beside the review
+pipeline/reply 3     # a reply to a review comment: what the model is given, the second look, the words posted
+pipeline/reply_cases 3  # tests only: the replies' own cases
 pipeline/summary_cases 3  # tests only: the summary's own cases
 pipeline/record 3    # one review's record: counts, times, labels, no model text
 pipeline/jobs 3      # a model choice per job: provider, model, effort, base URL; the keys by where they are sent

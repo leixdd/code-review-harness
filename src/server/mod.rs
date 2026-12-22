@@ -295,7 +295,7 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
         reactions_days: settings.reactions_days,
         states_mins: settings.pull_states_mins,
     });
-    let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone()))));
+    let costs = enabled.has(costs::MODULE.id).then(|| costs::start(pool.clone(), events.clone(), reviews_on.then(|| finished_between(pool.clone())), reviews_on.then(|| replies_between(pool.clone()))));
     let code_reviewer = if reviews_on {
         let gate = costs.clone().map(auto_gate);
         let webhooks = code_reviewer::WebhookSetup { secrets: settings.webhook_secrets, public_origin: front.public_url.as_ref().map(|p| p.origin.clone()) };
@@ -352,6 +352,15 @@ fn finished_between(pool: sqlx::PgPool) -> costs::FinishedBetween {
     Arc::new(move |since, until| {
         let pool = pool.clone();
         Box::pin(async move { Ok(code_reviewer::finished_between(&pool, since, until).await?) })
+    })
+}
+
+/// What answering replies to the reviews' comments was billed, for the costs
+/// module.
+fn replies_between(pool: sqlx::PgPool) -> costs::RepliesBetween {
+    Arc::new(move |since, until| {
+        let pool = pool.clone();
+        Box::pin(async move { Ok(code_reviewer::replies_charged(&pool, since, until).await?.into_iter().map(|r| costs::model::Reply { at: r.at, repository: r.repository, charges: r.charges }).collect()) })
     })
 }
 
@@ -630,7 +639,7 @@ mod tests {
         use tower::ServiceExt;
         // No query of reviews runs without the code reviewer; the month needs no table.
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
-        let state = costs::start(pool, events::Events::new(), None);
+        let state = costs::start(pool, events::Events::new(), None, None);
         let app = router(Parts { enabled: Enabled::parse("costs").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: Some(state), guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
         let get = |path: &'static str| {
             let app = app.clone();
@@ -686,7 +695,7 @@ mod tests {
                 }
                 let events = events::Events::new();
                 let mut heard = events.subscribe();
-                let state = costs::start(pool.clone(), events.clone(), Some(finished_between(pool.clone())));
+                let state = costs::start(pool.clone(), events.clone(), Some(finished_between(pool.clone())), Some(replies_between(pool.clone())));
                 let app = router(Parts { enabled: Enabled::parse("code_reviewer,costs").unwrap(), events, code_reviewer: None, insights: None, costs: Some(state.clone()), guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
                 let call = |method: &'static str, path: &'static str, body: Option<String>| {
                     let app = app.clone();

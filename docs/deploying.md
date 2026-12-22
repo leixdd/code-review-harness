@@ -64,7 +64,7 @@ The server warns at startup when it is reachable over plain http, or behind http
 With polling (the default) nothing needs to reach the server. Where GitHub can reach it, a pull request is reviewed seconds after it opens or changes (decision 0040):
 
 1. Make a secret of at least 32 characters, `openssl rand -hex 32`, set it as `REVIEWER_WEBHOOK_SECRET` in the server's environment and restart the server. It comes from the environment only and is never shown.
-2. On GitHub, in the repository's **Settings, Webhooks, Add webhook**: the Payload URL from the server's Settings page (`https://reviews.example.com/api/webhooks/github`), content type `application/json`, the same secret, SSL verification enabled, and under "Let me select individual events" only **Pull requests**. GitHub sends a ping, which the Settings page then lists.
+2. On GitHub, in the repository's **Settings, Webhooks, Add webhook**: the Payload URL from the server's Settings page (`https://reviews.example.com/api/webhooks/github`), content type `application/json`, the same secret, SSL verification enabled, and under "Let me select individual events" only **Pull requests** (and **Pull request review comments** for a repository that answers replies; without them the poller finds the replies). GitHub sends a ping, which the Settings page then lists.
 3. Connect the repository on the Repositories page, with automatic review on. The webhook changes when a pull request is looked at, not which ones are reviewed.
 
 The server never makes the webhook itself. Polling goes on beside it, at least every 15 minutes, and catches what was missed.

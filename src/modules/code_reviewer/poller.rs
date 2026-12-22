@@ -29,9 +29,12 @@
 //! Where GitHub says itself that a pull request changed (`webhooks`), that
 //! one is looked at as soon as it does, by the same `queue_new` as here, one
 //! look of a repository at a time; the poller goes on beside it, less often.
+//!
+//! After each look the replies to the harness's comments are looked for, in
+//! the repositories that ask for answers (`replies::look`).
 
 use super::model::{self, Trigger};
-use super::{check, db, limits, notify, webhooks, ReviewerState};
+use super::{check, db, limits, notify, replies, webhooks, ReviewerState};
 use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
@@ -41,6 +44,7 @@ use uuid::Uuid;
 pub async fn run(state: Arc<ReviewerState>, every: Duration) {
     loop {
         poll_once(&state).await;
+        replies::look(&state).await;
         tokio::time::sleep(every).await;
     }
 }
@@ -207,7 +211,7 @@ mod tests {
     #[test]
     fn a_look_queues_first_reviews_and_follow_ups_only_with_the_switch_on() {
         let now = chrono::Utc::now();
-        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
+        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, replies_error: None, rules: Default::default() };
         let pull = |number: u64, head: char| PullRequest { number, title: "t".into(), author: "a".into(), author_is_bot: false, draft: false, head_sha: head.to_string().repeat(40), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now };
         let old = "a".repeat(40);
         // #1 new since the switch; #2 reviewed at an older head; #3 reviewed, a review running; #4 reviewed and failed at this head.
@@ -225,7 +229,7 @@ mod tests {
     #[test]
     fn a_look_skips_what_the_rules_skip_and_takes_a_draft_once_it_is_ready() {
         let now = chrono::Utc::now();
-        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
+        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, replies_error: None, rules: Default::default() };
         let pull = |number: u64, head: char| PullRequest { number, title: "t".into(), author: "a".into(), author_is_bot: false, draft: false, head_sha: head.to_string().repeat(40), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now };
         let old = "a".repeat(40);
         let history = [db::PullHistory { pr_number: 5, in_flight: false, newest_head: Some(old.clone()), done_id: Some(Uuid::nil()), done_head: Some(old) }];
@@ -261,6 +265,7 @@ mod tests {
             created_at: now,
             reviews: 0,
             review_new_commits: true,
+            replies_error: None,
             rules: Default::default(),
         };
         assert!(!worth_telling(&r, None, 0));

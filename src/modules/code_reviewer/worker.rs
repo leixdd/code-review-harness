@@ -7,7 +7,7 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{check, db, limits, model, notify, ReviewerState};
+use super::{check, db, limits, model, notify, withdrawals, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use crate::platform::provider::Provider;
 use crate::shared::types::Since;
@@ -224,7 +224,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
                 // this read and before GitHub answers; that review is posted.
                 (Some(pull), true) => match db::repository_of(&state.pool, id).await.map(model::may_post_automatically) {
                     Ok(Ok(())) => {
-                        let posted = post_now(state, &done.review, pull).await;
+                        let posted = post_now(state, id, &done.review, pull).await;
                         if let Ok(url) = &posted {
                             (state.automatic)("review.posted", format!("review {id}"), url.clone()).await;
                         }
@@ -322,9 +322,19 @@ fn refused_for_good(ran: Ran) -> Ran {
 
 /// Posts a finished review as drafted, off the async runtime. The posted
 /// review's address, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<String, String> {
-    let (config, review, pull) = (state.config.clone(), review.clone(), pull.clone());
-    match tokio::task::spawn_blocking(move || pipeline::post(&pipeline::draft(&review), &pull, &config)).await {
+async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<String, String> {
+    let mut draft = pipeline::draft(review);
+    // Not those found again on changed lines: they count again from now on.
+    let again = |r: &str, f: &str| review.follow_up.iter().flat_map(|u| &u.already_reported).any(|s| s.lines_changed && s.review_id == r && s.earlier_id == f);
+    match withdrawals::confirmed(&state.pool, id, review).await {
+        Ok(mut gone) => {
+            gone.retain(|(r, f)| !again(r, f));
+            model::with_check_line(review, &mut draft, None, id, &gone);
+        }
+        Err(e) => eprintln!("review {id}: reading the withdrawn findings for its summary failed: {e}"),
+    }
+    let (config, pull) = (state.config.clone(), pull.clone());
+    match tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await {
         Ok(Ok(posted)) => {
             if !posted.inline {
                 eprintln!("posted {} with the line comments in the summary: GitHub would not take them on lines", posted.html_url);

@@ -210,11 +210,15 @@ pub const ACTIONS: &[&str] = &[
     "check.sent_again",
     "finding.mark_removed",
     "finding.marked",
+    "finding.withdrawn",
     "guidelines.changed",
     "guidelines.removed",
     "learning.added",
     "learning.changed",
     "learning.removed",
+    "reply.dropped",
+    "reply.edited",
+    "reply.sent",
     "repository.changed",
     "repository.connected",
     "repository.removed",
@@ -227,6 +231,7 @@ pub const ACTIONS: &[&str] = &[
     "sign_out.everywhere",
     "token.made",
     "token.revoked",
+    "withdrawal.confirmed",
 ];
 
 #[cfg(test)]

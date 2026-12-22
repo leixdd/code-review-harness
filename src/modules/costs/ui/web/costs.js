@@ -196,6 +196,7 @@ function totals(m) {
     tile("Chat model", money(s.chat_usd), `${plural(s.api, "review", "reviews")} on the API` + (s.summary_usd ? `; of it, summaries of changes ${money(s.summary_usd)}` : "")),
     tile("Decision model", money(s.decision_usd), "the second look, billed per call"),
     tile("Reviews", String(s.reviews), s.unknown ? `${s.unknown} with an unknown cost, not in the sums` : "every cost known"),
+    s.replies ? tile("Answers to replies", money(s.replies_usd), `${plural(s.replies, "reply", "replies")} read by a model; in the sums` + (s.replies_unknown ? `; ${s.replies_unknown} with an unknown cost` : "")) : null,
     tile("On a login", String(s.login), s.reported ? `${money(s.reported_usd)} ${REPORTED}` : "no charge for the chat model"));
 }
 

@@ -16,6 +16,7 @@ import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
 import { changeSummary } from "./change-summary.js";
 import { checkCard } from "./merge-check.js";
+import { repliesFor } from "./replies.js";
 import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
 import { waitingWords } from "./limits.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
@@ -74,7 +75,7 @@ function howSure(c) {
 
 // `marks`: the insights module's mark buttons for this review, if it is on;
 // `dismiss`: the learnings module's button, for a pull request's review.
-function finding(f, marks, dismiss) {
+function finding(f, marks, dismiss, replies) {
   const check = f.check
     ? h("p", { class: "check-line" },
         h("span", { class: "badge verdict-" + f.check.verdict }, f.check.verdict.replace("_", " ")),
@@ -89,7 +90,8 @@ function finding(f, marks, dismiss) {
     check,
     h("p", { class: "muted small" }, `${f.id} · ${f.source}`),
     marks ? marks.node(f.id) : null,
-    dismiss ? dismiss.node(f) : null);
+    dismiss ? dismiss.node(f) : null,
+    replies ? replies.node(f.id) : null);
 }
 
 function running(r) {
@@ -165,7 +167,7 @@ function guidelinesSource(g) {
   return "given with the request";
 }
 
-function done(r, marks, dismiss) {
+function done(r, marks, dismiss, replies) {
   const review = r.review;
   const listed = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
   const held = listed.filter((f) => heldBack(review, f));
@@ -197,7 +199,7 @@ function done(r, marks, dismiss) {
   const card = followsCard(r);
   if (card) out.push(card);
   // One turned down already is not offered again.
-  const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, follow), f, r.held_back), f, review, Boolean(dismiss));
+  const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null, replies), f, follow), f, r.held_back), f, review, Boolean(dismiss));
   // One held back is counted too, and said to be (shared::types::owasp_counts).
   const security = byOwasp(listed);
   if (security.length) {
@@ -215,6 +217,7 @@ function done(r, marks, dismiss) {
   }
   const changed = linesChangedSection(follow);
   if (changed) out.push(changed);
+  if (replies) out.push(replies.earlier());
   if (review.skipped.length) {
     out.push(h("section", {}, h("h2", {}, "Not reviewed"),
       h("ul", {}, review.skipped.map((s) => h("li", { class: s.by_design ? "" : "error" }, h("code", {}, s.file), ": " + s.reason)))));
@@ -235,11 +238,12 @@ export function drawReview(main, id) {
   const marks = feedbackFor ? feedbackFor(id) : null;
   const dismissFor = hook("learnings.dismiss");
   const dismiss = dismissFor ? dismissFor(id) : null;
+  const replies = repliesFor(id, () => load());
   let card = null;
   const under = () => r && (r.status === "queued" || r.status === "running");
-  // The post preview or the merge check's reason is open: what the person
+  // The post preview, the merge check's reason or an answer is open: what the person
   // is writing stays.
-  const editing = () => body.querySelector(".post-panel, .pass-panel") !== null;
+  const editing = () => body.querySelector(".post-panel, .pass-panel") !== null || replies.editing();
   // The fallback keeps an open preview too: it waits and asks again.
   const poll = fallback(() => (editing() ? poll.arm() : load()), 2000, under);
   async function load() {
@@ -253,7 +257,7 @@ export function drawReview(main, id) {
       if (pull) body.append(pull);
       const check = checkCard(r, load);
       if (check) body.append(check);
-      if (r.status === "done") body.append(...done(r, marks, dismiss));
+      if (r.status === "done") body.append(...done(r, marks, dismiss, r.pull ? replies : null));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)
@@ -305,6 +309,7 @@ export function drawReview(main, id) {
     unlisten();
     if (marks) marks.stop();
     if (dismiss) dismiss.stop();
+    replies.stop();
   };
 }
 

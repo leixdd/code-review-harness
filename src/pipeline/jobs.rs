@@ -1,6 +1,6 @@
 //! A model choice per job (backlog B-04, decision 0032). Each model job (the
 //! review of the batches, the second look at each finding, the summary of
-//! the change; later a self-hosted decision endpoint, B-35) names its own provider, model,
+//! the change, the answers to replies; later a self-hosted decision endpoint, B-35) names its own provider, model,
 //! effort and, where the provider is reached at one, base URL. Every value
 //! comes from, in the order it wins: the job's own flag or environment
 //! variable (`REVIEWER_REVIEW_MODEL`), the old global one (`REVIEWER_MODEL`,
@@ -146,17 +146,21 @@ pub enum Job {
     /// `summarize_changes`: a chat model writes the summary of the change,
     /// where one was asked for.
     Summary,
+    /// `answer_reply`: a chat model answers a reply to a finding, outside
+    /// any review, where a repository's rules switch it on.
+    Reply,
 }
 
 impl Job {
     /// Every job, in the order they are shown.
-    pub const ALL: [Job; 3] = [Job::Review, Job::Check, Job::Summary];
+    pub const ALL: [Job; 4] = [Job::Review, Job::Check, Job::Summary, Job::Reply];
 
     pub fn name(self) -> &'static str {
         match self {
             Job::Review => "review",
             Job::Check => "check",
             Job::Summary => "summary",
+            Job::Reply => "reply",
         }
     }
 
@@ -171,17 +175,18 @@ impl Job {
             Job::Review => "Reviews each batch of the diff and writes the findings (review_changes): a chat model.",
             Job::Check => "Takes the second look at each finding (check_finding): the decision model, or a chat model. auto is the decision model whenever there is a key for it, else the review's model; chat is the review's model.",
             Job::Summary => "Writes the summary of the change, one call per review, only where a repository's review rules switch it on (summarize_changes): a chat model. chat is the review's model. The redacted diff is sent to it.",
+            Job::Reply => "Answers a reply to one of the posted findings, one call per reply, only where a repository's review rules switch it on (answer_reply): a chat model. chat is the review's model. The finding, the redacted code around it and the thread are sent to it.",
         }
     }
 
     /// The providers the job takes. `auto` and `chat` are the second look's
     /// old choices (`REVIEWER_CHECK_WITH`); `chat`, the review's own model,
-    /// is the summary's too.
+    /// is the summary's and the replies' too.
     pub fn providers(self) -> &'static [&'static str] {
         match self {
             Job::Review => &["api", "claude-cli", "opencode-cli"],
             Job::Check => &["auto", "decision", "chat", "api", "claude-cli", "opencode-cli"],
-            Job::Summary => &["chat", "api", "claude-cli", "opencode-cli"],
+            Job::Summary | Job::Reply => &["chat", "api", "claude-cli", "opencode-cli"],
         }
     }
 
@@ -190,7 +195,7 @@ impl Job {
         match self {
             Job::Review => "api",
             Job::Check => "auto",
-            Job::Summary => "chat",
+            Job::Summary | Job::Reply => "chat",
         }
     }
 
@@ -198,6 +203,7 @@ impl Job {
     fn writes(self) -> &'static str {
         match self {
             Job::Summary => "a summary",
+            Job::Reply => "an answer",
             _ => "findings",
         }
     }
@@ -420,7 +426,7 @@ impl JobSettings {
         let global = match job {
             Job::Review => self.globals.provider.map(|p| p.name().to_string()),
             Job::Check => self.globals.check_with.map(|c| c.name().to_string()),
-            Job::Summary => None,
+            Job::Summary | Job::Reply => None,
         };
         first(&[(self.env_of(job).provider, Layer::Env), (global, Layer::Env), (self.saved_of(job).provider, Layer::Saved)], job.default_provider().to_string())
     }
@@ -504,21 +510,22 @@ impl JobSettings {
     pub fn resolve(&self) -> Result<Vec<JobModel>, String> {
         let review = self.resolve_one(Job::Review, None)?;
         let check = self.resolve_one(Job::Check, Some(&review))?;
-        let summary = self.resolve_summary(&review);
-        Ok(vec![review, check, summary])
+        let summary = self.resolve_beside(Job::Summary, &review);
+        let reply = self.resolve_beside(Job::Reply, &review);
+        Ok(vec![review, check, summary, reply])
     }
 
-    /// The summary's job. Values that cannot be used are its `problem`,
-    /// not an error: they leave a review without a summary and never stop
-    /// it. A model, effort or base URL of its own beside `chat` would be
+    /// A job beside the review (the summary, the replies). Values that
+    /// cannot be used are its `problem`, not an error: they leave a review
+    /// without a summary, a reply without an answer, and never stop a
+    /// review. A model, effort or base URL of its own beside `chat` would be
     /// passed over in silence: that is a problem too.
-    fn resolve_summary(&self, review: &JobModel) -> JobModel {
-        let job = Job::Summary;
+    fn resolve_beside(&self, job: Job, review: &JobModel) -> JobModel {
         let with = |problem| JobModel { job, asked: self.asked(job), problem: Some(problem), ..review.clone() };
         let env = self.env_of(job);
         if self.asked(job).value == "chat" && (env.model.is_some() || env.effort.is_some() || env.base_url.is_some()) {
             let p = job.env_prefix();
-            return with(format!("the summary job has a model, effort or base URL of its own, but its provider is chat, the review's model, which takes none: set {p}_PROVIDER to one of its own ({}), or leave the others unset", job.providers()[1..].join(", ")));
+            return with(format!("the {} job has a model, effort or base URL of its own, but its provider is chat, the review's model, which takes none: set {p}_PROVIDER to one of its own ({}), or leave the others unset", job.name(), job.providers()[1..].join(", ")));
         }
         self.resolve_one(job, Some(review)).unwrap_or_else(with)
     }
@@ -720,9 +727,9 @@ pub fn default_model_of(p: JobProvider) -> String {
 
 /// The models of a run in one line, in job order: "review: api m (effort
 /// low) · check: decision d at api.novita.ai"; the summary's only when it
-/// has one of its own that can run.
+/// has one of its own that can run. The replies are answered outside a run.
 pub fn combination(jobs: &[JobModel]) -> String {
-    jobs.iter().filter(|j| j.job != Job::Summary || (j.asked.value != "chat" && j.problem.is_none())).map(|j| format!("{}: {}", j.job.name(), j.used().line())).collect::<Vec<_>>().join(" · ")
+    jobs.iter().filter(|j| j.job != Job::Reply && (j.job != Job::Summary || (j.asked.value != "chat" && j.problem.is_none()))).map(|j| format!("{}: {}", j.job.name(), j.used().line())).collect::<Vec<_>>().join(" · ")
 }
 
 impl JobSettings {
@@ -939,7 +946,7 @@ mod tests {
 
     #[test]
     fn the_summary_follows_the_review_unless_it_has_its_own_and_never_stops_a_run() {
-        let summary = |s: &JobSettings| s.resolve().unwrap().pop().unwrap();
+        let summary = |s: &JobSettings| s.resolve().unwrap().into_iter().find(|j| j.job == Job::Summary).unwrap();
         let n = ("NOVITA_API_KEY", "n");
         let s = settings(Globals { provider: Some(Provider::ClaudeCli), model: Some("sonnet".into()), ..Globals::default() }, &[n]);
         let m = summary(&s);

@@ -39,13 +39,14 @@ fn everything(door: Door) -> Parts {
         check_locks: Default::default(),
         limits_outages: Default::default(),
         webhooks: Default::default(),
+        replies: Default::default(),
     };
     Parts {
         enabled: Enabled::parse(DEFAULT_MODULES).unwrap(),
         events: events.clone(),
         code_reviewer: Some(Arc::new(reviewer)),
         insights: Some(insights::start(pool.clone(), events.clone(), None, None)),
-        costs: Some(costs::start(pool.clone(), events.clone(), None)),
+        costs: Some(costs::start(pool.clone(), events.clone(), None, None)),
         guidelines: Some(guidelines::start(pool.clone(), events.clone(), config, None)),
         learnings: Some(learnings::start(pool.clone(), events, None)),
         accounts: Some(accounts::state(pool, false)),
@@ -105,7 +106,7 @@ async fn every_registered_route_is_declared_and_every_declared_one_registered() 
     assert_eq!(declared.difference(&routes).collect::<Vec<_>>(), Vec::<&(String, String)>::new(), "declared and not registered");
 }
 
-const REVIEWER_WRITES: [(&str, &str); 8] = [
+const REVIEWER_WRITES: [(&str, &str); 11] = [
     ("POST", "/estimates"),
     ("POST", "/reviews"),
     ("POST", "/reviews/{id}/post"),
@@ -114,6 +115,9 @@ const REVIEWER_WRITES: [(&str, &str); 8] = [
     ("PUT", "/insights/reviews/{id}/findings/{finding}/feedback"),
     ("DELETE", "/insights/reviews/{id}/findings/{finding}/feedback"),
     ("POST", "/learnings"),
+    ("PUT", "/replies/{id}"),
+    ("POST", "/replies/{id}/send"),
+    ("POST", "/replies/{id}/drop"),
 ];
 
 #[test]
@@ -131,7 +135,7 @@ fn only_signing_in_and_the_health_check_are_open_and_every_write_is_logged_or_sa
     let reviewer: BTreeSet<_> = all.iter().filter(|r| r.need == Need::Role(Role::Reviewer) && r.method != "GET").map(|r| (r.method, r.path)).collect();
     assert_eq!(reviewer, REVIEWER_WRITES.into_iter().collect());
     let mut seen = BTreeSet::new();
-    let mut actions: BTreeSet<&str> = ["sign_in.done", "sign_in.failed", "account.unlocked"].into();
+    let mut actions: BTreeSet<&str> = ["sign_in.done", "sign_in.failed", "account.unlocked", "finding.withdrawn"].into();
     for r in &all {
         assert!(seen.insert((r.method, r.path)), "{} {} is declared twice", r.method, r.path);
         // A viewer only reads, except what is their own.
@@ -342,7 +346,7 @@ impl Server {
         let state = accounts::state(pool.clone(), secure);
         let events = events::Events::new();
         let mut parts = everything(Door::Accounts(state.clone()));
-        parts.costs = Some(costs::start(pool.clone(), events.clone(), None));
+        parts.costs = Some(costs::start(pool.clone(), events.clone(), None, None));
         parts.guidelines = Some(guidelines::start(pool.clone(), events, pipeline::tests_config(), None));
         Arc::get_mut(parts.code_reviewer.as_mut().unwrap()).unwrap().pool = pool.clone();
         parts.accounts = Some(state.clone());

@@ -278,6 +278,10 @@ pub struct FindingRecord {
     /// without, a critical finding only labelled, or one posted by hand.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub learning: Option<String>,
+    /// The model withdrew it after a reply (decision 0043): no mark of a
+    /// person's, and never counted as one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 /// The row's facts the caller knows.
@@ -319,6 +323,12 @@ fn with_ticked(draft: super::Draft, review: &Review) -> Vec<super::DraftComment>
         }
     }
     comments
+}
+
+/// The line comments a review is posted with, as drafted, to know them
+/// again on the host.
+pub fn posted_lines(review: &Review) -> Vec<super::DraftComment> {
+    with_ticked(super::draft(review), review)
 }
 
 /// The record of one review from what was stored with it.
@@ -374,6 +384,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
             owasp: f.owasp.clone(),
             // `held` leaves out one posted by hand.
             held_back: review.is_some_and(|r| r.held(&f.id).is_some()),
+            withdrawn: false,
             posted_by_hand: review.is_some_and(|r| r.held_back.iter().any(|h| h.finding_id == f.id && h.posted_by_hand)),
             learning: review.and_then(|r| r.learnings.as_ref()?.of(&f.id)).map(|m| m.learning.clone()),
         });

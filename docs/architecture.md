@@ -29,6 +29,7 @@ src/
     estimate/ report/ score_review/ calibrate_checks/
     list_pull_requests/ fetch_pull_request/ post_review/ match_findings/   (a git host's pull requests; follow-ups)
     summarize_changes/   (what a change does, in a few sentences; one chat call)
+    answer_reply/   (a reply to a finding: answer, withdraw or nothing; one chat call, one yes/no question)
     match_learnings/   (what the repository's team dismissed, compared by the decision model)
   config/          2  (open) the run's configuration, built on the tools
     guidelines.rs     which guidelines a review uses; guidelines/<stack>.md, the defaults
@@ -37,6 +38,7 @@ src/
   pipeline/evaluate.rs 3  the evaluation set (devtools/eval) run through the review, scored by score_review
   pipeline/follow_up.rs 3 a follow-up review of a pull request: its findings matched against the earlier ones (match_findings)
   pipeline/summary.rs 3   the summary of the change beside the review: what it is given, the one call (summary_cases.rs: its cases, tests only)
+  pipeline/reply.rs 3     a reply to a posted finding: what is shown, what may be withdrawn, the words posted (reply_cases.rs: its cases, tests only)
   pipeline/record.rs 3    one review's record (counts, times, labels, a follow-up's ids; no model text), for adding reviews up
   pipeline/jobs.rs 3      a model choice per job (provider, model, effort, base URL) in layers; keys by where they are sent
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
@@ -44,7 +46,7 @@ src/
   server/access.rs 4  who asks and what a route needs: Role, Route, Actor, Note
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs limits.rs webhooks.rs signed.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs limits.rs webhooks.rs signed.rs replies.rs withdrawals.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
     insights/         mod.rs api.rs model.rs outcomes.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)

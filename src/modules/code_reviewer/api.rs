@@ -3,7 +3,7 @@
 //! handler that changes something publishes it (`notify`) once written.
 
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
-use super::{check, db, limits, notify, ReviewerState};
+use super::{check, db, limits, notify, withdrawals, ReviewerState};
 use crate::pipeline::{self, Request, Source};
 use crate::platform::provider::Provider;
 use crate::server::access::Note;
@@ -451,7 +451,9 @@ pub async fn pull_reviews(State(state): AppState, Path((id, number)): Path<(Stri
 pub async fn post_preview(State(state): AppState, Path(id): Path<String>) -> Result<Json<pipeline::Draft>, ApiError> {
     let row = find(&state, &id).await?;
     let (review, _) = model::postable(&row).map_err(ApiError::bad_request)?;
-    Ok(Json(pipeline::draft(&review)))
+    let mut draft = pipeline::draft(&review);
+    model::with_check_line(&review, &mut draft, None, row.id, &withdrawals::confirmed(&state.pool, row.id, &review).await?);
+    Ok(Json(draft))
 }
 
 /// The reviews being posted by hand right now, shared with the tasks that
@@ -522,7 +524,8 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
         let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
         let mut draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
         let ticked = model::mark_ticked(&review, &draft);
-        model::with_check_line(&review, &mut draft, ticked.as_deref());
+        let confirmed = withdrawals::confirmed(&state.pool, row.id, &review).await?;
+        model::with_check_line(&review, &mut draft, ticked.as_deref(), row.id, &confirmed);
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
         let attempt = match sent {

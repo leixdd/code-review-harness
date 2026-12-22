@@ -31,11 +31,12 @@ struct RecordRow {
     head_sha: Option<String>,
     posted_at: Option<DateTime<Utc>>,
     posted_url: Option<String>,
+    withdrawn: Vec<String>,
 }
 
 macro_rules! record_columns {
     () => {
-        "id, status, request, result, usage, prompts, created_at, started_at, finished_at, trigger, follows, head_sha, posted_at, posted_url"
+        "id, status, request, result, usage, prompts, created_at, started_at, finished_at, trigger, follows, head_sha, posted_at, posted_url, ARRAY(SELECT w.finding_id FROM withdrawals w WHERE w.review_id = reviews.id AND w.found_again_in IS NULL) AS withdrawn"
     };
 }
 
@@ -63,7 +64,11 @@ fn to_record(r: RecordRow) -> ReviewRecord {
         posted_at: r.posted_at,
         posted_url: r.posted_url,
     };
-    record::record(row, r.result.as_ref().map(|j| &j.0), usage.as_ref(), r.prompts.as_ref().map(|j| &j.0))
+    let mut record = record::record(row, r.result.as_ref().map(|j| &j.0), usage.as_ref(), r.prompts.as_ref().map(|j| &j.0));
+    for f in &mut record.findings {
+        f.withdrawn = r.withdrawn.contains(&f.id);
+    }
+    record
 }
 
 /// The reviews that finished (done or failed) at or after `since`, oldest
@@ -186,7 +191,7 @@ mod tests {
     use super::*;
 
     fn row(request: StoredRequest) -> RecordRow {
-        RecordRow { id: Uuid::nil(), status: "failed".into(), request: Json(request), result: None, usage: None, prompts: None, created_at: Utc::now(), started_at: None, finished_at: Some(Utc::now()), trigger: "manual".into(), follows: None, head_sha: None, posted_at: None, posted_url: None }
+        RecordRow { id: Uuid::nil(), withdrawn: vec![], status: "failed".into(), request: Json(request), result: None, usage: None, prompts: None, created_at: Utc::now(), started_at: None, finished_at: Some(Utc::now()), trigger: "manual".into(), follows: None, head_sha: None, posted_at: None, posted_url: None }
     }
 
     #[test]

@@ -407,7 +407,7 @@ impl RepositorySettings {
             .collect();
         if let Some(r) = &self.rules {
             // Taken apart whole: a rule left out here does not compile.
-            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary } = r;
+            let RulesChange { base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, answer_replies } = r;
             let given = [
                 ("base_branches", base_branches.is_some()),
                 ("skip_drafts", skip_drafts.is_some()),
@@ -416,6 +416,8 @@ impl RepositorySettings {
                 ("min_severity", min_severity.is_some()),
                 ("fail_check_at", fail_check_at.is_some()),
                 ("summary", summary.is_some()),
+                // Said with its value: switched on, it writes to GitHub.
+                (if *answer_replies == Some(true) { "answer_replies on" } else { "answer_replies off" }, answer_replies.is_some()),
             ];
             let names: Vec<&str> = given.into_iter().filter(|(_, g)| *g).map(|(n, _)| n).collect();
             parts.push(format!("rules: {}", names.join(", ")));
@@ -440,6 +442,8 @@ pub struct RulesChange {
     pub fail_check_at: Option<Option<String>>,
     /// Whether each review adds a summary of the change (decision 0038).
     pub summary: Option<bool>,
+    /// Whether replies to the harness's comments are answered (decision 0043).
+    pub answer_replies: Option<bool>,
 }
 
 fn given_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -457,6 +461,7 @@ pub struct CheckedRules {
     pub min_severity: Option<Option<Severity>>,
     pub fail_check_at: Option<Option<Severity>>,
     pub summary: Option<bool>,
+    pub answer_replies: Option<bool>,
 }
 
 /// The rules given, checked whole before anything is written. Each error
@@ -489,9 +494,10 @@ pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
         min_severity,
         fail_check_at,
         summary: c.summary,
+        answer_replies: c.answer_replies,
     };
     if checked == CheckedRules::default() {
-        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary.".into());
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity, fail_check_at, summary, answer_replies.".into());
     }
     Ok(checked)
 }
@@ -573,6 +579,9 @@ pub struct RepositoryJson {
     pub review_new_commits: bool,
     /// Its review rules (decision 0034), every one with its value now.
     pub rules: ReviewRules,
+    /// With answers to replies on: why the review comments could not be
+    /// read last time; `null` when they were.
+    pub replies_error: Option<String>,
     /// With automatic review on: why nothing is queued automatically now
     /// (the monthly budget is spent); `null` when it is not paused.
     pub auto_paused: Option<String>,
@@ -599,6 +608,7 @@ impl From<RepositoryRow> for RepositoryJson {
             created_at: r.created_at,
             reviews: r.reviews,
             review_new_commits: r.review_new_commits,
+            replies_error: r.replies_error.filter(|_| r.rules.0.answer_replies),
             rules: r.rules.0,
             auto_paused: None,
         }
@@ -1221,12 +1231,21 @@ pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<Vec<HeldFinding>> {
 }
 
 /// The summary's lines on the merge check made true for what a person
-/// ticked: a dismissed finding posted all the same counts. Lines a person
-/// changed are left as written.
-pub fn with_check_line(review: &Review, sent: &mut Draft, ticked: Option<&[HeldFinding]>) {
-    let (Some(line), Some(ticked)) = (review.rules.as_ref().and_then(|r| r.fail_check_at), ticked) else { return };
-    let after = Review { held_back: ticked.to_vec(), ..review.clone() };
-    sent.body = sent.body.replacen(&merge_check::summary(review, line), &merge_check::summary(&after, line), 1);
+/// ticked (a dismissed finding posted all the same counts) and for the
+/// withdrawals a person confirmed (they do not; decision 0043). Lines a
+/// person changed are left as written.
+pub fn with_check_line(review: &Review, sent: &mut Draft, ticked: Option<&[HeldFinding]>, id: Uuid, confirmed: &[(String, String)]) {
+    let Some(line) = review.rules.as_ref().and_then(|r| r.fail_check_at).filter(|_| ticked.is_some() || !confirmed.is_empty()) else { return };
+    let without = |r: &Review| merge_check::without(r, &id.to_string(), confirmed);
+    let after = ticked.map_or_else(|| review.clone(), |t| Review { held_back: t.to_vec(), ..review.clone() });
+    let now = merge_check::summary(&without(&after), line);
+    // As drafted, or as the preview said it.
+    for before in [merge_check::summary(review, line), merge_check::summary(&without(review), line)] {
+        if sent.body.contains(&before) {
+            sent.body = sent.body.replacen(&before, &now, 1);
+            return;
+        }
+    }
 }
 
 /// The lines a review started now uses: the server's flag or environment
@@ -1445,7 +1464,7 @@ mod tests {
         assert!(change(serde_json::json!({"review": null})).is_ok());
         assert!(saved_jobs(&serde_json::json!({"review": null, "check": {"provider": "chat"}})).unwrap().len() == 1);
         assert!(saved_jobs(&serde_json::json!([{"review": {}}, null])).is_err());
-        assert!(names_every_job(&serde_json::json!({"review": null, "check": null, "summary": null})) && !names_every_job(&serde_json::json!({"review": null, "check": null})));
+        assert!(names_every_job(&serde_json::json!({"review": null, "check": null, "summary": null, "reply": null})) && !names_every_job(&serde_json::json!({"review": null, "check": null})));
     }
 
     #[test]
@@ -1522,6 +1541,7 @@ mod tests {
             created_at: Utc::now(),
             reviews: 0,
             review_new_commits: true,
+            replies_error: None,
             rules: Default::default(),
         }
     }
@@ -1689,7 +1709,7 @@ mod tests {
                 since: "a".into(),
                 head: "b".into(),
                 whole: None,
-                already_reported: vec![SameAs { finding_id: "f-3".into(), review_id: "first".into(), earlier_id: "f-9".into() }],
+                already_reported: vec![SameAs { finding_id: "f-3".into(), review_id: "first".into(), earlier_id: "f-9".into(), lines_changed: false }],
                 lines_changed: Vec::new(),
                 earlier: 2,
                 carried: vec![carried.clone()],
@@ -1897,7 +1917,7 @@ mod tests {
     #[test]
     fn auto_paused_is_said_only_for_a_repository_with_automatic_review_on() {
         let now = Utc::now();
-        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
+        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, replies_error: None, rules: Default::default() };
         let why = Some("Automatic review is paused: over budget.".to_string());
         assert_eq!(RepositoryJson::from(row(true)).paused(why.clone()).auto_paused, why);
         assert_eq!(RepositoryJson::from(row(false)).paused(why).auto_paused, None);
@@ -2146,10 +2166,10 @@ mod tests {
             assert!(d.body.contains("`reviewer` passes") && d.body.contains("1 finding at or above major is not counted"), "{}", d.body);
             d.comments.push(d.held_back[0].comment.clone());
             let ticked = mark_ticked(&r, &d);
-            with_check_line(&r, &mut d, ticked.as_deref());
+            with_check_line(&r, &mut d, ticked.as_deref(), Uuid::nil(), &[]);
             assert!(d.body.contains("`reviewer` fails: 1 finding at or above major.") && !d.body.contains("not counted"), "{}", d.body);
             d.body = "Mine.".into();
-            with_check_line(&r, &mut d, ticked.as_deref());
+            with_check_line(&r, &mut d, ticked.as_deref(), Uuid::nil(), &[]);
             assert_eq!(d.body, "Mine.");
         }
         review.held_back = mark_ticked(&review, &sent).unwrap();

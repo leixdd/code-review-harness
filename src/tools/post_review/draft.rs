@@ -630,7 +630,7 @@ mod tests {
             since: "aaaaaaa1".into(),
             head: "bbbbbbb2".into(),
             whole: None,
-            already_reported: already.iter().map(|id| SameAs { finding_id: id.to_string(), review_id: "r1".into(), earlier_id: "f-9".into() }).collect(),
+            already_reported: already.iter().map(|id| SameAs { finding_id: id.to_string(), review_id: "r1".into(), earlier_id: "f-9".into(), lines_changed: false }).collect(),
             lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-7", Severity::Major, None) }],
             earlier: 3,
             ..FollowUp::default()

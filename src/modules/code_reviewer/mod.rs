@@ -7,6 +7,9 @@
 //! `GET /reviews/{id}`, `GET /reviews/{id}/report` (Markdown),
 //! `GET /reviews/{id}/post-preview`, `POST /reviews/{id}/post`,
 //! `POST /reviews/{id}/check` and `/check/pass` (the merge check: `check.rs`),
+//! `GET /reviews/{id}/replies`, `PUT /replies/{id}`, `POST /replies/{id}/send`
+//! and `/drop`, `POST /reviews/{id}/findings/{finding}/withdrawal/confirm`
+//! (replies to the posted comments: `replies.rs`, `withdrawals.rs`),
 //! `GET|PUT /settings` (reviews running at once, the sources of known
 //! vulnerabilities, the models per job: `job_models.rs`, the subscription's
 //! limits and what holds automatic reviews: `limits.rs`); GitHub:
@@ -21,7 +24,8 @@
 //! (`webhooks.rs`): `POST /webhooks/github`, `GET /webhooks`. The whole API is in
 //! docs/api.md. Tables: `reviews`, `repositories`, `settings`,
 //! `decision_profiles`, `calibration_runs`, `merge_checks`,
-//! `subscription_limits`, `webhook_deliveries`, `symbols` (each source file's
+//! `subscription_limits`, `webhook_deliveries`, `posted_comments`, `replies`,
+//! `withdrawals`, `symbols` (each source file's
 //! names and definitions by content id, for the context beyond the diff)
 //! (migrations 1000-1999).
 //! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
@@ -47,14 +51,17 @@ pub mod model;
 mod notify;
 mod poller;
 mod records;
+mod replies;
 mod signed;
 mod symbols;
 mod webhooks;
+mod withdrawals;
 mod worker;
 
 pub use signed::Secrets as WebhookSecrets;
 pub use webhooks::{Setup as WebhookSetup, Webhooks};
 
+pub use replies::charged_between as replies_charged;
 pub use records::{finding_of, finished_between, finished_of_pulls, finished_one, finished_since, learnings_applied, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;
@@ -101,6 +108,12 @@ const ROUTES: &[Route] = &[
     Route::post("/reviews/{id}/check", Role::Reviewer, Log::As("check.sent_again")),
     // It opens a merge the check holds back.
     Route::post("/reviews/{id}/check/pass", Role::Admin, Log::As("check.passed")),
+    Route::get("/reviews/{id}/replies", Role::Viewer),
+    // It too opens a merge the check holds back.
+    Route::post("/reviews/{id}/findings/{finding}/withdrawal/confirm", Role::Admin, Log::As("withdrawal.confirmed")),
+    Route::put("/replies/{id}", Role::Reviewer, Log::As("reply.edited")),
+    Route::post("/replies/{id}/send", Role::Reviewer, Log::As("reply.sent")),
+    Route::post("/replies/{id}/drop", Role::Reviewer, Log::As("reply.dropped")),
     Route::get("/settings", Role::Viewer),
     Route::put("/settings", Role::Admin, Log::As("settings.changed")),
     Route::get("/github", Role::Viewer),
@@ -140,6 +153,8 @@ pub struct ReviewerState {
     pub repos_dir: PathBuf,
     /// Pasted diffs wait here until their review ends.
     pub diffs_dir: PathBuf,
+    /// Wakes the one that answers replies when one is seen.
+    pub replies: Notify,
     /// Wakes a worker when a review is queued.
     pub queued: Notify,
     /// Where the GitHub token in `config` came from.
@@ -187,6 +202,11 @@ pub fn router(state: Arc<ReviewerState>) -> Router {
         .route("/reviews/{id}/post", post(api::post))
         .route("/reviews/{id}/check", post(check::set_again))
         .route("/reviews/{id}/check/pass", post(check::pass))
+        .route("/reviews/{id}/replies", get(replies::list))
+        .route("/reviews/{id}/findings/{finding}/withdrawal/confirm", post(withdrawals::confirm))
+        .route("/replies/{id}", put(replies::edit))
+        .route("/replies/{id}/send", post(replies::send_draft))
+        .route("/replies/{id}/drop", post(replies::drop_draft))
         .route("/settings", get(api::settings).put(api::update_settings))
         .route("/github", get(api::github))
         .route("/repositories", post(api::connect).get(api::repositories))
@@ -228,7 +248,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
     // every review (a local checkout's are kept in memory: the pipeline's rule).
     let mut config = config;
     config.context.cache = Some(Arc::new(symbols::PgSymbols::new(pool.clone(), tokio::runtime::Handle::current())));
-    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default(), webhooks: webhooks::Webhooks::new(webhooks) });
+    let state = Arc::new(ReviewerState { pool, config, repos_dir: repos_dir.to_path_buf(), diffs_dir, queued: Notify::new(), github_source, posting: Arc::new(Mutex::new(HashSet::new())), events, eval_dir: eval_dir.to_path_buf(), calibrating: Arc::default(), auto_gate, auto_paused: Mutex::new(None), automatic, check_locks: Default::default(), limits_outages: Default::default(), replies: Notify::new(), webhooks: webhooks::Webhooks::new(webhooks) });
     webhooks::left_over(&state).await?;
     tokio::spawn(check::sweep(state.clone()));
     tokio::spawn(limits::watch(state.clone()));
@@ -236,6 +256,7 @@ pub async fn start(pool: PgPool, config: Config, github_source: Option<TokenSour
         tokio::spawn(worker::run(state.clone()));
     }
     if github {
+        tokio::spawn(replies::run(state.clone()));
         tokio::spawn(poller::run(state.clone(), Duration::from_secs(poll_secs.max(15))));
     } else {
         eprintln!("Automatic review is off: GitHub is not connected");
