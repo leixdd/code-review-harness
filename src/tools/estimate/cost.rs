@@ -21,7 +21,7 @@ pub const FINDINGS_PER_BATCH: f64 = 4.0;
 pub const CHECK_INPUT_TOKENS: f64 = 650.0;
 pub const CHECK_OUTPUT_TOKENS: f64 = 350.0;
 /// Output tokens of the summary of the change, thinking included.
-/// PROVISIONAL: five real calls wrote 190 to 1,351 (decision 0038).
+/// PROVISIONAL: seven real calls wrote 190 to 1,351 (decision 0038).
 pub const SUMMARY_OUTPUT_TOKENS: f64 = 1_000.0;
 /// Every request is asked at most this many times (the summary's once).
 pub const MAX_ATTEMPTS: f64 = 3.0;

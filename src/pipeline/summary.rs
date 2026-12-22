@@ -9,8 +9,7 @@ use crate::platform::provider::{ChatModel, Stop};
 use crate::platform::usage::{ChatUsage, Usage};
 use crate::shared::change_summary::ChangeSummary;
 use crate::shared::globs::Globs;
-use crate::shared::types::{DiffFile, LineKind};
-use crate::tools::scan_secrets;
+use crate::shared::types::DiffFile;
 use crate::tools::summarize_changes::{self, Shown, BUDGET_CHARS};
 use anyhow::{anyhow, Result};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -36,18 +35,10 @@ pub(crate) struct Input {
 }
 
 impl Input {
-    /// `files` as `scan_secrets` left them: the added lines redacted. The
-    /// removed and unchanged lines are redacted here as well, so that a key
-    /// a change takes out is not sent to be summarised.
+    /// `files` as `scan_secrets::scan_and_redact` left them: every line,
+    /// removed and unchanged ones and the hunk headers included, redacted.
     pub(crate) fn new(files: &[DiffFile], ignore: &Globs, since: Option<&str>) -> Input {
-        let mut files = files.to_vec();
-        for h in files.iter_mut().flat_map(|f| &mut f.hunks) {
-            scan_secrets::redact_lines(std::slice::from_mut(&mut h.header));
-            for l in h.lines.iter_mut().filter(|l| l.kind != LineKind::Added) {
-                scan_secrets::redact_lines(std::slice::from_mut(&mut l.text));
-            }
-        }
-        Input { shown: summarize_changes::choose(&files, ignore, BUDGET_CHARS), since: since.map(str::to_owned) }
+        Input { shown: summarize_changes::choose(files, ignore, BUDGET_CHARS), since: since.map(str::to_owned) }
     }
 
     /// Why no model is asked at all, if none is.
@@ -263,6 +254,36 @@ mod tests {
             Err(f) => *f.usage,
         };
         assert_eq!(usage.by_tool[TOOL].calls, 1);
+    }
+
+    #[test]
+    fn no_line_of_a_key_reaches_the_summarys_model_wherever_it_is() {
+        // Built from pieces: no line of this file holds a whole key.
+        let id = |n: &str| ["AKIA", "IOSFODNN7ABCDE", n].concat();
+        let (begin, end) = (["-----BEGIN RSA ", "PRIVATE KEY-----"].concat(), ["-----END RSA ", "PRIVATE KEY-----"].concat());
+        let body = |n: u32| format!("MIIEow{n}IBAAKCAQEAtsQfPlantedBody{n}Zz9Kq0dVxW3uYb7LmNcRtGh5JpEaSd");
+        let pem = |mark: &str, n: u32| format!("{mark}{begin}\n{mark}{}\n{mark}{}\n{mark}{end}\n", body(n), body(n + 1));
+        let diff = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,11 +1,11 @@ const HEAD: &str = \"{}\";\n-const OLD: &str = \"{}\";\n+const NEW: &str = \"{}\";\n const KEPT: &str = \"{}\";\n{}{}{}",
+            id("H1"), id("R2"), id("A3"), id("U4"), pem("-", 1), pem(" ", 3), pem("+", 5)
+        );
+        struct Keeps(Mutex<Vec<String>>);
+        impl ChatModel for Keeps {
+            fn complete_json(&self, system: &str, user: &str) -> Result<ChatReply> {
+                let mine = user.contains("<files>");
+                if mine {
+                    self.0.lock().unwrap().push(format!("{system}{user}"));
+                }
+                Ok(ChatReply { content: Some(if mine { SUMMARY } else { r#"{"findings": []}"# }.into()), usage: None, cost_usd: None })
+            }
+        }
+        let llm = Keeps(Mutex::default());
+        let on = Config { summary: true, ..config() };
+        let request = Request { source: Source::Diff { text: diff, folder: None }, guidelines: None, checks: true };
+        run_with_models(&request, &on, Models::new(&llm, None), &on.github(), &mut |_| {}, &|_| {}).unwrap();
+        let sent = llm.0.lock().unwrap().join("");
+        assert!(sent.contains("const OLD: &str = ") && sent.contains("const KEPT: &str = ") && sent.contains("[REDACTED]"), "{sent}");
+        assert!(!sent.contains("AKIA") && !sent.contains("PlantedBody"), "{sent}");
     }
 
     /// The summary's model never answers until its call is given up; the

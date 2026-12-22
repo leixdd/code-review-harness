@@ -37,7 +37,7 @@ A model choice per job (decision 0032). `Job` (`review`, `check`, `summary`; `Jo
 
 ## pipeline/summary.rs
 
-The summary of the change (decision 0038). `Input::new` takes the redacted files, redacts their removed and unchanged lines as well, and has `summarize_changes::choose` pick what one request shows; `Running::start` asks beside the review, or settles it at once when there is nothing to show, the new commits are trivial (`TRIVIAL_LINES`) or its model cannot be used; `finish` waits for at most the time given (`WAIT`, 20 s, for a finished review; none for one that failed), then gives the call up, counts what is known and gives the `ChangeSummary`. An error is a summary that says there is none, never the review's. `summary_cases.rs` (tests only) runs the cases of `devtools/eval/summaries`.
+The summary of the change (decision 0038). `Input::new` has `summarize_changes::choose` pick, from the files as `scan_secrets` redacted them, what one request shows; `Running::start` asks beside the review, or settles it at once when there is nothing to show, the new commits are trivial (`TRIVIAL_LINES`) or its model cannot be used; `finish` waits for at most the time given (`WAIT`, 20 s, for a finished review; none for one that failed), then gives the call up, counts what is known and gives the `ChangeSummary`. An error is a summary that says there is none, never the review's. `summary_cases.rs` (tests only) runs the cases of `devtools/eval/summaries`.
 
 ## pipeline/follow_up.rs
 

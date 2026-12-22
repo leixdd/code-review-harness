@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Category | text |
-| In | The change's files, already redacted (`scan_secrets`; the pipeline also redacts the removed and unchanged lines), and the paths the repository's rules ignore. |
+| In | The change's files, already redacted (`scan_secrets`: every line and hunk header), and the paths the repository's rules ignore. |
 | Out | `shared::change_summary::ChangeSummary`: the overview, the lines, the files it was not shown (with why) or shown only in part, and those it wrote nothing about. An error when no usable answer came. |
 | Model | The chat model of the `summary` job (by default the review's), one call, never asked again, given up when told to (`Stop`). Nothing to show: no call. |
 | Used by | `src/pipeline/summary.rs`, beside the review (decision 0038) |
