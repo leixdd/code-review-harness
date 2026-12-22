@@ -146,7 +146,7 @@ groups:
         for: 5m
         annotations: {summary: "The metrics cannot be read from the database: the server's log says why"}
       - alert: ReviewerReviewsFailing
-        expr: increase(reviewer_reviews_finished_total{outcome="failed"}[1h]) >= 3
+        expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="failed"}[1h])) >= 3
         annotations: {summary: "3 or more reviews failed in an hour: each one's page says why"}
       - alert: ReviewerIncompleteRising
         expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="incomplete"}[6h])) > 0.2 * sum by (instance, job) (increase(reviewer_reviews_finished_total[6h]))

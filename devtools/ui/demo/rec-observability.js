@@ -80,7 +80,11 @@ const CURSOR = () => {
   }
   if (!review) throw new Error("no review of a pull request with a finding to dismiss: run one first");
   const takeBack = async () => {
-    for (const l of await learnings(review)) if (l.finding_id === finding) await p.request.delete(`${base}/api/learnings/${l.id}`, { headers: { origin: new URL(base).origin } });
+    for (const l of await learnings(review)) {
+      if (l.finding_id !== finding) continue;
+      const r = await p.request.delete(`${base}/api/learnings/${l.id}`, { headers: { origin: new URL(base).origin } });
+      if (!r.ok()) throw new Error(`taking the learning ${l.id} back answered ${r.status()}`);
+    }
   };
   try {
     const card = p.locator(".finding", { has: p.locator(`[aria-label="Your mark on finding ${finding}"]`) });
@@ -123,7 +127,10 @@ const CURSOR = () => {
     await pause(2500);
     mark("GET /api/metrics/prometheus");
   } finally {
-    await takeBack().catch(() => {});
+    await takeBack().catch((e) => {
+      console.error("NOT restored:", e.message);
+      process.exitCode = 1;
+    });
   }
   console.log("page errors:", errors);
   await ctx.close();

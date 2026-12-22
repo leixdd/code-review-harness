@@ -950,7 +950,8 @@ mod tests {
     #[test]
     fn a_failed_request_says_what_kind_it_was() {
         let to = |url: String| reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_millis(300)).build().unwrap().get(url).send();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // Never given out by the system, so no other test listens there.
+        let closed: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let e = to(format!("http://{closed}/PLANTED")).unwrap_err();
         assert_eq!(e.why().0, "no connection: connection refused");
         let e: anyhow::Error = Err::<(), _>(e).with_context(|| Told::ours("calling {}", &[&Named(closed)])).unwrap_err();

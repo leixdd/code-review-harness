@@ -372,12 +372,12 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
         // follow-up is the earlier finding, counted there.
         if let Some(o) = known.outcomes.get(&key).filter(|o| o.first.is_none()) {
             g.outcomes.add(o.outcome);
-            if o.outcome == Outcome::Dismissed && known.marks.get(&key) == Some(&Mark::Wrong) {
-                g.outcomes.dismissed_marked_wrong += 1;
-            }
+            let marked_wrong = u32::from(o.outcome == Outcome::Dismissed && known.marks.get(&key) == Some(&Mark::Wrong));
+            g.outcomes.dismissed_marked_wrong += marked_wrong;
             g.withdrawn_dismissed += u32::from(o.outcome == Outcome::Dismissed && f.withdrawn);
             if let Some(c) = f.verdict.as_deref().and_then(|v| VERDICTS.iter().find(|x| **x == v)).and_then(|v| g.outcomes_by_verdict.get_mut(v)) {
                 c.add(o.outcome);
+                c.dismissed_marked_wrong += marked_wrong;
             }
         }
         if let Some(m) = known.marks.get(&key) {
@@ -714,7 +714,8 @@ mod tests {
         let d = dashboard(&records, Facts { feedback: &feedback, reactions: &[], outcomes: &outcomes }, 7, t("2026-12-21T12:00:00Z"), true, false);
         let got = &d.totals.outcomes;
         assert_eq!((got.dismissed, got.dismissed_marked_wrong, got.still_there, got.known), (3, 1, 1, 4));
-        assert_eq!(d.totals.outcomes_by_verdict["confirmed"].dismissed, 3);
+        let confirmed = &d.totals.outcomes_by_verdict["confirmed"];
+        assert_eq!((confirmed.dismissed, confirmed.dismissed_marked_wrong), (3, 1));
         assert_eq!(d.totals.feedback.wrong, 3);
     }
 
