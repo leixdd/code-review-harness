@@ -296,6 +296,8 @@ mod tests {
             context: None,
             follow_up: None,
             learnings: None,
+            rules: None,
+            held_back: Vec::new(),
         }
     }
 

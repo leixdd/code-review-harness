@@ -6,6 +6,12 @@ use super::learnings::LearningsApplied;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// `Finding::source` of a secret found in the change (`scan_secrets`) and
+/// of a known vulnerability in a package it adds (`scan_dependencies`).
+/// Here since `post_review` must know them too: they are always posted.
+pub const SECRET_SOURCE: &str = "scan-secrets";
+pub const DEPENDENCY_SOURCE: &str = "scan-dependencies";
+
 /// What a tool or module works on: its category in the maps
 /// (`docs/tools.md`, `docs/modules.md`) and in `GET /api/modules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,6 +491,12 @@ impl Finding {
     pub fn rejected(&self) -> bool {
         self.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected)
     }
+
+    /// A secret or a known vulnerability: no rule and no learning holds it
+    /// back from posting.
+    pub fn always_posted(&self) -> bool {
+        [SECRET_SOURCE, DEPENDENCY_SOURCE].contains(&self.source.as_str())
+    }
 }
 
 /// A file (or part of one) that was not reviewed, and why.
@@ -534,19 +546,92 @@ pub struct Review {
     /// a first review and in reviews stored before follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<FollowUp>,
-    /// What the repository dismissed before, compared with the findings;
-    /// `None` when nothing was, and in reviews stored before it.
+    /// What the repository dismissed before, compared with the findings
+    /// (decision 0035); `None` when nothing was, and in reviews stored
+    /// before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learnings: Option<LearningsApplied>,
+    /// The repository's review rules in force when it started (decision
+    /// 0034); `None` for anything but a pull request of a connected
+    /// repository, and in reviews stored before them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<ReviewRules>,
+    /// The findings kept here but not posted to the pull request, each with
+    /// why (`post_review::hold_back`). Never one the check rejected or an
+    /// earlier review already reported: those are not posted anyway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_back: Vec<HeldFinding>,
 }
 
-/// Why a finding is held back: kept in the review with its label, not
-/// posted unless a person ticks it in the preview. More reasons can be
+impl Review {
+    /// Why this finding was held back from posting, if it was; `None` too
+    /// once a person posted it by hand.
+    pub fn held(&self, finding_id: &str) -> Option<&HeldBack> {
+        self.held_back.iter().find(|h| h.finding_id == finding_id && !h.posted_by_hand).map(|h| &h.reason)
+    }
+}
+
+/// A connected repository's review rules (decision 0034). The defaults
+/// review and post as without rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewRules {
+    /// Base branches automatic review takes (`shared::globs`); empty: all.
+    pub base_branches: Vec<String>,
+    /// Automatic review leaves drafts until they are ready.
+    pub skip_drafts: bool,
+    /// Automatic review leaves pull requests opened by a bot.
+    pub skip_bots: bool,
+    /// Paths no review sends to the model (`shared::globs`).
+    pub ignore_paths: Vec<String>,
+    /// Findings below this are held back from posting; `None`: none are.
+    pub min_severity: Option<Severity>,
+}
+
+impl Default for ReviewRules {
+    fn default() -> ReviewRules {
+        ReviewRules { base_branches: Vec::new(), skip_drafts: true, skip_bots: false, ignore_paths: Vec::new(), min_severity: None }
+    }
+}
+
+impl ReviewRules {
+    /// The rules in one line; `None` when they are the defaults.
+    pub fn line(&self) -> Option<String> {
+        if *self == ReviewRules::default() {
+            return None;
+        }
+        let some = |list: &[String]| match list.len() {
+            0..=8 => list.join(", "),
+            n => format!("{} and {} more", list[..8].join(", "), n - 8),
+        };
+        let mut parts = Vec::new();
+        if !self.base_branches.is_empty() {
+            parts.push(format!("automatic reviews only into {}", some(&self.base_branches)));
+        }
+        parts.push(match (self.skip_drafts, self.skip_bots) {
+            (true, true) => "drafts and bot authors not reviewed automatically".to_string(),
+            (true, false) => "drafts not reviewed automatically".to_string(),
+            (false, true) => "drafts reviewed automatically, bot authors not".to_string(),
+            (false, false) => "drafts reviewed automatically".to_string(),
+        });
+        if !self.ignore_paths.is_empty() {
+            parts.push(format!("paths ignored: {}", some(&self.ignore_paths)));
+        }
+        if let Some(s) = self.min_severity {
+            parts.push(format!("findings below {} not posted", s.name()));
+        }
+        Some(format!("Review rules: {}.", parts.join("; ")))
+    }
+}
+
+/// Why a finding is kept in the review but not posted. More reasons can be
 /// added: whatever shows one uses its words (`why`), never its kind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeldBack {
-    /// The same kind as a learning (its id): dismissed before in this repository.
+    /// Below the repository's minimum severity to post.
+    BelowSeverity { minimum: Severity },
+    /// The same kind as one the team dismissed: the learning's id.
     Dismissed { learning: String },
 }
 
@@ -554,9 +639,20 @@ impl HeldBack {
     /// The reason, as it reads after "held back: ".
     pub fn why(&self) -> String {
         match self {
+            HeldBack::BelowSeverity { minimum } => format!("below this repository's minimum severity to post, {}", minimum.name()),
             HeldBack::Dismissed { .. } => "dismissed before in this repository".into(),
         }
     }
+}
+
+/// A finding held back from posting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeldFinding {
+    pub finding_id: String,
+    pub reason: HeldBack,
+    /// A person ticked it when posting by hand, so the author has seen it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub posted_by_hand: bool,
 }
 
 /// A finding of an earlier review of the same pull request, at the head
@@ -822,10 +918,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Review {
-    /// Why a finding of this review is held back, if it is; `None` too
-    /// once a person posted it by hand.
-    pub fn held(&self, finding_id: &str) -> Option<HeldBack> {
-        self.learnings.as_ref()?.of(finding_id).filter(|m| m.is_held()).map(|m| HeldBack::Dismissed { learning: m.learning.clone() })
+    /// What its learnings did beside holding back, in one line
+    /// (`LearningsApplied::line`): the matches not held back are labelled.
+    pub fn learnings_line(&self) -> Option<String> {
+        let l = self.learnings.as_ref()?;
+        l.line(l.matches.iter().filter(|m| !self.held_back.iter().any(|h| h.finding_id == m.finding_id)).count())
     }
 
     /// The review in one sentence: how it ended and what it found. Only a
@@ -876,6 +973,10 @@ pub struct PullRequest {
     pub title: String,
     /// The login of whoever opened it.
     pub author: String,
+    /// The host says the author is a bot (GitHub's user type `Bot`), never
+    /// guessed from the name.
+    #[serde(default)]
+    pub author_is_bot: bool,
     pub draft: bool,
     /// The commit at its head now.
     pub head_sha: String,

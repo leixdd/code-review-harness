@@ -6,7 +6,10 @@
 //! repository's `review_new_commits` on, a pull request reviewed here whose
 //! head moved since its newest finished review gets a follow-up review of
 //! the commits since (`model::to_follow_up`), never while another review
-//! of it is queued or running (`db::insert_pull`). One repository's
+//! of it is queued or running (`db::insert_pull`). A pull request the
+//! repository's rules skip (`model::auto_skips`: a draft, a bot's, another
+//! base branch) is not queued and not recorded anywhere, so the first look
+//! after the rule no longer applies takes it. One repository's
 //! failure is recorded on it and never stops the others.
 //! Each queued review is published (`review.queued`), then, once per
 //! repository per look, `queue.changed` and `pulls.changed`; a worker is
@@ -142,11 +145,12 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
 /// repository's `review_new_commits` on, a follow-up of each pull request
 /// reviewed here whose head moved (`model::to_follow_up`; the review it
 /// follows is chosen when it is inserted). `history` is empty when the
-/// switch is off.
+/// switch is off. None the repository's rules skip.
 fn to_queue(repository: &db::RepositoryRow, pulls: &[PullRequest], reviewed: &[i32], history: &[db::PullHistory], since: chrono::DateTime<chrono::Utc>) -> Vec<model::QueuedPull> {
-    let mut out: Vec<model::QueuedPull> = model::to_auto_review(pulls, reviewed, since).into_iter().map(|p| model::queue_pull(repository, p, Trigger::Auto, None, true)).collect();
+    let pulls: Vec<PullRequest> = pulls.iter().filter(|p| model::auto_skips(&repository.rules.0, p).is_empty()).cloned().collect();
+    let mut out: Vec<model::QueuedPull> = model::to_auto_review(&pulls, reviewed, since).into_iter().map(|p| model::queue_pull(repository, p, Trigger::Auto, None, true)).collect();
     if repository.review_new_commits {
-        for (pull, _, _) in model::to_follow_up(pulls, history) {
+        for (pull, _, _) in model::to_follow_up(&pulls, history) {
             out.push(model::queue_pull(repository, pull, Trigger::Auto, None, true).following());
         }
     }
@@ -166,8 +170,8 @@ mod tests {
     #[test]
     fn a_look_queues_first_reviews_and_follow_ups_only_with_the_switch_on() {
         let now = chrono::Utc::now();
-        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true };
-        let pull = |number: u64, head: char| PullRequest { number, title: "t".into(), author: "a".into(), draft: false, head_sha: head.to_string().repeat(40), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now };
+        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
+        let pull = |number: u64, head: char| PullRequest { number, title: "t".into(), author: "a".into(), author_is_bot: false, draft: false, head_sha: head.to_string().repeat(40), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now };
         let old = "a".repeat(40);
         // #1 new since the switch; #2 reviewed at an older head; #3 reviewed, a review running; #4 reviewed and failed at this head.
         let pulls = [pull(1, 'b'), pull(2, 'c'), pull(3, 'd'), pull(4, 'e')];
@@ -179,6 +183,31 @@ mod tests {
         r.review_new_commits = false;
         let got: Vec<(i32, bool)> = to_queue(&r, &pulls, &[2, 3, 4], &history, now).iter().map(|q| (q.number, q.follow)).collect();
         assert_eq!(got, [(1, false)]);
+    }
+
+    #[test]
+    fn a_look_skips_what_the_rules_skip_and_takes_a_draft_once_it_is_ready() {
+        let now = chrono::Utc::now();
+        let mut r = db::RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review: true, auto_since: Some(now), auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
+        let pull = |number: u64, head: char| PullRequest { number, title: "t".into(), author: "a".into(), author_is_bot: false, draft: false, head_sha: head.to_string().repeat(40), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now };
+        let old = "a".repeat(40);
+        let history = [db::PullHistory { pr_number: 5, in_flight: false, newest_head: Some(old.clone()), done_id: Some(Uuid::nil()), done_head: Some(old) }];
+        // #1 a draft, #2 a bot's, #3 into develop, #4 plain, #5 reviewed with new commits, now a draft.
+        let mut pulls = [PullRequest { draft: true, ..pull(1, 'b') }, PullRequest { author_is_bot: true, ..pull(2, 'b') }, PullRequest { base_ref: "develop".into(), ..pull(3, 'b') }, pull(4, 'b'), PullRequest { draft: true, ..pull(5, 'b') }];
+        let got = |r: &db::RepositoryRow, pulls: &[PullRequest]| to_queue(r, pulls, &[5], &history, now).iter().map(|q| (q.number, q.follow)).collect::<Vec<_>>();
+        // The defaults, as before the rules: all but the drafts.
+        assert_eq!(got(&r, &pulls), [(2, false), (3, false), (4, false)]);
+        r.rules.0.base_branches = vec!["main".into()];
+        r.rules.0.skip_bots = true;
+        assert_eq!(got(&r, &pulls), [(4, false)]);
+        // Ready: taken on the next look, the first review and the follow-up.
+        pulls[0].draft = false;
+        pulls[4].draft = false;
+        assert_eq!(got(&r, &pulls), [(1, false), (4, false), (5, true)]);
+        r.rules = Default::default();
+        r.rules.0.skip_drafts = false;
+        pulls[0].draft = true;
+        assert_eq!(got(&r, &pulls), [(1, false), (2, false), (3, false), (4, false), (5, true)]);
     }
 
     #[test]
@@ -195,6 +224,7 @@ mod tests {
             created_at: now,
             reviews: 0,
             review_new_commits: true,
+            rules: Default::default(),
         };
         assert!(!worth_telling(&r, None, 0));
         assert!(worth_telling(&r, None, 1));

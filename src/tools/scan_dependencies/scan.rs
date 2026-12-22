@@ -3,7 +3,7 @@ use crate::shared::types::{owasp_full_id, Finding, Severity};
 use crate::shared::vulns::{Package, Vulnerability, VulnSource};
 
 /// The `source` of this tool's findings.
-pub const SOURCE: &str = "scan-dependencies";
+pub const SOURCE: &str = crate::shared::types::DEPENDENCY_SOURCE;
 
 /// Findings reported at most; the last one says how many more there are.
 pub const MAX_FINDINGS: usize = 50;

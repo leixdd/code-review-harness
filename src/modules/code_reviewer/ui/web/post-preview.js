@@ -29,10 +29,7 @@ export function postPanel(id, done, cancel) {
     const summary = h("textarea", { id: summaryId, rows: "10", spellcheck: "true", value: draft.body });
     const count = h("p", { class: "muted", role: "status" });
     const note = h("div", { class: "note", role: "alert" });
-    const held = draft.held_back || [];
-    const rows = draft.comments.concat(held).map((c, i) => {
-      // By where it came from, never by what it says.
-      if (i >= draft.comments.length) return heldRow(c, i);
+    const rows = draft.comments.map((c, i) => {
       const textId = `post-${id}-comment-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body });
       const out = h("input", { id: textId + "-out", type: "checkbox", "aria-label": `Leave out the comment on ${c.path}:${c.line} (${c.finding_id})` });
@@ -46,27 +43,34 @@ export function postPanel(id, done, cancel) {
         card.classList.toggle("left-out", out.checked);
         counted();
       });
-      return { c, held: false, text, card, posted: () => !out.checked };
+      return { c, text, out, card };
     });
-    // One held back (dismissed before in this repository): posted only when ticked.
-    function heldRow(c, i) {
-      const textId = `post-${id}-comment-${i}`;
+    // Held back: posted only when ticked here.
+    const held = (draft.held_back || []).map((c, i) => {
+      const textId = `post-${id}-held-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body, disabled: true });
-      const tick = h("input", { id: textId + "-in", type: "checkbox" });
-      const card = h("article", { class: "finding post-comment left-out" },
-        h("header", {}, h("code", {}, `${c.path}:${c.line}`), h("span", { class: "muted small" }, c.finding_id), h("span", { class: "badge label-dismissed" }, `Held back: ${c.why}`)),
+      const add = h("input", { id: textId + "-in", type: "checkbox", "aria-label": `Post the held-back comment on ${c.path}:${c.line} too (${c.finding_id})` });
+      const card = h("article", { class: "finding post-comment post-held left-out" },
+        h("header", {}, h("code", {}, `${c.path}:${c.line}`), h("span", { class: "badge" }, c.severity), h("span", { class: "muted small" }, c.finding_id)),
+        h("p", { class: "muted small" }, `Held back: ${c.why}.`),
+        h("label", { class: "check", for: textId + "-in" }, add, " Post this one too"),
         h("label", { for: textId }, `Comment on ${c.path}:${c.line}`),
-        text,
-        h("label", { class: "check", for: textId + "-in" }, tick, ` Post this one all the same (${c.finding_id})`));
-      tick.addEventListener("change", () => {
-        text.disabled = !tick.checked;
-        card.classList.toggle("left-out", !tick.checked);
+        text);
+      add.addEventListener("change", () => {
+        text.disabled = !add.checked;
+        card.classList.toggle("left-out", !add.checked);
         counted();
       });
-      return { c, held: true, text, card, posted: () => tick.checked };
-    }
+      return { c, text, add, card };
+    });
     function counted() {
-      const n = rows.filter((r) => r.posted()).length;
+      const ticked = held.filter((r) => r.add.checked).length;
+      if (ticked || (held.length && !rows.length)) {
+        const n = rows.filter((r) => !r.out.checked).length + ticked;
+        count.textContent = n ? `${n} comment${n === 1 ? "" : "s"} will be posted on lines, ${ticked} of them held back until now.` : "No comments on lines: only the summary will be posted.";
+        return;
+      }
+      const n = rows.filter((r) => !r.out.checked).length;
       count.textContent = rows.length
         ? `${n} of ${rows.length} comment${rows.length === 1 ? "" : "s"} will be posted on lines.`
         : "No comments on lines: only the summary will be posted.";
@@ -80,7 +84,7 @@ export function postPanel(id, done, cancel) {
       try {
         const body = {
           body: summary.value,
-          comments: rows.filter((r) => r.posted()).map((r) => ({ finding_id: r.c.finding_id, body: r.text.value })),
+          comments: [...rows.filter((r) => !r.out.checked), ...held.filter((r) => r.add.checked)].map((r) => ({ finding_id: r.c.finding_id, body: r.text.value })),
         };
         const review = await post(`/reviews/${id}/post`, body);
         done(review);
@@ -97,11 +101,11 @@ export function postPanel(id, done, cancel) {
       draft.listed_in_body.length
         ? h("p", { class: "muted" }, `${draft.listed_in_body.length} more finding${draft.listed_in_body.length === 1 ? " is" : "s are"} in the summary: only ${draft.comments.length} go on lines.`)
         : null,
-      draft.comments.length ? h("h3", {}, "Comments on lines") : null,
-      rows.filter((r) => !r.held).map((r) => r.card),
-      held.length ? h("h3", {}, "Held back") : null,
-      held.length ? h("p", { class: "muted" }, "These are not posted unless you tick them. The summary's count follows what you tick.") : null,
-      rows.filter((r) => r.held).map((r) => r.card),
+      rows.length ? h("h3", {}, "Comments on lines") : null,
+      rows.map((r) => r.card),
+      held.length ? h("h3", {}, `Held back (${held.length})`) : null,
+      held.length ? h("p", { class: "muted" }, "Not posted unless you tick them. When you post, the summary's sentence \"Held back, not posted here\" is corrected to count only those left out, also if you changed its number.") : null,
+      held.map((r) => r.card),
       count,
       h("div", { class: "actions" }, send, h("button", { type: "button", class: "secondary", onclick: cancel }, "Cancel")),
       note));

@@ -374,7 +374,7 @@ mod tests {
         }
         fn open_pulls(&self, _: &str) -> anyhow::Result<Vec<crate::shared::types::PullRequest>> {
             let now = Utc::now();
-            Ok(self.open.lock().unwrap().iter().map(|(n, h)| crate::shared::types::PullRequest { number: *n, title: "t".into(), author: "a".into(), draft: false, head_sha: h.to_string(), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now }).collect())
+            Ok(self.open.lock().unwrap().iter().map(|(n, h)| crate::shared::types::PullRequest { number: *n, title: "t".into(), author: "a".into(), author_is_bot: false, draft: false, head_sha: h.to_string(), base_ref: "main".into(), head_ref: "f".into(), html_url: "u".into(), created_at: now, updated_at: now }).collect())
         }
         fn pull(&self, _: &str, _: u64) -> anyhow::Result<crate::shared::types::PullRequest> {
             unreachable!()

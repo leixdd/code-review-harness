@@ -43,20 +43,24 @@ fn one(f: &Finding) -> String {
 }
 
 /// A finding with its follow-up label: "already reported" when an earlier
-/// review of the pull request reported it, "new" otherwise.
+/// review of the pull request reported it, "new" otherwise; and why it was
+/// held back from posting, when it was.
 fn labelled(f: &Finding, review: &Review) -> String {
-    let text = match &review.follow_up {
-        Some(u) => {
-            let label = if u.already(&f.id) { "already reported" } else { "new" };
-            one(f).replacen("\n\n", &format!("\n\n_{label}_\n\n"), 1)
-        }
-        None => one(f),
-    };
-    // And the one that says the team dismissed the same kind before.
-    match review.learnings.as_ref().and_then(|l| l.of(&f.id)) {
-        Some(m) => text.replacen("\n\n", &format!("\n\n_{}: learning {}_\n\n", m.label(), plain(&m.learning)), 1),
-        None => text,
+    let mut labels = Vec::new();
+    if let Some(u) = &review.follow_up {
+        labels.push(if u.already(&f.id) { "already reported" } else { "new" }.to_string());
     }
+    let like = review.learnings.as_ref().and_then(|l| l.of(&f.id));
+    match (review.held(&f.id), like) {
+        (Some(reason), Some(m)) => labels.push(format!("held back from posting: {} ({}, learning {})", reason.why(), m.how(), plain(&m.learning))),
+        (Some(reason), None) => labels.push(format!("held back from posting: {}", reason.why())),
+        (None, Some(m)) => labels.push(format!("{}: learning {}", m.label(), plain(&m.learning))),
+        (None, None) => {}
+    }
+    if labels.is_empty() {
+        return one(f);
+    }
+    one(f).replacen("\n\n", &format!("\n\n_{}_\n\n", labels.join(" · ")), 1)
 }
 
 pub fn markdown(review: &Review) -> String {
@@ -80,7 +84,10 @@ pub fn markdown(review: &Review) -> String {
     if let Some(u) = &review.follow_up {
         out.push_str(&format!("\n{}\n", plain(&u.line(&review.findings))));
     }
-    if let Some(line) = review.learnings.as_ref().and_then(|l| l.line()) {
+    if let Some(line) = review.learnings_line() {
+        out.push_str(&format!("\n{}\n", plain(&line)));
+    }
+    if let Some(line) = review.rules.as_ref().and_then(|r| r.line()) {
         out.push_str(&format!("\n{}\n", plain(&line)));
     }
 
@@ -157,6 +164,8 @@ mod tests {
             context: None,
             follow_up: None,
             learnings: None,
+            rules: None,
+            held_back: Vec::new(),
         }
     }
 
@@ -269,11 +278,29 @@ mod tests {
     #[test]
     fn what_was_held_back_is_listed_apart_with_its_label() {
         use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        use crate::shared::types::{HeldBack, HeldFinding};
         let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Major, Verdict::Confirmed)], 0);
-        r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-2".into(), learning: "l-9".into(), chance: Some(0.9), compared: 1, held_back: true, posted_by_hand: false }], ..Default::default() });
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-2".into(), learning: "l-9".into(), chance: Some(0.9), compared: 1 }], ..Default::default() });
+        r.held_back = vec![HeldFinding { finding_id: "f-2".into(), reason: HeldBack::Dismissed { learning: "l-9".into() }, posted_by_hand: false }];
         let md = markdown(&r);
         let (posted, held) = md.split_once("\n## Held back\n").expect("a section of its own");
-        assert!(posted.contains("1 finding was held back") && posted.contains("f-1 ·") && !posted.contains("f-2 ·"), "{md}");
-        assert!(held.contains("_Dismissed before in this repository (90% the same kind): learning l-9_") && held.contains("f-2 ·"), "{md}");
+        assert!(posted.contains("f-1 ·") && !posted.contains("f-2 ·"), "{md}");
+        assert!(held.contains("_held back from posting: dismissed before in this repository (90% the same kind, learning l-9)_") && held.contains("f-2 ·"), "{md}");
+    }
+
+    #[test]
+    fn the_rules_in_force_and_what_they_held_back_are_said_only_when_there_are_any() {
+        use crate::shared::types::{HeldBack, HeldFinding, ReviewRules};
+        let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Minor, Verdict::Confirmed)], 0);
+        let before = markdown(&r);
+        // The defaults change not one character.
+        r.rules = Some(ReviewRules::default());
+        assert_eq!(markdown(&r), before);
+        r.rules = Some(ReviewRules { base_branches: vec!["main".into()], ignore_paths: vec!["<b>/**".into()], min_severity: Some(Severity::Major), ..ReviewRules::default() });
+        r.held_back = vec![HeldFinding { finding_id: "f-2".into(), reason: HeldBack::BelowSeverity { minimum: Severity::Major }, posted_by_hand: false }];
+        let md = markdown(&r);
+        assert!(md.contains("\nReview rules: automatic reviews only into main; drafts not reviewed automatically; paths ignored: &lt;b>/**; findings below major not posted.\n"), "{md}");
+        assert!(md.contains("### MINOR `a.ts:3` title f-2\n\n_held back from posting: below this repository's minimum severity to post, major_\n\n"), "{md}");
+        assert!(md.contains("### MAJOR `a.ts:3` title f-1\n\nwhy"));
     }
 }

@@ -342,7 +342,7 @@ mod tests {
         let t = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z").unwrap().with_timezone(&Utc) + Duration::minutes(m);
         let row = crate::pipeline::record::Row { id: Uuid::from_u128(n), status: "done".into(), created_at: t, started_at: Some(t), finished_at: Some(t), source: "pull".into(), repository: Some("Ann/Shop".into()), pull_number: Some(3), trigger: "auto".into(), cost_usd: None, follows: None, head_sha: Some(format!("h{n}")), posted_at: None, posted_url: None };
         let mut r = crate::pipeline::record::record(row, None, None, None);
-        r.findings = findings.iter().map(|id| crate::pipeline::record::FindingRecord { id: id.to_string(), severity: "major".into(), tool: "review-changes".into(), verdict: Some("confirmed".into()), probability: Some(0.8), confidence: None, owasp: None, held_back: false, learning: None }).collect();
+        r.findings = findings.iter().map(|id| crate::pipeline::record::FindingRecord { id: id.to_string(), severity: "major".into(), tool: "review-changes".into(), verdict: Some("confirmed".into()), probability: Some(0.8), confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None }).collect();
         r.follow_up = follow_up;
         r
     }

@@ -13,7 +13,7 @@ import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
-import { dismissedLabel, heldBack, learningsLine } from "./held-back.js";
+import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
@@ -173,6 +173,8 @@ function done(r, marks, dismiss) {
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
       learningsLine(review),
+      // The repository's review rules in force when it started, unless they were the defaults.
+      r.rules ? h("p", { class: "muted rules-used" }, r.rules) : null,
       // The models each job used, and where each value came from.
       modelsLine(r),
       // Which decision model labelled the findings, at which lines, and where they came from.
@@ -183,7 +185,8 @@ function done(r, marks, dismiss) {
   const follow = review.follow_up || null;
   const card = followsCard(r);
   if (card) out.push(card);
-  const findingOf = (f) => dismissedLabel(labelFinding(finding(f, marks, r.pull && !heldBack(review, f) ? dismiss : null), f, follow), f, review, Boolean(dismiss));
+  // One turned down already is not offered again.
+  const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, follow), f, r.held_back), f, review, Boolean(dismiss));
   const security = byOwasp(kept);
   if (security.length) {
     out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),

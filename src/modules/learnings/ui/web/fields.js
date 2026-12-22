@@ -21,6 +21,6 @@ export function reasonAndScope(id, given = {}) {
   const node = h("div", {},
     h("div", { class: "field" }, h("label", { for: `${id}-reason` }, "Why (optional)"), reason, count),
     h("div", { class: "field" }, h("label", { for: `${id}-scope` }, "Only in these paths (optional)"), scope,
-      h("p", { id: `${id}-scope-help`, class: "help" }, "A folder or file such as ", h("code", {}, "src/legacy/"), ", or a pattern such as ", h("code", {}, "**/*.test.ts"), ". Empty: the whole repository.")));
+      h("p", { id: `${id}-scope-help`, class: "help" }, "A folder such as ", h("code", {}, "src/legacy/"), ", a file, or a pattern such as ", h("code", {}, "*.test.ts"), " (in any folder). Empty: the whole repository.")));
   return { node, read: () => ({ reason: reason.value, scope: scope.value }), focus: () => reason.focus() };
 }

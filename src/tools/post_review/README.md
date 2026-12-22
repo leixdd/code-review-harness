@@ -6,18 +6,18 @@
 |---|---|
 | Category | code |
 | In | `draft`: a `Review`. `send`: a `GitHost`, `owner/name`, the number, the reviewed commit, and a `Draft` (as drafted or as a person edited it). |
-| Out | `Draft { body, comments, listed_in_body }`; `Posted { html_url, inline }`. |
+| Out | `Draft { body, comments, listed_in_body, held_back }`; `Posted { html_url, inline }`. `hold_back`: the findings a repository's rules and learnings keep out, with why. |
 | Model | None. One request to the git host, two when the line comments are refused. |
 | Used by | `src/pipeline.rs` (`draft`, `post`), and through it the CLI (`--post`) and the code reviewer module |
 
 ## How it works
 
-- **Held back** (`held_back`): the comments of findings like one the repository's team dismissed (`review.held`, decision 0035), each with its `severity`, `reason` and `why`: not posted unless a person ticks them; the summary says how many. A critical one is in `comments`, with a label.
 - **The summary** (`body`): the review's headline (`Review::headline`, the same sentence the report and the page use, so an incomplete review never reads as clean), what was compared, the guidelines used and the notice when they were the defaults, the counts by severity, the findings over the limit, the likely false positives (findings the check rejected, one line each, not on lines), what was not reviewed and why, and a footer saying the in-house reviewer posted it.
 - **The line comments:** one per finding the check did not reject, most serious first, at most 30 (`MAX_INLINE`): `**SEVERITY**: title`, the comment, `Suggested fix:` with the suggestion in a fenced block, and the check's verdict, confidence and reason. Secrets findings are posted too; their text never holds the secret.
 - **Neutralised:** in everything the model or the repository wrote, `&` and `<` are escaped (no HTML), `@name` and `#12` get a zero-width space after the `@` or `#` (nobody is notified, no other issue is cross-referenced), links are made inert (a zero-width space after a scheme's `:` and after a bare `www`; outside code, every `[` written `\[` and a `](` written `]\(`, so no inline, reference, shortcut or image link and no link definition can resolve, while `arr[0]` still reads as arr[0]; code spans and fenced blocks are left as written, but only those Markdown is sure to read as code wherever the text is put: a fence opening at the start of a line with no indent and closed within the text, a code span closed on its own line with no `|` in it; any other fence line or backtick run is escaped so it opens nothing), a line that would be a heading gets a `\` before its `#`, paths go in code spans, and a suggestion's fence is longer than any run of backticks inside it (the suggestion itself is posted as written). A title is one line with its backticks made `'`; a comment or check reason that opens a code fence and never closes it gets the closing fence, so nothing after it is shown as code (a fence line has at most three spaces before it: four or more make an indented code line).
 - **Sending:** one review with event `COMMENT` (never `APPROVE` or `REQUEST_CHANGES`), each comment on the new side (`RIGHT`) against the reviewed commit. When GitHub answers 422 for the line comments (a line it does not show), it is sent once more with no line comments and each comment's text in the summary under its `path:line`; `Posted.inline` is then false.
 - **A follow-up** (`Review.follow_up`, decision 0029): findings an earlier review already reported are left out of the line comments, the counts and the likely false positives; the summary adds the follow-up's line ("Follow-up of the commits since c1aaaaa (now c2bbbbb): 1 new finding, 2 already reported (not repeated), 1 earlier finding whose lines were changed.", or "reviewed whole: <why>" after a rewritten history) and lists "Earlier findings whose lines were changed" (whether the problem is gone was not checked). With nothing new it is the short summary alone: the headline, what was compared, that line, what could not be reviewed (so an incomplete review never reads as clean) and the footer, with no line comments.
+- **Held back** (`hold_back`): findings the same kind as one the repository's team dismissed (`review.learnings`, decision 0035; never a critical one, which is posted with a label) and those below the minimum severity in its rules (decision 0034), each once, the dismissal first, are left out of the line comments and the counts; the summary says how many and why (`held_back_line`, never "Findings: none" in their place), and `Draft.held_back` has each comment as it would be posted, for a person to add. Never held back: a secret or a known vulnerability (`Finding::always_posted`). The reason is a value per finding (`HeldBack`), so another reason is another variant.
 - `draft` is pure, so a person can preview and edit it before `send` (the code reviewer's preview step).
 
 ## Files
@@ -25,7 +25,7 @@
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `draft.rs` | `draft`, `neutralise`, `Draft`, `DraftComment`, `MAX_INLINE`, and the tests (wording, the limit, neutralising). |
+| `draft.rs` | `draft`, `hold_back`, `held_back_line`, `with_held_back` (an edited summary's count made true), `neutralise`, `Draft`, `DraftComment`, `HeldComment`, `MAX_INLINE`, and the tests (wording, the limit, neutralising). |
 | `send.rs` | `send`, `Posted`, and the tests (a fake host that records what was posted and can refuse the lines). |
 
 ## Limits

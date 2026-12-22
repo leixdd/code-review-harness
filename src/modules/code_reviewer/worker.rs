@@ -122,7 +122,19 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // The models per job as the Settings page has them now, under the
     // environment's (decision 0032); a job that cannot run fails the review
     // with its sentence rather than run on other models than set.
-    let mut config = match super::job_models::config_for_review(state).await {
+    let config = match super::job_models::config_for_review(state).await {
+        // Its repository's rules as they are now. Rules that cannot be read
+        // fail the review: without them it could post what a rule holds back.
+        Ok(c) => match db::rules_of_review(&state.pool, id).await {
+            Ok(rules) => Ok(pipeline::Config { rules, ..c }),
+            Err(e) => {
+                eprintln!("review {id}: reading its repository's review rules failed: {e}");
+                Err("This repository's review rules could not be read, so the review did not run.".to_string())
+            }
+        },
+        Err(why) => Err(why),
+    };
+    let mut config = match config {
         Ok(c) => c,
         Err(why) => {
             drop(tx);

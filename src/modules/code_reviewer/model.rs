@@ -3,13 +3,13 @@
 
 use super::db::{PullHistory, RepositoryRow, ReviewRow};
 use crate::config::guidelines::MAX_CHARS as MAX_GUIDELINES_CHARS;
-use crate::pipeline::{CheckLines, Draft, Job, JobChoice, JobSettings, LinesSource, PullInfo};
+use crate::pipeline::{with_held_back, CheckLines, Draft, DraftComment, HeldComment, Job, JobChoice, JobSettings, LinesSource, PullInfo};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::provider::{Provider, StoredProvider, UNKNOWN_PROVIDER};
 use crate::platform::usage::Usage;
 use crate::shared::git::check_revision;
-use crate::shared::learnings::{held_sentence, LearningsApplied};
-use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, PointLabel, PullRequest, Review};
+use crate::shared::globs::{self, Globs};
+use crate::shared::types::{CalibrationPoint, EarlierFinding, Finding, GuidelinesUsed, HeldFinding, PointLabel, PullRequest, Review, ReviewRules, Severity};
 use crate::tools::calibrate_checks;
 use crate::tools::score_review::EvalReport;
 use crate::shared::vulns;
@@ -163,6 +163,13 @@ pub struct ReviewJson {
     /// before they were recorded. `usage.jobs` has where each value came
     /// from.
     pub models: Option<String>,
+    /// The repository's review rules in force when it started, in words;
+    /// null when they were the defaults or there were none.
+    /// `review.rules` has them whole.
+    pub rules: Option<String>,
+    /// The findings held back from posting, each with why in words (one
+    /// review alone; empty in the list's form).
+    pub held_back: Vec<HeldJson>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -187,6 +194,15 @@ pub struct ReviewJson {
     /// covered (it reviews the commits since); null for a first review.
     pub follows: Option<Uuid>,
     pub since_sha: Option<String>,
+}
+
+/// A finding a rule of the repository held back from posting.
+#[derive(Debug, Serialize)]
+pub struct HeldJson {
+    pub finding_id: String,
+    pub why: String,
+    /// A person ticked it when posting by hand.
+    pub posted_by_hand: bool,
 }
 
 /// What a run on a command-line agent used, in a sentence; `None` for the
@@ -300,6 +316,8 @@ impl ReviewJson {
             usage_note: usage.as_ref().and_then(usage_note),
             second_look: usage.as_ref().and_then(crate::pipeline::second_look),
             models: usage.as_ref().and_then(crate::pipeline::usage_combination),
+            rules: review.as_ref().and_then(|r| r.rules.as_ref()).and_then(ReviewRules::line),
+            held_back: review.iter().filter(|_| full).flat_map(|r| &r.held_back).map(|h| HeldJson { finding_id: h.finding_id.clone(), why: h.reason.why(), posted_by_hand: h.posted_by_hand }).collect(),
             review: if full { review } else { None },
             usage: if full { usage } else { None },
             prompts: if full { row.prompts.map(|j| j.0) } else { None },
@@ -329,13 +347,119 @@ pub struct RepositorySettings {
     pub auto_review: Option<bool>,
     pub auto_post: Option<bool>,
     pub review_new_commits: Option<bool>,
+    pub rules: Option<RulesChange>,
 }
 
-pub fn check_settings(s: &RepositorySettings) -> Result<(), String> {
-    if s.auto_review.is_none() && s.auto_post.is_none() && s.review_new_commits.is_none() {
-        return Err("Say what to change: auto_review, auto_post, review_new_commits (true or false).".into());
+/// The review rules to change (decision 0034): only the keys given.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RulesChange {
+    pub base_branches: Option<Vec<String>>,
+    pub skip_drafts: Option<bool>,
+    pub skip_bots: Option<bool>,
+    pub ignore_paths: Option<Vec<String>>,
+    /// Absent: kept; `null`: none (every finding is posted); else a severity's name.
+    #[serde(deserialize_with = "given_or_null")]
+    pub min_severity: Option<Option<String>>,
+}
+
+fn given_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// A change of the rules, checked: the patterns trimmed, without blanks or
+/// repeats.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CheckedRules {
+    pub base_branches: Option<Vec<String>>,
+    pub skip_drafts: Option<bool>,
+    pub skip_bots: Option<bool>,
+    pub ignore_paths: Option<Vec<String>>,
+    pub min_severity: Option<Option<Severity>>,
+}
+
+/// The rules given, checked whole before anything is written. Each error
+/// is a sentence.
+pub fn check_rules(c: &RulesChange) -> Result<CheckedRules, String> {
+    let list = |given: &Option<Vec<String>>, kind, what| given.as_deref().map(|l| Globs::checked(l, kind, what).map(|g| g.patterns())).transpose();
+    let min_severity = match &c.min_severity {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => {
+            let known = Severity::ALL.into_iter().find(|x| x.name() == s.trim());
+            let names = Severity::ALL.map(Severity::name).join(", ");
+            Some(Some(known.ok_or_else(|| format!("\"{}\" is not a severity: give {names}, or null to post every finding.", s.chars().take(40).collect::<String>()))?))
+        }
+    };
+    let checked = CheckedRules {
+        base_branches: list(&c.base_branches, globs::Kind::Branch, "base branch")?,
+        skip_drafts: c.skip_drafts,
+        skip_bots: c.skip_bots,
+        ignore_paths: list(&c.ignore_paths, globs::Kind::Path, "path to ignore")?,
+        min_severity,
+    };
+    if checked == CheckedRules::default() {
+        return Err("Say which rule to change: base_branches, skip_drafts, skip_bots, ignore_paths, min_severity.".into());
     }
-    Ok(())
+    Ok(checked)
+}
+
+/// The settings checked: the rules to write, if any were given.
+pub fn check_settings(s: &RepositorySettings) -> Result<Option<CheckedRules>, String> {
+    if s.auto_review.is_none() && s.auto_post.is_none() && s.review_new_commits.is_none() && s.rules.is_none() {
+        return Err("Say what to change: auto_review, auto_post, review_new_commits (true or false), rules.".into());
+    }
+    s.rules.as_ref().map(check_rules).transpose()
+}
+
+/// A rule that keeps automatic review from a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoSkip {
+    Draft,
+    BaseBranch,
+    BotAuthor,
+}
+
+impl AutoSkip {
+    /// In words, as it reads after "Not reviewed automatically: ".
+    pub fn why(self) -> &'static str {
+        match self {
+            AutoSkip::Draft => "draft",
+            AutoSkip::BaseBranch => "base branch not in the rules",
+            AutoSkip::BotAuthor => "bot author",
+        }
+    }
+}
+
+/// Why automatic review, first or follow-up, leaves this pull request
+/// under these rules; empty when it does not. A manual review is never
+/// held to them.
+pub fn auto_skips(rules: &ReviewRules, pull: &PullRequest) -> Vec<AutoSkip> {
+    let mut out = Vec::new();
+    if rules.skip_drafts && pull.draft {
+        out.push(AutoSkip::Draft);
+    }
+    if !rules.base_branches.is_empty() && Globs::stored(&rules.base_branches, globs::Kind::Branch).first_match(&pull.base_ref).is_none() {
+        out.push(AutoSkip::BaseBranch);
+    }
+    if rules.skip_bots && pull.author_is_bot {
+        out.push(AutoSkip::BotAuthor);
+    }
+    out
+}
+
+/// For the pull requests list: why each open one that automatic review
+/// would take on its next look is skipped by a rule, by its number. None
+/// for one it would not take anyway (reviewed already with nothing new,
+/// opened before it was switched on), or with automatic review off.
+pub fn skipped_now(repository: &RepositoryRow, pulls: &[PullRequest], reviewed: &[i32], history: &[PullHistory]) -> BTreeMap<u64, Vec<AutoSkip>> {
+    let Some(since) = repository.auto_since.filter(|_| repository.auto_review) else { return BTreeMap::new() };
+    let mut due: Vec<&PullRequest> = to_auto_review(pulls, reviewed, since);
+    if repository.review_new_commits {
+        due.extend(to_follow_up(pulls, history).into_iter().map(|(p, _, _)| p));
+    }
+    due.into_iter().map(|p| (p.number, auto_skips(&repository.rules.0, p))).filter(|(_, why)| !why.is_empty()).collect()
 }
 
 /// A connected repository as the API shows it.
@@ -355,6 +479,8 @@ pub struct RepositoryJson {
     /// With automatic review on: the new commits of a pull request
     /// reviewed here are reviewed too (a follow-up review).
     pub review_new_commits: bool,
+    /// Its review rules (decision 0034), every one with its value now.
+    pub rules: ReviewRules,
     /// With automatic review on: why nothing is queued automatically now
     /// (the monthly budget is spent); `null` when it is not paused.
     pub auto_paused: Option<String>,
@@ -381,6 +507,7 @@ impl From<RepositoryRow> for RepositoryJson {
             created_at: r.created_at,
             reviews: r.reviews,
             review_new_commits: r.review_new_commits,
+            rules: r.rules.0,
             auto_paused: None,
         }
     }
@@ -572,9 +699,10 @@ pub fn to_follow_up<'a>(pulls: &'a [PullRequest], history: &[PullHistory]) -> Ve
 
 /// The earlier findings a follow-up of `review` (finished, id `id`)
 /// compares against, at the head it covered: its findings the check did
-/// not reject and that were not held back (those were not posted, so they
-/// are not "already reported"; one a person posted by hand was; one found again keeps the review and id it
-/// was first reported under), and the earlier ones it carried.
+/// not reject and that were not held back from posting (the author was
+/// never told of those, so they are not "already reported"; one a person
+/// posted by hand is) (one found again keeps the review and id it was
+/// first reported under), and the earlier ones it carried.
 pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
         .findings
@@ -815,10 +943,13 @@ pub struct EditedComment {
 
 /// The draft with a person's edits. The path and line of each comment
 /// always come from the draft (the stored review), never the request; the
-/// text is the person's own, sent as they wrote it. Each error is a
-/// sentence.
+/// text is the person's own, sent as they wrote it, but for one thing: a
+/// held-back finding given is posted, and the summary's sentence saying
+/// how many are held back always counts those that are not, also when the
+/// person changed its number (`with_held_back`). Each error is a sentence.
 pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, String> {
     let Some(edit) = edit else { return Ok(draft) };
+    let any_held = !draft.held_back.is_empty();
     if let Some(body) = edit.body {
         if body.trim().is_empty() {
             return Err("The summary is empty: write one, or post the draft as it is.".into());
@@ -829,12 +960,13 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
         draft.body = body;
     }
     if let Some(edited) = edit.comments {
+        let offered: Vec<DraftComment> = draft.comments.iter().chain(draft.held_back.iter().map(|h| &h.comment)).cloned().collect();
         let mut kept = Vec::new();
         for (i, e) in edited.iter().enumerate() {
             if edited[..i].iter().any(|o| o.finding_id == e.finding_id) {
                 return Err(format!("The comment for {} is given twice.", e.finding_id));
             }
-            let Some(c) = draft.comments.iter().chain(draft.held_back.iter().map(|h| &h.comment)).find(|c| c.finding_id == e.finding_id) else {
+            let Some(c) = offered.iter().find(|c| c.finding_id == e.finding_id) else {
                 return Err(format!("This review's draft has no comment for \"{}\".", e.finding_id.chars().take(40).collect::<String>()));
             };
             if e.body.trim().is_empty() {
@@ -847,35 +979,23 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
             c.body = e.body.clone();
             kept.push(c);
         }
-        // In the draft's order: its own comments, most serious first, then
-        // those held back that a person ticked, most serious first.
-        kept.sort_by_key(|c| draft.comments.iter().chain(draft.held_back.iter().map(|h| &h.comment)).position(|d| d.finding_id == c.finding_id));
-        // A person ticked some of those held back: they are not any more,
-        // and the drafted sentence that counts them (when it is still
-        // there) says so.
-        let before = draft.held_back.len();
-        draft.held_back.retain(|h| !kept.iter().any(|c| c.finding_id == h.comment.finding_id));
-        if let Some(said) = held_sentence(before).filter(|_| draft.held_back.len() < before) {
-            draft.body = match held_sentence(draft.held_back.len()) {
-                Some(now) => draft.body.replacen(&said, &now, 1),
-                None if draft.body.contains(&format!("{said} ")) => draft.body.replacen(&format!("{said} "), "", 1),
-                None => draft.body.replacen(&said, "", 1),
-            };
-        }
+        // In the draft's order (most serious first, held-back ones last).
+        kept.sort_by_key(|c: &DraftComment| offered.iter().position(|d| d.finding_id == c.finding_id));
+        draft.held_back.retain(|h: &HeldComment| !kept.iter().any(|c| c.finding_id == h.comment.finding_id));
         draft.comments = kept;
+    }
+    if any_held {
+        draft.body = with_held_back(&draft.body, &draft.held_back);
     }
     Ok(draft)
 }
 
-/// What the review records of its learnings once `sent` is posted: the
-/// held-back findings a person ticked (one of its comments) marked as
-/// posted by hand, so they count as reported from now on. `None`: nothing
-/// changes.
-pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<LearningsApplied> {
-    let ticked = |m: &crate::shared::learnings::LearningMatch| m.is_held() && sent.comments.iter().any(|c| c.finding_id == m.finding_id);
-    let mut applied = review.learnings.clone().filter(|l| l.matches.iter().any(ticked))?;
-    applied.matches.iter_mut().filter(|m| ticked(m)).for_each(|m| m.posted_by_hand = true);
-    Some(applied)
+/// The review's held-back findings with those posted by hand marked (a
+/// comment of the sent draft is one), when any is: then they count as
+/// reported to the author from now on. `None` when nothing changes.
+pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<Vec<HeldFinding>> {
+    let ticked = |h: &HeldFinding| sent.comments.iter().any(|c| c.finding_id == h.finding_id);
+    review.held_back.iter().any(ticked).then(|| review.held_back.iter().map(|h| HeldFinding { posted_by_hand: h.posted_by_hand || ticked(h), ..h.clone() }).collect())
 }
 
 /// The lines a review started now uses: the server's flag or environment
@@ -1014,6 +1134,7 @@ pub fn calibration_usage(report: &EvalReport) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::held_back_line;
 
     fn new(repo: Option<&str>, base: Option<&str>, head: Option<&str>, diff: Option<&str>) -> NewReview {
         NewReview { repo: repo.map(Into::into), base: base.map(Into::into), head: head.map(Into::into), diff: diff.map(Into::into), ..NewReview::default() }
@@ -1169,6 +1290,7 @@ mod tests {
             created_at: Utc::now(),
             reviews: 0,
             review_new_commits: true,
+            rules: Default::default(),
         }
     }
 
@@ -1178,6 +1300,7 @@ mod tests {
             number,
             title: "t".into(),
             author: "ann".into(),
+            author_is_bot: false,
             draft: false,
             head_sha: format!("sha{number}"),
             base_ref: "main".into(),
@@ -1319,14 +1442,12 @@ mod tests {
             owasp: None,
             cwe: None,
         };
-        use crate::shared::learnings::{LearningMatch, LearningsApplied};
-        // f-5 was held back: never posted, so it is not among them.
         let carried = EarlierFinding { review_id: "first".into(), finding: f("f-4", None) };
         let review = Review {
             status: Status::Complete,
             scope: String::new(),
             files_reviewed: Vec::new(),
-            findings: vec![f("f-1", None), f("f-2", Some(Verdict::Rejected)), f("f-3", Some(Verdict::Confirmed)), f("f-5", None)],
+            findings: vec![f("f-1", None), f("f-2", Some(Verdict::Rejected)), f("f-3", Some(Verdict::Confirmed))],
             skipped: Vec::new(),
             dropped: 0,
             checked: true,
@@ -1341,19 +1462,24 @@ mod tests {
                 earlier: 2,
                 carried: vec![carried.clone()],
             }),
-            learnings: Some(LearningsApplied { matches: vec![LearningMatch { finding_id: "f-5".into(), learning: "l".into(), chance: None, compared: 1, held_back: true, posted_by_hand: false }], ..Default::default() }),
+            learnings: None,
+            rules: None,
+            held_back: Vec::new(),
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();
         assert_eq!(got, [(id.to_string(), "f-1".to_string()), ("first".into(), "f-9".into()), ("first".into(), "f-4".into())]);
-        // Posted without it nothing changes; ticked and posted, the author
-        // has seen it, so a follow-up does not report it as new.
+        // One held back from posting was never told to the author: it is not
+        // compared against, so it is new when found again. Posted by hand, it is.
+        let held = |posted_by_hand| Review { held_back: vec![HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::BelowSeverity { minimum: Severity::Critical }, posted_by_hand }], ..review.clone() };
+        let ids = |r: &Review| earlier_findings(id, r).into_iter().map(|e| e.finding.id).collect::<Vec<_>>();
+        assert_eq!((ids(&held(false)), ids(&held(true))), (vec!["f-9".to_string(), "f-4".into()], vec!["f-1".to_string(), "f-9".into(), "f-4".into()]));
+        // Posting marks exactly the ones among the comments sent.
         let mut sent = draft();
-        assert_eq!(mark_ticked(&review, &sent), None);
-        sent.comments[0].finding_id = "f-5".into();
-        let posted = Review { learnings: mark_ticked(&review, &sent), ..review };
-        assert!(earlier_findings(id, &posted).iter().any(|e| e.finding.id == "f-5"));
-        assert_eq!(mark_ticked(&posted, &sent), None);
+        sent.comments.truncate(1);
+        assert_eq!(mark_ticked(&held(false), &sent), None);
+        sent.comments[0].finding_id = "f-1".into();
+        assert!(mark_ticked(&held(false), &sent).unwrap()[0].posted_by_hand);
     }
 
     #[test]
@@ -1446,25 +1572,22 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_held_back_is_posted_only_when_a_person_ticks_it_and_the_count_follows() {
-        use crate::pipeline::{DraftComment, HeldComment};
-        use crate::shared::types::{HeldBack, Severity};
+    fn one_held_back_for_each_reason_can_be_ticked_and_the_sentence_counts_the_rest() {
+        use crate::shared::types::HeldBack;
         let mut d = draft();
-        let held = |id: &str, line| {
-            let reason = HeldBack::Dismissed { learning: "l".into() };
-            HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into() }, severity: Severity::Minor, why: reason.why(), reason }
-        };
-        d.held_back = vec![held("f-3", 1), held("f-4", 2)];
-        d.body = format!("Summary.\n\n{}\n", held_sentence(2).unwrap());
-        // As drafted, and edited without them: not posted.
-        assert_eq!(apply_edit(d.clone(), None).unwrap().comments.len(), 2);
-        let ticked = apply_edit(d.clone(), Some(PostEdit { body: None, comments: Some(vec![edited("f-4", "post it"), edited("f-1", "x")]) })).unwrap();
-        assert_eq!(ticked.comments.iter().map(|c| (c.finding_id.as_str(), c.line)).collect::<Vec<_>>(), [("f-1", 7), ("f-4", 2)]);
-        assert_eq!(ticked.held_back.iter().map(|h| h.comment.finding_id.as_str()).collect::<Vec<_>>(), ["f-3"]);
-        assert_eq!(ticked.body, format!("Summary.\n\n{}\n", held_sentence(1).unwrap()));
-        let both = apply_edit(d.clone(), Some(PostEdit { body: Some("Mine".into()), comments: Some(vec![edited("f-3", "a"), edited("f-4", "b")]) })).unwrap();
-        assert_eq!((both.body.as_str(), both.comments.len()), ("Mine", 2));
-        assert!(!apply_edit(d.clone(), Some(PostEdit { body: Some(d.body.clone()), comments: Some(vec![edited("f-3", "a"), edited("f-4", "b")]) })).unwrap().body.contains("held back"));
+        let held = |id: &str, line, reason: HeldBack| HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into() }, severity: Severity::Minor, why: reason.why(), reason };
+        let (dismissed, below) = (|| HeldBack::Dismissed { learning: "l".into() }, || HeldBack::BelowSeverity { minimum: Severity::Major });
+        d.held_back = vec![held("f-3", 1, dismissed()), held("f-4", 2, below()), held("f-5", 3, dismissed()), held("f-6", 4, below())];
+        d.body = format!("Summary.\n\n{}\n", held_back_line(&d.held_back));
+        let tick = |ids: &[&str], body: Option<String>| apply_edit(d.clone(), Some(PostEdit { body, comments: Some(ids.iter().map(|id| edited(id, "post it")).collect()) })).unwrap();
+        // One of each, with the number changed by hand too.
+        let got = tick(&["f-1", "f-3", "f-4"], Some(d.body.replace("4 findings", "9 findings")));
+        assert_eq!(got.comments.iter().map(|c| (c.finding_id.as_str(), c.line)).collect::<Vec<_>>(), [("f-1", 7), ("f-3", 1), ("f-4", 2)]);
+        assert_eq!(got.body, "Summary.\n\nHeld back, not posted here: 2 findings (1 minor dismissed before in this repository; 1 minor below this repository's minimum severity to post, major). The review itself lists them.\n");
+        // Both of one reason: that reason is no longer named.
+        let got = tick(&["f-3", "f-5"], None);
+        assert!(got.body.contains("2 findings (2 minor below") && !got.body.contains("dismissed"), "{}", got.body);
+        assert!(!tick(&["f-3", "f-4", "f-5", "f-6"], None).body.contains("eld back"));
     }
 
     #[test]
@@ -1508,7 +1631,7 @@ mod tests {
     #[test]
     fn auto_paused_is_said_only_for_a_repository_with_automatic_review_on() {
         let now = Utc::now();
-        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true };
+        let row = |auto_review: bool| RepositoryRow { id: Uuid::nil(), full_name: "o/n".into(), auto_review, auto_since: None, auto_post: true, last_polled_at: None, last_error: None, created_at: now, reviews: 0, review_new_commits: true, rules: Default::default() };
         let why = Some("Automatic review is paused: over budget.".to_string());
         assert_eq!(RepositoryJson::from(row(true)).paused(why.clone()).auto_paused, why);
         assert_eq!(RepositoryJson::from(row(false)).paused(why).auto_paused, None);
@@ -1653,5 +1776,135 @@ mod tests {
         // A case that did not call it does not count.
         report.cases[3].decision_calls = 0;
         assert!((calibration_usage(&report)["decision_cost_usd"].as_f64().unwrap() - 0.014).abs() < 1e-12);
+    }
+
+    fn rules(v: serde_json::Value) -> Result<CheckedRules, String> {
+        check_rules(&serde_json::from_value(v).map_err(|e| e.to_string())?)
+    }
+
+    #[test]
+    fn a_change_of_the_rules_is_checked_whole_and_takes_only_the_keys_given() {
+        let c = rules(serde_json::json!({"base_branches": [" main ", "", "release/*", "main"], "ignore_paths": ["dist/**"], "min_severity": "major"})).unwrap();
+        assert_eq!(c, CheckedRules { base_branches: Some(vec!["main".into(), "release/*".into()]), ignore_paths: Some(vec!["dist/**".into()]), min_severity: Some(Some(Severity::Major)), ..CheckedRules::default() });
+        assert_eq!(rules(serde_json::json!({"min_severity": null})).unwrap().min_severity, Some(None));
+        assert_eq!(rules(serde_json::json!({"skip_drafts": false})).unwrap(), CheckedRules { skip_drafts: Some(false), ..CheckedRules::default() });
+        for (v, says) in [
+            (serde_json::json!({}), "Say which rule to change"),
+            (serde_json::json!({"base_branches": ["a//b"]}), "The base branch \"a//b\" has an empty part"),
+            (serde_json::json!({"skip_bots": true, "ignore_paths": ["dist/"]}), "The path to ignore \"dist/\" ends with /"),
+            (serde_json::json!({"min_severity": "blocker"}), "\"blocker\" is not a severity: give critical, major, minor, trivial, info, or null"),
+            (serde_json::json!({"min_severty": "major"}), "unknown field"),
+        ] {
+            let e = rules(v).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+        assert!(check_settings(&RepositorySettings::default()).unwrap_err().contains("rules"));
+        assert_eq!(check_settings(&RepositorySettings { auto_post: Some(true), ..Default::default() }).unwrap(), None);
+    }
+
+    #[test]
+    fn a_rule_skips_a_pull_request_only_for_what_it_says() {
+        let p = pull(1, "2026-12-21T10:00:00Z");
+        let draft = PullRequest { draft: true, ..p.clone() };
+        let bot = PullRequest { author_is_bot: true, ..p.clone() };
+        // A name that looks like a bot's is no bot; a bot is one by GitHub's word.
+        let named = PullRequest { author: "renovate[bot]".into(), ..p.clone() };
+        let into = |b: &str| PullRequest { base_ref: b.into(), ..p.clone() };
+        let default = ReviewRules::default();
+        // The defaults: drafts wait, everything else is taken, as before the rules.
+        assert_eq!(auto_skips(&default, &draft), [AutoSkip::Draft]);
+        assert!([&p, &bot, &named, &into("any/branch")].iter().all(|p| auto_skips(&default, p).is_empty()));
+        let r = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: false, skip_bots: true, ..default };
+        assert!([&p, &draft, &named, &into("release/2")].iter().all(|p| auto_skips(&r, p).is_empty()));
+        assert_eq!(auto_skips(&r, &bot), [AutoSkip::BotAuthor]);
+        assert_eq!(auto_skips(&r, &into("develop")), [AutoSkip::BaseBranch]);
+        assert_eq!(auto_skips(&r, &PullRequest { author_is_bot: true, ..into("release/2/x") }), [AutoSkip::BaseBranch, AutoSkip::BotAuthor]);
+        // Stored patterns that no longer pass the check match nothing: skipped and said, never "all".
+        let broken = ReviewRules { base_branches: vec!["a//b".into()], ..ReviewRules::default() };
+        assert_eq!(auto_skips(&broken, &p), [AutoSkip::BaseBranch]);
+    }
+
+    #[test]
+    fn the_list_says_why_only_for_a_pull_request_automatic_review_would_take() {
+        let at = |t: &str| DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc);
+        let mut r = RepositoryRow { auto_since: Some(at("2026-12-21T10:00:00Z")), ..repository(true) };
+        let draft = |n: u64, created: &str| PullRequest { draft: true, ..pull(n, created) };
+        // #1 opened before the switch, #2 since, #3 reviewed with nothing new, #4 reviewed and moved.
+        let mut pulls = vec![draft(1, "2026-12-20T10:00:00Z"), draft(2, "2026-12-21T11:00:00Z"), draft(3, "2026-12-21T11:00:00Z"), draft(4, "2026-12-20T10:00:00Z")];
+        (pulls[2].head_sha, pulls[3].head_sha) = (sha("c"), sha("d"));
+        let history = [history(3, false, &sha("c"), Some(&sha("c"))), history(4, false, &sha("a"), Some(&sha("a")))];
+        let got = skipped_now(&r, &pulls, &[3, 4], &history);
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(got[&2], [AutoSkip::Draft]);
+        r.review_new_commits = false;
+        assert_eq!(skipped_now(&r, &pulls, &[3, 4], &history).len(), 1);
+        r.auto_review = false;
+        assert!(skipped_now(&r, &pulls, &[], &[]).is_empty());
+    }
+
+    /// From a finished review with two findings held back to the next
+    /// follow-up: the one a person ticks is posted, marked, and already
+    /// reported when found again; the other is new.
+    #[test]
+    fn a_held_back_finding_posted_by_hand_is_already_reported_to_the_next_follow_up() {
+        use crate::tools::match_findings::{match_findings, Changes};
+        let finding = |id: &str, line: u32, severity: &str, title: &str| serde_json::json!({"id": id, "file": "a.rs", "line": line, "severity": severity, "title": title, "comment": "c", "suggestion": null, "source": "review-changes"});
+        let held = |id: &str| serde_json::json!({"finding_id": id, "reason": {"kind": "below_severity", "minimum": "major"}, "posted_by_hand": false});
+        let mut review: Review = serde_json::from_value(serde_json::json!({
+            "status": "complete", "scope": "pull request #1", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+            "findings": [finding("f-1", 5, "major", "Query built from input"), finding("f-2", 40, "minor", "Debug flag left on"), finding("f-3", 90, "trivial", "Typo in the heading")],
+            "held_back": [held("f-2"), held("f-3")]
+        }))
+        .unwrap();
+        // Ticked in the preview: the page sends the drafted summary and the comments.
+        let drafted = crate::pipeline::draft(&review);
+        assert!(drafted.body.contains("Held back, not posted here: 2 findings"));
+        let edit = PostEdit { body: Some(drafted.body.clone()), comments: Some(vec![edited("f-1", "one"), edited("f-2", "two")]) };
+        let sent = apply_edit(drafted, Some(edit)).unwrap();
+        assert_eq!(sent.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-1", "f-2"]);
+        assert!(sent.body.contains("Held back, not posted here: 1 finding (1 trivial") && !sent.body.contains("2 findings ("), "{}", sent.body);
+        review.held_back = mark_ticked(&review, &sent).unwrap();
+        assert_eq!(review.held_back.iter().map(|h| h.posted_by_hand).collect::<Vec<_>>(), [true, false]);
+        // The next follow-up finds all three again.
+        let earlier: Vec<Finding> = earlier_findings(Uuid::from_u128(1), &review).into_iter().map(|e| e.finding).collect();
+        let again = match_findings(&review.findings, &earlier, Changes::Unknown);
+        let reported: Vec<&str> = again.same.iter().map(|&(i, _)| review.findings[i].id.as_str()).collect();
+        assert_eq!(reported, ["f-1", "f-2"]);
+    }
+
+    #[test]
+    fn a_held_back_comment_ticked_by_hand_is_posted_and_the_summary_counts_the_others() {
+        use crate::shared::types::HeldBack;
+        let mut d = draft();
+        let held = |id: &str, severity| {
+            let reason = HeldBack::BelowSeverity { minimum: Severity::Major };
+            HeldComment { comment: DraftComment { finding_id: id.into(), path: "b.ts".into(), line: 9, body: format!("held {id}") }, severity, why: reason.why(), reason }
+        };
+        d.held_back = vec![held("f-3", Severity::Minor), held("f-4", Severity::Info)];
+        d.body = format!("Top.\n\n{}\n\nEnd.", held_back_line(&d.held_back));
+        // Posted as drafted: they stay out.
+        assert_eq!(apply_edit(d.clone(), None).unwrap(), d);
+        // Ticked: posted with its stored line, after the draft's own; the sentence counts the other.
+        let got = apply_edit(d.clone(), Some(PostEdit { body: None, comments: Some(vec![edited("f-4", "Mine"), edited("f-1", "x")]) })).unwrap();
+        assert_eq!(got.comments.iter().map(|c| (c.finding_id.as_str(), c.path.as_str(), c.line, c.body.as_str())).collect::<Vec<_>>(), [("f-1", "app/page.tsx", 7, "x"), ("f-4", "b.ts", 9, "Mine")]);
+        assert_eq!(got.body, format!("Top.\n\n{}\n\nEnd.", held_back_line(&d.held_back[..1])));
+        // Both ticked: no sentence left. A summary of the person's own words is not touched.
+        let both = Some(vec![edited("f-3", "a"), edited("f-4", "b")]);
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: None, comments: both.clone() })).unwrap().body, "Top.\n\n\n\nEnd.");
+        let own = "Held back, not posted here: my words.";
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(own.into()), comments: both })).unwrap().body, own);
+        // What the page sends: the summary always, and the comments ticked.
+        let page = |body: String, ids: &[&str]| apply_edit(d.clone(), Some(PostEdit { body: Some(body), comments: Some(ids.iter().map(|i| edited(i, "x")).collect()) })).unwrap();
+        let one_left = held_back_line(&d.held_back[..1]);
+        assert_eq!(page(d.body.clone(), &["f-1", "f-4"]).body, format!("Top.\n\n{one_left}\n\nEnd."));
+        assert_eq!(page(d.body.clone(), &["f-1"]).body, d.body);
+        // The rest of the summary edited, the number in the sentence too: the person's words stay, the count is what is held back.
+        assert_eq!(page(d.body.replace("Top.", "Hello!"), &["f-4"]).body, format!("Hello!\n\n{one_left}\n\nEnd."));
+        let wrong = d.body.replace("2 findings", "7 findings");
+        assert_eq!(page(wrong.clone(), &["f-1"]).body, d.body);
+        assert_eq!(apply_edit(d.clone(), Some(PostEdit { body: Some(wrong), comments: None })).unwrap().body, d.body);
+        // An unknown id is still refused.
+        assert!(apply_edit(d, Some(PostEdit { body: None, comments: Some(vec![edited("f-9", "x")]) })).is_err());
     }
 }

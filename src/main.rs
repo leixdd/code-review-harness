@@ -269,6 +269,7 @@ impl ModelArgs {
             guidelines: None,
             // Nor what a repository's team dismissed (decision 0035).
             learnings: None,
+            rules: None,
         };
         // Each job resolved: its provider, model, effort, base URL and key.
         pipeline::apply_jobs(&mut config, need_key)?;

@@ -25,6 +25,7 @@ shared/sources 1       # a repository's files: SourceFiles, a checkout, a host's
 shared/words 1         # comparing short texts by their words
 shared/learnings 1     # what a team turned down: Learning, its scope, the Store a run reads
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
+shared/globs 1         # name patterns for branches and paths: Globs
 
 # 2. Tools (src/tools/<tool>/): one job each.
 closed 2

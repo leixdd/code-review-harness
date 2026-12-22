@@ -5,7 +5,7 @@ use crate::platform::prompts::{fill, Prompts};
 use crate::platform::provider::{Ask, Classifier, Part};
 use crate::platform::usage::ClassifierUsage;
 use crate::shared::learnings::{in_scope, ComparedBy, Learning, LearningMatch, LearningsApplied};
-use crate::shared::types::{neutralise_tag, Finding, Severity, Verdict};
+use crate::shared::types::{neutralise_tag, Finding};
 use crate::shared::words::{similarity, words};
 
 /// The most learnings one finding is compared with, the closest first; one
@@ -19,11 +19,11 @@ pub const ATTEMPTS: u32 = 2;
 const TITLE_CHARS: usize = 200;
 const COMMENT_CHARS: usize = 800;
 
-/// Whether a finding is compared at all: only the reviewer's own
-/// (`source`), never a secret's or a known vulnerability's, and not one the
-/// second look rejected (it is not posted anyway).
-pub fn eligible(f: &Finding, source: &str) -> bool {
-    f.source == source && !f.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected)
+/// Whether a finding is compared at all: never a secret or a known
+/// vulnerability, and not one the second look rejected (it is not posted
+/// anyway).
+pub fn eligible(f: &Finding) -> bool {
+    !f.always_posted() && !f.rejected()
 }
 
 fn same_cwe(f: &Finding, l: &Learning) -> bool {
@@ -170,24 +170,21 @@ fn first_line(why: &str) -> String {
     why.lines().next().unwrap_or_default().chars().take(160).collect()
 }
 
-/// Compares the findings of `source` (the reviewer's) with the learnings.
-/// `on_ask` is told once, before the first question. A finding that is the
-/// same kind is held back unless it is critical.
-pub fn compare_all(with: Option<&dyn Classifier>, prompts: &Prompts, findings: &[Finding], learnings: &[Learning], source: &str, usage: &mut ClassifierUsage, on_ask: &mut dyn FnMut()) -> LearningsApplied {
+/// Compares the findings with the learnings. `on_ask` is told once, before
+/// the first question. Which matches are held back is `post_review`'s to say.
+pub fn compare_all(with: Option<&dyn Classifier>, prompts: &Prompts, findings: &[Finding], learnings: &[Learning], usage: &mut ClassifierUsage, on_ask: &mut dyn FnMut()) -> LearningsApplied {
     let by = if with.is_some() { ComparedBy::Decision } else { ComparedBy::SameTitle };
     let mut out = LearningsApplied { known: learnings.len() as u32, by, ..Default::default() };
-    let near: Vec<(&Finding, Vec<&Learning>)> = findings.iter().filter(|f| eligible(f, source)).map(|f| (f, candidates(f, learnings))).filter(|(_, l)| !l.is_empty()).collect();
+    let near: Vec<(&Finding, Vec<&Learning>)> = findings.iter().filter(|f| eligible(f)).map(|f| (f, candidates(f, learnings))).filter(|(_, l)| !l.is_empty()).collect();
     let matched = |f: &Finding, l: &Learning, chance: Option<f64>, compared: usize| LearningMatch {
         finding_id: f.id.clone(),
         learning: l.id.clone(),
         chance,
         compared: compared as u32,
-        held_back: f.severity != Severity::Critical,
-        posted_by_hand: false,
     };
     let Some(model) = with else {
         // Every learning in scope, not only the closest: nothing is paid for.
-        for f in findings.iter().filter(|f| eligible(f, source)) {
+        for f in findings.iter().filter(|f| eligible(f)) {
             if let Some(l) = learnings.iter().find(|l| in_scope(&l.scope, &f.file) && same_title(f, l)) {
                 out.matches.push(matched(f, l, None, 1));
             }
@@ -232,6 +229,7 @@ pub fn compare_all(with: Option<&dyn Classifier>, prompts: &Prompts, findings: &
 mod tests {
     use super::*;
     use crate::platform::provider::{Decision, Thinking};
+    use crate::shared::types::{Severity, Verdict};
     use anyhow::{anyhow, Result};
     use std::sync::Mutex;
 
@@ -266,10 +264,8 @@ mod tests {
         }
     }
 
-    const SOURCE: &str = "review-changes";
-
     fn finding(id: &str, file: &str, title: &str, comment: &str) -> Finding {
-        Finding { id: id.into(), file: file.into(), line: 1, severity: Severity::Major, title: title.into(), comment: comment.into(), suggestion: None, source: SOURCE.into(), check: None, owasp: None, cwe: None }
+        Finding { id: id.into(), file: file.into(), line: 1, severity: Severity::Major, title: title.into(), comment: comment.into(), suggestion: None, source: "review-changes".into(), check: None, owasp: None, cwe: None }
     }
     fn learning(id: &str, title: &str, comment: &str) -> Learning {
         Learning { id: id.into(), title: title.into(), comment: comment.into(), file: "src/a.ts".into(), ..Default::default() }
@@ -279,15 +275,15 @@ mod tests {
     }
     fn compare(with: Option<&dyn Classifier>, findings: &[Finding], learnings: &[Learning]) -> (LearningsApplied, ClassifierUsage, u32) {
         let (mut usage, mut asked) = (ClassifierUsage::default(), 0);
-        let out = compare_all(with, &prompts(), findings, learnings, SOURCE, &mut usage, &mut || asked += 1);
+        let out = compare_all(with, &prompts(), findings, learnings, &mut usage, &mut || asked += 1);
         (out, usage, asked)
     }
-    fn held(a: &LearningsApplied) -> Vec<(&str, &str)> {
-        a.matches.iter().filter(|m| m.held_back).map(|m| (m.finding_id.as_str(), m.learning.as_str())).collect()
+    fn matched(a: &LearningsApplied) -> Vec<(&str, &str)> {
+        a.matches.iter().map(|m| (m.finding_id.as_str(), m.learning.as_str())).collect()
     }
 
     #[test]
-    fn the_same_kind_is_held_back_and_a_different_kind_in_the_same_words_is_not() {
+    fn the_same_kind_matches_and_a_different_kind_in_the_same_words_is_not() {
         let ls = [learning("l-1", "Console logging left in the handler", "console.log is left in the request handler")];
         let fs = [
             finding("f-1", "src/b.ts", "Debug console logging in the handler", "console.log prints each request"),
@@ -295,7 +291,7 @@ mod tests {
         ];
         let judge = Judge::new(&["Debug console"]);
         let (a, usage, asked) = compare(Some(&judge), &fs, &ls);
-        assert_eq!(held(&a), [("f-1", "l-1")]);
+        assert_eq!(matched(&a), [("f-1", "l-1")]);
         assert_eq!((a.matches[0].chance, a.matches[0].compared, a.known, a.by), (Some(0.95), 1, 1, ComparedBy::Decision));
         assert_eq!((usage.calls, asked, judge.seen.lock().unwrap().len()), (2, 1, 2));
     }
@@ -313,18 +309,18 @@ mod tests {
     #[test]
     fn nothing_in_common_or_out_of_scope_asks_nothing_and_costs_nothing() {
         let mut scoped = learning("l-1", "Magic number", "c");
-        scoped.scope = "tests/".into();
+        scoped.scope = "tests/**".into();
         let fs = [finding("f-1", "src/a.ts", "Magic number", "c")];
         for ls in [vec![], vec![scoped.clone()], vec![learning("l-2", "Unclear variable name", "rename it")]] {
             let (a, usage, asked) = compare(Some(&Always(Some(1.0))), &fs, &ls);
             assert_eq!((a.matches.len(), usage.calls, asked), (0, 0, 0));
         }
         let in_tests = [finding("f-1", "tests/a.ts", "Magic number", "c")];
-        assert_eq!(held(&compare(Some(&Always(Some(1.0))), &in_tests, &[scoped]).0), [("f-1", "l-1")]);
+        assert_eq!(matched(&compare(Some(&Always(Some(1.0))), &in_tests, &[scoped]).0), [("f-1", "l-1")]);
     }
 
     #[test]
-    fn critical_is_labelled_and_a_secret_a_vulnerability_or_a_rejected_one_is_not_even_asked_about() {
+    fn a_critical_one_is_compared_and_a_secret_a_vulnerability_or_a_rejected_one_is_not_even_asked_about() {
         let ls = [learning("l-1", "Magic number", "c")];
         let mut critical = finding("f-1", "a.ts", "Magic number", "c");
         critical.severity = Severity::Critical;
@@ -337,13 +333,13 @@ mod tests {
         let fs = [critical, secret, vuln, rejected];
         for with in [Some(&Always(Some(1.0)) as &dyn Classifier), None] {
             let (a, usage, _) = compare(with, &fs, &ls);
-            assert_eq!(a.matches.iter().map(|m| (m.finding_id.as_str(), m.held_back)).collect::<Vec<_>>(), [("f-1", false)]);
+            assert_eq!(matched(&a), [("f-1", "l-1")]);
             assert_eq!(usage.calls, u64::from(with.is_some()));
         }
     }
 
     #[test]
-    fn a_question_that_fails_holds_nothing_back_and_is_said() {
+    fn a_question_that_fails_matches_nothing_and_is_said() {
         let ls = [learning("l-1", "Magic number", "c")];
         let (a, usage, _) = compare(Some(&Always(None)), &[finding("f-1", "a.ts", "Magic number", "c")], &ls);
         assert_eq!((a.matches.len(), a.failed, a.error.as_deref()), (0, 1, Some("no connection")));
@@ -370,7 +366,7 @@ mod tests {
         let fs = [finding("f-1", "a.ts", "Magic number in the loop", "c")];
         assert_eq!(candidates(&fs[0], &ls)[0].id, "near");
         let (a, usage, asked) = compare(Some(&ByLearning(vec![("alpha", 0.9), ("beta", 0.97)])), &fs, &ls);
-        assert_eq!((held(&a), a.matches[0].chance, a.matches[0].compared, usage.calls, asked), (vec![("f-1", "best")], Some(0.97), 3, 3, 1));
+        assert_eq!((matched(&a), a.matches[0].chance, a.matches[0].compared, usage.calls, asked), (vec![("f-1", "best")], Some(0.97), 3, 3, 1));
     }
 
     #[test]
@@ -381,7 +377,7 @@ mod tests {
         let (a, usage, _) = compare(Some(&judge), &fs, &ls("x"));
         assert_eq!((a.matches.len(), a.failed, usage.calls, usage.failed_calls), (0, 1, 1, 2));
         let (a, _, _) = compare(Some(&judge), &fs, &ls("alpha"));
-        assert_eq!((held(&a), a.failed), (vec![("f-1", "l-1")], 0));
+        assert_eq!((matched(&a), a.failed), (vec![("f-1", "l-1")], 0));
     }
 
     #[test]
@@ -391,7 +387,7 @@ mod tests {
         let same = |cwe: Option<&str>, title: &str| Finding { cwe: cwe.map(str::to_owned), ..finding("f-1", "a.ts", title, "other words") };
         let one = |f: Finding| compare(None, &[f], std::slice::from_ref(&tagged)).0;
         let a = one(same(Some("CWE-89"), "SQL, built from input."));
-        assert_eq!((held(&a), a.matches[0].chance, a.by), (vec![("f-1", "l-1")], None, ComparedBy::SameTitle));
+        assert_eq!((matched(&a), a.matches[0].chance, a.by), (vec![("f-1", "l-1")], None, ComparedBy::SameTitle));
         assert!(one(same(None, "SQL built from input")).matches.is_empty());
         assert!(one(same(Some("CWE-89"), "SQL built from the input")).matches.is_empty());
     }

@@ -148,15 +148,17 @@ pub struct LearningUse {
 
 /// What each learning did in the done reviews of these repositories' pull
 /// requests (lower case, on the index of migration 1008), added up from
-/// what each review recorded (`Review::learnings`). Nothing is stored for it.
+/// what each review recorded: `Review::learnings`, and of those the ones in
+/// `Review::held_back` (posted by hand since or not). Nothing is stored for it.
 pub async fn learnings_applied(pool: &PgPool, repositories: &[String]) -> sqlx::Result<Vec<LearningUse>> {
     sqlx::query_as(
         "SELECT m->>'learning' AS learning,
-                count(*) FILTER (WHERE (m->>'held_back')::boolean) AS held_back,
-                count(*) FILTER (WHERE NOT (m->>'held_back')::boolean) AS labelled,
+                count(*) FILTER (WHERE d.held) AS held_back,
+                count(*) FILTER (WHERE NOT d.held) AS labelled,
                 max(r.finished_at) AS last_at,
                 (array_agg(r.id ORDER BY r.finished_at DESC, r.id))[1] AS last_review
-         FROM reviews r, jsonb_array_elements(r.result->'learnings'->'matches') m
+         FROM reviews r, jsonb_array_elements(r.result->'learnings'->'matches') m,
+              LATERAL (SELECT COALESCE(r.result->'held_back', '[]') @> jsonb_build_array(jsonb_build_object('finding_id', m->'finding_id', 'reason', jsonb_build_object('kind', 'dismissed'))) AS held) d
          WHERE r.status = 'done' AND r.finished_at IS NOT NULL AND lower(r.request->>'pull_repo') = ANY($1)
          GROUP BY 1",
     )

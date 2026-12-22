@@ -123,10 +123,10 @@ One review:
 
   ```json
   {"known": 3, "by": "decision", "failed": 0,
-   "matches": [{"finding_id": "f-3", "learning": "<id>", "chance": 0.96, "compared": 1, "held_back": true}]}
+   "matches": [{"finding_id": "f-3", "learning": "<id>", "chance": 0.96, "compared": 1}]}
   ```
 
-  `held_back: true`: in the review, not posted; `false`: a critical finding, labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `compared`: how many learnings the finding was compared with, a question each; `learning` is the one with the highest chance. `posted_by_hand: true` (else left out): a person ticked it when posting, so it counts as reported from then on. `failed` findings could not be compared, and `error` says why; nothing is held back for them.
+  A match is in `review.held_back` with the reason `dismissed`; one that is not there is critical: labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `compared`: how many learnings the finding was compared with, a question each; `learning` is the one with the highest chance. `failed` findings could not be compared, and `error` says why; they are not held back as dismissed.
 
 Errors: 404 for an id that is not a review.
 
@@ -134,11 +134,13 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
+`rules` (on `GET /api/reviews/{id}` and in the list): the repository's review rules in force when the review started, in words ("Review rules: automatic reviews only into main; drafts not reviewed automatically; findings below major not posted."); null when they were the defaults, when there were none, and for a review stored before them. `review.rules` has them whole. `held_back` (on `GET /api/reviews/{id}`; empty in the list): the findings held back from posting, each `{"finding_id": "f-4", "why": "…", "posted_by_hand": false}`: below the repository's minimum severity (decision 0034) or the same kind as one its team dismissed (decision 0035), which is the reason given when both hold; `review.held_back` has the `reason` as in the preview below. They are in `review.findings` like any other, and a follow-up does not count them as already reported unless they were posted by hand.
+
 `second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
 
 ### `GET /api/reviews/{id}/report`
 
-For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed".
+For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and lists the findings held back from posting apart, each labelled with why.
 
 (When the decision model checked, the report says under the guidelines which model and which lines labelled the findings, and where the lines came from.)
 
@@ -151,12 +153,15 @@ The words a finished pull request review would be posted with, to show and edit 
 ```json
 {"body": "**Review complete: …**\n\nCompared: …",
  "comments": [{"finding_id": "f-2", "path": "app/page.tsx", "line": 3, "body": "**CRITICAL**: …"}],
- "listed_in_body": ["f-31"]}
+ "listed_in_body": ["f-31"],
+ "held_back": [{"finding_id": "f-4", "path": "app/page.tsx", "line": 9, "body": "**MINOR**: …", "severity": "minor",
+                "reason": {"kind": "below_severity", "minimum": "major"},
+                "why": "below this repository's minimum severity to post, major"}]}
 ```
 
-`comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space, `<` is escaped, links are made inert (`https:` + a zero-width space + `//`, `www` + a zero-width space, `](` written `]\(`) and a heading's `#` gets a `\` in everything the model or the repository wrote (not in a suggestion's fenced block). A title is one line; an unclosed code fence in a comment is closed.
+`held_back`: the findings held back (decisions 0034 and 0035), as they would be posted. They are not posted unless their ids are sent in `comments`; `body` says how many there are and why ("Held back, not posted here: …"). `reason` is `{"kind": "below_severity", "minimum"}` or `{"kind": "dismissed", "learning": "<id>"}`; it may gain kinds: show `why`.
 
-`held_back` (left out when empty): the findings held back, not posted unless given in `comments` when posting: `[{"finding_id", "path", "line", "body", "severity", "reason": {"kind": "dismissed", "learning": "<id>"}, "why": "dismissed before in this repository"}]`. `body` says how many there are.
+`comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space, `<` is escaped, links are made inert (`https:` + a zero-width space + `//`, `www` + a zero-width space, `](` written `]\(`) and a heading's `#` gets a `\` in everything the model or the repository wrote (not in a suggestion's fenced block). A title is one line; an unclosed code fence in a comment is closed.
 
 Errors (400, the same as posting): not a pull request review; not finished; failed; already posted.
 
@@ -172,8 +177,8 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
 ```
 
 - `body`, when given, replaces the summary: not empty, at most 60,000 characters.
-- `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's (one of its `held_back` too: the drafted sentence that counts them is then corrected), at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
-- The text is posted as written (it is the person's own words).
+- `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's `comments` or `held_back`, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
+- The text is posted as written (it is the person's own words), but for the sentence on held-back findings: a line that starts "Held back, not posted here: " and a number is corrected to count exactly those not posted (and left out when there are none), also when the number was edited. A `body` without it gets none. The ones posted are marked `posted_by_hand` in the review's `held_back`, and a later follow-up counts them as already reported.
 - A review whose repository was removed can still be posted this way (a person chose it); only posting by itself stops when the repository is removed.
 - Two requests for the same review never both post: the guard for the review is taken before its row is read and checked.
 - If GitHub refuses the line comments (a line it does not show), the review is posted once more with every comment in the summary under its `path:line`.
@@ -262,8 +267,11 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
- "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null}
+ "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
+ "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null}}
 ```
+
+`rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
 
 `auto_paused`: with automatic review on, the sentence saying why nothing is queued automatically now (the costs module's monthly budget is spent and set to `pause_auto`, [Costs](#costs)); null otherwise, and always null with the costs module off. While it is set the poller does not look at the repository, so `last_polled_at` stays as it was; a pull request opened meanwhile is reviewed at the first look once it is null again.
 
@@ -282,14 +290,23 @@ One repository. 404 when there is none.
 Changes its settings; only the keys given change.
 
 ```json
-{"auto_review": true, "auto_post": false, "review_new_commits": true}
+{"auto_review": true, "auto_post": false, "review_new_commits": true,
+ "rules": {"base_branches": ["main", "release/*"], "skip_drafts": true, "skip_bots": true,
+           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major"}}
 ```
 
 - `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
 - `review_new_commits` (on by default; it acts only while `auto_review` is on): when a pull request reviewed here (by hand or automatically) has a head other than the one its newest finished review covered, a follow-up of the commits since is queued (`trigger: "auto"`), never while a review of it is queued or running; commits that arrive meanwhile are reviewed once, at the newest head, after it. A head whose newest review failed is not tried again on every look (the next commit is). Not limited by `auto_since`: a pull request opened before automatic review was switched on and reviewed by hand gets follow-ups too. Off: new commits are reviewed only with Review again.
 - `auto_post` (on by default): each review of its pull requests, asked for or automatic, is posted when it finishes. Off: a finished review waits to be posted with `POST /api/reviews/{id}/post`. A review takes the setting as it is when the review is queued.
+- `rules`: the review rules; only the keys given change, and all are checked before anything is written; the whole request is written or none of it.
+  - `base_branches`: automatic review, first reviews and follow-ups, takes only pull requests into a branch one of these patterns matches whole; `[]`: every branch.
+  - `skip_drafts` (on by default), `skip_bots` (off by default; GitHub's user type `Bot`, not the name): automatic review leaves those. A draft that becomes ready is taken on the next look.
+  - `ignore_paths`: files not sent to the model, in every review, manual ones too. They are in `review.skipped` with `by_design: true` and the reason "ignored by this repository's review rules (dist/**)"; secrets and known vulnerabilities in them are still reported.
+  - `min_severity`: `critical`, `major`, `minor`, `trivial`, `info` or `null` (post everything). Findings below it are held back from posting (`held_back` on the review), in every review; secrets and known vulnerabilities never are.
+  - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
+  - `ignore_paths` and `min_severity` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
 
-Answers `200` with the repository. Errors: 400 when no key is given or a value is not true or false; 404.
+Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
 ### `DELETE /api/repositories/{id}`
 
@@ -297,16 +314,20 @@ Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). It
 
 ### `GET /api/repositories/{id}/pulls`
 
-Its open pull requests from GitHub now, drafts left out, newest first, each with its newest review here:
+**Changed with the review rules (decision 0034):** drafts used to be left out and are now listed with `draft: true`. A client that took every pull request here to be ready for review must filter or label on `draft`.
+
+Its open pull requests from GitHub now, drafts included (`draft: true`), newest first, each with its newest review here:
 
 ```json
 {"repository": Repository,
- "pulls": [{"number": 12, "title": "Add search", "author": "ann", "draft": false, "head_sha": "9f2c…", "base_ref": "main", "head_ref": "feature/search",
+ "pulls": [{"number": 12, "title": "Add search", "author": "ann", "author_is_bot": false, "draft": false, "head_sha": "9f2c…", "base_ref": "main", "head_ref": "feature/search",
             "html_url": "https://github.com/ann/shop/pull/12", "created_at": "…", "updated_at": "…",
             "review": {"id": "…", "status": "done", "headline": "…", "head_sha": "9f2c…", "trigger": "auto", "post": true,
                        "posted_at": "…", "posted_url": "…", "post_error": null, "error": null, "stale": false},
-            "reviews": [PullReview]}]}
+            "reviews": [PullReview], "auto_skipped": []}]}
 ```
+
+`auto_skipped`: with automatic review on, the rules that keep it from a pull request its next look would otherwise take, each `{"rule": "draft" | "base_branch" | "bot_author", "why": "base branch not in the rules"}`; empty for one it takes, or would not take anyway (reviewed with no new commits, opened before automatic review was switched on). Such a pull request can be reviewed with the request below.
 
 `review` is null when the pull request has none. `stale` is true when the pull request has new commits since that review. `reviews` is every review of it here, oldest first (the first review, then follow-ups), each a `PullReview`:
 
@@ -399,7 +420,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "feedback": {"useful": 2, "wrong": 1, "marked": 3},
             "verdicts": {"confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
             "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
-            "held_back": {"findings": 0, "useful": 0, "wrong": 0},
+            "held_back": {"findings": 0, "dismissed": {"findings": 0, "useful": 0, "wrong": 0}, "below_severity": {"findings": 0, "useful": 0, "wrong": 0}},
             "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3,
             "reactions": {"read": 2, "useful": 1, "wrong": 0, "even": 0, "none": 1, "up": 2, "down": 1},
             "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "unknown": 1, "known": 2},
@@ -413,7 +434,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
 ```
 
 - `outcomes`: the findings of the group's pull request reviews, each once as first reported (in the example, the three findings are of pull request reviews: the confirmed one addressed, the rejected one left as is, and the one never sent to the second look unknown, which `outcomes_by_verdict` has no row for) (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is`; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
-- `held_back`: findings held back because the team dismissed the same kind before (decision 0035), and the marks on them. They are in `findings` and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
+- `held_back`: findings held back from posting (decisions 0034 and 0035), each under one reason, and the marks on them. They are in `findings` and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
 - `reactions` (source `github`, apart from `feedback`, source `page`): of the `read` findings whose posted comment's reactions were read, `useful` with more `+1` than `-1`, `wrong` with more `-1`, `even` with as many (at least one), `none` with neither; `up` and `down` the reactions themselves.
 - `github_reads`: how often GitHub is read for them (0: never; all 0 with the code reviewer off).
 
@@ -449,7 +470,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
  "outcomes": [{"finding_id": "f-1", "outcome": "still_there", "why": "The follow-up of ... found it again, and the pull request was open when last read (...).", "told_by": "9d0a...", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}]}
 ```
 
-`head_sha`, `posted_at` and `follow_up` are left out when there is none. A finding like a dismissed one also has `learning` (its id), and `held_back: true` when it was not posted for that. `follow_up` is a follow-up's relation to the earlier findings by ids only (`review.follow_up` without words). Everywhere (this list, the dashboard, `/insights/findings`, one review and its `/outcomes`), a finding's outcome is worked out from every finished review of its pull request, whatever the period, so it reads the same in each; they are read in one query for all the period's pull requests (at most 10,000 reviews; `truncated` says when that cut some).
+A finding also has `held_back: true` when it was held back from posting and nobody posted it (its author was not shown it), or `posted_by_hand: true` when it was held back and a person posted it; never both, and neither key when not true (decisions 0034 and 0035). One like a dismissed finding has `learning` (its id): with `held_back` that is why, without it the finding was critical, or posted by hand. `head_sha`, `posted_at` and `follow_up` are left out when there is none. `follow_up` is a follow-up's relation to the earlier findings by ids only (`review.follow_up` without words). Everywhere (this list, the dashboard, `/insights/findings`, one review and its `/outcomes`), a finding's outcome is worked out from every finished review of its pull request, whatever the period, so it reads the same in each; they are read in one query for all the period's pull requests (at most 10,000 reviews; `truncated` says when that cut some).
 
 `second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `models` is the models of each job in one line (null for a review stored before; the `model` breakdown groups by it, so two combinations never read as one); `lines` is set when the decision model checked.
 
@@ -648,8 +669,8 @@ A `Learning`:
 ```
 
 - `title`, `comment` are a model's words and `reason` a person's: show them only as text.
-- `scope`: empty is the whole repository; a folder or file (`src/legacy/`), or a pattern (`**/*.test.ts`; one that ends with `/` is everything under it).
-- `held_back`: findings held back because of it; `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off, and in the answer to a change when they could not be read (the change is made).
+- `scope`: empty is the whole repository; one path pattern, read as `ignore_paths` of the review rules is (`*.test.ts` in any folder, `src/legacy/**`) and refused with the same sentences, except that a folder's path (`src/legacy`) is also everything under it and one that ends with `/` is stored with `**` added.
+- `held_back`: findings held back because of it (posted by hand since or not); `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off, and in the answer to a change when they could not be read (the change is made).
 - `review_id`, `finding_id`, `severity`, `tool` are `null` for one added by hand. `repositories`: the connected ones (`repositories_known: false` when the code reviewer is off).
 
 ### `POST /api/learnings`

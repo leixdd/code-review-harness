@@ -89,7 +89,7 @@ mod tests {
     }
 
     fn draft() -> Draft {
-        Draft { body: format!("Summary.\n{FOOTER_START}\n<sub>Posted by the in-house reviewer.</sub>\n"), comments: vec![DraftComment { finding_id: "f-1".into(), path: "a.ts".into(), line: 3, body: "**MAJOR**: x".into()}], listed_in_body: vec![], held_back: vec![] }
+        Draft { body: format!("Summary.\n{FOOTER_START}\n<sub>Posted by the in-house reviewer.</sub>\n"), comments: vec![DraftComment { finding_id: "f-1".into(), path: "a.ts".into(), line: 3, body: "**MAJOR**: x".into() }], listed_in_body: vec![], held_back: Vec::new() }
     }
 
     #[test]

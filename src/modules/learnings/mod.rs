@@ -197,9 +197,9 @@ mod tests {
                 };
                 let add = |b: Value| call("POST", "/learnings".into(), Some(b));
                 // From a finding: its text is read on the server, never the request's.
-                let (status, l) = add(json!({"review_id": pull, "finding_id": "f-1", "reason": " Fine here. ", "scope": "./src/", "title": "ignored"})).await;
+                let (status, l) = add(json!({"review_id": pull, "finding_id": "f-1", "reason": " Fine here. ", "scope": "src/", "title": "ignored"})).await;
                 assert_eq!(status, 201, "{l}");
-                assert_eq!((l["repository"].as_str(), l["title"].as_str(), l["reason"].as_str(), l["scope"].as_str(), l["cwe"].as_str(), l["enabled"].as_bool()), (Some(repo.as_str()), Some("Magic <b>number</b>"), Some("Fine here."), Some("src/"), Some("CWE-547"), Some(true)));
+                assert_eq!((l["repository"].as_str(), l["title"].as_str(), l["reason"].as_str(), l["scope"].as_str(), l["cwe"].as_str(), l["enabled"].as_bool()), (Some(repo.as_str()), Some("Magic <b>number</b>"), Some("Fine here."), Some("src/**"), Some("CWE-547"), Some(true)));
                 assert_eq!((l["held_back"].as_i64(), l["last_applied_at"].clone()), (Some(0), Value::Null));
                 let id = l["id"].as_str().unwrap().to_string();
                 let crate::server::events::Received::Event(e) = heard.next().await else { panic!() };
@@ -214,7 +214,7 @@ mod tests {
                     (json!({"review_id": pull}), 400, "both"),
                     (json!({"repository": repo, "title": " "}), 400, "title"),
                     (json!({"repository": repo, "title": "x", "reason": "r".repeat(501)}), 400, "500"),
-                    (json!({"repository": repo, "title": "x", "scope": "../etc"}), 400, "relative"),
+                    (json!({"repository": repo, "title": "x", "scope": "../etc"}), 400, "holds a . or .. part"),
                     (json!({"repository": "eve/other", "title": "x"}), 404, "not a connected repository"),
                     (json!({"repository": "nonsense", "title": "x"}), 400, "owner/name"),
                     (json!({"repository": repo, "title": "x", "cwe": "89; drop"}), 400, "CWE"),
@@ -233,7 +233,7 @@ mod tests {
                 };
                 let got = read(repo.to_uppercase()).await.unwrap();
                 assert_eq!(got.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(), ["Missing docs", "Magic <b>number</b>"]);
-                assert_eq!((got[1].id.as_str(), got[1].reason.as_str(), got[1].scope.as_str()), (id.as_str(), "Fine here.", "src/"));
+                assert_eq!((got[1].id.as_str(), got[1].reason.as_str(), got[1].scope.as_str()), (id.as_str(), "Fine here.", "src/**"));
                 assert!(read("eve/other".into()).await.unwrap().is_empty());
                 // Changed: only what is given; switched off, a run does not read it.
                 let path = format!("/learnings/{id}");
@@ -242,7 +242,7 @@ mod tests {
                 assert_eq!(read(repo.clone()).await.unwrap().len(), 1);
                 let (_, c) = call("PUT", path.clone(), Some(json!({"enabled": true, "scope": "", "reason": ""}))).await;
                 assert_eq!((c["enabled"].as_bool(), c["reason"].as_str(), c["scope"].as_str()), (Some(true), Some(""), Some("")));
-                assert_eq!(call("PUT", path.clone(), Some(json!({"scope": "/abs"}))).await.0, 400);
+                assert_eq!(call("PUT", path.clone(), Some(json!({"scope": "abs//x"}))).await.0, 400);
                 assert_eq!(call("PUT", path.clone(), Some(json!({}))).await.0, 400);
                 // Listed, by repository and by review.
                 let (_, all) = call("GET", format!("/learnings?repository={}", repo.to_lowercase()), None).await;

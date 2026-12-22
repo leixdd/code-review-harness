@@ -2,17 +2,16 @@ use crate::shared::github::GitHost;
 use crate::shared::types::PullRequest;
 use anyhow::Result;
 
-/// The pull requests open for review among `pulls`: drafts left out,
-/// newest first (the highest number first when two were opened at once).
-pub fn open_for_review(mut pulls: Vec<PullRequest>) -> Vec<PullRequest> {
-    pulls.retain(|p| !p.draft);
+/// Newest first (the highest number first when two were opened at once).
+fn newest_first(mut pulls: Vec<PullRequest>) -> Vec<PullRequest> {
     pulls.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.number.cmp(&a.number)));
     pulls
 }
 
-/// The repository's open, non-draft pull requests, newest first.
+/// The repository's open pull requests, newest first. Drafts are among
+/// them, marked (`draft`): whether one is reviewed is the caller's rule.
 pub fn list(host: &dyn GitHost, repo: &str) -> Result<Vec<PullRequest>> {
-    Ok(open_for_review(host.open_pulls(repo)?))
+    Ok(newest_first(host.open_pulls(repo)?))
 }
 
 #[cfg(test)]
@@ -26,6 +25,7 @@ mod tests {
             number,
             title: format!("change {number}"),
             author: "ann".into(),
+            author_is_bot: false,
             draft,
             head_sha: format!("sha{number}"),
             base_ref: "main".into(),
@@ -37,8 +37,8 @@ mod tests {
     }
 
     #[test]
-    fn drafts_are_left_out_and_the_newest_comes_first() {
-        let got: Vec<u64> = open_for_review(vec![pull(1, 1, false), pull(2, 5, true), pull(3, 3, false), pull(4, 3, false)]).iter().map(|p| p.number).collect();
-        assert_eq!(got, [4, 3, 1]);
+    fn the_newest_comes_first_and_drafts_stay_marked() {
+        let got: Vec<(u64, bool)> = newest_first(vec![pull(1, 1, false), pull(2, 5, true), pull(3, 3, false), pull(4, 3, false)]).iter().map(|p| (p.number, p.draft)).collect();
+        assert_eq!(got, [(2, true), (4, false), (3, false), (1, false)]);
     }
 }

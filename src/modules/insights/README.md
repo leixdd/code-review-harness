@@ -23,9 +23,9 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 
 **Events.** A mark set or taken back is published as `insights.feedback` `{review_id, finding_id, mark}` (`mark` null when taken back), right after it is written. Reactions whose counts changed: `insights.reactions` `{review_id, findings}`. A reviewed pull request's state changed: `insights.outcomes` `{repository, pull_number, state}`. A follow-up that changes outcomes is announced by its own `review.finished`.
 
-## Findings held back (decision 0035)
+## Findings held back (decisions 0034 and 0035)
 
-A finding held back because the team dismissed the same kind before was never posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, useful, wrong}` counts them and the marks on them apart. A `useful` one there means a learning hid a real problem.
+A finding held back (below the repository's minimum severity, or the same kind as one its team dismissed) was not posted. It counts in `findings` and `verdicts`, but not in `feedback`, `reactions` or `outcomes`, so it moves no false-alarm figure; `held_back` `{findings, dismissed, below_severity}` counts them apart, each under one reason with the marks on them (`{findings, useful, wrong}`). A `useful` one there means a real problem was hidden. One a person posted by hand counts like any other.
 
 ## What happened afterwards (decision 0033)
 
@@ -34,7 +34,7 @@ A finding held back because the team dismissed the same kind before was never po
 - `addressed`: a later follow-up found its lines changed and did not find it again. Always worded "its lines were changed afterwards", never "fixed".
 - `still_there`: later follow-ups found it again or its lines unchanged, and the pull request was open when last read.
 - `left_as_is`: merged or closed at the head the last review covered, the finding still there.
-- `unknown`: no later review, a whole review after a force-push that did not find it, a fresh whole review after it, a rejected finding a later follow-up did not follow, closed after commits no review covered, or the state not read.
+- `unknown`: no later review, a whole review after a force-push that did not find it, a fresh whole review after it, a rejected finding a later follow-up did not follow, a finding held back from posting (its author was not shown it; in a list of findings only, the counts leave it out), closed after commits no review covered, or the state not read.
 
 Worked out each time it is asked (decided by the implementer): a later follow-up changes an earlier answer with nothing stored to correct. Every endpoint works it out from the pull request's whole history (one read for all the pull requests in view), so a finding reads the same in a list as on its own. A finding a follow-up found again has the first one's outcome (`first`) and is counted once.
 

@@ -196,6 +196,8 @@ async fn main() -> Result<()> {
         guidelines: None,
         // The learnings module's store, likewise.
         learnings: None,
+        // Set per review from its repository, when it starts.
+        rules: None,
     };
     // The jobs as the environment and the defaults set them. Each review
     // resolves them again with the Settings page's stored "Models per job",

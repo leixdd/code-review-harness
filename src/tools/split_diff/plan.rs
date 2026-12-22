@@ -1,5 +1,6 @@
 // Why a file is not sent for review, by its path alone: one rule with the
 // context beyond the diff (`shared::sources`).
+use crate::shared::globs::Globs;
 use crate::shared::sources::skip_reason;
 use crate::shared::types::{DiffFile, DiffLine, FileStatus, Hunk, Skipped};
 
@@ -49,8 +50,9 @@ fn cut(hunk: Hunk, budget: usize) -> Vec<Hunk> {
 /// Groups the files into batches of at most `budget` characters. A file
 /// over the budget is split by hunk into parts, and a hunk over it by
 /// lines; only a single line over it is skipped, with the reason. Order is
-/// kept.
-pub fn plan(files: Vec<DiffFile>, budget: usize) -> Plan {
+/// kept. A file whose path `ignore` matches (the repository's rule) is
+/// skipped by design, with the pattern named.
+pub fn plan(files: Vec<DiffFile>, budget: usize, ignore: &Globs) -> Plan {
     let budget = budget.max(2_000);
     let mut out = Plan::default();
     let mut current: Vec<DiffFile> = Vec::new();
@@ -66,7 +68,9 @@ pub fn plan(files: Vec<DiffFile>, budget: usize) -> Plan {
     };
     for file in files {
         let skip = |reason: &str| Skipped { file: file.path.clone(), reason: reason.to_string(), by_design: true };
-        if file.binary {
+        if let Some(pattern) = ignore.first_match(&file.path) {
+            out.skipped.push(skip(&format!("ignored by this repository's review rules ({pattern})")));
+        } else if file.binary {
             out.skipped.push(skip("a binary file"));
         } else if file.status == FileStatus::Deleted {
             out.skipped.push(skip("deleted: nothing new to review"));
@@ -136,7 +140,7 @@ mod tests {
         files.push(DiffFile { binary: true, ..file("logo.png", 0, 0) });
         files.push(DiffFile { status: FileStatus::Deleted, ..file("old.rs", 1, 2) });
         files.push(file("moved.rs", 0, 0));
-        let plan = plan(files, DEFAULT_BATCH_CHARS);
+        let plan = plan(files, DEFAULT_BATCH_CHARS, &Globs::none());
         let sent: Vec<&str> = plan.batches.iter().flatten().map(|f| f.path.as_str()).collect();
         assert_eq!(sent, ["src/a.rs", ".env.example"]);
         assert_eq!(plan.skipped.len(), 11);
@@ -146,7 +150,7 @@ mod tests {
     #[test]
     fn batches_stay_under_the_budget_and_a_large_file_is_split_by_hunk() {
         // Each hunk is 10 lines of 100 characters: about 1,000.
-        let plan = plan(vec![file("a.rs", 1, 10), file("b.rs", 1, 10), file("big.rs", 5, 10), file("huge.rs", 1, 40)], 2_500);
+        let plan = plan(vec![file("a.rs", 1, 10), file("b.rs", 1, 10), file("big.rs", 5, 10), file("huge.rs", 1, 40)], 2_500, &Globs::none());
         for batch in &plan.batches {
             assert!(batch.iter().map(DiffFile::chars).sum::<usize>() <= 2_500);
         }
@@ -170,10 +174,23 @@ mod tests {
     fn only_a_single_line_too_long_for_a_request_is_skipped() {
         let mut f = file("min.rs", 1, 3);
         f.hunks[0].lines[1].text = "x".repeat(5_000);
-        let plan = plan(vec![f], 2_500);
+        let plan = plan(vec![f], 2_500, &Globs::none());
         assert_eq!(plan.skipped.len(), 1);
         assert!(plan.skipped[0].reason.contains("line 2 is too long") && !plan.skipped[0].by_design, "{:?}", plan.skipped);
         let kept: Vec<u32> = plan.batches.iter().flatten().flat_map(|f| &f.hunks).flat_map(|h| h.lines.iter().filter_map(|l| l.new)).collect();
         assert_eq!(kept, [1, 3]);
+    }
+
+    #[test]
+    fn a_file_a_rule_ignores_is_listed_as_skipped_by_design_with_its_pattern() {
+        let ignore = Globs::checked(&["generated/**".into(), "*.gen.ts".into()], crate::shared::globs::Kind::Path, "path to ignore").unwrap();
+        let plan = plan(vec![file("src/a.rs", 1, 3), file("generated/x/b.rs", 1, 3), file("src/c.gen.ts", 1, 3)], DEFAULT_BATCH_CHARS, &ignore);
+        let sent: Vec<&str> = plan.batches.iter().flatten().map(|f| f.path.as_str()).collect();
+        assert_eq!(sent, ["src/a.rs"]);
+        let skipped: Vec<(&str, &str, bool)> = plan.skipped.iter().map(|s| (s.file.as_str(), s.reason.as_str(), s.by_design)).collect();
+        assert_eq!(skipped, [
+            ("generated/x/b.rs", "ignored by this repository's review rules (generated/**)", true),
+            ("src/c.gen.ts", "ignored by this repository's review rules (*.gen.ts)", true),
+        ]);
     }
 }

@@ -13,10 +13,6 @@ pub const MAX_TITLE: usize = 300;
 pub const MAX_COMMENT: usize = 4_000;
 const MAX_FILE: usize = 1_000;
 
-/// The tool whose findings can be turned down: the reviewer. What the
-/// secret and dependency scans find is never held back.
-const REVIEWER: &str = "review-changes";
-
 /// What `POST /api/learnings` takes: a finding of a review (`review_id`,
 /// `finding_id`; its text is read on the server), or one typed by hand
 /// (`repository`, `title`, and optionally `comment`, `owasp`, `cwe`).
@@ -145,7 +141,7 @@ fn clipped(text: &str, max: usize) -> String {
 
 /// Why a finding cannot be turned down, if it cannot.
 pub fn refused(f: &Finding) -> Option<&'static str> {
-    (f.source != REVIEWER).then_some("A secret or a known vulnerability is never held back, so it cannot be dismissed for the repository. Fix it, or leave it out when posting.")
+    f.always_posted().then_some("A secret or a known vulnerability is never held back, so it cannot be dismissed for the repository. Fix it, or leave it out when posting.")
 }
 
 /// A finding turned down. Its text is the review's, never the request's.
@@ -209,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_findings_tags_are_stored_as_the_table_takes_them() {
-        let f = |owasp: &str| Finding { id: "f-1".into(), file: "a.ts".into(), line: 1, severity: crate::shared::types::Severity::Major, title: "T".into(), comment: "c".into(), suggestion: None, source: REVIEWER.into(), check: None, owasp: Some(owasp.into()), cwe: Some("CWE-89".into()) };
+        let f = |owasp: &str| Finding { id: "f-1".into(), file: "a.ts".into(), line: 1, severity: crate::shared::types::Severity::Major, title: "T".into(), comment: "c".into(), suggestion: None, source: "review-changes".into(), check: None, owasp: Some(owasp.into()), cwe: Some("CWE-89".into()) };
         let new = |owasp: &str| from_finding(Uuid::nil(), Found { repository: Some("a/b".into()), finding: None }, f(owasp), &NewLearning::default()).unwrap();
         // The edition is added, or the tag is left out: never a value the table refuses.
         assert_eq!((new("A05").owasp.as_deref(), new("A05:2025").owasp.as_deref(), new("A05:2017").owasp), (Some("A05:2025"), Some("A05:2025"), None));

@@ -42,9 +42,11 @@ Put the checkouts it may review in `data/repos/` (`REVIEWER_REPOS_DIR`). The ser
 
 1. Give the server a GitHub token: on its machine, `gh auth login` is enough (the server asks `gh auth token` at startup); or set `REVIEWER_GITHUB_TOKEN` (or `GITHUB_TOKEN`, `GH_TOKEN`). The token needs read access to the repository's contents and pull requests, and write access to pull requests to post. The startup log says where the token came from, never the token.
 2. On the **Repositories** page (or `POST /api/repositories`), connect `owner/name` or its GitHub address.
-3. The repository's page lists its open pull requests (drafts left out) with a **Review** button, and has two switches:
+3. The repository's page lists its open pull requests with a **Review** button, and has these switches:
    - **Review new pull requests automatically:** every `REVIEWER_POLL_SECS` (60) the server looks for pull requests opened since the switch was turned on and reviews each once. New commits to a reviewed pull request are not reviewed again by themselves: press Review.
    - **Post reviews to the pull request automatically** (on by default): each review, asked for or automatic, is posted when it finishes. Off: a finished review waits, and **Post to pull request** opens a preview of the summary and each line comment, to edit or leave out, before posting.
+
+   Its **Review rules** (all optional) say which base branches are reviewed automatically, whether drafts and bots are, which paths no review sends to the model, and the least severe finding to post. What a rule leaves out is always said: a skipped pull request in the list, an ignored file under "Not reviewed", the findings held back in the summary's count and in the review. Secrets and known vulnerabilities are reported and posted whatever the rules, and a review you start yourself always runs.
 4. A posted review is one GitHub review that only comments: a summary (how the review ended, what was not reviewed, the likely false positives) and one comment on the line of each finding, at most 30. Mentions and HTML in the model's or repository's text are neutralised. A review is posted at most once.
 
 Automatic review polls instead of taking webhooks, so the server needs no public address; it is for one server process per database.
@@ -156,7 +158,7 @@ Each is one folder in `src/tools/` with its own README. They never import each o
 | [`check_finding`](src/tools/check_finding/README.md) | Take a second look at one finding and label it. | yes |
 | [`estimate`](src/tools/estimate/README.md) | Say what a review will cost before it runs. | no |
 | [`report`](src/tools/report/README.md) | Write the review up as Markdown. | no |
-| [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open, non-draft pull requests, newest first. | no |
+| [`list_pull_requests`](src/tools/list_pull_requests/README.md) | List a repository's open pull requests, newest first, drafts marked. | no |
 | [`fetch_pull_request`](src/tools/fetch_pull_request/README.md) | Fetch a pull request's diff, and the repository's guidelines at its base. | no |
 | [`post_review`](src/tools/post_review/README.md) | Draft a review as one pull request review and post it; it only comments. | no |
 | [`match_learnings`](src/tools/match_learnings/README.md) | Say which findings are the same kind as one the repository's team dismissed. | yes, the decision model |

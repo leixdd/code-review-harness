@@ -1,14 +1,13 @@
 //! The code reviewer's queries: the `reviews` and `repositories` tables,
 //! which it owns.
 
-use super::model::{CheckedJobs, Progress, QueuedPull, StoredRequest};
+use super::model::{CheckedJobs, CheckedRules, Progress, QueuedPull, RepositorySettings, StoredRequest};
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
-use crate::shared::learnings::LearningsApplied;
-use crate::shared::types::{CalibrationPoint, PointLabel, Review};
+use crate::shared::types::{CalibrationPoint, HeldFinding, PointLabel, Review, ReviewRules, Severity};
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -59,11 +58,42 @@ pub struct RepositoryRow {
     /// Review the new commits of a pull request reviewed here (with
     /// automatic review on).
     pub review_new_commits: bool,
+    /// Its review rules (decision 0034).
+    #[sqlx(flatten)]
+    pub rules: StoredRules,
+}
+
+/// A repository's review rules as its row holds them. A severity this
+/// build does not know is an error, never "post everything".
+#[derive(Debug, Clone, Default)]
+pub struct StoredRules(pub ReviewRules);
+
+impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
+    fn from_row(row: &sqlx::postgres::PgRow) -> sqlx::Result<StoredRules> {
+        use sqlx::Row;
+        let min_severity = match row.try_get::<Option<String>, _>("min_severity")? {
+            None => None,
+            Some(s) => Some(
+                Severity::ALL
+                    .into_iter()
+                    .find(|x| x.name() == s)
+                    .ok_or_else(|| sqlx::Error::ColumnDecode { index: "min_severity".into(), source: format!("unknown severity {s:?}").into() })?,
+            ),
+        };
+        Ok(StoredRules(ReviewRules {
+            base_branches: row.try_get("base_branches")?,
+            skip_drafts: row.try_get("skip_drafts")?,
+            skip_bots: row.try_get("skip_bots")?,
+            ignore_paths: row.try_get("ignore_paths")?,
+            min_severity,
+        }))
+    }
 }
 
 macro_rules! repository {
     () => {
         "SELECT r.id, r.full_name, r.auto_review, r.auto_since, r.auto_post, r.last_polled_at, r.last_error, r.created_at, r.review_new_commits,
+                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity,
                 (SELECT count(*) FROM reviews v WHERE v.repository_id = r.id) AS reviews
          FROM repositories r "
     };
@@ -199,8 +229,59 @@ pub async fn pull_history(pool: &PgPool, repository_id: Uuid) -> sqlx::Result<Ve
     .await
 }
 
-pub async fn set_review_new_commits(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+async fn set_review_new_commits(pool: impl PgExecutor<'_>, id: Uuid, on: bool) -> sqlx::Result<()> {
     sqlx::query("UPDATE repositories SET review_new_commits = $2 WHERE id = $1").bind(id).bind(on).execute(pool).await.map(|_| ())
+}
+
+/// Writes the settings given, and the rules as checked from them, all or
+/// none: one transaction.
+pub async fn update_settings(pool: &PgPool, id: Uuid, s: &RepositorySettings, rules: Option<&CheckedRules>) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    if let Some(on) = s.auto_review {
+        set_auto_review(&mut *tx, id, on).await?;
+    }
+    if let Some(on) = s.auto_post {
+        set_auto_post(&mut *tx, id, on).await?;
+    }
+    if let Some(on) = s.review_new_commits {
+        set_review_new_commits(&mut *tx, id, on).await?;
+    }
+    if let Some(rules) = rules {
+        set_rules(&mut *tx, id, rules).await?;
+    }
+    tx.commit().await
+}
+
+/// Changes the rules given (`None` keeps a value) in one statement.
+async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE repositories SET base_branches = COALESCE($2, base_branches), skip_drafts = COALESCE($3, skip_drafts), skip_bots = COALESCE($4, skip_bots),
+                ignore_paths = COALESCE($5, ignore_paths), min_severity = CASE WHEN $6 THEN $7 ELSE min_severity END
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&c.base_branches)
+    .bind(c.skip_drafts)
+    .bind(c.skip_bots)
+    .bind(&c.ignore_paths)
+    .bind(c.min_severity.is_some())
+    .bind(c.min_severity.flatten().map(Severity::name))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// The rules of a review's repository now, read when it starts; `None`
+/// when it is of no connected repository.
+pub async fn rules_of_review(pool: &PgPool, review_id: Uuid) -> sqlx::Result<Option<ReviewRules>> {
+    let row: Option<StoredRules> = sqlx::query_as(
+        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity
+         FROM repositories r JOIN reviews v ON v.repository_id = r.id WHERE v.id = $1",
+    )
+    .bind(review_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| r.0))
 }
 
 pub async fn get(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<ReviewRow>> {
@@ -344,17 +425,17 @@ pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, pro
 }
 
 /// A review posted after it finished. Only one not yet posted is changed;
-/// false when it had been. `learnings`: what the review records of them with
-/// the findings a person ticked marked, when any was; written with it.
-pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str, learnings: Option<&LearningsApplied>) -> sqlx::Result<bool> {
+/// false when it had been. `held_back`: the review's held-back findings
+/// with those the person ticked marked, when any was, written with it.
+pub async fn set_posted(pool: &PgPool, id: Uuid, url: &str, held_back: Option<&[HeldFinding]>) -> sqlx::Result<bool> {
     Ok(sqlx::query(
         "UPDATE reviews SET posted_at = now(), posted_url = $2, post_error = NULL,
-                result = CASE WHEN $3::jsonb IS NULL THEN result ELSE jsonb_set(result, '{learnings}', $3::jsonb) END
+                result = CASE WHEN $3::jsonb IS NULL THEN result ELSE jsonb_set(result, '{held_back}', $3::jsonb) END
          WHERE id = $1 AND posted_at IS NULL",
     )
         .bind(id)
         .bind(url)
-        .bind(learnings.map(Json))
+        .bind(held_back.map(Json))
         .execute(pool)
         .await?
         .rows_affected()
@@ -415,7 +496,7 @@ pub async fn auto_repositories(pool: &PgPool) -> sqlx::Result<Vec<RepositoryRow>
 /// Switching automatic review on starts it from now (pull requests opened
 /// before are left alone); switching it on again keeps its start; off
 /// clears it.
-pub async fn set_auto_review(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+async fn set_auto_review(pool: impl PgExecutor<'_>, id: Uuid, on: bool) -> sqlx::Result<()> {
     sqlx::query("UPDATE repositories SET auto_since = CASE WHEN $2 THEN COALESCE(CASE WHEN auto_review THEN auto_since END, now()) END, auto_review = $2 WHERE id = $1")
         .bind(id)
         .bind(on)
@@ -424,7 +505,7 @@ pub async fn set_auto_review(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<
         .map(|_| ())
 }
 
-pub async fn set_auto_post(pool: &PgPool, id: Uuid, on: bool) -> sqlx::Result<()> {
+async fn set_auto_post(pool: impl PgExecutor<'_>, id: Uuid, on: bool) -> sqlx::Result<()> {
     sqlx::query("UPDATE repositories SET auto_post = $2 WHERE id = $1").bind(id).bind(on).execute(pool).await.map(|_| ())
 }
 
@@ -640,6 +721,7 @@ mod tests {
             number: number as u64,
             title: "t".into(),
             author: "ann".into(),
+            author_is_bot: false,
             draft: false,
             head_sha: head.into(),
             base_ref: "main".into(),
@@ -648,7 +730,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let repository = RepositoryRow { id: repository_id, full_name: "test/db".into(), auto_review: true, auto_since: None, auto_post: false, last_polled_at: None, last_error: None, created_at: Utc::now(), reviews: 0, review_new_commits: true };
+        let repository = RepositoryRow { id: repository_id, full_name: "test/db".into(), auto_review: true, auto_since: None, auto_post: false, last_polled_at: None, last_error: None, created_at: Utc::now(), reviews: 0, review_new_commits: true, rules: Default::default() };
         let q = super::super::model::queue_pull(&repository, &pull, super::super::model::Trigger::Manual, None, true);
         if follow {
             q.following()
@@ -751,6 +833,54 @@ mod tests {
             let one = history.iter().find(|h| h.pr_number == 1).unwrap();
             assert_eq!((one.in_flight, one.done_id, one.done_head.as_deref()), (true, Some(second.id), Some(b.as_str())));
             sqlx::query("DELETE FROM repositories WHERE id = $1").bind(repo).execute(&pool).await.unwrap();
+        });
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one: a repository connected has the rules of before the rules; a
+    /// change writes only what is given; a review reads its repository's;
+    /// a held-back finding posted by hand is written with the post.
+    #[test]
+    fn the_rules_are_kept_per_repository_and_read_for_its_reviews() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            let id = Uuid::new_v4();
+            let row = insert_repository(&pool, id, &format!("test/{id}")).await.unwrap().unwrap();
+            assert_eq!(row.rules.0, ReviewRules::default());
+            let Queued::Inserted(review) = insert_pull(&pool, Uuid::new_v4(), &queued(id, 1, &sha('a'), false)).await.unwrap() else { panic!("not queued") };
+            assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(ReviewRules::default()));
+            set_rules(&pool, id, &CheckedRules { base_branches: Some(vec!["main".into(), "release/*".into()]), min_severity: Some(Some(Severity::Major)), ..CheckedRules::default() }).await.unwrap();
+            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), ..CheckedRules::default() }).await.unwrap();
+            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major) };
+            assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(want.clone()));
+            assert_eq!(repositories(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap().rules.0, want);
+            set_rules(&pool, id, &CheckedRules { min_severity: Some(None), base_branches: Some(vec![]), ..CheckedRules::default() }).await.unwrap();
+            assert_eq!(get_repository(&pool, id).await.unwrap().unwrap().rules.0, ReviewRules { min_severity: None, base_branches: vec![], ..want });
+            // All or none: rules the database refuses take the other settings back too.
+            let before = get_repository(&pool, id).await.unwrap().unwrap();
+            let settings = RepositorySettings { auto_review: Some(!before.auto_review), auto_post: Some(!before.auto_post), review_new_commits: Some(!before.review_new_commits), ..Default::default() };
+            let refused = CheckedRules { base_branches: Some(vec!["x".into(); 101]), ..CheckedRules::default() };
+            assert!(update_settings(&pool, id, &settings, Some(&refused)).await.is_err());
+            let flags = |r: &RepositoryRow| (r.auto_review, r.auto_post, r.review_new_commits);
+            assert_eq!(flags(&get_repository(&pool, id).await.unwrap().unwrap()), flags(&before));
+            update_settings(&pool, id, &settings, Some(&CheckedRules { skip_drafts: Some(false), ..CheckedRules::default() })).await.unwrap();
+            let after = get_repository(&pool, id).await.unwrap().unwrap();
+            assert_eq!((flags(&after), after.rules.0.skip_drafts), ((!before.auto_review, !before.auto_post, !before.review_new_commits), false));
+            // The database refuses a severity there is not.
+            assert!(sqlx::query("UPDATE repositories SET min_severity = 'blocker' WHERE id = $1").bind(id).execute(&pool).await.is_err());
+            finish_at(&pool, review.id, &sha('a')).await;
+            let held = [HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::BelowSeverity { minimum: Severity::Critical }, posted_by_hand: true }];
+            assert!(set_posted(&pool, review.id, "https://x/1", Some(&held)).await.unwrap());
+            assert!(!set_posted(&pool, review.id, "https://x/2", None).await.unwrap());
+            assert_eq!(get(&pool, review.id).await.unwrap().unwrap().result.unwrap().0.held_back, held);
+            // Of no connected repository: no rules.
+            sqlx::query("DELETE FROM repositories WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+            assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), None);
         });
     }
 }
