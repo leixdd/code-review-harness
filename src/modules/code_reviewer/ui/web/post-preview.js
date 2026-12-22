@@ -1,6 +1,6 @@
 // Preview and edit before posting: the summary and each line comment the
-// reviewer drafted, as text fields; a comment can be left out, and one a
-// rule of the repository holds back is offered unticked. Posting
+// reviewer drafted, as text fields; a comment can be left out, and one held
+// back is offered unticked. Posting
 // sends the text as written (the person's own words); the server takes
 // each comment's file and line from the stored review, never from here.
 
@@ -45,7 +45,7 @@ export function postPanel(id, done, cancel) {
       });
       return { c, text, out, card };
     });
-    // Held back by a rule: posted only when ticked here.
+    // Held back: posted only when ticked here.
     const held = (draft.held_back || []).map((c, i) => {
       const textId = `post-${id}-held-${i}`;
       const text = h("textarea", { id: textId, rows: "6", spellcheck: "true", value: c.body, disabled: true });
@@ -67,7 +67,7 @@ export function postPanel(id, done, cancel) {
       const ticked = held.filter((r) => r.add.checked).length;
       if (ticked || (held.length && !rows.length)) {
         const n = rows.filter((r) => !r.out.checked).length + ticked;
-        count.textContent = n ? `${n} comment${n === 1 ? "" : "s"} will be posted on lines, ${ticked} of them held back by the rules.` : "No comments on lines: only the summary will be posted.";
+        count.textContent = n ? `${n} comment${n === 1 ? "" : "s"} will be posted on lines, ${ticked} of them held back until now.` : "No comments on lines: only the summary will be posted.";
         return;
       }
       const n = rows.filter((r) => !r.out.checked).length;
@@ -103,7 +103,7 @@ export function postPanel(id, done, cancel) {
         : null,
       rows.length ? h("h3", {}, "Comments on lines") : null,
       rows.map((r) => r.card),
-      held.length ? h("h3", {}, `Held back by this repository's rules (${held.length})`) : null,
+      held.length ? h("h3", {}, `Held back (${held.length})`) : null,
       held.length ? h("p", { class: "muted" }, "Not posted unless you tick them. When you post, the summary's sentence \"Held back, not posted here\" is corrected to count only those left out, also if you changed its number.") : null,
       held.map((r) => r.card),
       count,

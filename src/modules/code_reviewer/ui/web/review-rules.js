@@ -177,7 +177,7 @@ export function rulesCard(id, first, saved) {
       h("legend", { class: "rules-legend" }, "Merge check"),
       h("div", { class: "rules-severity" }, field("rules-check", "Set a status on the reviewed commit", check_at)),
       stricter,
-      h("p", { class: "help", id: "rules-check-help" }, "A commit status named \"reviewer\" that GitHub's branch protection can require. It fails on a finding at that severity, also one held back from posting or still open from earlier commits, and is an error when a review failed or was incomplete. The token needs to write commit statuses. A commit nobody reviews (a skipped draft or bot, another base branch, automatic review off or paused) gets no status, so a required check keeps waiting there until you press Review.")),
+      h("p", { class: "help", id: "rules-check-help" }, "A commit status named \"reviewer\" that GitHub's branch protection can require. It fails on a finding at that severity, also one held back for its severity or still open from earlier commits, but not one of a kind dismissed here (critical ones, secrets and known vulnerabilities always count), and is an error when a review failed or was incomplete. The token needs to write commit statuses. A commit nobody reviews (a skipped draft or bot, another base branch, automatic review off or paused) gets no status, so a required check keeps waiting there until you press Review.")),
     elsewhere,
     cost,
     error,

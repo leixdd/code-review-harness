@@ -22,6 +22,8 @@ shared/git 1           # running git as a program
 shared/github 1        # a git host's pull requests: the GitHost trait and GitHub's REST API
 shared/vulns 1         # known vulnerabilities: the VulnSource trait, OSV.dev and CISA KEV
 shared/sources 1       # a repository's files: SourceFiles, a checkout, a host's tree, a folder
+shared/words 1         # comparing short texts by their words
+shared/learnings 1     # what a team turned down: Learning, its scope, the Store a run reads
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
 shared/globs 1         # name patterns for branches and paths: Globs
 shared/merge_check 1   # what a commit status says of a review: which findings count, the state, the words
@@ -45,6 +47,7 @@ tools/calibrate_checks 2 # the decision model's lines calibrated on labelled fin
 tools/index_repository 2  # a repository's names and definitions, by line rules
 tools/read_context 2     # the unchanged code a batch needs: enclosing definitions, names used
 tools/match_findings 2   # the same finding across two reviews of a pull request
+tools/match_learnings 2  # findings compared with what the team dismissed
 
 # Tool-to-tool imports allowed: none. The pipeline puts the tools together.
 
@@ -82,6 +85,7 @@ modules/code_reviewer 5  # reviews: the queue, the workers, the API, the page
 modules/insights 5       # how the reviewer is doing: records added up, feedback, metrics
 modules/costs 5          # what reviews cost, the monthly budget, the auto-review pause
 modules/guidelines 5     # the review guidelines kept on the server: overrides, a repository's own, a preview
+modules/learnings 5      # what each repository's team dismissed, applied to its next reviews
 
 # Module-to-module imports allowed: none.
 

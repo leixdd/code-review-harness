@@ -29,11 +29,11 @@ Conservative: when unsure, a finding is **new**. A repeat costs a duplicate comm
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `matching.rs` | `match_findings`, `similarity`, `Changes`, `Matched`, `Moved`, the constants, and the tests (moved lines, a rename, a deleted file, near-duplicates, true differents, a shared CWE, a secret against a model finding, changed lines found again or not, a rewritten history). |
+| `matching.rs` | `match_findings` (with `shared::words::similarity`), `Changes`, `Matched`, `Moved`, the constants, and the tests (moved lines, a rename, a deleted file, near-duplicates, true differents, a shared CWE, a secret against a model finding, changed lines found again or not, a rewritten history). |
 
 ## Limits
 
-- It compares what it is given: the caller leaves out earlier findings the author was never shown (rejected ones, and those the repository's rules held back from posting, decision 0034), so such a finding found again is new.
+- It compares what it is given: the caller leaves out earlier findings the author was never shown (rejected ones, and those held back from posting, decisions 0034 and 0035), so such a finding found again is new.
 - Line rules only: a finding about a block that moved far (a function moved to another place in the file, or to another file without a rename) is new.
 - Titles in other languages than English are compared by their words all the same, without the stop list.
 - Two different problems on the same line with alike titles are taken as one.

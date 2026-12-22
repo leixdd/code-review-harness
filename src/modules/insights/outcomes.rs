@@ -15,7 +15,7 @@
 //!   review here covered the head it was closed at and still had it (found
 //!   again, its lines left as they were, or reported by that review itself).
 //! - `unknown`: anything else, a finding held back from posting included
-//!   (decision 0034). Never a guess.
+//!   (decisions 0034 and 0035). Never a guess.
 
 use crate::pipeline::record::{EarlierRef, ReviewRecord};
 use crate::shared::types::PullStatus;
@@ -203,9 +203,9 @@ pub fn outcomes(records: &[ReviewRecord], states: &HashMap<PullKey, PullState>) 
                     None => (i, EarlierRef { review_id: r.id.to_string(), finding_id: f.id.clone() }, f.verdict.as_deref() != Some("rejected"), f.held_back),
                 };
                 // Held back from posting: its author was never shown it, so what
-                // became of its lines is no answer to it (decision 0034).
+                // became of its lines is no answer to it (decisions 0034 and 0035).
                 let (outcome, why, told_by) = if held_back {
-                    unknown("The repository's review rules held it back from posting, so its author was not shown it and later reviews did not follow it.", None)
+                    unknown("It was held back from posting, so its author was not shown it and later reviews did not follow it.", None)
                 } else {
                     follow(&list, start, &first, tracked, state)
                 };
@@ -252,7 +252,7 @@ mod tests {
     }
 
     fn f(id: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false, posted_by_hand: false }
+        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None }
     }
 
     fn r(n: u128, m: i64, head: &str, findings: Vec<FindingRecord>, follow_up: Option<FollowUpRecord>) -> ReviewRecord {
@@ -384,7 +384,7 @@ mod tests {
         let first = r(1, 0, "h1", vec![held, f("f-2", Some("confirmed"))], None);
         let o = outcomes(std::slice::from_ref(&first), &state("merged", "h1"));
         assert_eq!((of(&o, 1, "f-1"), of(&o, 1, "f-2")), (Outcome::Unknown, Outcome::LeftAsIs));
-        assert!(o[&(Uuid::from_u128(1), "f-1".to_string())].why.contains("held it back from posting"));
+        assert!(o[&(Uuid::from_u128(1), "f-1".to_string())].why.contains("held back from posting"));
     }
 
     #[test]

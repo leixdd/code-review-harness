@@ -194,6 +194,8 @@ async fn main() -> Result<()> {
         jobs: JobSettings { globals, env: job_env, saved: BTreeMap::new(), keys, resolved: Vec::new() },
         // The guidelines module's store, put in by the shell when it is on.
         guidelines: None,
+        // The learnings module's store, likewise.
+        learnings: None,
         // Set per review from its repository, when it starts.
         rules: None,
     };

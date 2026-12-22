@@ -390,15 +390,10 @@ pub async fn json(pool: &PgPool, row: &db::ReviewRow) -> sqlx::Result<Option<ser
     };
     let later = later_review(pool, row).await?;
     // The earlier findings that still count, which this review's own list
-    // does not show.
-    let earlier: Vec<serde_json::Value> = match (&row.result, c.line()) {
-        (Some(r), Some(line)) => merge_check::counted(&r.0, line)
-            .earlier
-            .iter()
-            .map(|(review, f)| json!({ "review_id": review, "severity": f.severity, "file": f.file, "line": f.line, "title": f.title }))
-            .collect(),
-        _ => Vec::new(),
-    };
+    // does not show, and how many dismissed ones do not.
+    let counted = row.result.as_ref().zip(c.line()).map(|(r, line)| merge_check::counted(&r.0, line)).unwrap_or_default();
+    let earlier: Vec<serde_json::Value> =
+        counted.earlier.iter().map(|(review, f)| json!({ "review_id": review, "severity": f.severity, "file": f.file, "line": f.line, "title": f.title })).collect();
     Ok(Some(json!({
         "state": c.state,
         "description": c.description,
@@ -412,6 +407,7 @@ pub async fn json(pool: &PgPool, row: &db::ReviewRow) -> sqlx::Result<Option<ser
         "can_pass": ended && !later && matches!(c.state(), CheckState::Failure | CheckState::Error),
         "later_review": later,
         "earlier": earlier,
+        "dismissed": counted.dismissed,
     })))
 }
 
@@ -577,7 +573,7 @@ mod tests {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"))).execute(&pool).await.unwrap();
         sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect()).run(&pool).await.unwrap();
         let nowhere = "http://127.0.0.1:9";
-        let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, rules: None, jobs: Default::default() };
+        let config = Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: nowhere.into(), api_key: String::new(), model: "test".into(), input_price: 0.0, output_price: 0.0, prompts_dir: "/nonexistent".into(), batch_chars: 24_000, github_api_url: serve(hub).await, github_token: Some("t".into()), classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: nowhere.into(), kev_url: nowhere.into(), vuln_sources_unreadable: None, check_lines: None, context: ContextSetting::default(), guidelines: None, learnings: None, rules: None, jobs: Default::default() };
         let dir = std::env::temp_dir();
         Arc::new(ReviewerState { pool, config, repos_dir: dir.clone(), diffs_dir: dir.clone(), queued: tokio::sync::Notify::new(), github_source: None, posting: Default::default(), events: crate::server::events::Events::new(), eval_dir: dir, calibrating: Arc::default(), auto_gate: None, auto_paused: Mutex::new(None), check_locks: Default::default() })
     }

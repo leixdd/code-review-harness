@@ -474,8 +474,9 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         let state = work_state;
         let mut row = find(&state, &work_id).await?;
         let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
-        let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
+        let mut draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
         let ticked = model::mark_ticked(&review, &draft);
+        model::with_check_line(&review, &mut draft, ticked.as_deref());
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
         let attempt = match sent {

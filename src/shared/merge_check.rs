@@ -4,7 +4,7 @@
 //! when and on which commit is the code reviewer's. Never a finding's text,
 //! a path or anything else a model or a repository wrote.
 
-use super::types::{EarlierFinding, Finding, Review, Severity, Status, DEPENDENCY_SOURCE, SECRET_SOURCE};
+use super::types::{EarlierFinding, Finding, Review, Severity, Status};
 use serde::{Deserialize, Serialize};
 
 /// The status's name on GitHub, the one a branch protection rule requires.
@@ -82,6 +82,9 @@ pub struct Counted<'a> {
     /// Earlier findings at or above the line that no longer count: the new
     /// commits changed their lines and they were not found again.
     pub no_longer: usize,
+    /// This review's findings at or above the line that do not count: the
+    /// same kind as one the team dismissed (decision 0035).
+    pub dismissed: usize,
 }
 
 impl Counted<'_> {
@@ -97,8 +100,12 @@ impl Counted<'_> {
 pub fn counted(review: &Review, line: Severity) -> Counted<'_> {
     // The most serious severity is the smallest.
     let at = |f: &Finding| f.severity <= line;
-    let always = |f: &Finding| f.source == SECRET_SOURCE || f.source == DEPENDENCY_SOURCE;
-    let here: Vec<&Finding> = review.findings.iter().filter(|f| at(f) && (always(f) || (!f.rejected() && review.held(&f.id).is_none_or(|h| h.counts_for_check())))).collect();
+    // No rule and no dismissal takes these out, whatever is stored: a
+    // secret, a known vulnerability, and a critical finding.
+    let always = |f: &Finding| f.always_posted() || (f.severity == Severity::Critical && !f.rejected());
+    let turned_down = |f: &Finding| !always(f) && !f.rejected() && review.held(&f.id).is_some_and(|h| !h.counts_for_check());
+    let here: Vec<&Finding> = review.findings.iter().filter(|f| at(f) && (always(f) || !f.rejected()) && !turned_down(f)).collect();
+    let dismissed = review.findings.iter().filter(|f| at(f) && turned_down(f)).count();
     let mut unposted = here.iter().filter(|f| review.held(&f.id).is_some()).count();
     let mut earlier: Vec<(&str, &Finding)> = Vec::new();
     let mut no_longer = 0;
@@ -109,12 +116,16 @@ pub fn counted(review: &Review, line: Severity) -> Counted<'_> {
             if o.same_as.as_ref().is_some_and(|id| here.iter().any(|f| f.id == *id)) {
                 continue;
             }
+            // Never posted, and dismissed when it was found again.
+            if o.unposted && o.finding.severity != Severity::Critical && o.same_as.as_ref().is_some_and(|id| review.findings.iter().any(|f| f.id == *id && turned_down(f))) {
+                continue;
+            }
             earlier.push((&o.review_id, &o.finding));
             unposted += usize::from(o.unposted);
         }
         no_longer = u.lines_changed.iter().filter(|c| at(&c.finding)).count() + u.unposted_changed.iter().filter(|s| **s <= line).count();
     }
-    Counted { here, earlier, unposted, no_longer }
+    Counted { here, earlier, unposted, no_longer, dismissed }
 }
 
 fn findings(n: usize) -> String {
@@ -151,6 +162,10 @@ pub fn outcome(review: &Review, line: Severity, posted: bool) -> Outcome {
         1 => "; 1 earlier one no longer counts (its lines changed)".into(),
         n => format!("; {n} earlier ones no longer count (their lines changed)"),
     };
+    let turned_down = match c.dismissed {
+        0 => String::new(),
+        n => format!("; {n} dismissed {} not counted", if n == 1 { "finding" } else { "findings" }),
+    };
     let mut parts = Vec::new();
     if !c.earlier.is_empty() {
         parts.push(format!("{} from earlier commits", c.earlier.len()));
@@ -165,14 +180,14 @@ pub fn outcome(review: &Review, line: Severity, posted: bool) -> Outcome {
         return Outcome { state: CheckState::Error, description: fitted("The review is incomplete: part of the change was not reviewed".into(), &[so_far, not_posted]) };
     }
     if c.total() > 0 {
-        return Outcome { state: CheckState::Failure, description: fitted(format!("{} {at}", findings(c.total())), &[of_which, gone, not_posted]) };
+        return Outcome { state: CheckState::Failure, description: fitted(format!("{} {at}", findings(c.total())), &[of_which, turned_down, gone, not_posted]) };
     }
     if review.follow_up.as_ref().is_some_and(|u| u.earlier_incomplete) {
         return Outcome { state: CheckState::Error, description: fitted("Part of an earlier change was never reviewed: review the whole pull request again".into(), &[not_posted]) };
     }
     let first = if review.status == Status::NothingToReview { format!("Nothing in this change to review; no findings {at}") } else { format!("No findings {at}") };
     let dropped = if review.dropped > 0 { format!("; {} dropped (on no line of the diff)", review.dropped) } else { String::new() };
-    Outcome { state: CheckState::Success, description: fitted(first, &[gone, dropped]) }
+    Outcome { state: CheckState::Success, description: fitted(first, &[turned_down, gone, dropped]) }
 }
 
 /// The check while a review is queued or runs.
@@ -212,11 +227,10 @@ pub fn standing(states: &[CheckState]) -> Option<usize> {
 }
 
 /// The posted summary's lines on the check at `line`: what it says, and
-/// that findings nobody posted count.
+/// that findings held back for their severity count and dismissed ones do
+/// not.
 pub fn summary(review: &Review, line: Severity) -> String {
     let c = counted(review, line);
-    // Held-back findings are said without a number: a person may still
-    // tick some before posting.
     let o = outcome(review, line, true);
     let word = match o.state {
         CheckState::Success => "passes",
@@ -232,7 +246,11 @@ pub fn summary(review: &Review, line: Severity) -> String {
     };
     let mut out = format!("Merge check `{CONTEXT}` {word}: {what}.");
     if c.unposted > 0 {
-        out.push_str(" Findings held back from posting count too: this repository's check is stricter than what it posts, and the review itself lists them.");
+        out.push_str(" Findings held back for their severity count too: this repository's check is stricter than what it posts, and the review itself lists them.");
+    }
+    if c.dismissed > 0 {
+        let (is, kind) = if c.dismissed == 1 { ("is", "its kind was") } else { ("are", "their kinds were") };
+        out.push_str(&format!(" {} at or above {} {is} not counted: {kind} dismissed before in this repository.", findings(c.dismissed), line.name()));
     }
     if c.no_longer > 0 {
         let (n, their, count) = (c.no_longer, if c.no_longer == 1 { "its" } else { "their" }, if c.no_longer == 1 { "counts" } else { "count" });
@@ -244,7 +262,7 @@ pub fn summary(review: &Review, line: Severity) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::types::{HeldBack, HeldFinding};
+    use crate::shared::types::{HeldBack, HeldFinding, DEPENDENCY_SOURCE, SECRET_SOURCE};
     use serde_json::json;
 
     fn finding(id: &str, severity: &str, source: &str, verdict: Option<&str>) -> serde_json::Value {
@@ -313,7 +331,7 @@ mod tests {
         let mut r = review("complete", vec![finding("f-1", "minor", "review-changes", None)]);
         r.held_back = vec![HeldFinding { finding_id: "f-1".into(), reason: HeldBack::BelowSeverity { minimum: Severity::Major }, posted_by_hand: false }];
         assert_eq!(say(&r, Severity::Minor), (CheckState::Failure, "1 finding at or above minor (1 held back from posting)".into()));
-        assert!(summary(&r, Severity::Minor).contains("Findings held back from posting count too"), "{}", summary(&r, Severity::Minor));
+        assert!(summary(&r, Severity::Minor).contains("Findings held back for their severity count too"), "{}", summary(&r, Severity::Minor));
         assert!(!summary(&r, Severity::Major).contains("held back"));
         r.held_back[0].posted_by_hand = true;
         assert_eq!(say(&r, Severity::Minor).1, "1 finding at or above minor");
@@ -346,6 +364,37 @@ mod tests {
             r.follow_up = follow_up(json!({"already_reported": [{"finding_id": "f-1", "review_id": "r1", "earlier_id": "f-9"}], "still_open": [{"review_id": "r1", "finding": old("major"), "same_as": "f-1"}]}));
             assert_eq!((say(&r, Severity::Major).0, counted(&r, Severity::Major).total(), counted(&r, Severity::Minor).total()), (CheckState::Failure, 1, 1), "{again} {verdict}");
         }
+    }
+
+    #[test]
+    fn a_dismissed_finding_does_not_count_and_it_is_said_but_a_critical_one_a_secret_and_a_vulnerability_do() {
+        let dismissed = |id: &str| HeldFinding { finding_id: id.into(), reason: HeldBack::Dismissed { learning: "l-1".into() }, posted_by_hand: false };
+        let mut r = review("complete", vec![finding("f-1", "major", "review-changes", Some("confirmed"))]);
+        r.held_back = vec![dismissed("f-1")];
+        assert_eq!(say(&r, Severity::Major), (CheckState::Success, "No findings at or above major; 1 dismissed finding not counted".into()));
+        assert!(!say(&r, Severity::Critical).1.contains("dismissed"));
+        assert!(summary(&r, Severity::Major).contains("passes: No findings at or above major. 1 finding at or above major is not counted: its kind was dismissed before"), "{}", summary(&r, Severity::Major));
+        // A person posted it after all: it counts, as to a later follow-up.
+        r.held_back[0].posted_by_hand = true;
+        assert_eq!(say(&r, Severity::Major), (CheckState::Failure, "1 finding at or above major".into()));
+        // Were one of these stored as dismissed all the same (`hold_back`
+        // never does: tested with it), it would still count.
+        for (severity, source) in [("critical", "review-changes"), ("major", SECRET_SOURCE), ("major", DEPENDENCY_SOURCE)] {
+            let mut r = review("complete", vec![finding("f-1", severity, source, None)]);
+            r.held_back = vec![dismissed("f-1")];
+            let c = counted(&r, Severity::Major);
+            assert_eq!((say(&r, Severity::Major).0, c.here.len(), c.dismissed), (CheckState::Failure, 1, 0), "{severity} {source}");
+        }
+        // Posted by an earlier review and dismissed since: its lines are
+        // untouched, so it counts until passed or the whole is reviewed.
+        let old = finding("f-9", "major", "review-changes", Some("confirmed"));
+        let mut r = review("complete", vec![finding("f-1", "major", "review-changes", Some("confirmed"))]);
+        r.held_back = vec![dismissed("f-1")];
+        r.follow_up = follow_up(json!({"carried": [{"review_id": "r1", "finding": old}]}));
+        assert_eq!(say(&r, Severity::Major), (CheckState::Failure, "1 finding at or above major (1 from earlier commits); 1 dismissed finding not counted".into()));
+        // Never posted, found again graded lower and now dismissed: gone.
+        r.follow_up = follow_up(json!({"still_open": [{"review_id": "r1", "finding": old, "unposted": true, "same_as": "f-1"}]}));
+        assert_eq!(say(&r, Severity::Major).0, CheckState::Success);
     }
 
     #[test]

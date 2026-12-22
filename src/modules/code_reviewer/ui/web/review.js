@@ -4,7 +4,8 @@
 // refetch it once. It asks every two seconds only while the live
 // connection is down. An open post preview is never redrawn by an event.
 // When the insights module is on, each finding of a done review gets its
-// mark buttons from the registry's "insights.feedback" hook.
+// mark buttons from the registry's "insights.feedback" hook; when the
+// learnings module is on, "Don't flag this here" from "learnings.dismiss".
 
 import { get } from "../../shell/api.js";
 import { hook } from "../../shell/registry.js";
@@ -13,6 +14,7 @@ import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
 import { checkCard } from "./merge-check.js";
+import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
@@ -67,8 +69,9 @@ function howSure(c) {
   return " ";
 }
 
-// `marks`: the insights module's mark buttons for this review, if it is on.
-function finding(f, marks) {
+// `marks`: the insights module's mark buttons for this review, if it is on;
+// `dismiss`: the learnings module's button, for a pull request's review.
+function finding(f, marks, dismiss) {
   const check = f.check
     ? h("p", { class: "check-line" },
         h("span", { class: "badge verdict-" + f.check.verdict }, f.check.verdict.replace("_", " ")),
@@ -82,7 +85,8 @@ function finding(f, marks) {
     f.suggestion ? h("div", { class: "suggestion" }, h("span", { class: "muted" }, "Suggested fix"), h("pre", {}, f.suggestion)) : null,
     check,
     h("p", { class: "muted small" }, `${f.id} · ${f.source}`),
-    marks ? marks.node(f.id) : null);
+    marks ? marks.node(f.id) : null,
+    dismiss ? dismiss.node(f) : null);
 }
 
 function running(r) {
@@ -91,6 +95,7 @@ function running(r) {
     ? "Waiting for a free slot…"
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;
   const working = r.stage === "dependencies" ? "Checking dependencies for known vulnerabilities…"
+    : r.stage === "learnings" ? "Comparing the findings with what this repository dismissed before…"
     : r.stage === "indexing" ? "Reading the repository for context beyond the diff…"
     : `Working: ${r.stage || "starting"}…`;
   const lines = [h("p", {}, r.status === "queued" ? waiting : working)];
@@ -154,18 +159,11 @@ function guidelinesSource(g) {
   return "given with the request";
 }
 
-// A finding a rule of the repository held back from posting says so, and why.
-function labelHeld(card, held) {
-  if (!held) return card;
-  const header = card.querySelector("header");
-  if (header) header.append(h("span", { class: "badge label-held" }, held.posted_by_hand ? "posted by hand" : "held back"));
-  card.append(h("p", { class: "muted small" }, held.posted_by_hand ? `Held back by the rules (${held.why}); posted by hand.` : `Not posted to the pull request: ${held.why}.`));
-  return card;
-}
-
-function done(r, marks) {
+function done(r, marks, dismiss) {
   const review = r.review;
-  const kept = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
+  const listed = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
+  const held = listed.filter((f) => heldBack(review, f));
+  const kept = listed.filter((f) => !heldBack(review, f));
   const doubtful = review.findings.filter(rejected);
   const g = review.guidelines;
   const source = guidelinesSource(g);
@@ -176,6 +174,7 @@ function done(r, marks) {
       g.texts && g.texts.length ? h("p", { class: "muted small guideline-texts" }, "Guideline texts: " + g.texts.map((t) => `${t.name} ${t.fingerprint}`).join(", ") + ".") : null,
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
+      learningsLine(review),
       // The repository's review rules in force when it started, unless they were the defaults.
       r.rules ? h("p", { class: "muted rules-used" }, r.rules) : null,
       // The models each job used, and where each value came from.
@@ -188,14 +187,19 @@ function done(r, marks) {
   const follow = review.follow_up || null;
   const card = followsCard(r);
   if (card) out.push(card);
-  const heldBack = new Map((r.held_back || []).map((x) => [x.finding_id, x]));
-  const findingOf = (f) => labelHeld(labelFinding(finding(f, marks), f, follow), heldBack.get(f.id));
-  const security = byOwasp(kept);
+  // One turned down already is not offered again.
+  const findingOf = (f) => learningLabel(labelHeld(labelFinding(finding(f, marks, r.pull && !dismissed(review, f) ? dismiss : null), f, follow), f, r.held_back), f, review, Boolean(dismiss));
+  // One held back is counted too, and said to be (shared::types::owasp_counts).
+  const security = byOwasp(listed);
   if (security.length) {
-    out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),
+    out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category" + (held.some(owaspOf) ? ", those held back included" : "")),
       h("ul", {}, security.map(([id, n]) => h("li", {}, `${id} ${OWASP[id]}: ${n}`)))));
   }
   if (kept.length) out.push(h("section", {}, h("h2", {}, `Findings (${kept.length})`), kept.map(findingOf)));
+  if (held.length) {
+    out.push(h("section", { class: "held-back" }, h("h2", {}, `Held back (${held.length})`),
+      h("p", { class: "muted" }, "Not posted by themselves. They are kept so you can judge; tick one in the post's preview to post it."), held.map(findingOf)));
+  }
   if (doubtful.length) {
     out.push(h("section", {}, h("h2", {}, `Likely false positives (${doubtful.length})`),
       h("p", { class: "muted" }, "The check disagreed with these. They are kept so you can judge."), doubtful.map(findingOf)));
@@ -220,6 +224,8 @@ export function drawReview(main, id) {
   let r = null;
   const feedbackFor = hook("insights.feedback");
   const marks = feedbackFor ? feedbackFor(id) : null;
+  const dismissFor = hook("learnings.dismiss");
+  const dismiss = dismissFor ? dismissFor(id) : null;
   let card = null;
   const under = () => r && (r.status === "queued" || r.status === "running");
   // The post preview or the merge check's reason is open: what the person
@@ -238,7 +244,7 @@ export function drawReview(main, id) {
       if (pull) body.append(pull);
       const check = checkCard(r, load);
       if (check) body.append(check);
-      if (r.status === "done") body.append(...done(r, marks));
+      if (r.status === "done") body.append(...done(r, marks, dismiss));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)
@@ -288,6 +294,7 @@ export function drawReview(main, id) {
     refresh.cancel();
     unlisten();
     if (marks) marks.stop();
+    if (dismiss) dismiss.stop();
   };
 }
 

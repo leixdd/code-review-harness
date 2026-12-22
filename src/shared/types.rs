@@ -2,6 +2,7 @@
 //! a parsed diff, a finding and its check, and a review as reported. No
 //! logic that belongs to one tool lives here.
 
+use super::learnings::LearningsApplied;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -484,11 +485,31 @@ pub fn by_owasp<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Vec<(Str
         .collect()
 }
 
+/// The count per category of a review's security findings, one held back
+/// from posting counted like any other and the heading saying so: the same
+/// in the report, the posted summary and the page (`review.js`). `None`
+/// without any.
+pub fn owasp_counts(posted: &[&Finding], held: &[&Finding]) -> Option<(String, String)> {
+    let counts = by_owasp(posted.iter().chain(held).copied());
+    if counts.is_empty() {
+        return None;
+    }
+    let included = if by_owasp(held.iter().copied()).is_empty() { "" } else { ", those held back included" };
+    let list = counts.iter().map(|(id, name, n)| format!("- {id} {name}: {n}\n")).collect();
+    Some((format!("Security findings by OWASP category{included}"), list))
+}
+
 impl Finding {
     /// Whether the second look thinks it is wrong (a likely false
     /// positive). It is kept either way.
     pub fn rejected(&self) -> bool {
         self.check.as_ref().is_some_and(|c| c.verdict == Verdict::Rejected)
+    }
+
+    /// A secret or a known vulnerability: no rule and no learning holds it
+    /// back from posting.
+    pub fn always_posted(&self) -> bool {
+        [SECRET_SOURCE, DEPENDENCY_SOURCE].contains(&self.source.as_str())
     }
 }
 
@@ -539,6 +560,11 @@ pub struct Review {
     /// a first review and in reviews stored before follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<FollowUp>,
+    /// What the repository dismissed before, compared with the findings
+    /// (decision 0035); `None` when nothing was, and in reviews stored
+    /// before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learnings: Option<LearningsApplied>,
     /// The repository's review rules in force when it started (decision
     /// 0034); `None` for anything but a pull request of a connected
     /// repository, and in reviews stored before them.
@@ -626,6 +652,8 @@ impl ReviewRules {
 pub enum HeldBack {
     /// Below the repository's minimum severity to post.
     BelowSeverity { minimum: Severity },
+    /// The same kind as one the team dismissed: the learning's id.
+    Dismissed { learning: String },
 }
 
 impl HeldBack {
@@ -633,16 +661,18 @@ impl HeldBack {
     pub fn why(&self) -> String {
         match self {
             HeldBack::BelowSeverity { minimum } => format!("below this repository's minimum severity to post, {}", minimum.name()),
+            HeldBack::Dismissed { .. } => "dismissed before in this repository".into(),
         }
     }
 
     /// Whether a finding held back for this reason still counts for the
     /// merge check. Below the minimum to post it does: nobody said it is
     /// wrong, and the check's line is the repository's own choice. A reason
-    /// that says the team does not want the finding would not.
+    /// that says the team does not want the finding does not.
     pub fn counts_for_check(&self) -> bool {
         match self {
             HeldBack::BelowSeverity { .. } => true,
+            HeldBack::Dismissed { .. } => false,
         }
     }
 }
@@ -960,6 +990,22 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Review {
+    /// Whether this finding was held back as the same kind as one dismissed
+    /// before, posted by hand since or not.
+    pub fn dismissed(&self, finding_id: &str) -> bool {
+        self.held_back.iter().any(|h| h.finding_id == finding_id && matches!(h.reason, HeldBack::Dismissed { .. }))
+    }
+
+    /// What its learnings did beside holding back, in one line
+    /// (`LearningsApplied::line`): the matches not held back are labelled.
+    /// Those are critical ones: a finding that is never posted (rejected,
+    /// already reported) or always (a secret, a known vulnerability) is
+    /// never compared, and any other match is dismissed (`hold_back`).
+    pub fn learnings_line(&self) -> Option<String> {
+        let l = self.learnings.as_ref()?;
+        l.line(l.matches.iter().filter(|m| !self.dismissed(&m.finding_id)).count())
+    }
+
     /// The review in one sentence: how it ended and what it found. Only a
     /// complete review with no findings says the code came back clean.
     pub fn headline(&self) -> String {

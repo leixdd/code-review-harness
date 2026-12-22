@@ -257,14 +257,18 @@ pub struct FindingRecord {
     /// The chat model's own confidence in its verdict.
     pub confidence: Option<f64>,
     pub owasp: Option<String>,
-    /// A rule of the repository held it back from posting (and nobody
+    /// A rule or a learning of the repository held it back from posting (and nobody
     /// posted it by hand), so its author was not shown it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_back: bool,
-    /// A rule held it back and a person posted it by hand: its author was
+    /// It was held back and a person posted it by hand: its author was
     /// shown it. Never with `held_back`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub posted_by_hand: bool,
+    /// The learning it matched (decision 0035): with `held_back`, why;
+    /// without, a critical finding only labelled, or one posted by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learning: Option<String>,
 }
 
 /// The row's facts the caller knows.
@@ -362,6 +366,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
             // `held` leaves out one posted by hand.
             held_back: review.is_some_and(|r| r.held(&f.id).is_some()),
             posted_by_hand: review.is_some_and(|r| r.held_back.iter().any(|h| h.finding_id == f.id && h.posted_by_hand)),
+            learning: review.and_then(|r| r.learnings.as_ref()?.of(&f.id)).map(|m| m.learning.clone()),
         });
     }
     look.lines = usage.and_then(|u| u.decision_lines.clone());
@@ -542,6 +547,7 @@ mod tests {
         // f-2 and f-4 held back; a person ticked f-4 when posting.
         let held = |id: &str, by_hand: bool| json!({"finding_id": id, "reason": {"kind": "below_severity", "minimum": "major"}, "posted_by_hand": by_hand});
         r.held_back = serde_json::from_value(json!([held("f-2", false), held("f-4", true)])).unwrap();
+        r.learnings = serde_json::from_value(json!({"known": 1, "matches": [{"finding_id": "f-2", "learning": "l-9"}]})).unwrap();
         let mut rw = row("done");
         rw.posted_at = Some(rw.created_at);
         let rec = record(rw, Some(&r), None, None);
@@ -553,6 +559,7 @@ mod tests {
         // In JSON a mark is there only when true.
         let v = serde_json::to_value(&rec.findings).unwrap();
         assert_eq!((&v[1]["held_back"], &v[3]["posted_by_hand"]), (&json!(true), &json!(true)));
+        assert_eq!((&v[1]["learning"], v[3].get("learning")), (&json!("l-9"), None));
         assert!(v[0].get("held_back").is_none() && v[1].get("posted_by_hand").is_none() && v[3].get("held_back").is_none());
         // Not posted yet: nothing was, and both rules held.
         r.held_back[1].posted_by_hand = false;

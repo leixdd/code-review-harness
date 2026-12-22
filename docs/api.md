@@ -89,7 +89,7 @@ One review:
 }
 ```
 
-- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `dependencies` (only while the packages a change adds are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff: the repository's names and definitions indexed and each batch's unchanged code read), `reviewing`, `checking`, `reporting`. `usage.stages` has the seconds of each stage that ran, `indexing` included.
+- `status`: `queued`, `running`, `done` or `failed`. `stage` (while running, or where it failed): `fetching` (until the diff is in hand: a fetch that fails, fails here), `splitting`, `dependencies` (only while the packages a change adds are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff: the repository's names and definitions indexed and each batch's unchanged code read), `reviewing`, `checking`, `learnings` (only while findings are compared with what the repository's team dismissed), `reporting`. `usage.stages` has the seconds of each stage that ran, `indexing` included.
 - `provider` (also in the list, and as `usage.provider`): where the calls went, `api`, `claude-cli` or `opencode-cli`; null until the review has used something. Stored usage from before there was a choice (no `provider` key) is `api`. Any other stored name, an empty one included, is not recognised: it is shown as it was stored, never read as the API.
 - `actual_usd` is the cost billed per call: on `api`, `usage.cost_usd`. On a command-line agent's login, which has no per-call price (the review's counterpart of the estimate's `priced: false`), it is null, unless the second look used the decision model, which is billed per call: then it is that cost alone (`usage.classifier_cost_usd`). Null for a provider that is not recognised. A client needs one rule: a number is a charge, null is not.
 - On a command-line agent's login: `usage.cost_usd` is null, `usage.prices.from` is `subscription` (both prices 0), and `usage.reported_cost_usd` (and `reported_cost_usd` per tool in `usage.by_tool`) is the dollar figure the tool itself reported, which is the tool's and not a charge. `ran_on` (also in the list) is `"ran on the Claude Code login"` or `"ran on the OpenCode login"`; `usage_note` is a sentence with the tokens used and the tool's figure, e.g. `"It ran on the Claude Code login: 3512 input and 250 output tokens in 2 call(s); $0.0421 reported by the tool, not a charge."`.
@@ -119,19 +119,28 @@ One review:
   - `earlier`: how many earlier findings were compared against (the earlier review's findings not rejected, and those it carried). `carried`: earlier findings not found again whose lines the new commits left as they were, moved to `head`, for the next follow-up (none after a whole review).
   - The headline is the review's as usual (a follow-up with only findings already reported still says how many it found); the report and the posted summary add one line: "Follow-up of the commits since c1aaaaa (now c2bbbbb): 1 new finding, 2 already reported (not repeated), 1 earlier finding whose lines were changed."
 
+- `review.learnings` (decision 0035; left out when the repository has none on, or the review is not of a pull request): which findings are the same kind as one the team dismissed.
+
+  ```json
+  {"known": 3, "by": "decision", "failed": 0,
+   "matches": [{"finding_id": "f-3", "learning": "<id>", "chance": 0.96, "compared": 1}]}
+  ```
+
+  A match is in `review.held_back` with the reason `dismissed`; one that is not there is critical: labelled and posted. `by` is `decision` or `same_title` (no decision model: only the same title and tags match, no `chance`). `compared`: how many learnings the model answered about, a question each; `learning` is the one with the highest chance. `failed` findings could not be compared, and `error` says why; they are not held back as dismissed.
+
 Errors: 404 for an id that is not a review.
 
 For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it.
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
-`rules` (on `GET /api/reviews/{id}` and in the list): the repository's review rules in force when the review started, in words ("Review rules: automatic reviews only into main; drafts not reviewed automatically; findings below major not posted."); null when they were the defaults, when there were none, and for a review stored before them. `review.rules` has them whole. `held_back` (on `GET /api/reviews/{id}`; empty in the list): the findings held back from posting, each `{"finding_id": "f-4", "why": "…", "posted_by_hand": false}` (decision 0034). They are in `review.findings` like any other, and a follow-up does not count them as already reported unless they were posted by hand.
+`rules` (on `GET /api/reviews/{id}` and in the list): the repository's review rules in force when the review started, in words ("Review rules: automatic reviews only into main; drafts not reviewed automatically; findings below major not posted."); null when they were the defaults, when there were none, and for a review stored before them. `review.rules` has them whole. `held_back` (on `GET /api/reviews/{id}`; empty in the list): the findings held back from posting, each `{"finding_id": "f-4", "why": "…", "posted_by_hand": false}`: below the repository's minimum severity (decision 0034) or the same kind as one its team dismissed (decision 0035), which is the reason given when both hold; `review.held_back` has the `reason` as in the preview below. They are in `review.findings` like any other, and a follow-up does not count them as already reported unless they were posted by hand.
 
 `second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
 
 ### `GET /api/reviews/{id}/report`
 
-For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and labels each finding they held back from posting with why.
+For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and lists the findings held back from posting apart, each labelled with why; the counts per OWASP category include them, and the heading says so, as in the posted summary.
 
 (When the decision model checked, the report says under the guidelines which model and which lines labelled the findings, and where the lines came from.)
 
@@ -150,7 +159,7 @@ The words a finished pull request review would be posted with, to show and edit 
                 "why": "below this repository's minimum severity to post, major"}]}
 ```
 
-`held_back`: the findings the repository's rules hold back (decision 0034), as they would be posted. They are not posted unless their ids are sent in `comments`; `body` says how many there are and why ("Held back, not posted here: …"). `reason.kind` may gain values: show `why`.
+`held_back`: the findings held back (decisions 0034 and 0035), as they would be posted. They are not posted unless their ids are sent in `comments`; `body` says how many there are and why ("Held back, not posted here: …"). `reason` is `{"kind": "below_severity", "minimum"}` or `{"kind": "dismissed", "learning": "<id>"}`; it may gain kinds: show `why`.
 
 `comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space, `<` is escaped, links are made inert (`https:` + a zero-width space + `//`, `www` + a zero-width space, `](` written `]\(`) and a heading's `#` gets a `\` in everything the model or the repository wrote (not in a suggestion's fenced block). A title is one line; an unclosed code fence in a comment is closed.
 
@@ -280,17 +289,17 @@ One repository. 404 when there is none.
 
 With `rules.fail_check_at` set (decision 0037), the server sets a commit status named `reviewer` on the head of each pull request it reviews: `pending` when the review is queued; then, on the head it covered, `success` (complete, nothing at or above the line), `failure` (something is) or `error` (the review failed, was incomplete, or followed an incomplete one without reviewing the whole again). Its link is the posted review, when there is one.
 
-- **Counted:** findings the second look did not reject, also those held back from posting; secrets and known vulnerabilities always. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines still counts when it is now doubted or graded lower, at the graver of the two severities.
+- **Counted:** findings the second look did not reject, also those held back below the minimum severity, but not those held back as a kind dismissed before in the repository (decision 0035), unless a person posted one by hand; critical findings the second look did not reject, secrets and known vulnerabilities always. A finding an earlier review posted and that was dismissed since still counts until the check is passed or the whole pull request is reviewed again. For a follow-up also the earlier findings whose lines have not changed; one whose lines changed and that was not found again no longer counts. An earlier finding found again on unchanged lines still counts when it is now doubted or graded lower, at the graver of the two severities.
 - `check` on `GET /api/reviews/{id}`, null when there is none (the check off, no pull request) and always null in the list:
 
   ```json
   {"state": "failure", "description": "1 finding at or above major (1 from earlier commits)", "context": "reviewer",
    "fail_at": "major", "sha": "c2bb…", "set_at": "…", "send_error": null, "shown_for": null,
    "passed": null, "can_pass": true, "later_review": false,
-   "earlier": [{"review_id": "…", "severity": "major", "file": "app/db.ts", "line": 12, "title": "…"}]}
+   "earlier": [{"review_id": "…", "severity": "major", "file": "app/db.ts", "line": 12, "title": "…"}], "dismissed": 0}
   ```
 
-  `set_at`: when GitHub took it; `send_error`: why it did not (a token that may not write statuses, say). `shown_for`: another pull request with the same commit whose worse check GitHub shows instead. `passed`: `{"at", "reason"}` when a person passed it. `later_review`: a later review of the same commit decides it now. `earlier`: the counted findings of earlier reviews. For a review that ended before the check was switched on: only `state` (null), `context`, `fail_at` and `sha`; it can be set with the request below.
+  `set_at`: when GitHub took it; `send_error`: why it did not (a token that may not write statuses, say). `shown_for`: another pull request with the same commit whose worse check GitHub shows instead. `passed`: `{"at", "reason"}` when a person passed it. `later_review`: a later review of the same commit decides it now. `earlier`: the counted findings of earlier reviews. `dismissed`: how many of this review's findings at or above the line do not count because their kind was dismissed; the description says it too ("No findings at or above major; 1 dismissed finding not counted"). For a review that ended before the check was switched on: only `state` (null), `context`, `fail_at` and `sha`; it can be set with the request below.
 - `check` on a pull request's newest review in `GET /api/repositories/{id}/pulls`: `{state, description, send_error, shown_for, passed}` or null.
 - Failing to set it never fails a review. No answer, a 5xx or a rate limit (a 429, or GitHub's 403 for one) is tried twice more, after the seconds `Retry-After` names (or until the limit starts again), else after 5 and then 30; a wait over 120 seconds is not waited for. Any other refusal is not tried again by itself. What stopped it is `send_error`.
 - `follow_up` may have, for this: `still_open` (`{review_id, finding, unposted?, same_as?}`: earlier findings that still stand though the other lists do not show them so), `unposted_changed` (severities of held-back earlier findings whose lines changed) and `earlier_incomplete`; each absent when empty.
@@ -414,7 +423,7 @@ Body: a stored `eval.json` → **201** the run (`source: "import"`, `status: "do
 
 ## Insights
 
-The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines,learnings`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. Marks are anonymous, like everything else here: there is no sign-in (B-11), so anyone who can reach the API can set or take back any mark, and no author is kept. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
 **What happened afterwards** (decision 0033). Each finding of a pull request review has an outcome, worked out on demand (no model, nothing stored) from the later reviews of its pull request and the pull request's state as last read from GitHub:
 
@@ -439,6 +448,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
             "feedback": {"useful": 2, "wrong": 1, "marked": 3},
             "verdicts": {"confirmed": 1, "unsure": 0, "rejected": 1, "not_checked": 0, "unchecked": 1},
             "cost_usd": 0.03, "cost_known": 2, "cost_per_useful_usd": 0.015, "median_secs": 40.0, "timed": 2,
+            "held_back": {"findings": 0, "dismissed": {"findings": 0, "useful": 0, "wrong": 0}, "below_severity": {"findings": 0, "useful": 0, "wrong": 0}},
             "requests": 12, "no_answer": 3, "out_of_tokens": 0, "unusable": 0, "retries": 3, "decision_requests": 0, "decision_no_answer": 0, "dropped": 3,
             "reactions": {"read": 2, "useful": 1, "wrong": 0, "even": 0, "none": 1, "up": 2, "down": 1},
             "outcomes": {"addressed": 1, "still_there": 0, "left_as_is": 1, "unknown": 1, "known": 2},
@@ -452,6 +462,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
 ```
 
 - `outcomes`: the findings of the group's pull request reviews, each once as first reported (in the example, the three findings are of pull request reviews: the confirmed one addressed, the rejected one left as is, and the one never sent to the second look unknown, which `outcomes_by_verdict` has no row for) (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is`; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
+- `held_back`: findings held back from posting (decisions 0034 and 0035), each under one reason, and the marks on them. They are in `findings` and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
 - `reactions` (source `github`, apart from `feedback`, source `page`): of the `read` findings whose posted comment's reactions were read, `useful` with more `+1` than `-1`, `wrong` with more `-1`, `even` with as many (at least one), `none` with neither; `up` and `down` the reactions themselves.
 - `github_reads`: how often GitHub is read for them (0: never; all 0 with the code reviewer off).
 
@@ -487,7 +498,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
  "outcomes": [{"finding_id": "f-1", "outcome": "still_there", "why": "The follow-up of ... found it again, and the pull request was open when last read (...).", "told_by": "9d0a...", "first": {"review_id": "5b2e...", "finding_id": "f-3"}}]}
 ```
 
-A finding also has `held_back: true` when a rule of the repository held it back from posting and nobody posted it (its author was not shown it), or `posted_by_hand: true` when a rule held it back and a person posted it; never both, and neither key when not true (decision 0034). `head_sha`, `posted_at` and `follow_up` are left out when there is none. `follow_up` is a follow-up's relation to the earlier findings by ids only (`review.follow_up` without words). Everywhere (this list, the dashboard, `/insights/findings`, one review and its `/outcomes`), a finding's outcome is worked out from every finished review of its pull request, whatever the period, so it reads the same in each; they are read in one query for all the period's pull requests (at most 10,000 reviews; `truncated` says when that cut some).
+A finding also has `held_back: true` when it was held back from posting and nobody posted it (its author was not shown it), or `posted_by_hand: true` when it was held back and a person posted it; never both, and neither key when not true (decisions 0034 and 0035). One like a dismissed finding has `learning` (its id): with `held_back` that is why, without it the finding was critical, or posted by hand. `head_sha`, `posted_at` and `follow_up` are left out when there is none. `follow_up` is a follow-up's relation to the earlier findings by ids only (`review.follow_up` without words). Everywhere (this list, the dashboard, `/insights/findings`, one review and its `/outcomes`), a finding's outcome is worked out from every finished review of its pull request, whatever the period, so it reads the same in each; they are read in one query for all the period's pull requests (at most 10,000 reviews; `truncated` says when that cut some).
 
 `second_look.by` is `decision`, `chat`, `mixed` (findings checked by each) or `null` (none checked). `source` is `pull`, `checkout` or `pasted`; `outcome` is `null` for a failed review; `duration_secs` is the run's own clock (else start to finish); `chat_model` is `null` when a command-line agent used its own default; `models` is the models of each job in one line (null for a review stored before; the `model` breakdown groups by it, so two combinations never read as one); `lines` is set when the decision model checked.
 
@@ -519,10 +530,10 @@ Each finding of the reviews finished in the period, newest review first, by ids 
 ```json
 {"days": 30, "reviews_available": true, "truncated": false,
  "findings": [{"review_id": "...", "finding_id": "f-1", "finished_at": "...", "repository": "ann/shop", "pull_number": 7, "severity": "major", "tool": "review-changes",
-               "verdict": "confirmed", "chance": 0.97, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
+               "verdict": "confirmed", "chance": 0.97, "held_back": false, "posted_by_hand": false, "mark": "useful", "reactions": {"up": 2, "down": 1}, "outcome": "still_there", "first": null}]}
 ```
 
-`chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
+`held_back` and `posted_by_hand` mean what they do in the list of reviews, but are always there. `chance` is the decision model's chance that the finding is real (`null` when it did not check it); `mark` the page's mark (`null`: none); `reactions` `null` when none were read; `outcome` `null` for a review that is not of a pull request; `first` set when a follow-up found it again (count such a finding once, as first reported).
 
 ### `PUT /api/insights/reviews/{id}/findings/{finding}/feedback`
 
@@ -548,7 +559,7 @@ The server's health now, as JSON; there in API-only mode too.
 
 ## Costs
 
-The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
+The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines,learnings`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
 
 **Who can change the budget.** There is no sign-in (B-11, parked): anyone who can reach the API can set, change or remove the budget, and set it low with `pause_auto` to stop automatic review on every repository. No author or history is kept. Until B-11, the budget is as trustworthy as the network the server is on.
 
@@ -660,6 +671,46 @@ What the reviewer will be told: the first request of a review, built by the run'
 
 `user` is exactly what a review sends except that the diff's block is empty (a review puts each part of the change there). `instructions`: the fingerprint a review would record. With a repository, `note` says that its own `.reviewer/guidelines.md`, if it has one, would be used instead: the preview does not read the repository. 400 for an unknown stack or a repository name that is not `owner/name`.
 
+## Learnings
+
+What a repository's team turned down (decision 0035). On by default (migration 5001).
+
+> **Anyone who can reach these routes can silence findings.** There is no sign-in (B-11): a learning holds a kind of finding back in every later review of its repository, and who added it is not known (each change is said in the server's log with its time). A critical finding, a secret and a known vulnerability are never held back.
+
+### `GET /api/learnings?repository=ann/shop&review_id=...`
+
+Both filters are optional. Newest first:
+
+```json
+{"learnings": [Learning], "repositories": ["ann/shop"], "repositories_known": true,
+ "limit_reason_chars": 500, "limit_per_repository": 500}
+```
+
+A `Learning`:
+
+```json
+{"id": "…", "repository": "ann/shop", "title": "Console logging left in the handler", "comment": "…",
+ "file": "app/a.ts", "severity": "minor", "tool": "review-changes", "owasp": null, "cwe": null,
+ "reason": "Request logs are wanted here.", "scope": "", "enabled": true,
+ "review_id": "…", "finding_id": "f-1", "created_at": "…", "updated_at": "…",
+ "held_back": 4, "labelled": 0, "last_applied_at": "…", "last_review_id": "…"}
+```
+
+- `title`, `comment` are a model's words and `reason` a person's: show them only as text.
+- `scope`: empty is the whole repository; one path pattern, read as `ignore_paths` of the review rules is (`*.test.ts` in any folder, `src/legacy/**`) and refused with the same sentences, except that a folder's path (`src/legacy`) is also everything under it and one that ends with `/` is stored with `**` added; at most 197 characters without that ending.
+- `held_back`: findings held back because of it (posted by hand since or not); `labelled`: critical ones, posted all the same. Counted from the stored reviews; `null`, like `last_*`, when the code reviewer is off, and in the answer to a change when they could not be read (the change is made).
+- `review_id`, `finding_id`, `severity`, `tool` are `null` for one added by hand. `repositories`: the connected ones (`repositories_known: false` when the code reviewer is off).
+
+### `POST /api/learnings`
+
+`{"review_id": "…", "finding_id": "f-1", "reason": "…", "scope": "…"}` dismisses a finding of a finished pull request review (`reason` and `scope` optional). Or by hand, for a connected repository: `{"repository": "ann/shop", "title": "…", "comment"?, "owasp"?, "cwe"?, "reason"?, "scope"?}`. Answers `201` with the learning. Reviews that compare their findings from then on use it.
+
+Errors: 400 with a sentence (a reason over 500 characters, a scope that is not one, a secret or a known vulnerability, a review that is not of a pull request); 404 for a review or finding that is not there, or a repository not connected; 409 when that finding was dismissed already, the repository has 500 learnings, or the code reviewer is off.
+
+### `GET /api/learnings/{id}`, `PUT`, `DELETE`
+
+`PUT` takes any of `{"reason", "scope", "enabled"}` and answers the learning; `enabled: false` keeps it and stops applying it. `DELETE` answers `204`; findings held back earlier stay so in their reviews. 404 when it is not there.
+
 ## Events
 
 ### `GET /api/events` (WebSocket)
@@ -682,7 +733,7 @@ Every frame from the server is one JSON text message:
 |---|---|---|
 | `review.queued` | `{id, pull: {repo, number} \| null, trigger: "manual" \| "auto", queued_ahead, follows}` | A review was queued (`POST /reviews`, the Review button, automatic review). `follows`: the earlier review a follow-up follows, else null. |
 | `review.started` | `{id}` | A worker claimed it: it is `running`. |
-| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `dependencies` (only when packages are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff), `reviewing`, `checking`, `reporting`. |
+| `review.stage` | `{id, stage}` | `fetching`, `splitting`, `dependencies` (only when packages are looked up for known vulnerabilities), `indexing` (only when the review is given context beyond the diff), `reviewing`, `checking`, `learnings` (only when findings are compared with what the repository dismissed), `reporting`. |
 | `review.progress` | `{id, batches_done, batches_total, checks_done, checks_total}` | A part reviewed, a finding checked (also once when the guidelines are chosen, with zeros). |
 | `review.finished` | `{id, pull: {repo, number} \| null, status: "done", headline, findings, posted_url \| null, follow_up_counts}` | It is `done`; `findings` is a count. `posted_url` when it was posted as it finished. `follow_up_counts`: for a follow-up, `{new, already_reported, lines_changed, whole}`, else null; a follow-up may change the outcomes of its pull request's earlier findings. |
 | `review.failed` | `{id}` | It is `failed`; the sentence is the review's `error` (`GET /reviews/{id}`). |
@@ -699,6 +750,7 @@ Every frame from the server is one JSON text message:
 | `costs.budget` | `{month, state: "warning" \| "over", percent_used, warn_at_percent, auto_paused}` | This month crossed the warning threshold or the budget, upward; once per crossing (kept across restarts). A fall (the budget raised) publishes nothing, so a later crossing is published again. Checked after each review finishes or fails, when the budget is saved, at start and every 5 minutes. |
 | `costs.changed` | `{month}` | The budget's settings were saved (`PUT /costs/budget`). |
 | `guidelines.changed` | `{scope: "default" \| "repository", name, overridden}` | A default file's override was saved or removed (`name`: `react`), or a repository's guidelines were stored or removed (`name`: `owner/name`); `overridden` says whether a stored text is now in force. Never the text. |
+| `learnings.changed` | `{id, repository, change: "added" \| "updated" \| "removed"}` | A learning was added, changed or removed; never its text. |
 
 New kinds may be added; a client ignores kinds it does not know.
 

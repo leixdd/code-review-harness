@@ -1,4 +1,5 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity, DEPENDENCY_SOURCE, SECRET_SOURCE};
+use crate::shared::types::{owasp_counts, security_tag, Finding, FollowUp, HeldBack, HeldFinding, Review, ReviewRules, Severity};
+use crate::shared::learnings::LearningsApplied;
 use crate::shared::merge_check;
 use serde::{Deserialize, Serialize};
 
@@ -7,10 +8,6 @@ pub const MAX_INLINE: usize = 30;
 
 /// GitHub takes a review body of 65,536 characters; the draft keeps under.
 const MAX_BODY_CHARS: usize = 60_000;
-
-/// The tools whose findings are always posted: a secret and a known
-/// vulnerability.
-const ALWAYS_POSTED: [&str; 2] = [SECRET_SOURCE, DEPENDENCY_SOURCE];
 
 /// How `held_back_line` starts and ends (`it` or `them`).
 const HELD_START: &str = "Held back, not posted here: ";
@@ -24,9 +21,8 @@ pub const FOOTER_START: &str = "\n---\n<sub>Posted by";
 pub struct Draft {
     /// The summary.
     pub body: String,
-    /// One per finding the check did not reject and no rule holds back,
-    /// most serious first, at
-    /// most `MAX_INLINE`.
+    /// One per finding the check did not reject and that is not held back,
+    /// most serious first, at most `MAX_INLINE`.
     pub comments: Vec<DraftComment>,
     /// The findings over the limit, written into the summary instead.
     pub listed_in_body: Vec<String>,
@@ -49,18 +45,27 @@ pub struct HeldComment {
     pub why: String,
 }
 
-/// The findings the repository's rules hold back from posting: below the
-/// minimum severity. Never one the check rejected or an earlier review
-/// already reported (neither is posted anyway), and never a secret or a
-/// known vulnerability: those are always posted.
-pub fn hold_back(findings: &[Finding], follow_up: Option<&FollowUp>, rules: Option<&ReviewRules>) -> Vec<HeldFinding> {
-    let Some(minimum) = rules.and_then(|r| r.min_severity) else { return Vec::new() };
+/// The findings held back from posting, each once with why: the same kind
+/// as one the team dismissed (`learnings`; never a critical one), or below
+/// the rules' minimum severity. A dismissal, a person's explicit act, is
+/// the reason given when both hold. Never one the check rejected or an
+/// earlier review already reported (neither is posted anyway), and never a
+/// secret or a known vulnerability: those are always posted.
+pub fn hold_back(findings: &[Finding], follow_up: Option<&FollowUp>, rules: Option<&ReviewRules>, learnings: Option<&LearningsApplied>) -> Vec<HeldFinding> {
+    let minimum = rules.and_then(|r| r.min_severity);
+    let reason = |f: &Finding| {
+        let dismissed = learnings.and_then(|l| l.of(&f.id)).filter(|_| f.severity != Severity::Critical);
+        match (dismissed, minimum) {
+            (Some(m), _) => Some(HeldBack::Dismissed { learning: m.learning.clone() }),
+            // The most serious severity is the smallest.
+            (None, Some(minimum)) if f.severity > minimum => Some(HeldBack::BelowSeverity { minimum }),
+            _ => None,
+        }
+    };
     findings
         .iter()
-        // The most serious severity is the smallest.
-        .filter(|f| f.severity > minimum && !f.rejected() && !ALWAYS_POSTED.contains(&f.source.as_str()))
-        .filter(|f| !follow_up.is_some_and(|u| u.already(&f.id)))
-        .map(|f| HeldFinding { finding_id: f.id.clone(), reason: HeldBack::BelowSeverity { minimum }, posted_by_hand: false })
+        .filter(|f| !f.rejected() && !f.always_posted() && !follow_up.is_some_and(|u| u.already(&f.id)))
+        .filter_map(|f| Some(HeldFinding { finding_id: f.id.clone(), reason: reason(f)?, posted_by_hand: false }))
         .collect()
 }
 
@@ -339,9 +344,13 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
 
-/// One finding as the text of its line comment.
-fn comment(f: &Finding) -> String {
+/// One finding as the text of its line comment, with its label when it is
+/// like something dismissed before and posted all the same (critical).
+fn comment(f: &Finding, review: &Review) -> String {
     let mut out = format!("**{}**: {}\n\n", f.severity.name().to_uppercase(), title(&f.title));
+    if let Some(m) = review.learnings.as_ref().and_then(|l| l.of(&f.id)).filter(|_| f.severity == Severity::Critical) {
+        out.push_str(&format!("_{}; a critical finding is always posted._\n\n", m.label()));
+    }
     // The ids are validated and the names are ours.
     if let Some(tag) = security_tag(f) {
         out.push_str(&format!("_{tag}_\n\n"));
@@ -376,11 +385,12 @@ fn merge_check_line(review: &Review, body: &mut String) {
 /// A follow-up with nothing new to post: the summary alone (how it ended,
 /// the follow-up's counts, and what could not be reviewed, so an
 /// incomplete review never reads as clean), no line comments.
-fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment>) -> Draft {
+fn short_follow_up(review: &Review, mut body: String, held_back: Vec<HeldComment>, security: &str) -> Draft {
     if !held_back.is_empty() {
         body.push_str(&format!("\n{}\n", held_back_line(&held_back)));
     }
     merge_check_line(review, &mut body);
+    body.push_str(security);
     let missed: Vec<_> = review.skipped.iter().filter(|s| !s.by_design).collect();
     if !missed.is_empty() {
         body.push_str("\n### Not reviewed\n\n");
@@ -409,20 +419,27 @@ pub fn draft(review: &Review) -> Draft {
     let reported_before = |f: &Finding| follow.is_some_and(|u| u.already(&f.id));
     let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f) && review.held(&f.id).is_none()).collect();
     kept.sort_by_key(|f| f.severity);
-    let on_line = |f: &Finding| DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f) };
+    let on_line = |f: &Finding| DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: comment(f, review) };
     // Never one that is not posted anyway: it would be said twice.
     let mut held: Vec<(&Finding, &HeldBack)> = review.findings.iter().filter(|f| !f.rejected() && !reported_before(f)).filter_map(|f| Some((f, review.held(&f.id)?))).collect();
     held.sort_by_key(|(f, _)| f.severity);
-    let held_back: Vec<HeldComment> = held.into_iter().map(|(f, reason)| HeldComment { comment: on_line(f), severity: f.severity, reason: reason.clone(), why: reason.why() }).collect();
+    let held_back: Vec<HeldComment> = held.iter().map(|&(f, reason)| HeldComment { comment: on_line(f), severity: f.severity, reason: reason.clone(), why: reason.why() }).collect();
+    // With those held back, so the count stays true when a person posts one.
+    let security = owasp_counts(&kept, &held.iter().map(|(f, _)| *f).collect::<Vec<_>>()).map(|(heading, counts)| format!("\n{heading}:\n\n{counts}")).unwrap_or_default();
     let (inline, over) = kept.split_at(kept.len().min(MAX_INLINE));
 
     let mut body = format!("**{}**\n\nCompared: {}.\n", review.headline(), neutralise(&review.scope));
     if let Some(u) = follow {
         body.push_str(&format!("\n{}\n", neutralise(&u.line(&review.findings))));
+    }
+    if let Some(line) = review.learnings_line() {
+        body.push_str(&format!("\n{}\n", neutralise(&line)));
+    }
+    if follow.is_some() {
         // The summary alone only when nothing at all is new: a new finding
         // the check thinks is wrong is still listed, as in any review.
         if kept.is_empty() && !review.findings.iter().any(|f| f.rejected() && !reported_before(f)) {
-            return short_follow_up(review, body, held_back);
+            return short_follow_up(review, body, held_back, &security);
         }
     }
     let g = &review.guidelines;
@@ -457,17 +474,11 @@ pub fn draft(review: &Review) -> Draft {
         body.push_str(&format!("\n{}\n", held_back_line(&held_back)));
     }
     merge_check_line(review, &mut body);
-    let security = by_owasp(kept.iter().copied());
-    if !security.is_empty() {
-        body.push_str("\nSecurity findings by OWASP category:\n\n");
-        for (id, name, n) in security {
-            body.push_str(&format!("- {id} {name}: {n}\n"));
-        }
-    }
+    body.push_str(&security);
     if !over.is_empty() {
         body.push_str(&format!("\n### More findings\n\nOnly {MAX_INLINE} are posted on lines; these are the rest.\n"));
         for f in over {
-            body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f)));
+            body.push_str(&format!("\n#### {}\n\n{}\n", code(&format!("{}:{}", f.file, f.line)), comment(f, review)));
         }
     }
     if let Some(u) = follow.filter(|u| !u.lines_changed.is_empty()) {
@@ -543,9 +554,38 @@ mod tests {
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()), overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
+            learnings: None,
             rules: None,
             held_back: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_dismissed_kind_is_held_back_before_the_minimum_is_asked_and_a_critical_one_is_posted_with_its_label() {
+        use crate::shared::learnings::LearningMatch;
+        let m = |id: &str| LearningMatch { finding_id: id.into(), learning: "l-9".into(), chance: Some(0.93), compared: 1 };
+        let mut secret = finding("f-6", Severity::Minor, None);
+        secret.source = "scan-secrets".into();
+        let mut r = review(vec![finding("f-1", Severity::Major, None), finding("f-2", Severity::Critical, None), finding("f-3", Severity::Minor, None), finding("f-4", Severity::Minor, None), finding("f-5", Severity::Major, None), secret]);
+        // f-3 is both dismissed and below the minimum; f-6 cannot match, and would be posted if it did.
+        r.learnings = Some(LearningsApplied { known: 1, matches: ["f-1", "f-2", "f-3", "f-6"].map(m).to_vec(), ..Default::default() });
+        held(&mut r, Severity::Major);
+        let d = draft(&r);
+        assert_eq!(d.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-2", "f-5", "f-6"]);
+        assert!(d.comments[0].body.contains("_Dismissed before in this repository (93% the same kind); a critical finding is always posted._"), "{}", d.comments[0].body);
+        let dismissed = HeldBack::Dismissed { learning: "l-9".into() };
+        assert_eq!(d.held_back.iter().map(|c| (c.comment.finding_id.as_str(), c.reason.clone())).collect::<Vec<_>>(), [("f-1", dismissed.clone()), ("f-3", dismissed), ("f-4", HeldBack::BelowSeverity { minimum: Severity::Major })]);
+        // Each counted once, under its reason; the count is given in one place.
+        assert!(d.body.contains("\nHeld back, not posted here: 3 findings (1 major, 1 minor dismissed before in this repository; 1 minor below this repository's minimum severity to post, major). The review itself lists them.\n"), "{}", d.body);
+        assert_eq!(d.body.to_lowercase().matches("held back").count(), 2, "{}", d.body);
+        assert!(d.body.contains("a critical finding is never held back.") && !d.body.contains("title f-1"));
+        // A follow-up whose only new finding is held back: the short summary, the finding offered.
+        let mut r = review(vec![finding("f-1", Severity::Major, None)]);
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![m("f-1")], ..Default::default() });
+        r.follow_up = Some(follow_up(&[]));
+        r.held_back = hold_back(&r.findings, r.follow_up.as_ref(), None, r.learnings.as_ref());
+        let d = draft(&r);
+        assert!(d.comments.is_empty() && d.held_back.len() == 1 && d.body.contains("Held back, not posted here: 1 finding (1 major dismissed before") && !d.body.contains("Guidelines:"), "{}", d.body);
     }
 
     #[test]
@@ -568,7 +608,7 @@ mod tests {
         assert_eq!(d.comments[0].body, "**CRITICAL**: title f-2\n\nwhy\n\nCheck: unsure (90% sure). because");
         let mut decided = finding("f-4", Severity::Minor, None);
         decided.check = Some(Check { verdict: Verdict::Unsure, confidence: None, reason: "r".into(), probability: Some(0.55), by: CheckedBy::Decision });
-        assert!(comment(&decided).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided));
+        assert!(comment(&decided, &review(vec![])).ends_with("Check: unsure (55% likely real · decision model). r"), "{}", comment(&decided, &review(vec![])));
         assert!(d.listed_in_body.is_empty());
     }
 
@@ -585,6 +625,21 @@ mod tests {
         }
     }
 
+    /// A learning that matches each of them.
+    #[test]
+    fn a_dismissal_takes_a_finding_out_of_the_merge_check_but_never_a_critical_one_a_secret_or_a_vulnerability() {
+        use crate::shared::types::{DEPENDENCY_SOURCE, SECRET_SOURCE};
+        for (severity, source, counts) in [(Severity::Major, "review-changes", false), (Severity::Critical, "review-changes", true), (Severity::Major, SECRET_SOURCE, true), (Severity::Major, DEPENDENCY_SOURCE, true)] {
+            let mut r = review(vec![Finding { source: source.into(), ..finding("f-1", severity, None) }]);
+            r.rules = Some(ReviewRules { fail_check_at: Some(Severity::Major), ..ReviewRules::default() });
+            r.learnings = Some(serde_json::from_value(serde_json::json!({"known": 1, "by": "decision", "matches": [{"finding_id": "f-1", "learning": "l-1", "chance": 0.99, "compared": 1}]})).unwrap());
+            r.held_back = hold_back(&r.findings, None, r.rules.as_ref(), r.learnings.as_ref());
+            assert_eq!((r.held_back.is_empty(), merge_check::counted(&r, Severity::Major).total()), (counts, usize::from(counts)), "{severity:?} {source}");
+            let body = draft(&r).body;
+            assert_eq!((body.contains("Merge check `reviewer` fails: 1 finding"), body.contains("1 finding at or above major is not counted: its kind was dismissed before")), (counts, !counts), "{body}");
+        }
+    }
+
     #[test]
     fn the_summary_explains_the_merge_check_only_when_it_is_on() {
         let mut r = review(vec![finding("f-1", Severity::Minor, None)]);
@@ -592,7 +647,7 @@ mod tests {
         assert!(!draft(&r).body.contains("Merge check"));
         r.rules.as_mut().unwrap().fail_check_at = Some(Severity::Minor);
         let d = draft(&r);
-        assert!(d.body.contains("Merge check `reviewer` fails: 1 finding at or above minor. Findings held back from posting count too"), "{}", d.body);
+        assert!(d.body.contains("Merge check `reviewer` fails: 1 finding at or above minor. Findings held back for their severity count too"), "{}", d.body);
         // A follow-up with nothing new posts the summary alone: the check is in it.
         let mut r = review(vec![]);
         r.rules = Some(ReviewRules { fail_check_at: Some(Severity::Major), ..ReviewRules::default() });
@@ -780,9 +835,44 @@ mod tests {
         assert!(!draft(&review(vec![finding("f-3", Severity::Minor, None)])).body.contains("OWASP"));
     }
 
+    #[test]
+    fn a_security_finding_held_back_is_counted_and_said_to_be() {
+        let tagged = |id: &str, severity| Finding { owasp: Some("A05:2025".into()), ..finding(id, severity, None) };
+        let mut r = review(vec![tagged("f-1", Severity::Major), tagged("f-2", Severity::Minor)]);
+        held(&mut r, Severity::Major);
+        let d = draft(&r);
+        assert!(d.body.contains("\nSecurity findings by OWASP category, those held back included:\n\n- A05:2025 Injection: 2\n") && d.comments.len() == 1, "{}", d.body);
+        // Nothing else to post: still said.
+        r = review(vec![tagged("f-2", Severity::Minor)]);
+        held(&mut r, Severity::Major);
+        assert!(draft(&r).body.contains("those held back included:\n\n- A05:2025 Injection: 1\n"));
+        // Also in a follow-up's short form.
+        r.follow_up = Some(follow_up(&[]));
+        assert!(draft(&r).body.contains("those held back included:\n\n- A05:2025 Injection: 1\n") && !draft(&r).body.contains("Guidelines:"));
+        r.follow_up = None;
+        // Once posted by hand it is a finding like any other.
+        r.held_back[0].posted_by_hand = true;
+        assert!(draft(&r).body.contains("by OWASP category:\n\n- A05:2025 Injection: 1\n"));
+    }
+
+    #[test]
+    fn whatever_the_rules_a_match_is_held_back_as_dismissed_unless_critical() {
+        use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        for severity in Severity::ALL {
+            for minimum in Severity::ALL {
+                let mut r = review(vec![finding("f-1", severity, None)]);
+                r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-1".into(), learning: "l".into(), chance: Some(0.9), compared: 1 }], ..Default::default() });
+                held(&mut r, minimum);
+                // What the page, the learnings' counts and the insights rely on.
+                let dismissed = severity != Severity::Critical;
+                assert_eq!((r.dismissed("f-1"), r.held_back.len(), r.learnings_line().is_none()), (dismissed, usize::from(dismissed), dismissed));
+            }
+        }
+    }
+
     fn held(r: &mut Review, minimum: Severity) {
         r.rules = Some(ReviewRules { min_severity: Some(minimum), ..ReviewRules::default() });
-        r.held_back = hold_back(&r.findings, r.follow_up.as_ref(), r.rules.as_ref());
+        r.held_back = hold_back(&r.findings, r.follow_up.as_ref(), r.rules.as_ref(), r.learnings.as_ref());
     }
 
     #[test]
@@ -794,7 +884,7 @@ mod tests {
         let mut r = review(vec![finding("f-1", Severity::Minor, Some(Verdict::Confirmed)), finding("f-2", Severity::Major, None), finding("f-3", Severity::Info, Some(Verdict::Rejected)), secret, package, finding("f-6", Severity::Trivial, None)]);
         // No rule, or the default ones: everything is posted, as before.
         let plain = draft(&r);
-        assert!(hold_back(&r.findings, None, None).is_empty() && hold_back(&r.findings, None, Some(&ReviewRules::default())).is_empty());
+        assert!(hold_back(&r.findings, None, None, None).is_empty() && hold_back(&r.findings, None, Some(&ReviewRules::default()), None).is_empty());
         assert!(plain.held_back.is_empty() && plain.comments.len() == 5 && !plain.body.contains("eld back"));
         held(&mut r, Severity::Major);
         let d = draft(&r);

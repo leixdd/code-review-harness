@@ -77,7 +77,10 @@ export function checkCard(r, reload) {
   } else {
     lines.push(h("p", {}, "This review finished before the merge check was switched on, so its commit has none."));
   }
-  lines.push(h("p", { class: "muted" }, `It fails when a finding is at or above ${c.fail_at}. Findings the second look rejected do not count; findings held back from posting do.`));
+  lines.push(h("p", { class: "muted" }, `It fails when a finding is at or above ${c.fail_at}. Findings the second look rejected, and kinds dismissed before in this repository, do not count; findings held back for their severity do.`));
+  if (c.dismissed) {
+    lines.push(h("p", { class: "notice" }, `${c.dismissed} finding${c.dismissed === 1 ? "" : "s"} at or above ${c.fail_at} not counted: dismissed before in this repository. See "Held back" below.`));
+  }
   if (c.earlier && c.earlier.length) {
     lines.push(h("p", {}, "Still open from earlier commits, and counted (their lines have not changed since):"),
       h("ul", {}, c.earlier.map((f) => h("li", {}, h("span", { class: "muted" }, f.severity + " "), h("code", {}, `${f.file}:${f.line}`), " ", f.title, " (", h("a", { href: "/reviews/" + f.review_id }, "its review"), ")"))));
@@ -114,6 +117,9 @@ export function checkCard(r, reload) {
       panel.reason.focus();
     });
     actions.push(open);
+  }
+  if (c.can_pass && c.state === "failure") {
+    lines.push(h("p", { class: "muted small" }, "Dismissing a finding that is already posted does not pass this check: it counts until the check is passed here or the whole pull request is reviewed again."));
   }
   if (actions.length) lines.push(h("div", { class: "actions" }, actions));
   return h("section", { class: "card check-card", "aria-label": "Merge check" }, lines, error, area);

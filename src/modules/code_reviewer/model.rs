@@ -718,12 +718,13 @@ pub fn to_follow_up<'a>(pulls: &'a [PullRequest], history: &[PullHistory]) -> Ve
 
 /// The earlier findings a follow-up of `review` (finished, id `id`)
 /// compares against, at the head it covered: its findings the check did
-/// not reject and no rule held back from posting (the author was never
-/// told of those, so they are not "already reported"; one a person posted
-/// by hand is) (one found again keeps the review and id it was first
-/// reported under), and the earlier ones it carried. One found again on
-/// unchanged lines but doubted or judged less seriously stays standing
-/// (`StillOpen`) at the graver severity of the two, so the merge check does not lose it over two follow-ups.
+/// not reject and that were not held back from posting (the author was
+/// never told of those, so they are not "already reported"; one a person
+/// posted by hand is) (one found again keeps the review and id it was
+/// first reported under), and the earlier ones it carried. One found again
+/// on unchanged lines but doubted or judged less seriously stays standing
+/// (`StillOpen`) at the graver severity of the two, so the merge check does
+/// not lose it over two follow-ups.
 pub fn earlier_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
     let mut out: Vec<EarlierFinding> = review
         .findings
@@ -769,7 +770,9 @@ pub fn unposted_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
         .map(|f| EarlierFinding { review_id: id.to_string(), finding: f.clone() })
         .collect();
     let told = |o: &StillOpen| review.findings.iter().any(|f| o.same_as.as_deref() == Some(f.id.as_str()) && reported(review, f));
-    out.extend(review.follow_up.iter().flat_map(|u| &u.still_open).filter(|o| o.unposted && !told(o)).map(|o| EarlierFinding { review_id: o.review_id.clone(), finding: o.finding.clone() }));
+    // Found again and dismissed: no longer kept.
+    let turned_down = |o: &StillOpen| o.finding.severity != Severity::Critical && o.same_as.as_ref().is_some_and(|id| review.held(id).is_some_and(|h| !h.counts_for_check()));
+    out.extend(review.follow_up.iter().flat_map(|u| &u.still_open).filter(|o| o.unposted && !told(o) && !turned_down(o)).map(|o| EarlierFinding { review_id: o.review_id.clone(), finding: o.finding.clone() }));
     out
 }
 
@@ -1074,6 +1077,15 @@ pub fn apply_edit(mut draft: Draft, edit: Option<PostEdit>) -> Result<Draft, Str
 pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<Vec<HeldFinding>> {
     let ticked = |h: &HeldFinding| sent.comments.iter().any(|c| c.finding_id == h.finding_id);
     review.held_back.iter().any(ticked).then(|| review.held_back.iter().map(|h| HeldFinding { posted_by_hand: h.posted_by_hand || ticked(h), ..h.clone() }).collect())
+}
+
+/// The summary's lines on the merge check made true for what a person
+/// ticked: a dismissed finding posted all the same counts. Lines a person
+/// changed are left as written.
+pub fn with_check_line(review: &Review, sent: &mut Draft, ticked: Option<&[HeldFinding]>) {
+    let (Some(line), Some(ticked)) = (review.rules.as_ref().and_then(|r| r.fail_check_at), ticked) else { return };
+    let after = Review { held_back: ticked.to_vec(), ..review.clone() };
+    sent.body = sent.body.replacen(&merge_check::summary(review, line), &merge_check::summary(&after, line), 1);
 }
 
 /// The lines a review started now uses: the server's flag or environment
@@ -1541,6 +1553,7 @@ mod tests {
                 carried: vec![carried.clone()],
                 ..FollowUp::default()
             }),
+            learnings: None,
             rules: None,
             held_back: Vec::new(),
         };
@@ -1562,6 +1575,12 @@ mod tests {
         let with = |o: StillOpen, earlier_incomplete| Review { follow_up: Some(FollowUp { still_open: vec![o], already_reported: Vec::new(), carried: Vec::new(), earlier_incomplete, ..review.follow_up.clone().unwrap() }), ..review.clone() };
         let told = earlier_findings(id, &with(open("f-2", false), true));
         assert_eq!(told.iter().map(|e| (e.finding.id.as_str(), e.finding.severity, e.finding.rejected())).collect::<Vec<_>>(), [("f-1", Severity::Major, false), ("f-2", Severity::Critical, false), ("f-3", Severity::Major, false)]);
+        // Never told, found again and now dismissed: not kept.
+        let turned_down = Review { held_back: vec![HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::Dismissed { learning: "l".into() }, posted_by_hand: false }], ..with(open("f-1", true), false) };
+        assert_eq!(kept(&turned_down), ["f-9"], "critical: kept");
+        let mut major = turned_down.clone();
+        major.follow_up.as_mut().unwrap().still_open[0].finding.severity = Severity::Major;
+        assert!(kept(&major).is_empty());
         // The other way round, an earlier lower severity never replaces a graver one.
         let mut lower = open("f-2", false);
         lower.finding.severity = Severity::Minor;
@@ -1665,6 +1684,25 @@ mod tests {
 
     fn edited(id: &str, body: &str) -> EditedComment {
         EditedComment { finding_id: id.into(), body: body.into() }
+    }
+
+    #[test]
+    fn one_held_back_for_each_reason_can_be_ticked_and_the_sentence_counts_the_rest() {
+        use crate::shared::types::HeldBack;
+        let mut d = draft();
+        let held = |id: &str, line, reason: HeldBack| HeldComment { comment: DraftComment { finding_id: id.into(), path: "a.ts".into(), line, body: "held".into() }, severity: Severity::Minor, why: reason.why(), reason };
+        let (dismissed, below) = (|| HeldBack::Dismissed { learning: "l".into() }, || HeldBack::BelowSeverity { minimum: Severity::Major });
+        d.held_back = vec![held("f-3", 1, dismissed()), held("f-4", 2, below()), held("f-5", 3, dismissed()), held("f-6", 4, below())];
+        d.body = format!("Summary.\n\n{}\n", held_back_line(&d.held_back));
+        let tick = |ids: &[&str], body: Option<String>| apply_edit(d.clone(), Some(PostEdit { body, comments: Some(ids.iter().map(|id| edited(id, "post it")).collect()) })).unwrap();
+        // One of each, with the number changed by hand too.
+        let got = tick(&["f-1", "f-3", "f-4"], Some(d.body.replace("4 findings", "9 findings")));
+        assert_eq!(got.comments.iter().map(|c| (c.finding_id.as_str(), c.line)).collect::<Vec<_>>(), [("f-1", 7), ("f-3", 1), ("f-4", 2)]);
+        assert_eq!(got.body, "Summary.\n\nHeld back, not posted here: 2 findings (1 minor dismissed before in this repository; 1 minor below this repository's minimum severity to post, major). The review itself lists them.\n");
+        // Both of one reason: that reason is no longer named.
+        let got = tick(&["f-3", "f-5"], None);
+        assert!(got.body.contains("2 findings (2 minor below") && !got.body.contains("dismissed"), "{}", got.body);
+        assert!(!tick(&["f-3", "f-4", "f-5", "f-6"], None).body.contains("eld back"));
     }
 
     #[test]
@@ -1947,6 +1985,21 @@ mod tests {
         let sent = apply_edit(drafted, Some(edit)).unwrap();
         assert_eq!(sent.comments.iter().map(|c| c.finding_id.as_str()).collect::<Vec<_>>(), ["f-1", "f-2"]);
         assert!(sent.body.contains("Held back, not posted here: 1 finding (1 trivial") && !sent.body.contains("2 findings ("), "{}", sent.body);
+        // With a merge check: a dismissed one posted all the same counts, and
+        // the summary sent says it; a summary the person rewrote is theirs.
+        {
+            let mut r = Review { rules: Some(ReviewRules { fail_check_at: Some(Severity::Major), ..ReviewRules::default() }), ..review.clone() };
+            r.held_back = vec![HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::Dismissed { learning: "l-1".into() }, posted_by_hand: false }];
+            let mut d = crate::pipeline::draft(&r);
+            assert!(d.body.contains("`reviewer` passes") && d.body.contains("1 finding at or above major is not counted"), "{}", d.body);
+            d.comments.push(d.held_back[0].comment.clone());
+            let ticked = mark_ticked(&r, &d);
+            with_check_line(&r, &mut d, ticked.as_deref());
+            assert!(d.body.contains("`reviewer` fails: 1 finding at or above major.") && !d.body.contains("not counted"), "{}", d.body);
+            d.body = "Mine.".into();
+            with_check_line(&r, &mut d, ticked.as_deref());
+            assert_eq!(d.body, "Mine.");
+        }
         review.held_back = mark_ticked(&review, &sent).unwrap();
         assert_eq!(review.held_back.iter().map(|h| h.posted_by_hand).collect::<Vec<_>>(), [true, false]);
         // The next follow-up finds all three again.
