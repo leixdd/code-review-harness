@@ -147,6 +147,15 @@ impl std::fmt::Display for Limit {
     }
 }
 
+/// How a review under a ceiling will likely end, said before it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    LikelyAll,
+    MayBeCut,
+    WillBeCut,
+}
+
 /// A file with why it comes where it does in the order of risk: a sentence
 /// part of ours (`split_diff::rank`), never text from the change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,12 +210,12 @@ impl Cut {
     /// What was used, and that the riskiest files came first.
     pub fn detail(&self) -> String {
         let checks = if self.unchecked > 0 && !self.left_out.is_empty() { format!(" {} not checked a second time for the same reason.", plural(self.unchecked as usize, "finding was", "findings were")) } else { String::new() };
-        let why = if self.used > self.limit.amount() { "more than was estimated: requests under way when the ceiling was reached were finished, and no new one started" } else { "what fits is worked out before the first request, so less may be used than the ceiling" };
+        let why = if self.used > self.limit.amount() { "more than was estimated: requests under way when the ceiling was reached were finished, and no new one started" } else { "the next request did not fit in what was left" };
         let (about, guessed) = match self.estimated {
             0 => ("", String::new()),
             n => ("about ", format!(" ({} by estimate: what {} used was not reported)", plural(n as usize, "call", "calls"), if n == 1 { "it" } else { "they" })),
         };
-        format!("It used {about}{}{guessed}; {why}. The riskiest files came first.{checks}", self.limit.said(self.used))
+        format!("It used {about}{}{guessed}; {why}. The riskiest files came first; which of those at the edge still fit depends on what the requests before them really used.{checks}", self.limit.said(self.used))
     }
 }
 

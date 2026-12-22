@@ -532,8 +532,8 @@ fn main() -> Result<()> {
     }
     if let Some(c) = &estimate.ceiling {
         eprintln!("{}", c.line);
-        for f in &c.left_out {
-            eprintln!("  would not be reviewed: {} ({})", f.file, f.why);
+        for f in &c.last {
+            eprintln!("  comes last: {} ({})", f.file, f.why);
         }
     }
     if args.estimate {

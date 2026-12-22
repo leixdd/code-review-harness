@@ -1,4 +1,4 @@
-use crate::shared::ceiling::{Limit, RankedFile};
+use crate::shared::ceiling::{Limit, Outcome, RankedFile};
 use serde::{Deserialize, Serialize};
 
 // The figures below come from one real run (2026-12-21, a two-file Next.js
@@ -90,37 +90,42 @@ pub struct Estimate {
     /// The summary of the change, when the run is asked for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SummaryEstimate>,
-    /// What the review's ceiling would leave out; `None` without a ceiling.
+    /// What the review's ceiling would do to it; `None` without a ceiling.
     /// The figures above are the whole change's all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<CeilingEstimate>,
 }
 
-/// The ceiling against the estimate (decision 0041): what a review started
-/// now would review and what it would leave out.
+/// The ceiling against the estimate (decision 0041): how a review started
+/// now would likely end. Never which files for certain: that depends on
+/// what the requests really use.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CeilingEstimate {
     pub limit: Limit,
-    /// What the review would use, in the ceiling's own unit.
+    pub outcome: Outcome,
+    /// What the whole change is expected to use, and at most (each request
+    /// at its longest, with all the findings room is kept for), in the
+    /// ceiling's own unit.
     pub expected: f64,
+    pub most: f64,
     pub files: u32,
-    pub reviewed: u32,
-    /// The files that would be left out, riskiest first, each with why it
-    /// comes where it does.
-    pub left_out: Vec<RankedFile>,
+    /// The files that come last and so are left out first, in the order of
+    /// risk, each with why it comes where it does: about those that would
+    /// not fit. Empty when likely all fit.
+    pub last: Vec<RankedFile>,
     /// The above in a sentence.
     pub line: String,
 }
 
 impl CeilingEstimate {
-    pub fn new(limit: Limit, expected: f64, files: usize, left_out: Vec<RankedFile>) -> CeilingEstimate {
-        let reviewed = files - left_out.len().min(files);
-        let line = if left_out.is_empty() {
-            format!("Within the ceiling of {limit} for a review.")
-        } else {
-            format!("The ceiling of {limit} would be reached: about {reviewed} of {files} files would be reviewed, the riskiest first (about {}), and the rest would be listed as not reviewed.", limit.said(expected))
+    pub fn new(limit: Limit, outcome: Outcome, (expected, most): (f64, f64), files: usize, last: Vec<RankedFile>) -> CeilingEstimate {
+        let rest = "The riskiest files come first, and what does not fit is listed as not reviewed.";
+        let line = match outcome {
+            Outcome::LikelyAll => format!("Likely all of it within the ceiling of {limit} for a review (about {} expected).", limit.said(expected)),
+            Outcome::MayBeCut => format!("May be cut by the ceiling of {limit}: about {} expected, {} at most. {rest}", limit.said(expected), limit.said(most)),
+            Outcome::WillBeCut => format!("Will be cut by the ceiling of {limit}: the whole change would use about {}, and about {} of {files} files fit. {rest}", limit.said(expected), files.saturating_sub(last.len())),
         };
-        CeilingEstimate { limit, expected, files: files as u32, reviewed: reviewed as u32, left_out, line }
+        CeilingEstimate { limit, outcome, expected, most, files: files as u32, last, line }
     }
 }
 

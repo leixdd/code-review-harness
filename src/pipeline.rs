@@ -10,6 +10,7 @@
 //! nothing reviewable is `nothing_to_review`. Only `complete` with no
 //! findings means the code came back clean.
 
+mod batches;
 mod budget;
 pub mod evaluate;
 mod exact_fixes;
@@ -972,28 +973,16 @@ struct RunContext {
     used: ContextUsed,
 }
 
-impl RunContext {
-    /// Only these batches are sent (their index before, and their files
-    /// now): the others' context is not. A batch that lost a file has its
-    /// context read again for the files still in it, within the size it
-    /// had: nothing is sent for a file that is not reviewed.
-    fn keep(&mut self, kept: &[(usize, bool)], batches: &[Vec<DiffFile>], files: Option<&dyn SourceFiles>) {
-        let mut per_batch = Vec::new();
-        let mut counts = Vec::new();
-        for ((n, smaller), batch) in kept.iter().zip(batches) {
-            let had = self.per_batch.get(*n).cloned().flatten();
-            let (text, count) = match (had, &self.index, files) {
-                (Some(had), Some(index), Some(files)) if *smaller => batch_context(batch, index, files, had.len()),
-                // It cannot be read again: none, rather than a dropped file's.
-                (Some(_), _, _) if *smaller => (None, (0, 0)),
-                (had, _, _) => (had, self.counts.get(*n).copied().unwrap_or_default()),
-            };
-            per_batch.push(text);
-            counts.push(count);
-        }
-        (self.used.pieces, self.used.left_out) = counts.iter().fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
-        (self.per_batch, self.counts) = (per_batch, counts);
-    }
+/// A batch that lost a file, with its context read again for the files that
+/// stay, within the size it had: nothing is sent for a file that is not
+/// reviewed. When it cannot be read again: none.
+fn smaller(r: &batches::Request, files: Vec<DiffFile>, index: Option<&Index>, read: Option<&dyn SourceFiles>, chars: impl Fn(&[DiffFile], Option<&str>) -> usize) -> batches::Request {
+    let (context, pieces) = match (&r.context, index, read) {
+        (Some(had), Some(index), Some(read)) => batch_context(&files, index, read, had.len()),
+        _ => (None, (0, 0)),
+    };
+    let size = budget::Size::new(chars(&files, context.as_deref()), &files);
+    batches::Request { n: r.n, files, context, pieces, size }
 }
 
 /// Whether a review request of this review was sent and got no answer.
@@ -1201,9 +1190,10 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
         e.add_summary(chars, priced.map(|p| (p.input_per_m, p.output_per_m)));
     }
     if let Some((limit, rates)) = ceiling {
-        let choice = budget::choose(limit, &rates, &plan.batches, &chars, summary_chars.map_or(0.0, |c| rates.one_summary(c)));
-        let files = unique_files(&plan.batches).len();
-        e.ceiling = Some(CeilingEstimate::new(limit, choice.expected, files, ranked.into_iter().filter(|r| choice.left_out.contains(&r.file)).collect()));
+        let sizes: Vec<budget::Size> = chars.iter().zip(&plan.batches).map(|(c, b)| budget::Size::new(*c, b)).collect();
+        let f = budget::forecast(limit, &rates, &plan.batches, &sizes, summary_chars.map_or(0.0, |c| rates.one_summary(c)));
+        let last = ranked.into_iter().filter(|r| f.left_out.contains(&r.file)).collect();
+        e.ceiling = Some(CeilingEstimate::new(limit, f.outcome, (f.expected, f.most), unique_files(&plan.batches).len(), last));
     }
     Ok((e, p.guidelines_used, context.map(|c| c.used)))
 }
@@ -1402,10 +1392,13 @@ fn stages(
         prepared.fit_summary(b.limit, &b.rates, prompts);
     }
     let input = prepared.summary.take();
-    let summary_cost = budget.zip(input.as_ref().and_then(|i| i.request_chars(prompts))).filter(|_| summary_problem(config).is_none()).map_or(0.0, |(b, chars)| b.rates.one_summary(chars));
+    // Its room is held before a review request may take it.
+    if let (Some(m), Some(chars), None) = (metered, input.as_ref().and_then(|i| i.request_chars(prompts)), summary_problem(config)) {
+        m.expect_summary(chars);
+    }
     std::thread::scope(|s| {
         let mut summary = input.map(|i| summary::Running::start(s, i, summary_problem(config), models.summary_chat.unwrap_or(models.chat), prompts));
-        let review = review_prepared(req, config, models, metered, host, sources, given_files, prompts, prepared, summary_cost, &mut summary, usage, on_stage, on_progress);
+        let review = review_prepared(req, config, models, metered, host, sources, given_files, prompts, prepared, &mut summary, usage, on_stage, on_progress);
         // A review that failed part-way is reported at once: the summary is
         // given up, and what it used, if it was done, is counted.
         if let Some(running) = summary {
@@ -1428,7 +1421,6 @@ fn review_prepared<'s>(
     given_files: Option<&dyn SourceFiles>,
     prompts: &Prompts,
     mut prepared: Prepared,
-    summary_cost: f64,
     summary: &mut Option<summary::Running<'s>>,
     usage: &mut Usage,
     on_stage: &mut dyn FnMut(Stage),
@@ -1438,7 +1430,7 @@ fn review_prepared<'s>(
     let budget = metered.map(|m| m.budget);
     let mut clock = Instant::now();
     let mut lap = |usage: &mut Usage, stage: &str| {
-        usage.stages.insert(stage.to_string(), clock.elapsed().as_secs_f64());
+        *usage.stages.entry(stage.to_string()).or_default() += clock.elapsed().as_secs_f64();
         clock = Instant::now();
     };
     let mut findings = std::mem::take(&mut prepared.secrets);
@@ -1506,61 +1498,63 @@ fn review_prepared<'s>(
         _ => None,
     };
 
-    // With a ceiling: the files that fit, chosen before the first request.
     let all_files = unique_files(&plan.batches).len();
-    let mut left_out: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if let Some(b) = budget {
-        let chars = request_chars(prompts, &plan.batches, &guidelines, context.as_ref(), exact_fixes::wanted(config.rules.as_ref()));
-        let choice = budget::choose(b.limit, &b.rates, &plan.batches, &chars, summary_cost);
-        if !choice.left_out.is_empty() {
-            let mut batches: Vec<Option<Vec<DiffFile>>> = plan.batches.into_iter().map(Some).collect();
-            plan.batches = choice.batches.iter().filter_map(|n| batches[*n].take()).collect();
-            let shrink = |b: &mut Vec<DiffFile>| {
-                let had = b.len();
-                b.retain(|f| !choice.left_out.contains(&f.path));
-                b.len() < had
-            };
-            let kept: Vec<(usize, bool)> = choice.batches.iter().copied().zip(plan.batches.iter_mut().map(shrink)).collect();
-            if let Some(c) = &mut context {
-                c.keep(&kept, &plan.batches, remembered.as_ref().map(|r| r as &dyn SourceFiles));
-            }
-            left_out = choice.left_out;
-        }
-    }
-
-    on_stage(Stage::Reviewing);
     let total = plan.batches.len();
-    let mut dropped = 0;
     let ask_fixes = exact_fixes::wanted(config.rules.as_ref());
-    let mut proposed = exact_fixes::Proposed::new();
-    let mut answered = 0;
-    let mut done = 0;
-    for (g, group) in plan.batches.chunks(BATCHES_AT_ONCE).enumerate() {
-        let results: Vec<(Result<review_changes::Reviewed>, ChatUsage)> = std::thread::scope(|s| {
-            let handles: Vec<_> = group
-                .iter()
-                .enumerate()
-                .map(|(k, batch)| {
-                    let guidelines = guidelines.as_str();
-                    let n = g * BATCHES_AT_ONCE + k;
-                    let batch_context = context.as_ref().and_then(|c| c.per_batch.get(n)).and_then(|c| c.as_deref());
-                    s.spawn(move || {
-                        let mut used = ChatUsage::default();
-                        // Keeps room for its findings' second look, from its
-                        // request until they are known.
-                        let own = metered.map(budget::Metered::batch);
-                        let r = review_changes::review_with_context(own.as_ref().map_or(llm, budget::Batch::model), prompts, batch, guidelines, batch_context, ask_fixes, 0, &mut used);
-                        if let (Some(own), Ok(reviewed)) = (own, &r) {
-                            own.found(&reviewed.findings, batch);
-                        }
-                        (r, used)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (Err(anyhow!("the review thread panicked")), ChatUsage::default()))).collect()
+    let chars_of = |files: &[DiffFile], context: Option<&str>| {
+        let (system, user) = review_changes::request_with_context(prompts, files, &guidelines, context, ask_fixes);
+        system.len() + user.len()
+    };
+    let mut own_context = context.as_mut().map(|c| std::mem::take(&mut c.per_batch).into_iter().zip(std::mem::take(&mut c.counts)).collect::<Vec<_>>()).unwrap_or_default().into_iter();
+    let requests = std::mem::take(&mut plan.batches)
+        .into_iter()
+        .enumerate()
+        .map(|(n, files)| {
+            let (context, pieces) = own_context.next().unwrap_or_default();
+            // Only a ceiling asks how large it is.
+            let size = budget.map(|_| budget::Size::new(chars_of(&files, context.as_deref()), &files)).unwrap_or_default();
+            batches::Request { n, files, context, pieces, size }
+        })
+        .collect();
+    let mut queue = batches::Queue::new(requests);
+    let index = context.as_ref().and_then(|c| c.index.as_ref());
+    let read = remembered.as_ref().map(|r| r as &dyn SourceFiles);
+    let make_smaller = |r: &batches::Request, files: Vec<DiffFile>| smaller(r, files, index, read, chars_of);
+    let ask = |llm: &dyn ChatModel, r: &batches::Request, used: &mut ChatUsage| review_changes::review_with_context(llm, prompts, &r.files, &guidelines, r.context.as_deref(), ask_fixes, 0, used);
+
+    let mut dropped = 0;
+    let (mut requested, mut answered, mut done) = (0, 0, 0);
+    let mut sent: Vec<DiffFile> = Vec::new();
+    let mut fixes = Vec::new();
+    let mut pieces = (0, 0);
+    let mut waited_for_summary = false;
+    // Once, unless a ceiling lets more in after the findings so far were
+    // checked for less than was kept for it.
+    loop {
+        on_stage(Stage::Reviewing);
+        let mut proposed = exact_fixes::Proposed::new();
+        let new_from = findings.len();
+        // What the summary held may be more than it used: that is worth
+        // waiting for, not for long, and once.
+        let mut wait = || {
+            let Some(running) = summary.as_ref().filter(|r| !waited_for_summary && !r.is_finished()) else {
+                return !std::mem::replace(&mut waited_for_summary, true);
+            };
+            waited_for_summary = true;
+            let since = Instant::now();
+            while !running.is_finished() && since.elapsed() < summary::WAIT {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            true
+        };
+        let results = batches::send(&mut queue, metered, llm, &ask, &make_smaller, &mut wait, &mut || {
+            done += 1;
+            on_progress(Progress::Batch { done, total });
         });
-        for (batch, (result, used)) in group.iter().zip(results) {
+        for batches::Done { request, result, used } in results {
+            requested += 1;
             usage.tool("review-changes").add(&used);
+            pieces = (pieces.0 + request.pieces.0, pieces.1 + request.pieces.1);
             match result {
                 Ok(reviewed) => {
                     if ask_fixes {
@@ -1571,57 +1565,64 @@ fn review_prepared<'s>(
                     dropped += reviewed.dropped;
                     answered += 1;
                 }
-                // The estimate was too low: what was planned does not fit.
-                Err(e) if budget::refused(&e) => left_out.extend(batch.iter().map(|f| f.path.clone())),
+                // Its first answer was no use, and asking again did not fit.
+                Err(e) if budget::refused(&e) => {}
                 Err(e) => {
                     eprintln!("  a batch could not be reviewed: {e:#}");
                     let cause: String = format!("{e:#}").lines().next().unwrap_or("").chars().take(160).collect();
                     let reason = format!("{NO_ANSWER} ({cause})");
-                    skipped.extend(batch.iter().map(|f| Skipped { file: f.path.clone(), reason: reason.clone(), by_design: false }));
+                    skipped.extend(request.files.iter().map(|f| Skipped { file: f.path.clone(), reason: reason.clone(), by_design: false }));
                 }
             }
-            done += 1;
-            on_progress(Progress::Batch { done, total });
+            sent.extend(request.files);
         }
-    }
-    for (n, f) in findings.iter_mut().enumerate() {
-        f.id = format!("f-{}", n + 1);
-    }
-    lap(usage, Stage::Reviewing.name());
+        for (n, f) in findings.iter_mut().enumerate() {
+            f.id = format!("f-{}", n + 1);
+        }
+        lap(usage, Stage::Reviewing.name());
 
-    let sent: Vec<DiffFile> = plan.batches.into_iter().flatten().collect();
-    // Which exact fixes may be offered: code decides, before the second look.
-    let mut fixes = exact_fixes::judge(proposed, &findings, &sent, &not_plain);
-    if req.checks && findings.iter().any(|f| f.source == review_changes::SOURCE) {
-        on_stage(Stage::Checking);
+        // Which exact fixes may be offered: code decides, before the second look.
+        let judged = exact_fixes::judge(proposed, &findings, &sent, &not_plain);
         if let Some(b) = budget {
             b.checking();
         }
-        let mut used = CheckUsage::default();
-        let with = match models.classifier {
-            Some(c) => CheckWith::Decision(c),
-            None => CheckWith::Chat(models.check_chat.unwrap_or(llm)),
-        };
-        // The lines matter only to the decision model: a chat check never
-        // reads them, so lines it could not use never stop it.
-        let (decision, lines_from) = match with {
-            CheckWith::Decision(_) => decision_settings(config, prompts)?,
-            CheckWith::Chat(_) => (check_finding::settings(prompts), LinesSource::File),
-        };
-        let contexts = match (&context, &remembered) {
-            (Some(RunContext { index: Some(index), .. }), Some(files)) => finding_contexts(&findings, &sent, index, files),
-            _ => Contexts::new(),
-        };
-        check_finding::check_all_beside(with, prompts, &decision, &mut findings, &sent, review_changes::SOURCE, &contexts, &exact_fixes::for_the_check(&fixes), &mut used, &|done, total| on_progress(Progress::Check { done, total }));
-        match with {
-            CheckWith::Decision(_) => {
-                usage.classifier_model = config.classifier.model.clone();
-                usage.decision_lines = Some(LinesUsed { confirm_at: decision.confirm_at, reject_at: decision.reject_at, source: lines_from });
-                usage.classifier_tool("check-finding").add(&used.decision);
+        if req.checks && findings[new_from..].iter().any(|f| f.source == review_changes::SOURCE) {
+            on_stage(Stage::Checking);
+            let mut used = CheckUsage::default();
+            let with = match models.classifier {
+                Some(c) => CheckWith::Decision(c),
+                None => CheckWith::Chat(models.check_chat.unwrap_or(llm)),
+            };
+            // The lines matter only to the decision model: a chat check never
+            // reads them, so lines it could not use never stop it.
+            let (decision, lines_from) = match with {
+                CheckWith::Decision(_) => decision_settings(config, prompts)?,
+                CheckWith::Chat(_) => (check_finding::settings(prompts), LinesSource::File),
+            };
+            let new = &mut findings[new_from..];
+            let contexts = match (index, read) {
+                (Some(index), Some(files)) => finding_contexts(new, &sent, index, files),
+                _ => Contexts::new(),
+            };
+            check_finding::check_all_beside(with, prompts, &decision, new, &sent, review_changes::SOURCE, &contexts, &exact_fixes::for_the_check(&judged), &mut used, &|done, total| on_progress(Progress::Check { done, total }));
+            match with {
+                CheckWith::Decision(_) => {
+                    usage.classifier_model = config.classifier.model.clone();
+                    usage.decision_lines = Some(LinesUsed { confirm_at: decision.confirm_at, reject_at: decision.reject_at, source: lines_from });
+                    usage.classifier_tool("check-finding").add(&used.decision);
+                }
+                CheckWith::Chat(_) => usage.tool("check-finding").add(&used.chat),
             }
-            CheckWith::Chat(_) => usage.tool("check-finding").add(&used.chat),
+            lap(usage, Stage::Checking.name());
         }
-        lap(usage, Stage::Checking.name());
+        fixes.extend(judged);
+        if queue.is_empty() {
+            break;
+        }
+    }
+    let left_out = queue.left_out;
+    if let Some(c) = &mut context {
+        (c.used.pieces, c.used.left_out) = pieces;
     }
     exact_fixes::only_confirmed(&mut fixes, &findings);
 
@@ -1654,7 +1655,7 @@ fn review_prepared<'s>(
     // Only what is left of it is waited for, and not for long; a review
     // whose every request failed does not wait. It never fails the review.
     let change_summary = summary.take().map(|running| {
-        let limit = if total > 0 && answered == 0 { Duration::ZERO } else { summary::WAIT };
+        let limit = if requested > 0 && answered == 0 { Duration::ZERO } else { summary::WAIT };
         let waited = !running.is_finished() && !limit.is_zero();
         if waited {
             on_stage(Stage::Summary);
@@ -1872,6 +1873,7 @@ pub fn post_with(draft: &Draft, pull: &PullInfo, host: &dyn GitHost) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ceiling::Outcome;
     use crate::platform::provider::ChatReply;
     use crate::platform::usage::TokenUsage;
     use crate::shared::types::{CheckedBy, GuidelinesSource, Severity, Verdict};
@@ -2153,21 +2155,29 @@ diff --git a/package-lock.json b/package-lock.json
         req.checks = false;
         // What one request is expected to cost, from the estimate itself.
         let whole = estimate(&req, &with_ceiling(5.0)).unwrap().0.ceiling.unwrap();
-        assert!(whole.left_out.is_empty() && whole.line.starts_with("Within the ceiling of $5.00"), "{}", whole.line);
-        let c = with_ceiling(whole.expected * 0.6);
+        assert!(whole.outcome == Outcome::LikelyAll && whole.last.is_empty() && whole.line.starts_with("Likely all of it within the ceiling of $5.00"), "{}", whole.line);
+        let c = with_ceiling(whole.expected * 0.55);
         let said = estimate(&req, &c).unwrap().0.ceiling.unwrap();
-        assert_eq!((said.files, said.reviewed, names(&said.left_out)), (4, 2, vec!["docs/a.md", "docs/b.md"]));
-        let llm = Finds::new(1000);
+        assert_eq!((said.outcome, said.files, names(&said.last)), (Outcome::WillBeCut, 4, vec!["docs/a.md", "docs/b.md"]));
+        assert!(said.line.starts_with("Will be cut") && said.line.contains("about 2 of 4 files fit"), "{}", said.line);
+        assert_eq!(estimate(&req, &with_ceiling(whole.expected * 0.9)).unwrap().0.ceiling.unwrap().outcome, Outcome::MayBeCut);
+        // Each uses what was expected of it.
+        let as_expected = (whole.expected * 1e6 / 4.0) as u64;
+        let llm = Finds::new(as_expected);
         let r = run_with_host(&req, &c, &llm, &c.github(), &mut |_| {}, &|_| {}).unwrap();
-        // The run decides as the estimate did.
         let cut = r.review.cut.as_ref().unwrap();
         assert_eq!((names(&cut.taken), names(&cut.left_out)), (vec!["src/auth/login.js", "src/list.js"], vec!["docs/a.md", "docs/b.md"]));
+        assert!(cut.detail().contains("depends on what the requests before them really used"), "{}", cut.detail());
+        // Each uses a fifth: under the same ceiling, nothing is left out.
+        let little = Finds::new(as_expected / 5);
+        let all = run_with_host(&req, &c, &little, &c.github(), &mut |_| {}, &|_| {}).unwrap().review;
+        assert_eq!((little.asked().0, all.status, all.cut), (4, Status::Complete, None));
         assert_eq!((llm.asked(), r.review.status, r.review.files_reviewed.len()), ((2, 0), Status::Incomplete, 2));
         assert!(cut.taken[0].why.contains("authentication") && cut.left_out[0].why.contains("documentation"), "{cut:?}");
-        assert!((cut.used - 0.002).abs() < 1e-9 && cut.line().starts_with("Reviewed 2 of 4 files: the ceiling of $"), "{}", cut.line());
+        assert!((cut.used * 1e6 - 2.0 * as_expected as f64).abs() < 1e-3 && cut.line().starts_with("Reviewed 2 of 4 files: the ceiling of $"), "{}", cut.line());
         assert!(r.review.headline().ends_with("not a clean result.") && r.review.skipped.is_empty(), "{}", r.review.headline());
         // The same diff, the same order; without a ceiling the diff's own, and every file.
-        let again = run_with_host(&req, &c, &Finds::new(1000), &c.github(), &mut |_| {}, &|_| {}).unwrap();
+        let again = run_with_host(&req, &c, &Finds::new(as_expected), &c.github(), &mut |_| {}, &|_| {}).unwrap();
         assert_eq!(again.review.cut, r.review.cut);
         for off in [Ceiling::default(), Ceiling { max_cost: Some(0.0), max_input_tokens: Some(1) }] {
             let c = Config { ceiling: off, ..c.clone() };
@@ -2201,8 +2211,8 @@ diff --git a/package-lock.json b/package-lock.json
     #[test]
     fn when_the_estimate_was_wrong_no_new_call_starts_and_nothing_is_lost() {
         let req = request(&change(&FOUR));
-        let c = with_ceiling(estimate(&req, &with_ceiling(5.0)).unwrap().0.ceiling.unwrap().expected);
-        assert!(estimate(&req, &c).unwrap().0.ceiling.unwrap().left_out.is_empty());
+        let c = with_ceiling(estimate(&req, &with_ceiling(5.0)).unwrap().0.ceiling.unwrap().most);
+        assert_eq!(estimate(&req, &c).unwrap().0.ceiling.unwrap().outcome, Outcome::LikelyAll);
         // Every request uses more than the whole review was to: calls under way end, no other starts.
         let llm = Finds::new((c.ceiling.max_cost.unwrap() * 1e6) as u64 + 1);
         let r = run_with_host(&req, &c, &llm, &c.github(), &mut |_| {}, &|_| {}).unwrap();
@@ -2239,9 +2249,10 @@ diff --git a/package-lock.json b/package-lock.json
     #[test]
     fn each_part_of_a_cut_review_offers_the_fixes_of_its_own_files() {
         let pull = |since| Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since }, guidelines: None, checks: true };
-        let need = estimate(&request(&change(&FOUR)), &with_ceiling(5.0)).unwrap().0.ceiling.unwrap().expected;
-        let run = |since, c: &Config| run_with_host(&pull(since), c, &Finds::new(1000), &Large(""), &mut |_| {}, &|_| {}).unwrap().review;
-        let first = run(None, &with_ceiling(need * 0.6));
+        // Room for two requests at their worst; each uses all of its own.
+        let half = estimate(&request(&change(&FOUR)), &with_ceiling(5.0)).unwrap().0.ceiling.unwrap().most * 0.55;
+        let run = |since, c: &Config| run_with_host(&pull(since), c, &Finds::new((half * 1e6 / 3.2) as u64), &Large(""), &mut |_| {}, &|_| {}).unwrap().review;
+        let first = run(None, &with_ceiling(half));
         let left: Vec<String> = first.not_yet_reviewed().iter().map(|f| f.file.clone()).collect();
         let code: Vec<String> = vec!["src/auth/login.js".into(), "src/list.js".into()];
         assert_eq!((left.clone(), offered(&first)), (vec!["docs/a.md".to_string(), "docs/b.md".into()], (code.clone(), code)));
@@ -2830,22 +2841,20 @@ diff --git a/Cargo.lock b/Cargo.lock
     fn no_context_is_sent_for_a_file_that_was_dropped_from_its_batch() {
         let list = "diff --git a/src/list.ts b/src/list.ts\n--- a/src/list.ts\n+++ b/src/list.ts\n@@ -1 +1,2 @@\n const a = 1;\n+const b = 2;\n";
         let files = split_diff::parse(&format!("{PAY}{list}"));
-        let batches = vec![files.clone(), files.clone(), files[1..].to_vec()];
-        let read = || read_contexts(&Repo { fail: false }, &batches, &ContextSetting::default(), true);
-        assert!(read().per_batch[0].as_deref().unwrap().contains("function `pay`"));
-        // Batches 0 and 1 stay, 1 without src/pay.ts; and the other way round.
+        let repo = Repo { fail: false };
+        let c = read_contexts(&repo, std::slice::from_ref(&files), &ContextSetting::default(), true);
+        let whole = batches::Request { n: 7, files: files.clone(), context: c.per_batch[0].clone(), pieces: c.counts[0], size: Default::default() };
+        let had = whole.context.clone().unwrap();
+        assert!(had.contains("function `pay`"));
         let without = |file: &str| files.iter().filter(|f| f.path != file).cloned().collect::<Vec<_>>();
-        let mut c = read();
-        c.keep(&[(0, false), (1, true)], &[files.clone(), without("src/pay.ts")], Some(&Repo { fail: false }));
-        assert!(c.per_batch[0].is_some() && c.per_batch[1].is_none(), "{:?}", c.per_batch);
-        assert_eq!((c.used.pieces, c.counts.len()), (3, 2));
-        let (mut c, before) = (read(), read().per_batch[1].clone().unwrap());
-        c.keep(&[(1, true)], &[without("src/list.ts")], Some(&Repo { fail: false }));
-        assert!(c.per_batch[0].as_ref().is_some_and(|t| t.contains("function `pay`") && t.len() <= before.len()));
+        let made = |file: &str, read: Option<&dyn SourceFiles>| smaller(&whole, without(file), c.index.as_ref(), read, |f, c| f.len() + c.map_or(0, str::len));
+        let r = made("src/pay.ts", Some(&repo));
+        assert_eq!((r.n, r.files.len(), r.context, r.pieces), (7, 1, None, (0, 0)));
+        let r = made("src/list.ts", Some(&repo));
+        assert!(r.context.as_ref().is_some_and(|t| t.contains("function `pay`") && t.len() <= had.len()) && r.pieces.0 > 0);
+        assert_eq!(r.size, budget::Size::new(1 + r.context.unwrap().len(), &r.files));
         // Files that cannot be read again: none, never the dropped file's.
-        let mut c = read();
-        c.keep(&[(1, true)], &[without("src/pay.ts")], None);
-        assert_eq!((c.per_batch[0].as_deref(), c.used.pieces), (None, 0));
+        assert_eq!(made("src/pay.ts", None).context, None);
     }
 
     const PAY_FINDING: &str = r#"{"findings": [{"file": "src/pay.ts", "line": 11, "severity": "major", "title": "Arguments swapped", "comment": "transfer takes from first.", "suggestion": null}]}"#;
