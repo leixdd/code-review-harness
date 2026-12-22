@@ -6,12 +6,14 @@
 // When a request finds the session over (401), the sign-in form opens over
 // the page, which stays as it is with whatever was typed in it; once signed
 // in, the request is sent again. There is no "return to" address to follow:
-// the page was never left.
+// the page was never left. When it is somebody else who signs in, or their
+// role is another one now, the page is loaded anew for them and the request
+// is not sent.
 
 import { get, post, del, onUnauthorized } from "./api.js";
 import { h, clear } from "./dom.js";
 
-let last = null; // whose page this is: the last person signed in on it
+let drawn = null; // whom the page is drawn for: {id, name, role}; id null: no accounts yet
 let me = { sign_in: false, account: null, role: "admin", notice: null };
 const watchers = new Set();
 const ROLES = ["viewer", "reviewer", "admin"];
@@ -36,13 +38,31 @@ export function onSession(fn) {
 
 function now(s) {
   me = s;
-  last = me.account || last;
+  if (me.account || !me.sign_in) drawn = { id: me.account && me.account.id, name: me.account && me.account.name, role: me.role };
   for (const fn of watchers) fn(me);
 }
 
 export async function load() {
   now(await get("/session"));
   return me;
+}
+
+// Before any view's own "leave?" listener, so it comes first and can stop them.
+let leaving = false;
+window.addEventListener("beforeunload", (event) => {
+  if (leaving) event.stopImmediatePropagation();
+});
+
+// After now(): is this still the page of the person and role in `before`? If
+// not it is loaded anew, and which of the two changed is answered. What
+// somebody else typed on it goes without the page's "leave?": it is not for
+// the new person to keep.
+function anew(before) {
+  if (!before || (before.id === drawn.id && before.role === drawn.role)) return null;
+  const person = before.id && before.id !== drawn.id;
+  if (person) leaving = true;
+  location.reload();
+  return person ? "person" : "role";
 }
 
 // The form, for the first sign-in (in the page) and a later one (over it).
@@ -90,25 +110,28 @@ export function signInView(main) {
 let asking = null; // the promise of the form that is open
 let dismissed = false;
 
-// Opens the sign-in form over the page; true once the same person is back.
+// Opens the sign-in form over the page; true once the same person is back,
+// with the same role.
 export function askAgain() {
   if (asking) return asking;
-  const before = last;
-  now({ ...me, account: null });
+  const before = drawn;
+  now({ ...me, sign_in: true, account: null });
   dismissed = false;
   asking = new Promise((resolve) => {
     const dialog = h("dialog", { class: "sign-in-dialog", "aria-labelledby": "sign-in-title" });
-    const close = (ok) => {
+    const close = (ok, later = !ok) => {
       asking = null;
-      dismissed = !ok;
+      dismissed = later;
       dialog.close();
       dialog.remove();
       resolve(ok);
     };
+    // The requests that wait are the page's: they go on only as the person
+    // and role it was drawn for. For somebody else the form stays over the
+    // page until it is gone, so nothing on it can be sent as them.
     const f = form(() => {
-      // Somebody else: what is on the page is not theirs.
-      if (before && me.account && me.account.id !== before.id) location.reload();
-      close(true);
+      const other = anew(before);
+      if (other !== "person") close(!other, false);
     }, before && before.name);
     dialog.append(
       h("h2", { id: "sign-in-title" }, "Sign in again"),
@@ -121,7 +144,7 @@ export function askAgain() {
     });
     document.body.append(dialog);
     dialog.showModal();
-    f.querySelector(before ? "#sign-in-password" : "#sign-in-name").focus();
+    [...f.querySelectorAll("input")].find((input) => !input.value).focus();
   });
   return asking;
 }
@@ -143,7 +166,10 @@ export async function stillSignedIn() {
     return;
   }
   dismissed = false;
+  // Another tab may have signed in as somebody else.
+  const before = drawn;
   now(s);
+  anew(before);
 }
 
 export async function signOut() {
