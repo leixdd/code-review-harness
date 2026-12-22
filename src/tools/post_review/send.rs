@@ -1,12 +1,20 @@
 use super::draft::{Draft, DraftComment, FOOTER_START};
 use super::section::with_section;
-use crate::shared::github::{host_status, GitHost};
-use crate::shared::types::{InlineComment, ReviewPost};
-use anyhow::Result;
+use crate::shared::github::{host_status, may_be_done, GitHost};
+use crate::shared::types::{InlineComment, PostedReview, ReviewPost};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// GitHub takes a review body of 65,536 characters.
 const MAX_SENT_CHARS: usize = 65_000;
+
+/// After an answer that says nothing sure, the waits before each look for
+/// the review: GitHub may list it a moment later, or still be at it.
+const LOOK_AFTER: [Duration; 2] = if cfg!(test) { [Duration::ZERO; 2] } else { [Duration::from_secs(2), Duration::from_secs(6)] };
+/// A review looked for may be this much older than our clock says: the
+/// host's may be behind. An older one with the same words is not this one.
+const CLOCKS_APART: chrono::Duration = chrono::Duration::minutes(2);
 
 /// A review the host accepted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +63,31 @@ fn on_lines(c: &DraftComment) -> InlineComment {
     }
 }
 
+/// Posts one review. A 5xx, a timeout or a lost connection does not say
+/// that it was not stored (GitHub answered 502 for a review it had, with
+/// its 29 comments): it is looked for then, read only, and never posted a
+/// second time from here.
+fn post(host: &dyn GitHost, repo: &str, number: u64, review: &ReviewPost) -> Result<PostedReview> {
+    let since = chrono::Utc::now() - CLOCKS_APART;
+    let e = match host.post_review(repo, number, review) {
+        Err(e) if may_be_done(&e) => e,
+        other => return other,
+    };
+    let mut unread = None;
+    for wait in LOOK_AFTER {
+        std::thread::sleep(wait);
+        match host.find_review(repo, number, review, since) {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => unread = None,
+            Err(why) => unread = Some(why),
+        }
+    }
+    Err(anyhow!(match unread {
+        None => format!("{e} The review was looked for on the pull request and is not there."),
+        Some(why) => format!("{e} The review may be on the pull request all the same, and looking for it failed ({why}): look there before posting it again."),
+    }))
+}
+
 /// Sends the draft as one review that only comments, against `commit_id`
 /// (the head that was reviewed). When the host answers 422 for the line
 /// comments (usually a line it does not show), it is sent once more with
@@ -65,7 +98,7 @@ fn on_lines(c: &DraftComment) -> InlineComment {
 pub fn send(host: &dyn GitHost, repo: &str, number: u64, commit_id: &str, draft: &Draft) -> Result<Posted> {
     let one_click = draft.comments.iter().filter(|c| c.fix.is_some()).count() as u32;
     let first = ReviewPost { commit_id: commit_id.to_string(), body: cut(with_section(&draft.body, draft.change_summary.as_ref())), comments: draft.comments.iter().map(on_lines).collect() };
-    match host.post_review(repo, number, &first) {
+    match post(host, repo, number, &first) {
         Ok(posted) => Ok(Posted { html_url: posted.html_url, inline: true, one_click, one_click_refused: false }),
         Err(e) if host_status(&e) == Some(422) && one_click > 0 => {
             let in_words = Draft { comments: draft.comments.iter().map(DraftComment::in_prose).collect(), ..draft.clone() };
@@ -81,7 +114,7 @@ pub fn send(host: &dyn GitHost, repo: &str, number: u64, commit_id: &str, draft:
             let at = body.rfind(FOOTER_START).unwrap_or(body.len());
             body.insert_str(at, &section);
             let again = ReviewPost { commit_id: commit_id.to_string(), body: cut(with_section(&body, draft.change_summary.as_ref())), comments: Vec::new() };
-            let posted = host.post_review(repo, number, &again)?;
+            let posted = post(host, repo, number, &again)?;
             Ok(Posted { html_url: posted.html_url, inline: false, one_click: 0, one_click_refused: false })
         }
         Err(e) => Err(e),
@@ -95,6 +128,125 @@ mod tests {
     use crate::shared::types::{PostedReview, PullRequest, RepoInfo};
     use crate::tools::post_review::draft::DraftComment;
     use std::sync::Mutex;
+
+    /// GitHub over HTTP: how each creation is answered (`ok`, `stored 502`,
+    /// `502`, `stored lost`, `lost`, `422`; when all are taken, `ok`), what
+    /// it stored, and how many creations were asked for.
+    #[derive(Default)]
+    struct Hub {
+        answers: Mutex<Vec<&'static str>>,
+        stored: Mutex<Vec<serde_json::Value>>,
+        created: Mutex<usize>,
+        listed: Mutex<usize>,
+        /// The list of reviews answers 500.
+        blind: bool,
+        /// Stored reviews are listed from this look on.
+        late: usize,
+    }
+
+    fn serve(hub: Hub) -> (crate::shared::github::GitHubApi, std::sync::Arc<Hub>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let hub = std::sync::Arc::new(hub);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let h = hub.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut read = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+                read.read_line(&mut first).unwrap();
+                while read.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                read.read_exact(&mut body).unwrap();
+                let mut answer = |status: u16, v: serde_json::Value| {
+                    let v = v.to_string();
+                    write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}", v.len()).unwrap();
+                };
+                if first.starts_with("POST /graphql") {
+                    answer(200, serde_json::json!({"data": {"viewer": {"login": "reviewer"}}}));
+                } else if first.starts_with("GET /repos/a/b/pulls/12/reviews?") {
+                    let mut looked = h.listed.lock().unwrap();
+                    *looked += 1;
+                    match h.blind {
+                        true => answer(500, serde_json::json!({"message": "down"})),
+                        false if *looked < h.late => answer(200, serde_json::json!([])),
+                        false => answer(200, serde_json::json!(*h.stored.lock().unwrap())),
+                    }
+                } else if first.starts_with("POST /repos/a/b/pulls/12/reviews ") {
+                    *h.created.lock().unwrap() += 1;
+                    let how = { let mut a = h.answers.lock().unwrap(); if a.is_empty() { "ok" } else { a.remove(0) } };
+                    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let mut stored = h.stored.lock().unwrap();
+                    if how == "ok" || how.starts_with("stored") {
+                        let id = stored.len() + 1;
+                        // As GitHub gives it back: other line ends, an app's login.
+                        stored.push(serde_json::json!({"user": {"login": "reviewer[bot]"}, "commit_id": sent["commit_id"], "body": sent["body"].as_str().unwrap().trim_end().replace('\n', "\r\n"), "submitted_at": chrono::Utc::now(), "html_url": format!("https://github.com/a/b/pull/12#pullrequestreview-{id}")}));
+                    }
+                    match how {
+                        "ok" => answer(200, stored.last().unwrap().clone()),
+                        "422" => answer(422, serde_json::json!({"message": "Line could not be resolved"})),
+                        h if h.ends_with("502") => answer(502, serde_json::json!({"message": "Server Error"})),
+                        // Lost: closed without an answer.
+                        _ => {}
+                    }
+                } else {
+                    panic!("{first}");
+                }
+            }
+        });
+        (crate::shared::github::GitHubApi { api_url, token: Some("t".into()) }, hub)
+    }
+
+    #[test]
+    fn a_review_github_stored_and_did_not_confirm_is_found_and_never_posted_twice() {
+        let older = |more: serde_json::Value| {
+            let mut v = serde_json::json!({"user": {"login": "reviewer"}, "commit_id": "h1", "body": draft().body, "submitted_at": chrono::Utc::now(), "html_url": "https://github.com/a/b/pull/12#pullrequestreview-other"});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        // Somebody else's, of another commit, with other words, from before: not this one.
+        let others = vec![older(serde_json::json!({"user": {"login": "ann"}})), older(serde_json::json!({"user": null})), older(serde_json::json!({"commit_id": "h0"})), older(serde_json::json!({"body": "Summary."})), older(serde_json::json!({"submitted_at": "2026-01-01T00:00:00Z"}))];
+        for how in ["502", "lost"] {
+            let stored = if how == "502" { "stored 502" } else { "stored lost" };
+            for late in [0, 2] {
+                let (host, hub) = serve(Hub { answers: Mutex::new(vec![stored]), stored: Mutex::new(others.clone()), late, ..Hub::default() });
+                let p = send(&host, "a/b", 12, "h1", &draft()).unwrap();
+                assert_eq!((p.html_url.as_str(), p.inline), ("https://github.com/a/b/pull/12#pullrequestreview-6", true), "{how}");
+                assert_eq!(*hub.created.lock().unwrap(), 1);
+            }
+            // Not stored: failed as before, and said to be looked for.
+            let (host, hub) = serve(Hub { answers: Mutex::new(vec![how]), stored: Mutex::new(others.clone()), ..Hub::default() });
+            let e = send(&host, "a/b", 12, "h1", &draft()).unwrap_err().to_string();
+            assert!(e.contains(if how == "502" { "502" } else { "could not be reached" }) && e.contains("was looked for on the pull request and is not there"), "{e}");
+            assert_eq!((*hub.created.lock().unwrap(), *hub.listed.lock().unwrap()), (1, 2));
+            // It could not be looked for: said, and not posted again.
+            let (host, hub) = hub_blind(how);
+            let e = send(&host, "a/b", 12, "h1", &draft()).unwrap_err().to_string();
+            assert!(e.contains("look there before posting it again") && e.contains("500"), "{e}");
+            assert_eq!(*hub.created.lock().unwrap(), 1);
+        }
+        // Refused for its lines, then lost: the second one is looked for.
+        let (host, hub) = serve(Hub { answers: Mutex::new(vec!["422", "stored 502"]), ..Hub::default() });
+        let p = send(&host, "a/b", 12, "h1", &draft()).unwrap();
+        assert_eq!((p.inline, *hub.created.lock().unwrap(), hub.stored.lock().unwrap().len()), (false, 2, 1));
+        // Sure answers, and a request that was never sent, are not looked for.
+        let (host, hub) = serve(Hub { answers: Mutex::new(vec!["422", "422"]), ..Hub::default() });
+        assert_eq!(host_status(&send(&host, "a/b", 12, "h1", &draft()).unwrap_err()), Some(422));
+        assert_eq!(*hub.listed.lock().unwrap(), 0);
+        let nobody = crate::shared::github::GitHubApi { api_url: "http://127.0.0.1:9".into(), token: Some("t".into()) };
+        let e = send(&nobody, "a/b", 12, "h1", &draft()).unwrap_err().to_string();
+        assert!(e.contains("could not be reached") && !e.contains("looked for"), "{e}");
+    }
+
+    fn hub_blind(how: &'static str) -> (crate::shared::github::GitHubApi, std::sync::Arc<Hub>) {
+        serve(Hub { answers: Mutex::new(vec![how]), blind: true, ..Hub::default() })
+    }
 
     /// Records every review posted; refuses line comments, or only blocks, when told to.
     #[derive(Default)]

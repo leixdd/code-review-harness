@@ -338,6 +338,11 @@ impl Answer {
 
 impl Server {
     async fn new(schema: &'static str, front: Front) -> Option<Server> {
+        Server::with_config(schema, front, "http://127.0.0.1:9").await
+    }
+
+    /// With the stand-in for GitHub at `github`.
+    async fn with_config(schema: &'static str, front: Front, github: &str) -> Option<Server> {
         let pool = accounts::pool_in(schema).await?;
         sqlx::query("TRUNCATE accounts, account_sessions, account_tokens, account_devices, sign_in_throttle, audit_log").execute(&pool).await.unwrap();
         sqlx::query("UPDATE audit_settings SET keep_days = NULL").execute(&pool).await.unwrap();
@@ -349,7 +354,8 @@ impl Server {
         let mut parts = everything(Door::Accounts(state.clone()));
         parts.costs = Some(costs::start(pool.clone(), events.clone(), None, None));
         parts.guidelines = Some(guidelines::start(pool.clone(), events, pipeline::tests_config(), None));
-        Arc::get_mut(parts.code_reviewer.as_mut().unwrap()).unwrap().pool = pool.clone();
+        let reviewer = Arc::get_mut(parts.code_reviewer.as_mut().unwrap()).unwrap();
+        (reviewer.pool, reviewer.config.github_api_url) = (pool.clone(), github.to_string());
         parts.accounts = Some(state.clone());
         parts.front = front;
         Some(Server { app: router(parts), accounts: state, pool })
@@ -1000,6 +1006,85 @@ async fn the_audit_log_says_who_did_what_filters_and_forgets_only_as_told() {
     let log: Vec<_> = s.audit().await.into_iter().map(|e| (e.1.unwrap(), e.2, e.4)).collect();
     let entry = |detail: &str| ("ada".to_string(), "audit.retention_changed".to_string(), detail.to_string());
     assert_eq!(log, [entry("kept: everything before, 30 days now; 3 older entries removed"), entry("kept: 30 days before, 31 days now; 4 older entries removed")]);
+}
+
+/// A stand-in for GitHub: `o/r` #1 open at `head`.
+async fn one_pull(head: &'static str) -> String {
+    let app = axum::Router::new().route(
+        "/repos/o/r/pulls/1",
+        axum::routing::get(move || async move {
+            axum::Json(json!({"number": 1, "title": "t", "state": "open", "user": {"login": "ann"}, "draft": false, "html_url": "https://github.com/o/r/pull/1", "head": {"sha": head.repeat(40), "ref": "f"}, "base": {"ref": "main"}, "created_at": "2026-12-22T00:00:00Z", "updated_at": "2026-12-22T00:00:00Z"}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    at
+}
+
+#[tokio::test]
+async fn the_rest_of_a_cut_review_is_queued_by_a_reviewer_once_and_only_from_the_newest() {
+    let (now, moved) = (one_pull("a").await, one_pull("b").await);
+    let Some(s) = Server::with_config("si_rest", Front::default(), &now).await else { return };
+    let everyone = || async {
+        for (name, role) in [("ada", Role::Admin), ("rex", Role::Reviewer), ("vic", Role::Viewer)] {
+            accounts::command::add_for_tests(&s.pool, name, role, PASSWORD).await;
+        }
+    };
+    everyone().await;
+    sqlx::query("TRUNCATE reviews, repositories CASCADE").execute(&s.pool).await.unwrap();
+    let repo = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO repositories (id, full_name) VALUES ($1, 'o/r')").bind(repo).execute(&s.pool).await.unwrap();
+    let review = |left: bool, ago: i32| {
+        let pool = s.pool.clone();
+        async move {
+            let id = uuid::Uuid::new_v4();
+            let left_out = if left { json!([{"file": "b.md", "why": "documentation"}]) } else { json!([]) };
+            let result = json!({"status": if left { "incomplete" } else { "complete" }, "scope": "s", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true, "findings": [], "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+                "cut": {"limit": {"usd": 0.5}, "used": 0.4, "files": 2, "reviewed": 1, "taken": [], "left_out": left_out, "unchecked": 0}});
+            let request = json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "o/r", "pull_number": 1});
+            sqlx::query("INSERT INTO reviews (id, status, request, result, repository_id, pr_number, head_sha, created_at, finished_at) VALUES ($1, 'done', $2, $3, $4, 1, $5, now() - make_interval(mins => $6), now() - make_interval(mins => $6))")
+                .bind(id).bind(request).bind(result).bind(repo).bind("a".repeat(40)).bind(ago).execute(&pool).await.unwrap();
+            id
+        }
+    };
+    let (rex, vic) = (s.sign_in("rex").await, s.sign_in("vic").await);
+    let ask = |server: &Server, id: uuid::Uuid, who: &str| {
+        let (app, who) = (Server { app: server.app.clone(), accounts: server.accounts.clone(), pool: server.pool.clone() }, who.to_string());
+        async move {
+            let a = app.call("POST", &format!("/api/reviews/{id}/rest"), &[("cookie", &who)], Some(json!({}))).await;
+            (a.status, a.body["error"].as_str().unwrap_or_default().to_string(), a.body)
+        }
+    };
+    let ceiling = |id: uuid::Uuid| { let (s, vic) = (&s, &vic); async move { s.call("GET", &format!("/api/reviews/{id}"), &[("cookie", vic)], None).await.body["ceiling"].clone() } };
+    let whole = review(false, 30).await;
+    assert!(ask(&s, whole, &rex).await.1.contains("left no file out"));
+    let cut = review(true, 20).await;
+    assert_eq!(ask(&s, cut, &vic).await.0, 403);
+    assert_eq!(ask(&s, uuid::Uuid::new_v4(), &rex).await.0, 404);
+    let c = ceiling(cut).await;
+    assert_eq!((c["can_review_rest"].as_bool(), c["why_not"].is_null()), (Some(true), true), "{c}");
+    // The pull request moved on, as only GitHub knows.
+    let elsewhere = Server::with_config("si_rest", Front::default(), &moved).await.unwrap();
+    everyone().await;
+    let (rex, vic) = (s.sign_in("rex").await, s.sign_in("vic").await);
+    let (status, why, _) = ask(&elsewhere, cut, &rex).await;
+    assert!(status == 409 && why.contains("new commits since this review"), "{why}");
+    // Queued, as the rest of it; then once only.
+    let (status, _, body) = ask(&s, cut, &rex).await;
+    assert_eq!((status, body["rest"].as_bool(), body["status"].as_str(), body["follows"].as_str().map(str::to_string)), (201, Some(true), Some("queued"), Some(cut.to_string())), "{body}");
+    assert_eq!(s.audit().await.last().map(|a| (a.1.clone().unwrap(), a.2.clone())), Some(("rex".into(), "review.started".into())));
+    assert_eq!(ask(&s, cut, &rex).await.0, 409);
+    let c = s.call("GET", &format!("/api/reviews/{cut}"), &[("cookie", &vic)], None).await.body["ceiling"].clone();
+    assert!(c["can_review_rest"] == false && c["why_not"].as_str().unwrap().contains("queued or running"), "{c}");
+    sqlx::query("DELETE FROM reviews WHERE status = 'queued'").execute(&s.pool).await.unwrap();
+    // A newer review finished: the rest is reviewed from that one.
+    review(true, 5).await;
+    let (status, why, _) = ask(&s, cut, &rex).await;
+    assert!(status == 409 && why.contains("newer review"), "{why}");
+    sqlx::query("DELETE FROM repositories").execute(&s.pool).await.unwrap();
+    let (status, why, _) = ask(&s, cut, &rex).await;
+    assert!(status == 409 && why.contains("repository was removed"), "{why}");
 }
 
 #[tokio::test]

@@ -28,7 +28,9 @@ impl Pending {
     pub(crate) fn new(since: Option<&Since>, covered: &Covered, head: &str) -> Option<Pending> {
         let since = since?.clone();
         // The files left out at this same head: there is nothing in between.
-        if since.rest.is_some() {
+        // At another head they are not that any more (the run refuses it
+        // before; here it is never taken for the same).
+        if since.rest.is_some() && since.head == head {
             return Some(Pending { since, head: head.to_string(), whole: None, files: Vec::new() });
         }
         let whole = match covered {
@@ -47,14 +49,14 @@ impl Pending {
     /// Keeps the parsed diff between the heads (not when the whole pull
     /// request was reviewed: its lines say nothing about the earlier head).
     pub(crate) fn keep(&mut self, files: &[DiffFile]) {
-        if self.whole.is_none() && self.since.rest.is_none() {
+        if self.whole.is_none() && self.rest().is_none() {
             self.files = files.to_vec();
         }
     }
 
     /// The files to review when only those an earlier review left out are.
     pub(crate) fn rest(&self) -> Option<&[String]> {
-        self.since.rest.as_ref().map(|r| r.files.as_slice())
+        self.since.rest.as_ref().filter(|_| self.since.head == self.head).map(|r| r.files.as_slice())
     }
 
     /// The files the earlier findings are about.
@@ -67,10 +69,13 @@ impl Pending {
     /// file whose new lines were reviewed is still one: the rest of its
     /// change was not.
     fn still_left(&self) -> Vec<RankedFile> {
-        if self.whole.is_some() || self.since.rest.is_some() {
+        if self.whole.is_some() || self.rest().is_some() {
             return Vec::new();
         }
-        let now = |f: &RankedFile| match self.files.iter().find(|c| c.old_path.as_ref().unwrap_or(&c.path) == &f.file || c.path == f.file) {
+        // The file it was: the change that moved it away goes before another
+        // that has its old name now.
+        let of = |f: &RankedFile| self.files.iter().find(|c| c.old_path.as_ref() == Some(&f.file)).or_else(|| self.files.iter().find(|c| c.path == f.file));
+        let now = |f: &RankedFile| match of(f) {
             Some(c) if c.status == FileStatus::Deleted => None,
             Some(c) => Some(RankedFile { file: c.path.clone(), why: f.why.clone() }),
             None => Some(f.clone()),
@@ -290,6 +295,12 @@ mod tests {
         // Untouched, renamed, deleted, and changed again (only its new lines were seen).
         let names: Vec<String> = of(&since, None).not_reviewed.into_iter().map(|f| f.file).collect();
         assert_eq!(names, ["a.rs", "moved/b.rs", "d.rs"]);
+        // Its old name taken by a new file, listed first: it is where it moved to.
+        let mut swapped = of(&Since { left_out: vec![left("b.rs")], ..since.clone() }, None);
+        assert_eq!(swapped.not_reviewed.remove(0).file, "moved/b.rs");
+        let taken = vec![change(None, "b.rs", FileStatus::Added), change(Some("b.rs"), "moved/b.rs", FileStatus::Renamed)];
+        let p = super::Pending { since: since.clone(), head: HEAD2.into(), whole: None, files: taken };
+        assert_eq!(p.finish(&[]).not_reviewed.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(), ["a.rs", "moved/b.rs", "c.rs", "d.rs"]);
         // The whole pull request reviewed: its own ceiling says what is left.
         assert!(of(&since, Some("its history was rewritten")).not_reviewed.is_empty());
         // The rest, at the same head: those files are what it reviews.
@@ -300,6 +311,9 @@ mod tests {
         assert_eq!(p.found_in().collect::<Vec<_>>(), ["x.rs"]);
         let done = p.finish(&[]);
         assert!(done.not_reviewed.is_empty() && done.carried.len() == 1 && done.rest.is_some());
+        // At another head it is no rest: nothing is taken for covered.
+        let p = super::Pending::new(Some(&rest), &Covered::Whole, HEAD2).unwrap();
+        assert!(p.rest().is_none() && p.whole.is_some());
     }
 
     /// The merge check on a follow-up: what the earlier review knew is kept

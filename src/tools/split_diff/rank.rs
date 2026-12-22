@@ -83,6 +83,7 @@ fn is_delivery(path: &str, name: &str) -> bool {
         || name.starts_with("dockerfile")
         || name.starts_with("docker-compose")
         || name.ends_with(".tf")
+        || name == "cmakelists.txt"
         || [".gitlab-ci.yml", "jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml", "codeowners", "makefile"].contains(&name)
 }
 
@@ -92,6 +93,13 @@ fn is_test(path: &str, name: &str, words: &[String]) -> bool {
     folder || stem_says || words.first().is_some_and(|w| w == "test")
 }
 
+/// A list of what is installed that is a `.txt` by name: pip's requirements
+/// and constraints, also one folder down (`requirements/prod.txt`).
+fn is_dependency_list(path: &str, name: &str) -> bool {
+    let list = |s: &str| ["requirements", "constraints"].iter().any(|w| s.starts_with(w) || s.ends_with(&format!("{w}.txt")));
+    name.ends_with(".txt") && (list(name) || path.rsplit('/').nth(1).is_some_and(|d| d == "requirements"))
+}
+
 /// What a file's path says of its risk: points with their reasons.
 fn by_path(given: &str) -> Vec<(u32, String)> {
     let path = given.to_lowercase();
@@ -99,9 +107,9 @@ fn by_path(given: &str) -> Vec<(u32, String)> {
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     let words = words(given);
     let test = is_test(&path, name, &words);
-    let (code, config) = (CODE.contains(&ext), CONFIG.contains(&ext) || name.starts_with(".env"));
+    let (code, config) = (CODE.contains(&ext), CONFIG.contains(&ext) || name.starts_with(".env") || name == "cmakelists.txt" || is_dependency_list(&path, name));
     // Code and configuration under docs/ run like any other.
-    let docs = DOCS.contains(&ext) || (path.starts_with("docs/") && !code && !config);
+    let docs = !code && !config && (DOCS.contains(&ext) || path.starts_with("docs/"));
     let mut said: Vec<(u32, String)> = Vec::new();
     let mut say = |points: u32, why: &str| said.push((points, why.to_string()));
     // What a test or a text is about does not make it risky.
@@ -240,6 +248,12 @@ mod tests {
         assert_eq!(why("docs/site.yml"), "configuration");
         assert_eq!(why("docs/logo.svg"), "documentation");
         assert_eq!(why("Dockerfile"), "CI, deployment or permissions, another kind of file");
+        // What is installed or built is no text for its `.txt`.
+        for p in ["requirements.txt", "api/requirements-dev.txt", "dev-requirements.txt", "requirements/prod.txt", "constraints.txt"] {
+            assert_eq!(why(p), "configuration", "{p}");
+        }
+        assert_eq!(why("lib/CMakeLists.txt"), "CI, deployment or permissions, configuration");
+        assert_eq!((why("notes.txt").as_str(), why("requirements.md").as_str()), ("documentation", "documentation"));
         assert_eq!(why("src/latest.rs"), "code", "`test` inside a word is no test");
     }
 

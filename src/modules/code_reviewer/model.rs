@@ -690,9 +690,18 @@ pub struct RepositoryJson {
     /// With automatic review on: why nothing is queued automatically now
     /// (the monthly budget is spent); `null` when it is not paused.
     pub auto_paused: Option<String>,
+    /// Why the ceiling in its rules holds nothing back now (it is in the
+    /// other unit than the model's); `null` when it applies or none is set.
+    pub ceiling_note: Option<String>,
 }
 
 impl RepositoryJson {
+    /// With what the reviews' settings now make of its ceiling.
+    pub fn on(mut self, config: Option<&crate::pipeline::Config>) -> RepositoryJson {
+        self.ceiling_note = config.and_then(|c| crate::pipeline::unused_ceiling(&self.rules, c));
+        self
+    }
+
     /// With the gate's answer: said only while automatic review is on.
     pub fn paused(mut self, why: Option<String>) -> RepositoryJson {
         self.auto_paused = why.filter(|_| self.auto_review);
@@ -716,6 +725,7 @@ impl From<RepositoryRow> for RepositoryJson {
             replies_error: r.replies_error.filter(|_| r.rules.0.answer_replies),
             rules: r.rules.0,
             auto_paused: None,
+            ceiling_note: None,
         }
     }
 }

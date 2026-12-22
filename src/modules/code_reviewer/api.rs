@@ -330,17 +330,24 @@ pub async fn connect(State(state): AppState, note: Note, ApiJson(new): ApiJson<N
     Ok((StatusCode::CREATED, Json(RepositoryJson::from(row))))
 }
 
+/// The settings a review started now would have, to say which ceiling
+/// applies; `None` when they cannot be read (the review itself says why).
+async fn settings_now(state: &ReviewerState) -> Option<pipeline::Config> {
+    super::job_models::config_with_saved(state, false).await.ok()
+}
+
 /// `GET /api/repositories`.
 pub async fn repositories(State(state): AppState) -> Result<Json<serde_json::Value>, ApiError> {
     let paused = state.auto_paused_now().await;
-    let list: Vec<RepositoryJson> = db::repositories(&state.pool).await?.into_iter().map(|r| RepositoryJson::from(r).paused(paused.clone())).collect();
+    let config = settings_now(&state).await;
+    let list: Vec<RepositoryJson> = db::repositories(&state.pool).await?.into_iter().map(|r| RepositoryJson::from(r).paused(paused.clone()).on(config.as_ref())).collect();
     Ok(Json(json!({ "repositories": list })))
 }
 
 /// `GET /api/repositories/{id}`.
 pub async fn repository(State(state): AppState, Path(id): Path<String>) -> Result<Json<RepositoryJson>, ApiError> {
     let row = find_repository(&state, &id).await?;
-    Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))
+    Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await).on(settings_now(&state).await.as_ref())))
 }
 
 /// `PUT /api/repositories/{id}`: `{auto_review?, auto_post?,
@@ -356,7 +363,7 @@ pub async fn update_repository(State(state): AppState, note: Note, Path(id): Pat
     note.detail(settings.changed());
     state.events.publish("repository.changed", notify::repository(row.id));
     let row = find_repository(&state, &id).await?;
-    Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))
+    Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await).on(settings_now(&state).await.as_ref())))
 }
 
 /// `DELETE /api/repositories/{id}`: its reviews are kept; those still
@@ -425,7 +432,7 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
         .collect();
     let list = check::with_checks(&state.pool, list).await?;
     let paused = state.auto_paused_now().await;
-    Ok(Json(json!({ "repository": RepositoryJson::from(row).paused(paused), "pulls": list })))
+    Ok(Json(json!({ "repository": RepositoryJson::from(row).paused(paused).on(settings_now(&state).await.as_ref()), "pulls": list })))
 }
 
 /// `POST /api/repositories/{id}/pulls/{number}/reviews`: queues a review

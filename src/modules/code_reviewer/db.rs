@@ -1203,39 +1203,43 @@ mod tests {
         });
     }
 
-    /// 1012 came to main after 1013: a database that ran 1013 gets it all the
-    /// same, keeps its rows, and ends like a fresh one.
+    /// 1012 came to main after 1013, and 1014 after 1018: a database that ran
+    /// the later ones gets it all the same, keeps its rows, and ends like a
+    /// fresh one.
     #[test]
     fn a_database_that_ran_a_later_migration_still_gets_an_earlier_one() {
         use sqlx::migrate::Migrator;
         let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let schema = format!("order_{}", Uuid::new_v4().simple());
-            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-            let pool = PgPool::connect_with(options.options([("search_path", &schema)])).await.unwrap();
-            let run = |sql: &str| { let (pool, sql) = (pool.clone(), sql.to_string()); async move { sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap() } };
-            let shape = || sqlx::query_scalar::<_, String>("SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default) FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY 1").fetch_all(&pool);
-            let all: Vec<_> = super::super::MIGRATIONS.iter().cloned().collect();
-            let before: Vec<_> = all.iter().filter(|m| m.version != 1012).cloned().collect();
-            assert_eq!((before.len() + 1, before.iter().any(|m| m.version == 1013)), (all.len(), true));
+            for (late, last) in [(1012, 1013), (1014, 1018)] {
+                let schema = format!("order_{}", Uuid::new_v4().simple());
+                let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+                let pool = PgPool::connect_with(options.options([("search_path", &schema)])).await.unwrap();
+                let run = |sql: &str| { let (pool, sql) = (pool.clone(), sql.to_string()); async move { sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap() } };
+                let shape = || sqlx::query_scalar::<_, String>("SELECT concat_ws(' ', table_name, column_name, data_type, is_nullable, column_default) FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY 1").fetch_all(&pool);
+                let all: Vec<_> = super::super::MIGRATIONS.iter().cloned().collect();
+                let before: Vec<_> = all.iter().filter(|m| m.version != late).cloned().collect();
+                assert_eq!((before.len() + 1, before.iter().any(|m| m.version == last)), (all.len(), true));
 
-            run(&format!("CREATE SCHEMA {schema}")).await;
-            Migrator::with_migrations(all.clone()).run(&pool).await.unwrap();
-            let fresh = shape().await.unwrap();
-            run(&format!("DROP SCHEMA {schema} CASCADE")).await;
+                run(&format!("CREATE SCHEMA {schema}")).await;
+                Migrator::with_migrations(all.clone()).run(&pool).await.unwrap();
+                let fresh = shape().await.unwrap();
+                run(&format!("DROP SCHEMA {schema} CASCADE")).await;
 
-            run(&format!("CREATE SCHEMA {schema}")).await;
-            Migrator::with_migrations(before).run(&pool).await.unwrap();
-            assert!(limits(&pool, "claude-cli").await.is_err());
-            insert_repository(&pool, Uuid::new_v4(), "o/r").await.unwrap().unwrap();
-            // Twice: the second start has nothing to do.
-            Migrator::with_migrations(all.clone()).run(&pool).await.unwrap();
-            Migrator::with_migrations(all).run(&pool).await.unwrap();
-            let (hold_at, reading) = limits(&pool, "claude-cli").await.unwrap();
-            let (later, kept) = (shape().await.unwrap(), repository_named(&pool, "o/r").await.unwrap().is_some());
-            run(&format!("DROP SCHEMA {schema} CASCADE")).await;
-            assert!(hold_at.is_none() && reading.unwrap().is_none() && kept);
-            assert_eq!(later, fresh);
+                run(&format!("CREATE SCHEMA {schema}")).await;
+                Migrator::with_migrations(before).run(&pool).await.unwrap();
+                assert_eq!((limits(&pool, "claude-cli").await.is_err(), ceiling(&pool).await.is_err()), (late == 1012, late == 1014));
+                // By hand: the code reads columns that are not there yet.
+                sqlx::query("INSERT INTO repositories (id, full_name) VALUES ($1, 'o/r')").bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+                // Twice: the second start has nothing to do.
+                Migrator::with_migrations(all.clone()).run(&pool).await.unwrap();
+                Migrator::with_migrations(all).run(&pool).await.unwrap();
+                let (hold_at, reading) = limits(&pool, "claude-cli").await.unwrap();
+                let (later, kept) = (shape().await.unwrap(), repository_named(&pool, "o/r").await.unwrap().is_some());
+                run(&format!("DROP SCHEMA {schema} CASCADE")).await;
+                assert!(hold_at.is_none() && reading.unwrap().is_none() && kept, "{late}");
+                assert_eq!(later, fresh, "{late}");
+            }
         });
     }
 }

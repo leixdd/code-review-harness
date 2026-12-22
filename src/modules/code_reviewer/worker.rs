@@ -316,8 +316,8 @@ fn after_refusal<E>(result: &Result<Ran, E>, until_known: bool) -> AfterRefusal 
 /// running it again, and nothing the costs would not show. A review that got part of the way is kept as it is, incomplete.
 fn nothing_done<E>(result: &Result<Ran, E>) -> bool {
     let (reviewed, usage) = match result {
-        // Its ceiling left every file out, and no request was refused: after
-        // the reset it would end the same way.
+        // Its ceiling left files out, and no request was refused: after the
+        // reset it would end the same way.
         Ok(Ok(done)) if done.review.cut.as_ref().is_some_and(|c| !c.left_out.is_empty()) && !pipeline::requests_failed(&done.review) => return false,
         Ok(Ok(done)) => (!done.review.files_reviewed.is_empty(), &done.usage),
         Ok(Err(failure)) => (false, &*failure.usage),

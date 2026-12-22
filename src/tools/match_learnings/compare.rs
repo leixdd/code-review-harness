@@ -304,6 +304,21 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_was_never_sent_is_no_failed_call_and_is_not_asked_again() {
+        struct Never(Mutex<u32>);
+        impl Classifier for Never {
+            fn decide(&self, _: &[Part], _: &str, _: &Ask, _: Option<Thinking>) -> Result<Decision> {
+                *self.0.lock().unwrap() += 1;
+                Err(GivenUp { started: false }.into())
+            }
+        }
+        let (ls, fs) = ([learning("l-1", "Magic number", "c")], [finding("f-1", "a.ts", "Magic number", "c")]);
+        let never = Never(Mutex::new(0));
+        let (a, usage, _) = compare(Some(&never), &fs, &ls);
+        assert_eq!((*never.0.lock().unwrap(), usage.failed_calls, usage.retries, a.failed, a.matches.len()), (1, 0, 0, 1, 0));
+    }
+
+    #[test]
     fn unsure_or_just_under_the_line_is_not_the_same_kind() {
         let (ls, fs) = ([learning("l-1", "Magic number", "c")], [finding("f-1", "a.ts", "Magic number", "c")]);
         for (p, want) in [(0.5, 0), (0.849, 0), (0.85, 1), (1.0, 1)] {

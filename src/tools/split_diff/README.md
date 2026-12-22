@@ -28,14 +28,14 @@ When a review has a ceiling (decision 0041) `rank` puts the riskiest files first
 | 100 | an earlier review had findings in it | a follow-up |
 | 50 | authentication or access | a whole word of the path: `auth`, `login`, `session`, `password`, `token`, `permission`, `role`, `middleware`, `admin`, `account`, `access`, ... |
 | 50 | payment | `payment`, `billing`, `checkout`, `invoice`, `price`, ... |
-| 50 | CI, deployment or permissions | `.github/`, `.gitlab/`, `Dockerfile*`, `docker-compose*`, `*.tf`, `CODEOWNERS`, `Makefile`, ... |
+| 50 | CI, deployment or permissions | `.github/`, `.gitlab/`, `Dockerfile*`, `docker-compose*`, `*.tf`, `CODEOWNERS`, `Makefile`, `CMakeLists.txt`, ... |
 | 40 | SQL or a migration | `sql`, `migration`, `schema`, `query`, ... |
 | 30, 25, 15, 10, 0 | code, configuration, another kind of file, a test, documentation | the file's extension and folder; always one of them |
 | 15 or 8 | how many lines changed | from 400, from 100 |
 | 2 | a new file | |
 
 - **A renamed file is judged by both its paths**, the riskier one counting, and what was found under either is about it; its reason says so when the old path decided.
-- **Documentation** is a text by its extension, or a file under `docs/` that is neither code nor configuration: `docs/auth/middleware.ts` is code.
+- **Documentation** is a text by its extension (not a list of what is installed: `requirements*.txt` and `constraints*.txt` are configuration), or a file under `docs/` that is neither code nor configuration: `docs/auth/middleware.ts` is code.
 - A word counts only whole (`auth` in `src/auth/login.ts` and `userAuth.ts`, not in `authors.ts`), and not for a test or a document: what those are about does not make them risky.
 - **The same diff gives the same order**: files with equal points keep the diff's order.
 - **What a change says cannot move a file down.** Only paths, counts of lines and what our own checks found are used, never the text of a line. A change can still name its own files harmlessly, or add many risky-looking ones that use the ceiling up: the review therefore always lists every file it left out, with its reason, and is not complete until they are reviewed.

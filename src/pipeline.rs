@@ -801,6 +801,25 @@ pub fn is_priced(config: &Config) -> bool {
     matches!(config.provider.route(), Route::Api)
 }
 
+/// Why a ceiling in these rules holds nothing back now, in a sentence: it
+/// is in the other unit than the one reviews are held to on this server's
+/// model, so the server's ceiling applies. `None` when it applies, when it
+/// is 0 (none) or when there is none.
+pub fn unused_ceiling(rules: &ReviewRules, config: &Config) -> Option<String> {
+    let own = Ceiling { max_cost: rules.max_cost, max_input_tokens: rules.max_input_tokens };
+    let priced = is_priced(config);
+    let set = own.limit(!priced)?;
+    if (priced && own.max_cost.is_some()) || (!priced && own.max_input_tokens.is_some()) {
+        return None;
+    }
+    let (why, unit) = match config.provider.tool() {
+        Some(tool) => (format!("reviews run on the {tool} login, which has no price per call"), "input tokens"),
+        None => ("reviews run on a model priced per call".to_string(), "US dollars"),
+    };
+    let now = config.ceiling.limit(priced).map_or("there is no ceiling now".to_string(), |l| format!("the server's applies, {l}"));
+    Some(format!("This repository's ceiling of {set} holds nothing back: {why}, so {now}. Set the ceiling in {unit} to have its own."))
+}
+
 /// Why the ceilings given would not hold this review back though one was
 /// asked for: dollars for a login, which has no price per call, or tokens
 /// for a priced review; `None` when one does, or none was given.
@@ -2146,6 +2165,27 @@ diff --git a/package-lock.json b/package-lock.json
 
     /// One file to a request; a dollar a million tokens in, so a ceiling of
     /// $0.01 is 10,000 tokens (output counts nothing here).
+    #[test]
+    fn a_ceiling_in_the_unit_that_does_not_apply_is_said() {
+        let rules = |max_cost, max_input_tokens| ReviewRules { max_cost, max_input_tokens, ..Default::default() };
+        let api = Config { ceiling: Ceiling::SERVER, ..config() };
+        let login = Config { provider: Provider::ClaudeCli, ..api.clone() };
+        let said = unused_ceiling(&rules(None, Some(200_000)), &api).unwrap();
+        assert!(said.contains("200,000 input tokens holds nothing back") && said.contains("the server's applies, $1.00") && said.contains("in US dollars"), "{said}");
+        let said = unused_ceiling(&rules(Some(0.25), None), &login).unwrap();
+        assert!(said.contains("$0.25 holds nothing back") && said.contains("Claude Code login") && said.contains("1,000,000 input tokens"), "{said}");
+        let off = Config { ceiling: Ceiling { max_cost: Some(0.0), max_input_tokens: None }, ..api.clone() };
+        assert!(unused_ceiling(&rules(None, Some(200_000)), &off).unwrap().contains("there is no ceiling now"));
+        // The one that applies is there too, 0 is none, and nothing is set.
+        for (r, c) in [(rules(Some(0.0), Some(5)), &api), (rules(Some(0.25), Some(5)), &login), (rules(Some(0.0), None), &login), (rules(None, None), &api), (rules(Some(0.25), None), &api)] {
+            assert_eq!(unused_ceiling(&r, c), None);
+        }
+        // The command line's own: refused only when nothing at all holds.
+        let only = |c: &Config, max_cost, max_input_tokens| ceiling_problem(&Config { ceiling: Ceiling { max_cost, max_input_tokens }, ..c.clone() });
+        assert!(only(&api, None, Some(5)).unwrap().contains("--max-cost") && only(&login, Some(1.0), None).unwrap().contains("--max-input-tokens"));
+        assert_eq!((only(&api, Some(1.0), Some(5)), only(&login, None, None)), (None, None));
+    }
+
     fn with_ceiling(usd: f64) -> Config {
         Config { batch_chars: 5_000, output_price: 0.0, ceiling: Ceiling { max_cost: Some(usd), max_input_tokens: Some(1_000) }, ..config() }
     }
@@ -2350,6 +2390,20 @@ diff --git a/package-lock.json b/package-lock.json
         for (files, found) in [(vec!["docs/a.md"], 0), (vec!["docs/a.md", "app/page.tsx"], 1)] {
             let r = run_with_host(&pull(Some(rest("head1", &files))), &with_ceiling(5.0), &Finds::new(1000), &Large(DIFF), &mut |_| {}, &|_| {}).unwrap().review;
             assert_eq!(r.findings.iter().filter(|f| f.source == "scan-secrets").count(), found, "{files:?}");
+        }
+        // The first part found it already, and posted it: known again as
+        // the same one, so it is not posted twice; not posted, it is still to be.
+        let mut with_secret = rest("head1", &["docs/a.md", "app/page.tsx"]);
+        let secret = run_with_host(&pull(None), &with_ceiling(5.0), &Finds::new(1000), &Large(DIFF), &mut |_| {}, &|_| {}).unwrap().review.findings.into_iter().find(|f| f.source == "scan-secrets").unwrap();
+        for posted in [true, false] {
+            let known = vec![crate::shared::types::EarlierFinding { review_id: "r1".into(), finding: secret.clone() }];
+            (with_secret.earlier, with_secret.unposted) = if posted { (known, vec![]) } else { (vec![], known) };
+            let r = run_with_host(&pull(Some(with_secret.clone())), &with_ceiling(5.0), &Finds::new(1000), &Large(DIFF), &mut |_| {}, &|_| {}).unwrap().review;
+            let at = r.findings.iter().find(|f| f.source == "scan-secrets").unwrap();
+            assert_eq!(r.follow_up.as_ref().unwrap().already(&at.id), posted);
+            let key = format!("{}:{}", at.file, at.line);
+            let d = draft(&r);
+            assert_eq!(d.comments.iter().any(|c| format!("{}:{}", c.path, c.line) == key && c.finding_id == at.id), !posted, "{d:?}");
         }
         // The pull request moved on: said, nothing reviewed.
         let llm = Finds::new(1000);

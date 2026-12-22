@@ -225,10 +225,10 @@ function done(r, marks, dismiss, replies, go) {
   if (changed) out.push(changed);
   if (replies) out.push(replies.earlier());
   if (review.skipped.length) {
-    out.push(h("section", {}, h("h2", {}, r.ceiling && r.ceiling.not_reviewed.length ? "Not reviewed for another reason" : "Not reviewed"),
+    out.push(h("section", {}, h("h2", {}, r.ceiling?.not_reviewed?.length ? "Not reviewed for another reason" : "Not reviewed"),
       h("ul", {}, review.skipped.map((s) => h("li", { class: s.by_design ? "" : "error" }, h("code", {}, s.file), ": " + s.reason)))));
   }
-  if (review.cut && review.cut.taken.length) {
+  if (review.cut?.taken?.length) {
     // In order of risk, each with why it came where it did.
     out.push(h("section", {}, h("h2", {}, `Reviewed (${review.cut.taken.length})`), rankedFiles(review.cut.taken)));
   } else if (review.files_reviewed.length) {

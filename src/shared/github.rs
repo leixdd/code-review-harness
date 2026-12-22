@@ -42,6 +42,12 @@ pub trait GitHost: Sync {
     /// Posts one review that only comments. An error the host answered
     /// carries its status as a `HostError`.
     fn post_review(&self, full_name: &str, number: u64, review: &ReviewPost) -> Result<PostedReview>;
+    /// The review posted by the login we post as, with exactly this body,
+    /// against this commit, since `since`; `None` when there is none.
+    fn find_review(&self, full_name: &str, number: u64, review: &ReviewPost, since: chrono::DateTime<chrono::Utc>) -> Result<Option<PostedReview>> {
+        let _ = (full_name, number, review, since);
+        bail!("this git host cannot look for a posted review")
+    }
     /// Every file of the repository at a commit (blobs only: no folders,
     /// links or submodules), saying when the host listed only part of
     /// them. A host that cannot list files says so as an error.
@@ -142,6 +148,31 @@ impl std::error::Error for HostError {}
 /// The status of a host's answer inside an error, when it was one.
 pub fn host_status(e: &anyhow::Error) -> Option<u16> {
     e.downcast_ref::<HostError>().map(|h| h.status)
+}
+
+/// A request that was sent and whose answer never came whole: a timeout, a
+/// lost connection. What it asked for may have been done.
+#[derive(Debug)]
+pub struct AnswerLost(String);
+
+impl std::fmt::Display for AnswerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AnswerLost {}
+
+/// Whether a request that failed like this may have been done all the same:
+/// its answer was lost, or it was the host's own failure (a 5xx).
+pub fn may_be_done(e: &anyhow::Error) -> bool {
+    e.is::<AnswerLost>() || host_status(e).is_some_and(|s| s >= 500)
+}
+
+/// An app's login has `[bot]` at its end in one of GitHub's APIs only.
+pub fn same_login(a: &str, b: &str) -> bool {
+    let plain = |s: &str| s.trim_end_matches("[bot]").to_ascii_lowercase();
+    plain(a) == plain(b)
 }
 
 /// GitHub's REST API (or GitHub Enterprise's, or a stand-in at `api_url`).
@@ -527,7 +558,11 @@ impl GitHubApi {
     /// Sends and turns a failure into a sentence; `what` names the thing
     /// asked for ("owner/name", "pull request #3 of owner/name").
     fn send(&self, builder: RequestBuilder, accept: &str, what: &str) -> Result<Response> {
-        let resp = self.request(builder, accept).send().map_err(|e| anyhow!("GitHub could not be reached ({}): {}", self.api_url, e.without_url()))?;
+        let resp = self.request(builder, accept).send().map_err(|e| {
+            let sent = !e.is_connect();
+            let why = format!("GitHub could not be reached ({}): {}", self.api_url, e.without_url());
+            if sent { AnswerLost(why).into() } else { anyhow!(why) }
+        })?;
         if let (Some(seen), Ok(mut last)) = (rate_limit_of(resp.headers()), LAST_RATE_LIMIT.lock()) {
             if replaces(last.as_ref(), &seen) {
                 *last = Some(seen);
@@ -667,8 +702,34 @@ impl GitHost for GitHubApi {
         let body = json!({"commit_id": review.commit_id, "body": review.body, "event": "COMMENT", "comments": comments});
         let what = format!("pull request #{number} of {full_name}");
         let resp = self.send(Self::client()?.post(self.url(&format!("/repos/{full_name}/pulls/{number}/reviews"))).json(&body), "application/vnd.github+json", &what)?;
-        let v: Value = resp.json().context("GitHub's answer to the posted review could not be read")?;
+        let v: Value = resp.json().map_err(|e| AnswerLost(format!("GitHub's answer to the posted review could not be read: {}", e.without_url())))?;
         Ok(PostedReview { html_url: str_of(&v, "html_url") })
+    }
+
+    fn find_review(&self, full_name: &str, number: u64, review: &ReviewPost, since: chrono::DateTime<chrono::Utc>) -> Result<Option<PostedReview>> {
+        let us = self.login()?;
+        let what = format!("the reviews of pull request #{number} of {full_name}");
+        // GitHub may give the text back without the line ends it had.
+        let text = |s: &str| s.replace("\r\n", "\n").trim().to_string();
+        let body = text(&review.body);
+        let mut found = None;
+        for page in 1..=MAX_PAGES {
+            let v = self.json(&format!("/repos/{full_name}/pulls/{number}/reviews?per_page=100&page={page}"), &what)?;
+            let Some(items) = v.as_array() else { bail!("GitHub's answer about {what} could not be read") };
+            // Listed the oldest first: the last one that fits is the newest.
+            found = items
+                .iter()
+                .filter(|r| same_login(r["user"]["login"].as_str().unwrap_or_default(), &us) && r["commit_id"] == review.commit_id.as_str())
+                .filter(|r| r["submitted_at"].as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).is_some_and(|t| t >= since))
+                .filter(|r| text(r["body"].as_str().unwrap_or_default()) == body)
+                .map(|r| PostedReview { html_url: str_of(r, "html_url") })
+                .next_back()
+                .or(found);
+            if items.len() < 100 {
+                return Ok(found);
+            }
+        }
+        bail!("{what} are more than are read")
     }
 
     fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {

@@ -203,6 +203,7 @@ export function drawRepository(main, id) {
         repo.auto_review && repo.review_new_commits ? "New commits on reviewed pull requests are reviewed too. " : "",
         repo.last_polled_at ? `Last checked ${when(repo.last_polled_at)}.` : ""),
       repo.auto_paused ? h("p", { class: "notice" }, repo.auto_paused) : null,
+      repo.ceiling_note ? h("p", { class: "notice" }, repo.ceiling_note) : null,
       repo.last_error ? h("p", { class: "error" }, repo.last_error) : null));
   }
 

@@ -20,3 +20,15 @@ export function shown(ceiling, key) {
   const v = fixed(ceiling, key) ? ceiling.in_force[key] : ceiling.saved[key];
   return v === null || v === undefined ? "" : String(v);
 }
+
+// Of the fields with unsaved text, those that keep it when the server's
+// `ceiling` is shown again: all but one the environment sets by now.
+export const kept = (changed, ceiling) => changed.filter((key) => !fixed(ceiling, key));
+
+// How an estimate's ceiling is shown: `sure` when all of it likely fits,
+// else the words over the files that come last (none given: null).
+export function estimated(c) {
+  const n = (c.last || []).length;
+  const words = c.outcome === "will_be_cut" ? "Come last, so left out first" : "Come last, should it not all fit";
+  return { sure: c.outcome === "likely_all", title: c.outcome !== "likely_all" && n ? `${words} (${n}):` : null };
+}

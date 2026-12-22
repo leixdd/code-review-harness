@@ -57,7 +57,9 @@ const CURSOR = () => {
     const cut = (r) => r.ceiling && r.ceiling.not_reviewed.length;
     if (givenReview) {
       review = await api("GET", `/reviews/${givenReview}`);
+      if (review.repository_id !== repo.id) throw new Error(`That review is not of ${repo.full_name}.`);
       if (!cut(review)) throw new Error("That review left no file out.");
+      if (rest === "rest" && !review.ceiling.can_review_rest) throw new Error(`Its rest cannot be reviewed: ${review.ceiling.why_not}`);
     } else {
       for (const r of (await api("GET", "/reviews")).reviews.filter((r) => r.repository_id === repo.id && r.status === "done")) {
         const whole = await api("GET", `/reviews/${r.id}`);
@@ -115,6 +117,7 @@ const CURSOR = () => {
         await click(card.locator("button", { hasText: "Review the rest" }));
         await p.waitForFunction((was) => location.pathname.split("/").pop() !== String(was), review.id);
         await p.waitForSelector("h1 .status-done, h1 .status-failed", { timeout: 600000 });
+        if (await p.locator("h1 .status-failed").count()) throw new Error("The review of the rest failed: " + (await p.locator("main .error").first().textContent().catch(() => "no reason shown")));
         await pause(4500);
       }
     }

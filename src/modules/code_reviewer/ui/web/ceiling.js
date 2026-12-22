@@ -6,7 +6,7 @@
 import { post, put } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { needs } from "../../shell/session.js";
-import { fixed as fixedIn, shown, typed } from "./ceiling-value.js";
+import { estimated, fixed as fixedIn, kept, shown, typed } from "./ceiling-value.js";
 
 // Files shown before the rest is folded.
 const SHOWN = 20;
@@ -27,7 +27,7 @@ export function rankedFiles(files) {
 export function ceilingCard(r, go) {
   const c = r.ceiling;
   if (!c) return null;
-  const files = c.not_reviewed;
+  const files = c.not_reviewed || [];
   const lines = [];
   if (!files.length) {
     // Only second looks did not fit.
@@ -71,11 +71,10 @@ export function ceilingCard(r, go) {
 // What an estimate says of the ceiling, as nodes.
 export function ceilingEstimate(c) {
   if (!c) return [];
-  if (!c.left_out.length) return [h("p", { class: "muted" }, c.line)];
+  const { sure, title } = estimated(c);
   return [
-    h("p", { class: "notice" }, c.line),
-    h("p", {}, `Would be left out (${c.left_out.length}):`),
-    rankedFiles(c.left_out),
+    h("p", { class: sure ? "muted" : "notice" }, c.line),
+    ...(title ? [h("p", {}, title), rankedFiles(c.last)] : []),
   ];
 }
 
@@ -102,16 +101,17 @@ export function ceilingForm(saved) {
   const changed = (f) => !fixed(f) && (f.input.validity.badInput || f.input.value !== text(f));
   const edited = () => server !== null && fields.some(changed);
 
-  // What is typed and not saved stays, unless it was `just` saved; a value
-  // the environment sets is always the one in force.
+  // A field typed in and not saved stays, unless it was `just` saved; the
+  // other one shows what is saved now, or the next save would put its old
+  // value back. What the environment sets is always the one in force.
   function show(next, just = false) {
-    const keep = !just && edited();
+    const typing = just || !server ? [] : kept(fields.filter(changed).map((f) => f.key), next);
     server = next;
     clear(line).append(server.line);
     for (const f of fields) {
       f.input.disabled = fixed(f);
       f.input.placeholder = String(server.default[f.key]);
-      if (!keep || fixed(f)) f.input.value = text(f);
+      if (!typing.includes(f.key)) f.input.value = text(f);
       clear(f.note).append(f.help + (fixed(f)
         ? ` Set in the server's environment (${f.env}), so it cannot be changed here.`
         : ` Empty takes the default (${server.default[f.key].toLocaleString("en")}); 0 is no ceiling.`));
@@ -146,7 +146,7 @@ export function ceilingForm(saved) {
 
   const el = h("form", { class: "card ceiling-form", novalidate: true, onsubmit: submit, "aria-label": "Ceiling per review" },
     h("h2", {}, "Ceiling per review"),
-    h("p", { class: "help" }, "The most one review may use, every model call counted. The files that fit are chosen before the first request, the riskiest first; the others are listed as not reviewed, and the review never reads as clean. A repository can have its own under its review rules."),
+    h("p", { class: "help" }, "The most one review may use, every model call counted. The riskiest files are reviewed first, as long as what is used leaves room for the next request; what did not fit at the end is listed as not reviewed, and the review never reads as clean. A repository can have its own under its review rules."),
     line,
     needs("admin",
       h("div", { class: "fields" }, fields.map((f) => h("div", { class: "field" }, h("label", { for: f.id }, f.label), f.input, f.note))),

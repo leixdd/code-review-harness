@@ -30,7 +30,7 @@ use crate::platform::provider::Provider;
 use crate::platform::usage::Usage;
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
-use crate::shared::github::{host_status, last_rate_limit, GitHost, HostError};
+use crate::shared::github::{host_status, last_rate_limit, same_login, GitHost, HostError};
 use crate::shared::threads::{of_the_repository, Heard, ReviewComment, Thread};
 use crate::shared::types::{Finding, Review, ReviewRules};
 use crate::tools::answer_reply::{Evidence, Said};
@@ -199,12 +199,6 @@ async fn ours_unstored(state: &ReviewerState, root: i64, comments: &[(i64, &str,
     }
     let us = on_host(state, |h| h.login()).await?;
     Ok(comments.iter().filter(|c| same_login(c.1, &us) && marks(c.2).iter().any(|m| open.contains(m))).map(|c| c.0).collect())
-}
-
-/// An app's login has `[bot]` at its end in one of GitHub's APIs only.
-fn same_login(a: &str, b: &str) -> bool {
-    let plain = |s: &str| s.trim_end_matches("[bot]").to_ascii_lowercase();
-    plain(a) == plain(b)
 }
 
 /// The review and finding a comment of ours is of; `None`: not ours. The
@@ -1574,6 +1568,81 @@ mod tests {
             // Found again on changed lines by a follow-up: it counts again.
             sqlx::query("UPDATE withdrawals SET found_again_in = $1").bind(Uuid::new_v4()).execute(&w.state.pool).await.unwrap();
             assert_eq!(state_now().await.state.name(), "failure");
+        });
+    }
+
+    /// A review its ceiling cut (decision 0041) and the review of its rest:
+    /// one pull request, two posted reviews, one merge check.
+    #[test]
+    fn both_parts_of_a_continued_review_are_answered_and_share_what_was_withdrawn() {
+        with_world(|w| async move {
+            use crate::shared::{merge_check::outcome_without, types::Severity};
+            let pool = w.state.pool.clone();
+            let cut = json!({"limit": {"usd": 0.5}, "used": 0.4, "files": 3, "reviewed": 1, "taken": [{"file": "a.rs", "why": "code"}], "left_out": [{"file": "b.rs", "why": "code"}, {"file": "c.md", "why": "documentation"}], "unchecked": 0});
+            sqlx::query("UPDATE reviews SET result = result || jsonb_build_object('status', 'incomplete', 'cut', $1::jsonb)").bind(cut).execute(&pool).await.unwrap();
+            let check = |id: Uuid| { let pool = pool.clone(); async move {
+                let r = db::get(&pool, id).await.unwrap().unwrap().result.unwrap().0;
+                let gone = withdrawals::confirmed(&pool, id, &r).await.unwrap();
+                outcome_without(&r, &id.to_string(), &gone, Severity::Major, true)
+            } };
+            w.hub.say(json!({"decision": "withdraw", "text": "`checked` returns first.", "reason": {"from": "code", "quote": "let guarded = checked(rows);"}}));
+            w.hub.reply(w.root, "it is checked");
+            w.look().await;
+            w.work().await;
+            assert_eq!(call(&w.state, "POST", format!("/reviews/{}/findings/f-1/withdrawal/confirm", w.review), json!({})).await.0, 200);
+            // Withdrawn or not: files nobody reviewed keep the check from passing.
+            assert_eq!(check(w.review).await.state.name(), "error");
+
+            // The rest, cut again: c.md is still left out.
+            let first = db::get(&pool, w.review).await.unwrap().unwrap().result.unwrap().0;
+            let part = |left: Value, status: &str| -> Review {
+                serde_json::from_value(json!({"status": status, "scope": "s", "files_reviewed": ["b.rs"], "skipped": [], "dropped": 0, "checked": true, "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+                    "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "Empty function", "comment": "c", "suggestion": null, "source": "review-changes"}],
+                    "cut": left,
+                    "follow_up": {"since": "a".repeat(40), "head": "a".repeat(40), "already_reported": [], "lines_changed": [], "earlier": 1, "rest": {"files": ["b.rs", "c.md"], "before": 1},
+                        "carried": [{"review_id": w.review, "finding": first.findings[0]}]}})).unwrap()
+            };
+            let left = json!({"limit": {"usd": 0.5}, "used": 0.4, "files": 2, "reviewed": 1, "taken": [{"file": "b.rs", "why": "code"}], "left_out": [{"file": "c.md", "why": "documentation"}], "unchecked": 0});
+            let second = Uuid::new_v4();
+            sqlx::query("INSERT INTO reviews (id, status, request, repository_id, pr_number, head_sha) SELECT $1, 'running', request, $2, 1, head_sha FROM reviews LIMIT 1").bind(second).bind(w.repo).execute(&pool).await.unwrap();
+            db::finish(&pool, second, &part(left, "incomplete"), &Usage::default(), &Default::default(), None, db::Posting { url: Some("https://github.com/o/r/pull/1#pullrequestreview-9"), ..Default::default() }).await.unwrap();
+            assert_eq!(check(second).await.state.name(), "error");
+
+            // A reply under the second part's comment is that part's finding;
+            // one under the first part's still is the first's. (Both are
+            // called f-1, each in its own review.)
+            let root = w.hub.add(json!({"body": "**MAJOR**: Empty function", "original_line": 1}));
+            w.hub.say(json!({"decision": "answer", "text": "It does nothing."}));
+            let (one, two) = (w.hub.reply(w.root, "are you sure?"), w.hub.reply(root, "why?"));
+            w.look().await;
+            w.work().await;
+            let (one, two) = (w.row(one).await.unwrap(), w.row(two).await.unwrap());
+            assert_eq!((one.status.as_str(), one.review_id, two.status.as_str(), two.review_id), ("answered", w.review, "answered", second));
+
+            // All reviewed now: the first part's finding stays withdrawn, the second's own counts.
+            sqlx::query("UPDATE reviews SET result = $2 WHERE id = $1").bind(second).bind(sqlx::types::Json(part(Value::Null, "complete"))).execute(&pool).await.unwrap();
+            let o = check(second).await;
+            assert!(o.state.name() == "failure" && o.description.contains("1 withdrawn, confirmed by a person"), "{o:?}");
+            assert!(!withdrawals::of(&pool, second, "f-1").await.unwrap());
+            w.hub.say(json!({"decision": "withdraw", "text": "`a` is a stub.", "reason": {"from": "code", "quote": "let guarded = checked(rows);"}}));
+            w.hub.reply(root, "it is a stub");
+            w.look().await;
+            w.work().await;
+            assert_eq!(call(&w.state, "POST", format!("/reviews/{second}/findings/f-1/withdrawal/confirm"), json!({})).await.0, 200);
+            assert_eq!(check(second).await.state.name(), "success");
+        });
+    }
+
+    /// A reply is no part of a review: its one model call is made also where
+    /// a review's ceiling would let nothing through.
+    #[test]
+    fn a_replys_own_call_is_not_under_a_reviews_ceiling() {
+        with_world(|w| async move {
+            w.rules("UPDATE repositories SET max_cost = 0.000001, max_input_tokens = 1 WHERE id = $1").await;
+            let c = w.hub.reply(w.root, "why?");
+            w.look().await;
+            w.work().await;
+            assert_eq!((w.status(c).await.as_str(), w.hub.asked.load(Ordering::Relaxed)), ("answered", 1));
         });
     }
 
