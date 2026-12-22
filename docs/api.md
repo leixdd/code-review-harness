@@ -202,7 +202,7 @@ For a checkout, the estimate counts the context beyond the diff its review would
 
 `estimate.priced` is the one rule for the dollar figures: `true` on the API, where the `*_usd` figures are the estimate; `false` when the server runs on a command-line agent's login (`claude-cli`, `opencode-cli`), where every `*_usd` figure is the number `0` (never null) and means nothing, and `estimate.no_price` says why in a sentence such as `"Runs on the Claude Code login: no per-call price."` (it is `null` on the API). The token figures apply either way. When the checks will use the decision model, `estimate.checks_billed_usd` is what they are expected to be billed, a number on any route, also when `priced` is false and the other `*_usd` figures are 0 (the decision model is billed per call even on a login); it is absent otherwise. A finished review follows the same split, with null where the estimate has 0: see `actual_usd` below.
 
-`estimate.ceiling` (absent when no ceiling is in force; decision 0041) says beforehand what the server's ceiling would cut: `{"limit": {"usd": 0.5}, "expected": 0.47, "files": 120, "reviewed": 40, "left_out": [{"file": "docs/a.md", "why": "documentation"}], "line": "The ceiling of $0.50 would be reached: about 40 of 120 files would be reviewed, …"}`. `limit` is `{"usd": n}` or `{"input_tokens": n}`, `expected` in the same unit, `left_out` riskiest first and whole. The estimate uses the models saved on the Settings page, as a review started now would.
+`estimate.ceiling` (absent when no ceiling is in force; decision 0041) says beforehand whether the server's ceiling would cut the review: `{"limit": {"usd": 0.5}, "outcome": "will_be_cut", "expected": 0.92, "most": 1.6, "files": 120, "last": [{"file": "docs/a.md", "why": "documentation"}], "line": "Will be cut by the ceiling of $0.50: …"}`. `limit` is `{"usd": n}` or `{"input_tokens": n}`, `expected` and `most` (every request at its longest) in the same unit. `outcome` is `likely_all`, `may_be_cut` or `will_be_cut`. `last`: about the files that would not fit, in the order of risk, empty for `likely_all`; which files are left out in the end depends on what the requests before them really use. The estimate uses the models saved on the Settings page, as a review started now would.
 
 The summary of the change (decision 0038) is not in this route's figures: only a repository's rules ask for one, and this route estimates no repository's pull request. The CLI's `--estimate --summary` counts its one request.
 
@@ -297,7 +297,7 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
-`ceiling` (on `GET /api/reviews/{id}`; null in the list, and when every file was reviewed): what the review's ceiling cut, or an earlier review's and nothing has reviewed since (decision 0041).
+`ceiling` (on `GET /api/reviews/{id}`; null in the list, and when the ceiling cut nothing, neither a file nor a second look, and nothing is left from an earlier review): what the review's ceiling cut, or an earlier review's and nothing has reviewed since (decision 0041).
 
 ```json
 {"line": "Reviewed 40 of 120 files: the ceiling of $0.50 was reached.", "detail": "It used $0.47; …",
@@ -511,7 +511,7 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
- "last_polled_at": null, "last_error": null, "replies_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
+ "last_polled_at": null, "last_error": null, "replies_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null, "ceiling_note": null,
  "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null, "fail_check_at": null, "summary": false, "one_click_fixes": true, "answer_replies": false,
            "max_cost": null, "max_input_tokens": null}}
 ```
@@ -519,6 +519,8 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 `replies_error`: why the replies to its review comments could not be read at the last try; null when they could, or when `rules.answer_replies` is off.
 
 `rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
+
+`ceiling_note`: the sentence saying that the ceiling in `rules` holds nothing back now, because it is in the unit that does not apply to the reviews' model (`max_input_tokens` for a priced one, `max_cost` on a login), and which one applies instead; null when it applies or none is set. Always null in the answer that connects a repository.
 
 `auto_paused`: with automatic review on, the sentence saying why nothing is queued automatically now (the costs module's monthly budget is spent and set to `pause_auto`, [Costs](#costs)); null otherwise, and always null with the costs module off. While it is set the poller does not look at the repository, so `last_polled_at` stays as it was; a pull request opened meanwhile is reviewed at the first look once it is null again.
 

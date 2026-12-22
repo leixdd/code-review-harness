@@ -64,8 +64,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Batches reviewed at once.
-pub const BATCHES_AT_ONCE: usize = 3;
 
 /// The provider and the run's settings.
 #[derive(Debug, Clone)]
@@ -1182,6 +1180,8 @@ pub fn estimate_with_context(req: &Request, config: &Config) -> Result<(Estimate
     if let Some((limit, rates)) = &ceiling {
         p.fit_summary(*limit, rates, &prompts);
     }
+    // Known vulnerabilities are not looked up here, so a file that adds a
+    // vulnerable package may come further back than in the run.
     let (plan, ranked) = p.plan(config);
     let context = preview_context(&p, &plan, config, &host);
     let chars = request_chars(&prompts, &plan.batches, &p.guidelines, context.as_ref(), exact_fixes::wanted(config.rules.as_ref()));

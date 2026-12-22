@@ -74,7 +74,8 @@ open tools
 pipeline 3       # a review: the stages in order, usage, the result
 pipeline/evaluate 3  # the evaluation set run through the review, scored
 pipeline/follow_up 3  # a follow-up review: the earlier findings matched, what changed said
-pipeline/budget 3    # a review's ceiling: which files fit, the running total around every call
+pipeline/budget 3    # a review's ceiling: what calls are expected to use, the running total around every call
+pipeline/batches 3   # the review requests in order, topped up under a ceiling
 pipeline/summary 3   # the summary of the change: what it is given, the one call beside the review
 pipeline/reply 3     # a reply to a review comment: what the model is given, the second look, the words posted
 pipeline/reply_cases 3  # tests only: the replies' own cases

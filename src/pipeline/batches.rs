@@ -7,7 +7,6 @@
 //! ones are tried.
 
 use super::budget::{refused, Batch, Metered, Size};
-use super::BATCHES_AT_ONCE;
 use crate::platform::provider::ChatModel;
 use crate::platform::usage::ChatUsage;
 use crate::shared::types::DiffFile;
@@ -16,6 +15,9 @@ use anyhow::{anyhow, Result};
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::channel;
+
+/// Requests under way at once.
+const BATCHES_AT_ONCE: usize = 3;
 
 /// A request not sent yet: its files, and its context beyond the diff.
 #[derive(Debug, Clone)]

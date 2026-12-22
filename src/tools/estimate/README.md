@@ -13,7 +13,7 @@
 ## How it works
 
 - Input tokens are the request's characters divided by 4; output and check figures are constants in `cost.rs`. When exact fixes are asked for (decision 0042) a review's reply is counted 23% longer; what the request grows by is in its characters.
-- When the review has a ceiling, `Estimate.ceiling` (`CeilingEstimate`) says whether it would be reached, how many files would be reviewed and which would be left out. The run chooses the files with the same figures (`src/pipeline/budget.rs`), so they say the same; only a known vulnerability, which an estimate does not look up, can move a file.
+- When the review has a ceiling, `Estimate.ceiling` (`CeilingEstimate`) says whether all of it likely fits, may be cut or will be cut, from what the whole is expected to use and the most it could (`src/pipeline/budget.rs`), and about which files come last. It names none for certain: the run goes on as long as what it really used leaves room. An estimate looks up no known vulnerabilities, so a file that adds a vulnerable package comes further back in it than in the run.
 
 ## Files
 
@@ -26,7 +26,7 @@
 
 - The constants come from one real run (2026-12-21). Recalibrate on stored reviews once there are some.
 - A check is counted at 650 input tokens; one on a long new file, whose whole text is one hunk, used about 10,000 on Claude Code (decision 0041). The ceiling counts the hunk; the checks' figure here does not.
-- The summary of a large change used 47,001 input tokens where 27,038 (and what the login adds) were estimated, in the one real call there is. Its 2,600 output tokens are what that call wrote; small changes get less.
+- The summary of a large change used 47,001 input tokens where 27,038 (and what the login adds) were estimated, in the one real call there is. The 2,600 output tokens counted are about what that call wrote (2,579); small changes get less.
 - The number of findings per batch is an assumption (4), so the checks' share can be well off.
 
 Like every tool, it uses only the platform (`src/platform/`) and the shared pieces (`src/shared/`), and imports no other tool. See [the tool map](../../../docs/tools.md).
