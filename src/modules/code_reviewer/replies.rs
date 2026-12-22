@@ -763,6 +763,9 @@ async fn back_to_draft(state: &ReviewerState, row: &Row, why: &str) -> sqlx::Res
     Ok(row)
 }
 
+/// On a posted withdrawal that a later review overtook.
+const FOUND_AGAIN: &str = "The answer in the thread says the finding is withdrawn, but a later review had found it again on changed lines: it is not withdrawn and still counts.";
+
 /// The answer is on GitHub: written with what it does, in one step. `words`:
 /// those found there, when it was looked for.
 async fn sent(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, row: Row, id: i64, url: &str, words: Option<&str>) -> anyhow::Result<Row> {
@@ -774,8 +777,14 @@ async fn sent(state: &Arc<ReviewerState>, repository: &db::RepositoryRow, row: R
         .bind(words)
         .fetch_optional(&mut *tx)
         .await?;
-    let Some(done) = done else { return Ok(row) };
-    let withdrawn = done.decision.as_deref() == Some("withdraw") && !withdrawals::came_back(&mut *tx, done.review_id, &done.finding_id, done.id).await? && withdrawals::insert(&mut tx, done.review_id, &done.finding_id, done.id).await?;
+    let Some(mut done) = done else { return Ok(row) };
+    let withdraws = done.decision.as_deref() == Some("withdraw");
+    let back = withdraws && withdrawals::came_back(&mut *tx, done.review_id, &done.finding_id, done.id).await?;
+    if back {
+        // Posted, then found again: the thread says more than is true.
+        done = sqlx::query_as(concat!("UPDATE replies SET why = $2 WHERE id = $1 RETURNING ", row!())).bind(done.id).bind(FOUND_AGAIN).fetch_one(&mut *tx).await?;
+    }
+    let withdrawn = withdraws && !back && withdrawals::insert(&mut tx, done.review_id, &done.finding_id, done.id).await?;
     tx.commit().await?;
     told(state, &done);
     if done.handled_by.is_none() {
@@ -799,7 +808,7 @@ async fn resume(state: &Arc<ReviewerState>, row: Row) -> anyhow::Result<Row> {
     let thread = match on_host(state, move |h| h.thread(&name, number, root)).await {
         Ok(t) => t,
         // Not known whether it is there: never posted blindly.
-        Err(e) => return later(state, row, &format!("The answer is not posted, as its thread could not be read: {e:#}"), &e, true).await,
+        Err(e) => return later(state, row, &format!("Whether the answer was posted is not known, as its thread could not be read: {e:#}"), &e, true).await,
     };
     let Some(thread) = thread else { return Ok(back_to_draft(state, &row, "The thread is no longer there.").await?.unwrap_or(row)) };
     let mark = row.id.to_string();
@@ -1440,6 +1449,14 @@ mod tests {
             let (s, b) = send(1, json!({})).await;
             assert!(s == 502 && b["error"].as_str().unwrap().contains("found the finding again"), "{b}");
             assert_eq!((w.hub.answers().len(), w.status(drafts[1].comment_id).await.as_str()), (1, "draft"));
+            // Posted just before it was found again: the page says what the thread cannot.
+            sqlx::query("UPDATE replies SET status = 'posting' WHERE id = $1").bind(drafts[1].id).execute(&w.state.pool).await.unwrap();
+            let row = w.row(drafts[1].comment_id).await.unwrap();
+            let (repository, _) = subject(&w.state, &row).await.unwrap().unwrap();
+            let row = sent(&w.state, &repository, row, 987, "https://github.com/o/r/pull/1#discussion_r987", None).await.unwrap();
+            assert_eq!((row.status.as_str(), row.why.as_deref()), ("answered", Some(FOUND_AGAIN)));
+            assert!(!withdrawals::of(&w.state.pool, w.review, "f-1").await.unwrap());
+            sqlx::query("UPDATE replies SET status = 'draft', why = NULL, answer_id = NULL, answer_url = NULL, answered_at = NULL WHERE id = $1").bind(drafts[1].id).execute(&w.state.pool).await.unwrap();
             assert_eq!(send(1, json!({"withdraw": false})).await.0, 200);
             assert!(!withdrawals::of(&w.state.pool, w.review, "f-1").await.unwrap());
             // Asked anew, about the code as it is now, it can be withdrawn again, and is to be confirmed again.
