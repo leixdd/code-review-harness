@@ -1,7 +1,7 @@
 ---
 name: developer
 description: Implements a scoped change in the reviewer Rust codebase - a new tool, a module, a feature or a bug fix - and leaves the tests and the layer check passing. Give it the goal, the files involved and what "done" means.
-model: opus
+model: claude-opus-5-6
 effort: medium
 ---
 

@@ -47,7 +47,7 @@ DATABASE_URL=postgres://reviewer:reviewer@127.0.0.1/reviewer NOVITA_API_KEY=... 
 ## Agents
 
 - Orchestrator (main session): Fable 5.2, medium effort. Plans, delegates, reviews and reports.
-- `developer` (`.claude/agents/developer.md`): Opus 5.5, medium effort. Implements scoped changes.
+- `developer` (`.claude/agents/developer.md`): Opus 5.6, medium effort. Implements scoped changes.
 - `tester` (`.claude/agents/tester.md`): Haiku, xhigh effort. Probes the tool and reports defects; does not fix them.
 
 Delegate work that is independent and can run in parallel (up to three agents; backend and page work can go to separate ones); do small edits directly.
