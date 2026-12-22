@@ -12,6 +12,7 @@ import { h, clear } from "../../shell/dom.js";
 import { may, needs } from "../../shell/session.js";
 import { field, statusBadge, toggle, when } from "./parts.js";
 import { postPanel } from "./post-preview.js";
+import { checkInShort } from "./merge-check.js";
 import { reviewHistory } from "./follow-up.js";
 import { rulesCard, rulesText } from "./review-rules.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
@@ -139,6 +140,7 @@ function reviewCell(review, openPost, panelFor) {
   } else if (review.status === "queued" || review.status === "running") {
     parts.push(h("span", { class: "muted small block" }, review.post ? "Posted when it finishes." : "Not posted by itself."));
   }
+  parts.push(checkInShort(review.check));
   return h("span", {}, parts);
 }
 
@@ -185,7 +187,7 @@ export function drawRepository(main, id) {
         repo = await put("/repositories/" + id, { auto_post: on });
         drawInfo();
         loadPulls();
-      }, "When off, a finished review waits here until you post it with the Post button.")),
+      }, "When off, a finished review waits here until you post it with the Post button. The merge check, if it is on in the review rules, is set either way.")),
       info);
     drawInfo();
   }

@@ -267,6 +267,8 @@ impl ModelArgs {
             jobs: JobSettings { globals, env: self.jobs.read(env), saved: Default::default(), keys, resolved: Vec::new() },
             // The CLI has no database: the guidelines are the files.
             guidelines: None,
+            // Nor what a repository's team dismissed (decision 0035).
+            learnings: None,
             rules: None,
         };
         // Each job resolved: its provider, model, effort, base URL and key.

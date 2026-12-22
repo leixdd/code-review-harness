@@ -5,6 +5,8 @@
 //! declares the plain function it wants and the shell hands it over here
 //! when both are on: the insights module gets the code reviewer's records
 //! and queue (`insights::Reviews`, built in `reviews_for_insights`); the
+//! learnings module gets a review's finding and what its learnings did
+//! (`reviews_for_learnings`); the
 //! costs module gets the same records (`finished_since`), and the code
 //! reviewer's poller gets the costs module's answer to "may automatic
 //! reviews be queued now?" (`code_reviewer::AutoGate`, `auto_gate`).
@@ -27,7 +29,7 @@ pub mod migrate;
 pub mod module;
 pub mod pages;
 
-use crate::modules::{accounts, code_reviewer, costs, guidelines, insights};
+use crate::modules::{accounts, code_reviewer, costs, guidelines, insights, learnings};
 use crate::pipeline::Config;
 use access::{Automatic, Log, Role, Route};
 use anyhow::{bail, Context, Result};
@@ -44,10 +46,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Every module the server knows, in navigation order.
-pub static MODULES: [&Module; 5] = [&code_reviewer::MODULE, &insights::MODULE, &costs::MODULE, &guidelines::MODULE, &accounts::MODULE];
+pub static MODULES: [&Module; 6] = [&code_reviewer::MODULE, &insights::MODULE, &costs::MODULE, &guidelines::MODULE, &learnings::MODULE, &accounts::MODULE];
 
 /// The default `REVIEWER_MODULES`: all of them.
-pub const DEFAULT_MODULES: &str = "code_reviewer,insights,costs,guidelines,accounts";
+pub const DEFAULT_MODULES: &str = "code_reviewer,insights,costs,guidelines,learnings,accounts";
 
 fn known() -> String {
     MODULES.iter().map(|m| m.id).collect::<Vec<_>>().join(", ")
@@ -146,6 +148,7 @@ pub struct Parts {
     pub insights: Option<Arc<insights::InsightsState>>,
     pub costs: Option<Arc<costs::CostsState>>,
     pub guidelines: Option<Arc<guidelines::GuidelinesState>>,
+    pub learnings: Option<Arc<learnings::LearningsState>>,
     pub accounts: Option<Arc<accounts::AccountsState>>,
     /// Who opens the door to every route.
     pub door: Door,
@@ -205,7 +208,7 @@ async fn not_in_a_frame(mut res: Response) -> Response {
 
 /// Every `/api` route, before the guard: only `router` may serve it.
 fn api(parts: Parts) -> Router {
-    let Parts { enabled, events, code_reviewer, insights, costs, guidelines, accounts, .. } = parts;
+    let Parts { enabled, events, code_reviewer, insights, costs, guidelines, learnings, accounts, .. } = parts;
     let mut api = Router::new().route("/health", get(health)).route("/modules", get(list_modules).with_state(enabled)).merge(live::router(events));
     if let Some(state) = code_reviewer {
         api = api.merge(code_reviewer::router(state));
@@ -221,6 +224,9 @@ fn api(parts: Parts) -> Router {
     }
     if let Some(state) = accounts {
         api = api.merge(accounts::router(state));
+    }
+    if let Some(state) = learnings {
+        api = api.merge(learnings::router(state));
     }
     let no_such_endpoint = || async { ApiError::new(axum::http::StatusCode::NOT_FOUND, "no such endpoint") };
     // `/api/` itself is not inside the nest: it gets the same answer.
@@ -267,11 +273,16 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
     if enabled.has(guidelines::MODULE.id) {
         config.guidelines = Some(guidelines::store(pool.clone()));
     }
+    // So does what each repository's team dismissed, read for its pull requests.
+    if enabled.has(learnings::MODULE.id) {
+        config.learnings = Some(learnings::store(pool.clone()));
+    }
     let guidelines_state = enabled.has(guidelines::MODULE.id).then(|| {
         let connected = enabled.has(code_reviewer::MODULE.id).then(|| connected_for_guidelines(pool.clone()));
         guidelines::start(pool.clone(), events.clone(), config.clone(), connected)
     });
     let reviews_on = enabled.has(code_reviewer::MODULE.id);
+    let learnings_state = enabled.has(learnings::MODULE.id).then(|| learnings::start(pool.clone(), events.clone(), reviews_on.then(|| reviews_for_learnings(pool.clone()))));
     // The insights module reads reactions and pull request states from the
     // same GitHub, with the same token, as the code reviewer (made only
     // when the insights module is on).
@@ -295,7 +306,7 @@ pub async fn serve(settings: Settings, config: Config) -> Result<()> {
         eprintln!("Serving the API only (REVIEWER_WEB_DIR=none): no page");
     }
     let door = Door::Accounts(accounts.clone());
-    let app = router(Parts { enabled, events, code_reviewer, insights, costs, guidelines: guidelines_state, accounts: Some(accounts), door, front, web_dir: settings.web_dir, modules_dir: settings.modules_dir });
+    let app = router(Parts { enabled, events, code_reviewer, insights, costs, guidelines: guidelines_state, learnings: learnings_state, accounts: Some(accounts), door, front, web_dir: settings.web_dir, modules_dir: settings.modules_dir });
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -358,6 +369,29 @@ fn connected_for_guidelines(pool: sqlx::PgPool) -> guidelines::Connected {
     })
 }
 
+/// The code reviewer's findings, repositories and what the learnings did in
+/// its reviews, as the learnings module asks for them.
+fn reviews_for_learnings(pool: sqlx::PgPool) -> learnings::Reviews {
+    let (b, c) = (pool.clone(), pool.clone());
+    learnings::Reviews {
+        finding: Arc::new(move |review, finding| {
+            let pool = pool.clone();
+            Box::pin(async move { Ok(code_reviewer::finding_of(&pool, review, &finding).await?.map(|(repository, finding)| learnings::Found { repository, finding })) })
+        }),
+        connected: Arc::new(move || {
+            let pool = b.clone();
+            Box::pin(async move { Ok(code_reviewer::connected_repositories(&pool).await?) })
+        }),
+        applied: Arc::new(move |repositories| {
+            let pool = c.clone();
+            Box::pin(async move {
+                let did = code_reviewer::learnings_applied(&pool, &repositories).await?;
+                Ok(did.into_iter().map(|a| learnings::Applied { learning: a.learning, held_back: a.held_back, labelled: a.labelled, last_at: a.last_at, last_review: a.last_review }).collect())
+            })
+        }),
+    }
+}
+
 /// The code reviewer's records and queue, as the insights module asks for
 /// them (handed over only while the code reviewer is on).
 fn reviews_for_insights(pool: sqlx::PgPool) -> insights::Reviews {
@@ -396,8 +430,8 @@ mod tests {
     #[test]
     fn the_module_list_is_parsed_plainly() {
         assert_eq!(Enabled::parse(" Code-Reviewer, code_reviewer ").unwrap().names(), "code_reviewer, accounts");
-        assert!(Enabled::parse("code_reviewer,billing").unwrap_err().to_string().contains("the modules are: code_reviewer, insights, costs, guidelines, accounts"));
-        assert_eq!(Enabled::parse(DEFAULT_MODULES).unwrap().names(), "code_reviewer, insights, costs, guidelines, accounts");
+        assert!(Enabled::parse("code_reviewer,billing").unwrap_err().to_string().contains("the modules are: code_reviewer, insights, costs, guidelines, learnings, accounts"));
+        assert_eq!(Enabled::parse(DEFAULT_MODULES).unwrap().names(), "code_reviewer, insights, costs, guidelines, learnings, accounts");
         // Always there: a list cannot switch the sign-in off.
         assert_eq!(Enabled::parse("insights").unwrap().names(), "insights, accounts");
         assert!(Enabled::parse(" , ").unwrap_err().to_string().contains("no module is enabled"));
@@ -408,7 +442,7 @@ mod tests {
         use tower::ServiceExt;
         let web = std::env::temp_dir().join(format!("reviewer-shell-{}", std::process::id()));
         // Only the shell's own route exists with no module state.
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: None, guidelines: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: Some(web.clone()), modules_dir: web });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: Some(web.clone()), modules_dir: web });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -420,7 +454,7 @@ mod tests {
         let (status, body) = get("/api/modules").await;
         assert_eq!(status, 200);
         assert!(body.contains(r#""id":"code_reviewer""#) && body.contains(r#""category":"code""#), "{body}");
-        for path in ["/api/reviews", "/api/guidelines", "/api/guidelines/defaults/react", "/api/", "/api/nothing/here"] {
+        for path in ["/api/reviews", "/api/guidelines", "/api/guidelines/defaults/react", "/api/learnings", "/api/", "/api/nothing/here"] {
             assert_eq!(get(path).await, (404, r#"{"error":"no such endpoint"}"#.to_string()), "{path}");
         }
         // A plain GET of the WebSocket route says so in the API's shape.
@@ -436,7 +470,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
         let state = insights::start(pool, events::Events::new(), None, None);
         let dir = std::env::temp_dir().join(format!("reviewer-insights-{}", std::process::id()));
-        let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), costs: None, guidelines: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: dir });
+        let app = router(Parts { enabled: Enabled::parse("insights").unwrap(), events: events::Events::new(), code_reviewer: None, insights: Some(state), costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: dir });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -504,7 +538,7 @@ mod tests {
             let events = events::Events::new();
             let mut heard = events.subscribe();
             let state = insights::start(pool.clone(), events.clone(), Some(reviews_for_insights(pool.clone())), None);
-            let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), costs: None, guidelines: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
+            let app = router(Parts { enabled: Enabled::parse("code_reviewer,insights").unwrap(), events, code_reviewer: None, insights: Some(state), costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
             let call = |method: &'static str, path: String, body: Option<&'static str>| {
                 let app = app.clone();
                 async move {
@@ -570,7 +604,7 @@ mod tests {
         let web = std::env::temp_dir().join(format!("reviewer-apionly-{}", std::process::id()));
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("index.html"), "INDEX").unwrap();
-        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: None, guidelines: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: web.clone() });
+        let app = router(Parts { enabled: Enabled::parse("code_reviewer").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: None, guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: web.clone() });
         let status = |path: &'static str| {
             let app = app.clone();
             async move { app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
@@ -593,7 +627,7 @@ mod tests {
         // No query of reviews runs without the code reviewer; the month needs no table.
         let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
         let state = costs::start(pool, events::Events::new(), None);
-        let app = router(Parts { enabled: Enabled::parse("costs").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: Some(state), guidelines: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
+        let app = router(Parts { enabled: Enabled::parse("costs").unwrap(), events: events::Events::new(), code_reviewer: None, insights: None, costs: Some(state), guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
         let get = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -649,7 +683,7 @@ mod tests {
                 let events = events::Events::new();
                 let mut heard = events.subscribe();
                 let state = costs::start(pool.clone(), events.clone(), Some(finished_between(pool.clone())));
-                let app = router(Parts { enabled: Enabled::parse("code_reviewer,costs").unwrap(), events, code_reviewer: None, insights: None, costs: Some(state.clone()), guidelines: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
+                let app = router(Parts { enabled: Enabled::parse("code_reviewer,costs").unwrap(), events, code_reviewer: None, insights: None, costs: Some(state.clone()), guidelines: None, learnings: None, accounts: None, door: Door::As(Some(Role::Admin)), front: Front::default(), web_dir: None, modules_dir: std::env::temp_dir() });
                 let call = |method: &'static str, path: &'static str, body: Option<String>| {
                     let app = app.clone();
                     async move {

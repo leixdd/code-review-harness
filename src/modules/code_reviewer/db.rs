@@ -71,21 +71,21 @@ pub struct StoredRules(pub ReviewRules);
 impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
     fn from_row(row: &sqlx::postgres::PgRow) -> sqlx::Result<StoredRules> {
         use sqlx::Row;
-        let min_severity = match row.try_get::<Option<String>, _>("min_severity")? {
-            None => None,
-            Some(s) => Some(
-                Severity::ALL
-                    .into_iter()
-                    .find(|x| x.name() == s)
-                    .ok_or_else(|| sqlx::Error::ColumnDecode { index: "min_severity".into(), source: format!("unknown severity {s:?}").into() })?,
-            ),
+        let severity = |column: &str| match row.try_get::<Option<String>, _>(column)? {
+            None => Ok(None),
+            Some(s) => Severity::ALL
+                .into_iter()
+                .find(|x| x.name() == s)
+                .map(Some)
+                .ok_or_else(|| sqlx::Error::ColumnDecode { index: column.into(), source: format!("unknown severity {s:?}").into() }),
         };
         Ok(StoredRules(ReviewRules {
             base_branches: row.try_get("base_branches")?,
             skip_drafts: row.try_get("skip_drafts")?,
             skip_bots: row.try_get("skip_bots")?,
             ignore_paths: row.try_get("ignore_paths")?,
-            min_severity,
+            min_severity: severity("min_severity")?,
+            fail_check_at: severity("fail_check_at")?,
         }))
     }
 }
@@ -93,7 +93,7 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for StoredRules {
 macro_rules! repository {
     () => {
         "SELECT r.id, r.full_name, r.auto_review, r.auto_since, r.auto_post, r.last_polled_at, r.last_error, r.created_at, r.review_new_commits,
-                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity,
+                r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at,
                 (SELECT count(*) FROM reviews v WHERE v.repository_id = r.id) AS reviews
          FROM repositories r "
     };
@@ -191,7 +191,7 @@ pub async fn reviews_of_pulls(pool: &PgPool, repository_id: Uuid, numbers: &[i32
     sqlx::query_as(
         "SELECT id, status, created_at, pr_number, trigger, head_sha, follows, since_sha, post, posted_url, post_error, error,
                 CASE WHEN result IS NULL THEN NULL ELSE jsonb_set(
-                    result #- '{follow_up,carried}', '{findings}',
+                    result #- '{follow_up,carried}' #- '{follow_up,still_open}', '{findings}',
                     COALESCE((SELECT jsonb_agg((f - 'suggestion') || jsonb_build_object('comment', '')) FROM jsonb_array_elements(result->'findings') f), '[]'::jsonb))
                 END AS result
          FROM reviews WHERE repository_id = $1 AND pr_number = ANY($2) ORDER BY created_at",
@@ -256,7 +256,8 @@ pub async fn update_settings(pool: &PgPool, id: Uuid, s: &RepositorySettings, ru
 async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE repositories SET base_branches = COALESCE($2, base_branches), skip_drafts = COALESCE($3, skip_drafts), skip_bots = COALESCE($4, skip_bots),
-                ignore_paths = COALESCE($5, ignore_paths), min_severity = CASE WHEN $6 THEN $7 ELSE min_severity END
+                ignore_paths = COALESCE($5, ignore_paths), min_severity = CASE WHEN $6 THEN $7 ELSE min_severity END,
+                fail_check_at = CASE WHEN $8 THEN $9 ELSE fail_check_at END
          WHERE id = $1",
     )
     .bind(id)
@@ -266,6 +267,8 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
     .bind(&c.ignore_paths)
     .bind(c.min_severity.is_some())
     .bind(c.min_severity.flatten().map(Severity::name))
+    .bind(c.fail_check_at.is_some())
+    .bind(c.fail_check_at.flatten().map(Severity::name))
     .execute(pool)
     .await
     .map(|_| ())
@@ -275,7 +278,7 @@ async fn set_rules(pool: impl PgExecutor<'_>, id: Uuid, c: &CheckedRules) -> sql
 /// when it is of no connected repository.
 pub async fn rules_of_review(pool: &PgPool, review_id: Uuid) -> sqlx::Result<Option<ReviewRules>> {
     let row: Option<StoredRules> = sqlx::query_as(
-        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity
+        "SELECT r.base_branches, r.skip_drafts, r.skip_bots, r.ignore_paths, r.min_severity, r.fail_check_at
          FROM repositories r JOIN reviews v ON v.repository_id = r.id WHERE v.id = $1",
     )
     .bind(review_id)
@@ -855,8 +858,8 @@ mod tests {
             let Queued::Inserted(review) = insert_pull(&pool, Uuid::new_v4(), &queued(id, 1, &sha('a'), false)).await.unwrap() else { panic!("not queued") };
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(ReviewRules::default()));
             set_rules(&pool, id, &CheckedRules { base_branches: Some(vec!["main".into(), "release/*".into()]), min_severity: Some(Some(Severity::Major)), ..CheckedRules::default() }).await.unwrap();
-            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), ..CheckedRules::default() }).await.unwrap();
-            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major) };
+            set_rules(&pool, id, &CheckedRules { skip_bots: Some(true), ignore_paths: Some(vec!["dist/**".into()]), fail_check_at: Some(Some(Severity::Critical)), ..CheckedRules::default() }).await.unwrap();
+            let want = ReviewRules { base_branches: vec!["main".into(), "release/*".into()], skip_drafts: true, skip_bots: true, ignore_paths: vec!["dist/**".into()], min_severity: Some(Severity::Major), fail_check_at: Some(Severity::Critical) };
             assert_eq!(rules_of_review(&pool, review.id).await.unwrap(), Some(want.clone()));
             assert_eq!(repositories(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap().rules.0, want);
             set_rules(&pool, id, &CheckedRules { min_severity: Some(None), base_branches: Some(vec![]), ..CheckedRules::default() }).await.unwrap();
@@ -872,6 +875,7 @@ mod tests {
             let after = get_repository(&pool, id).await.unwrap().unwrap();
             assert_eq!((flags(&after), after.rules.0.skip_drafts), ((!before.auto_review, !before.auto_post, !before.review_new_commits), false));
             // The database refuses a severity there is not.
+            assert!(sqlx::query("UPDATE repositories SET fail_check_at = 'info' WHERE id = $1").bind(id).execute(&pool).await.is_err());
             assert!(sqlx::query("UPDATE repositories SET min_severity = 'blocker' WHERE id = $1").bind(id).execute(&pool).await.is_err());
             finish_at(&pool, review.id, &sha('a')).await;
             let held = [HeldFinding { finding_id: "f-1".into(), reason: crate::shared::types::HeldBack::BelowSeverity { minimum: Severity::Critical }, posted_by_hand: true }];

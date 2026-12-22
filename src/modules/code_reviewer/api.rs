@@ -3,7 +3,7 @@
 //! handler that changes something publishes it (`notify`) once written.
 
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
-use super::{db, notify, ReviewerState};
+use super::{check, db, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source};
 use crate::server::access::Note;
 use crate::server::http::{self, ApiError, ApiJson};
@@ -107,7 +107,7 @@ pub async fn list(State(state): AppState) -> Result<Json<serde_json::Value>, Api
     Ok(Json(json!({ "reviews": reviews })))
 }
 
-async fn find(state: &ReviewerState, id: &str) -> Result<db::ReviewRow, ApiError> {
+pub(super) async fn find(state: &ReviewerState, id: &str) -> Result<db::ReviewRow, ApiError> {
     let id = Uuid::parse_str(id).map_err(|_| ApiError::not_found("review"))?;
     db::get(&state.pool, id).await?.ok_or_else(|| ApiError::not_found("review"))
 }
@@ -116,9 +116,29 @@ async fn find(state: &ReviewerState, id: &str) -> Result<db::ReviewRow, ApiError
 pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<ReviewJson>, ApiError> {
     let row = find(&state, &id).await?;
     let ahead = if row.status == "queued" { Some(db::queued_ahead(&state.pool, row.id).await?) } else { None };
-    let mut review = ReviewJson::from_row(row, true);
+    let mut review = whole(&state, row).await?;
     review.queued_ahead = ahead;
     Ok(Json(review))
+}
+
+/// The same after something that worked: reading the check failing is
+/// logged, and does not turn the answer into a failure.
+async fn done(state: &ReviewerState, row: db::ReviewRow) -> ReviewJson {
+    let check = check::json(&state.pool, &row).await.unwrap_or_else(|e| {
+        eprintln!("review {}: reading its merge check failed: {e}", row.id);
+        None
+    });
+    let mut review = ReviewJson::from_row(row, true);
+    review.check = check;
+    review
+}
+
+/// One review alone: with its findings and its merge check.
+pub(super) async fn whole(state: &ReviewerState, row: db::ReviewRow) -> Result<ReviewJson, ApiError> {
+    let check = check::json(&state.pool, &row).await?;
+    let mut review = ReviewJson::from_row(row, true);
+    review.check = check;
+    Ok(review)
 }
 
 async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>, ApiError> {
@@ -293,6 +313,14 @@ pub async fn remove_repository(State(state): AppState, note: Note, Path(id): Pat
     for id in &failed {
         state.events.publish("review.failed", notify::failed(*id));
     }
+    // Their checks are settled off this request; what a stop in between
+    // leaves is settled at the next start.
+    let later = state.clone();
+    tokio::spawn(async move {
+        for id in failed {
+            check::ended(&later, id).await;
+        }
+    });
     notify::queue_changed(&state.pool, &state.events).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -337,6 +365,7 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
             v
         })
         .collect();
+    let list = check::with_checks(&state.pool, list).await?;
     let paused = state.auto_paused_now().await;
     Ok(Json(json!({ "repository": RepositoryJson::from(row).paused(paused), "pulls": list })))
 }
@@ -364,12 +393,13 @@ pub async fn review_pull(State(state): AppState, note: Note, Path((id, number)):
     };
     note.target(format!("review {}", review.id));
     note.detail(format!("{} #{number}", row.full_name));
+    check::queued(&state, &review, row.rules.0.fail_check_at).await;
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
     notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), review.follows).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
-    Ok((StatusCode::CREATED, Json(ReviewJson::from_row(review, true))))
+    Ok((StatusCode::CREATED, Json(done(&state, review).await)))
 }
 
 /// `GET /api/repositories/{id}/pulls/{number}/reviews`: every review of
@@ -451,12 +481,13 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
     let review_id = Uuid::parse_str(&id).map_err(|_| ApiError::not_found("review"))?;
     let work_state = state.clone();
     let work_id = id.clone();
-    post_once(&state.posting, review_id, async move {
+    let kept = post_once(&state.posting, review_id, async move {
         let state = work_state;
-        let row = find(&state, &work_id).await?;
+        let mut row = find(&state, &work_id).await?;
         let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
-        let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
+        let mut draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
         let ticked = model::mark_ticked(&review, &draft);
+        model::with_check_line(&review, &mut draft, ticked.as_deref());
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
         let attempt = match sent {
@@ -480,18 +511,37 @@ pub async fn post(State(state): AppState, note: Note, Path(id): Path<String>, bo
             Err(sentence) => db::set_post_error(&state.pool, row.id, sentence).await,
         }?;
         match post_event(row.id, attempt.as_deref().map_err(|_| ()), changed) {
-            Some((kind, data)) => state.events.publish(kind, data),
+            // The check links to the posted review, and says it is posted.
+            Some((kind, data)) => {
+                state.events.publish(kind, data);
+                check::ended(&state, row.id).await;
+            }
             None => eprintln!("review {}: the post's outcome was not written (posted already or removed meanwhile); nothing published", row.id),
         }
         // The answer is what is stored: the failure when it was written,
         // the review as it now is otherwise.
         match (changed, attempt) {
             (true, Err(sentence)) => Err(ApiError::new(StatusCode::BAD_GATEWAY, sentence)),
-            _ => Ok(()),
+            (true, Ok(url)) => {
+                row.posted_at = Some(chrono::Utc::now());
+                row.posted_url = Some(url);
+                row.post_error = None;
+                Ok(Some(row))
+            }
+            (false, _) => Ok(None),
         }
     })
     .await?;
-    Ok(Json(ReviewJson::from_row(find(&state, &id).await?, true)))
+    // It is posted: that is the answer, also when reading it again fails.
+    let row = match (find(&state, &id).await, kept) {
+        (Ok(row), _) => row,
+        (Err(_), Some(row)) => {
+            eprintln!("review {id}: it was posted, but reading it again failed");
+            row
+        }
+        (Err(e), None) => return Err(e),
+    };
+    Ok(Json(done(&state, row).await))
 }
 
 /// The event for a post attempt once its write is known: `review.posted`

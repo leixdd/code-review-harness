@@ -27,7 +27,7 @@
 //! its page says why automatic review is paused.
 
 use super::model::{self, Trigger};
-use super::{db, notify, ReviewerState};
+use super::{check, db, notify, ReviewerState};
 use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
@@ -117,6 +117,7 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
         match db::insert_pull(&state.pool, Uuid::new_v4(), &q).await {
             Ok(db::Queued::Inserted(row)) => {
                 queued += 1;
+                check::queued(state, &row, repository.rules.0.fail_check_at).await;
                 notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows).await;
             }
             // One was queued meanwhile (the Review button), or a review

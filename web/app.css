@@ -188,6 +188,10 @@ table.cal-table { border-collapse: collapse; margin: 8px 0; width: 100%; max-wid
 .rules-severity .field { margin-bottom: 0; }
 .rules-card .actions { align-items: center; margin-top: 14px; }
 .rules-status { margin: 0; }
+.check-card { margin-bottom: 16px; }
+.check-card h2 { margin-top: 0; }
+.check-card li, .check-card q, .check-short { overflow-wrap: anywhere; }
+.pass-panel { margin-top: 12px; }
 .badge.label-held { color: var(--minor); margin-left: 4px; }
 .auto-skipped { margin-top: 2px; }
 /* Insights: the mark buttons on a finding, and the Insights page. */
@@ -357,3 +361,25 @@ fieldset:disabled { cursor: not-allowed; }
   .aud-entry { grid-template-columns: 1fr; }
   .top-status { flex-wrap: wrap; row-gap: 4px; }
 }
+
+/* Learnings: what a repository's team dismissed (src/modules/learnings), and
+   the label on a finding like it. */
+.badge.label-dismissed { color: var(--major); white-space: normal; }
+.finding header .badge.label-dismissed { margin-left: 4px; }
+.lrn-dismiss { margin-top: 8px; }
+.lrn-button { font: inherit; font-size: 13px; padding: 3px 12px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+.lrn-button:hover { border-color: var(--accent); }
+.lrn-form { border-top: 1px solid var(--line); padding-top: 8px; }
+.lrn-text { font: inherit; }
+.lrn-lead { margin-top: 0; }
+.lrn-bar { margin: 16px 0 4px; max-width: 420px; }
+.lrn-list { display: grid; gap: 12px; }
+.lrn-card, .lrn-list > * { min-width: 0; overflow-wrap: anywhere; }
+.lrn-card p { margin: 6px 0; }
+.lrn-card.lrn-off h3, .lrn-card.lrn-off p { color: var(--muted); }
+.lrn-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.badge.lrn-on { color: var(--ok); }
+.badge.lrn-is-off, .badge.lrn-plain { color: var(--muted); }
+.lrn-add { margin-top: 20px; }
+.lrn-add summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.lrn-add form { margin-top: 12px; }

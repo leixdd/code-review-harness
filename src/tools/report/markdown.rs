@@ -1,4 +1,4 @@
-use crate::shared::types::{by_owasp, security_tag, Finding, Review, Severity};
+use crate::shared::types::{owasp_counts, security_tag, Finding, Review, Severity};
 
 fn rejected(f: &Finding) -> bool {
     f.rejected()
@@ -50,8 +50,12 @@ fn labelled(f: &Finding, review: &Review) -> String {
     if let Some(u) = &review.follow_up {
         labels.push(if u.already(&f.id) { "already reported" } else { "new" }.to_string());
     }
-    if let Some(reason) = review.held(&f.id) {
-        labels.push(format!("held back from posting: {}", reason.why()));
+    let like = review.learnings.as_ref().and_then(|l| l.of(&f.id));
+    match (review.held(&f.id), like) {
+        (Some(reason), Some(m)) => labels.push(format!("held back from posting: {} ({}, learning {})", reason.why(), m.how(), plain(&m.learning))),
+        (Some(reason), None) => labels.push(format!("held back from posting: {}", reason.why())),
+        (None, Some(m)) => labels.push(format!("{}: learning {}", m.label(), plain(&m.learning))),
+        (None, None) => {}
     }
     if labels.is_empty() {
         return one(f);
@@ -80,12 +84,19 @@ pub fn markdown(review: &Review) -> String {
     if let Some(u) = &review.follow_up {
         out.push_str(&format!("\n{}\n", plain(&u.line(&review.findings))));
     }
+    if let Some(line) = review.learnings_line() {
+        out.push_str(&format!("\n{}\n", plain(&line)));
+    }
     if let Some(line) = review.rules.as_ref().and_then(|r| r.line()) {
         out.push_str(&format!("\n{}\n", plain(&line)));
     }
 
-    let mut kept: Vec<&Finding> = review.findings.iter().filter(|f| !rejected(f)).collect();
+    let (mut held, mut kept): (Vec<&Finding>, Vec<&Finding>) = review.findings.iter().filter(|f| !rejected(f)).partition(|f| review.held(&f.id).is_some());
     kept.sort_by_key(|f| f.severity);
+    held.sort_by_key(|f| f.severity);
+    if let Some((heading, counts)) = owasp_counts(&kept, &held) {
+        out.push_str(&format!("\n## {heading}\n\n{counts}"));
+    }
     if !kept.is_empty() {
         let counts: Vec<String> = Severity::ALL
             .into_iter()
@@ -94,15 +105,12 @@ pub fn markdown(review: &Review) -> String {
                 (n > 0).then(|| format!("{n} {}", s.name()))
             })
             .collect();
-        let security = by_owasp(kept.iter().copied());
-        if !security.is_empty() {
-            out.push_str("\n## Security findings by OWASP category\n\n");
-            for (id, name, n) in security {
-                out.push_str(&format!("- {id} {name}: {n}\n"));
-            }
-        }
         out.push_str(&format!("\n## Findings ({})\n\n", counts.join(", ")));
         out.push_str(&kept.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
+    }
+    if !held.is_empty() {
+        out.push_str("\n## Held back\n\nNot posted on lines. They are kept so you can judge.\n\n");
+        out.push_str(&held.iter().map(|f| labelled(f, review)).collect::<Vec<_>>().join("\n"));
     }
     let doubtful: Vec<&Finding> = review.findings.iter().filter(|f| rejected(f)).collect();
     if !doubtful.is_empty() {
@@ -151,6 +159,7 @@ mod tests {
             guidelines: GuidelinesUsed { source: GuidelinesSource::Default, stacks: vec!["React".into()], defaults: vec!["general".into(), "react".into()], notice: Some("No guidelines of its own.".into()), overridden: Vec::new(), texts: Vec::new() },
             context: None,
             follow_up: None,
+            learnings: None,
             rules: None,
             held_back: Vec::new(),
         }
@@ -190,7 +199,7 @@ mod tests {
             already_reported: vec![SameAs { finding_id: "f-2".into(), review_id: "r1".into(), earlier_id: "f-5".into() }],
             lines_changed: vec![LinesChanged { review_id: "r1".into(), finding: finding("f-9", Severity::Critical, Verdict::Confirmed) }],
             earlier: 4,
-            carried: Vec::new(),
+            ..FollowUp::default()
         });
         let md = markdown(&r);
         assert!(md.contains("\nFollow-up of the commits since 1111111 (now 2222222): 1 new finding, 1 already reported (not repeated), 1 earlier finding whose lines were changed.\n"), "{md}");
@@ -263,6 +272,19 @@ mod tests {
     }
 
     #[test]
+    fn what_was_held_back_is_listed_apart_with_its_label() {
+        use crate::shared::learnings::{LearningMatch, LearningsApplied};
+        use crate::shared::types::{HeldBack, HeldFinding};
+        let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Major, Verdict::Confirmed)], 0);
+        r.learnings = Some(LearningsApplied { known: 1, matches: vec![LearningMatch { finding_id: "f-2".into(), learning: "l-9".into(), chance: Some(0.9), compared: 1 }], ..Default::default() });
+        r.held_back = vec![HeldFinding { finding_id: "f-2".into(), reason: HeldBack::Dismissed { learning: "l-9".into() }, posted_by_hand: false }];
+        let md = markdown(&r);
+        let (posted, held) = md.split_once("\n## Held back\n").expect("a section of its own");
+        assert!(posted.contains("f-1 ·") && !posted.contains("f-2 ·"), "{md}");
+        assert!(held.contains("_held back from posting: dismissed before in this repository (90% the same kind, learning l-9)_") && held.contains("f-2 ·"), "{md}");
+    }
+
+    #[test]
     fn the_rules_in_force_and_what_they_held_back_are_said_only_when_there_are_any() {
         use crate::shared::types::{HeldBack, HeldFinding, ReviewRules};
         let mut r = review(Status::Complete, vec![finding("f-1", Severity::Major, Verdict::Confirmed), finding("f-2", Severity::Minor, Verdict::Confirmed)], 0);
@@ -276,5 +298,8 @@ mod tests {
         assert!(md.contains("\nReview rules: automatic reviews only into main; drafts not reviewed automatically; paths ignored: &lt;b>/**; findings below major not posted.\n"), "{md}");
         assert!(md.contains("### MINOR `a.ts:3` title f-2\n\n_held back from posting: below this repository's minimum severity to post, major_\n\n"), "{md}");
         assert!(md.contains("### MAJOR `a.ts:3` title f-1\n\nwhy"));
+        // A security finding held back is counted, as in the posted summary.
+        r.findings[1].owasp = Some("A05:2025".into());
+        assert!(markdown(&r).contains("\n## Security findings by OWASP category, those held back included\n\n- A05:2025 Injection: 1\n"));
     }
 }

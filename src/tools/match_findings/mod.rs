@@ -14,7 +14,7 @@
 
 mod matching;
 
-pub use matching::{match_findings, similarity, Changes, Matched, Moved, NEAR_LINES, SAME_TITLE, SAME_TITLE_WITH_TAG, WIDE_LINES};
+pub use matching::{match_findings, Changes, Matched, Moved, NEAR_LINES, SAME_TITLE, SAME_TITLE_WITH_TAG, WIDE_LINES};
 
 use crate::shared::types::Material;
 

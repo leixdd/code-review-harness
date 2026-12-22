@@ -158,6 +158,25 @@ pub struct Verdicts {
     pub unchecked: u32,
 }
 
+/// Findings held back for one reason, and how people marked those (`useful`:
+/// a real one was hidden).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct HeldFor {
+    pub findings: u32,
+    pub useful: u32,
+    pub wrong: u32,
+}
+
+/// The findings held back from posting, each under one reason.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct HeldBackCounts {
+    pub findings: u32,
+    /// The same kind as one the team dismissed (decision 0035).
+    pub dismissed: HeldFor,
+    /// Below the repository's minimum severity (decision 0034).
+    pub below_severity: HeldFor,
+}
+
 /// The figures of one group of reviews (or of findings, for a severity or
 /// a tool: `finding_level`, where cost and time are the review's and are
 /// not shared out, so they are `null`).
@@ -184,6 +203,10 @@ pub struct Group {
     /// The same, per second-look verdict (`confirmed`, `unsure`, `rejected`).
     pub outcomes_by_verdict: BTreeMap<&'static str, OutcomeCounts>,
     pub verdicts: Verdicts,
+    /// Findings held back from posting, and the marks on them, apart
+    /// (decisions 0034 and 0035): they are in `findings`
+    /// and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
+    pub held_back: HeldBackCounts,
     /// What the reviews were billed, summed over the `cost_known` reviews
     /// whose cost is known.
     pub cost_usd: Option<f64>,
@@ -312,6 +335,20 @@ fn group(key: Option<String>, finding_level: bool, reviews: &BTreeSet<usize>, fi
             None => g.verdicts.unchecked += 1,
         }
         let key = (r.id, f.id.clone());
+        // Held back and not posted by hand since: never posted, so it is no false alarm anyone saw, and
+        // its marks judge what held it back. Counted apart.
+        if f.held_back {
+            g.held_back.findings += 1;
+            // A match goes before the minimum severity (`post_review::hold_back`).
+            let why = if f.learning.is_some() { &mut g.held_back.dismissed } else { &mut g.held_back.below_severity };
+            why.findings += 1;
+            match known.marks.get(&key) {
+                Some(Mark::Useful) => why.useful += 1,
+                Some(Mark::Wrong) => why.wrong += 1,
+                None => {}
+            }
+            continue;
+        }
         if let Some(&(up, down)) = known.reactions.get(&key) {
             let c = &mut g.reactions;
             c.read += 1;
@@ -489,7 +526,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: &str, tool: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, posted_by_hand: false }
+        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false, posted_by_hand: false, learning: None }
     }
 
     #[test]
@@ -647,6 +684,46 @@ mod tests {
         assert_eq!(sev.iter().map(|g| (g.key.clone().unwrap(), g.outcomes.known)).collect::<Vec<_>>(), [("major".to_string(), 1), ("minor".to_string(), 1)]);
         assert!(sev.iter().all(|g| g.cost_per_addressed_usd.is_none()));
         assert_eq!(d.by["repository"][0].outcomes.addressed, 1);
+    }
+
+    #[test]
+    fn what_was_held_back_is_counted_apart_from_the_marks() {
+        let mut held = finding("f-1", "minor", "review-changes", Some("confirmed"));
+        held.held_back = true;
+        let below = FindingRecord { id: "f-3".into(), ..held.clone() };
+        held.learning = Some("l".into());
+        let records = vec![rec(1, "2026-12-21T10:00:00Z", "done", Some("complete"), Some("o/a"), Some(0.02), Some(30.0), vec![held, below, finding("f-2", "major", "review-changes", Some("confirmed"))])];
+        let feedback = vec![marked(1, "f-1", Mark::Wrong), marked(1, "f-3", Mark::Useful), marked(1, "f-2", Mark::Useful)];
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &[], outcomes: &Outcomes::new() }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let g = &d.totals;
+        assert_eq!((g.findings, g.verdicts.confirmed), (3, 3));
+        assert_eq!(g.held_back, HeldBackCounts { findings: 2, dismissed: HeldFor { findings: 1, useful: 0, wrong: 1 }, below_severity: HeldFor { findings: 1, useful: 1, wrong: 0 } });
+        assert_eq!(g.feedback, MarkCounts { useful: 1, wrong: 0, marked: 1 });
+    }
+
+    #[test]
+    fn one_held_back_and_posted_by_hand_counts_as_posted() {
+        use super::super::outcomes::{outcomes, pull_key, PullState};
+        // As stored: both held back, a person posted f-1.
+        let f = |id: &str| serde_json::json!({"id": id, "file": "a.ts", "line": 1, "severity": "minor", "title": "t", "comment": "c", "suggestion": null, "source": "review-changes", "check": null, "owasp": null, "cwe": null});
+        let held = |id: &str, by_hand: bool| serde_json::json!({"finding_id": id, "reason": {"kind": "dismissed", "learning": "l"}, "posted_by_hand": by_hand});
+        let review: crate::shared::types::Review = serde_json::from_value(serde_json::json!({
+            "status": "complete", "scope": "x", "files_reviewed": ["a.ts"], "findings": [f("f-1"), f("f-2")], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": ["general"], "notice": null},
+            "learnings": {"known": 1, "matches": [{"finding_id": "f-1", "learning": "l"}, {"finding_id": "f-2", "learning": "l"}]},
+            "held_back": [held("f-1", true), held("f-2", false)],
+        }))
+        .unwrap();
+        let at = t("2026-12-21T10:00:00Z");
+        let row = crate::pipeline::record::Row { id: Uuid::from_u128(1), status: "done".into(), created_at: at, started_at: Some(at), finished_at: Some(at), source: "pull".into(), repository: Some("o/a".into()), pull_number: Some(3), trigger: "manual".into(), cost_usd: None, follows: None, head_sha: Some("h1".into()), posted_at: Some(at), posted_url: None };
+        let records = vec![crate::pipeline::record::record(row, Some(&review), None, None)];
+        let states = [(pull_key("o/a", 3), PullState { repository: "o/a".into(), number: 3, state: crate::shared::types::PullStatus::Merged, head_sha: Some("h1".into()), closed_at: Some(at), checked_at: at })].into_iter().collect();
+        let feedback = ["f-1", "f-2"].map(|id| marked(1, id, Mark::Useful));
+        let reacted = ["f-1", "f-2"].map(|id| Reaction { review_id: Uuid::from_u128(1), finding_id: id.into(), up: 1, down: 0, read_at: at });
+        let d = dashboard(&records, Facts { feedback: &feedback, reactions: &reacted, outcomes: &outcomes(&records, &states) }, 7, t("2026-12-21T12:00:00Z"), true, false);
+        let g = &d.totals;
+        assert_eq!((g.feedback.clone(), g.reactions.useful, g.outcomes.left_as_is), (MarkCounts { useful: 1, wrong: 0, marked: 1 }, 1, 1));
+        assert_eq!(g.held_back, HeldBackCounts { findings: 1, dismissed: HeldFor { findings: 1, useful: 1, wrong: 0 }, below_severity: HeldFor { findings: 0, useful: 0, wrong: 0 } });
     }
 
     #[test]

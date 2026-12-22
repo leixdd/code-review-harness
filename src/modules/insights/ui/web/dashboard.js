@@ -70,6 +70,11 @@ function tile(label, value, sub) {
   return h("div", { class: "ins-tile" }, h("p", { class: "ins-tile-label" }, label), h("p", { class: "ins-tile-value" }, value), sub ? h("p", { class: "ins-tile-sub" }, sub) : null);
 }
 
+// Findings held back for one reason, with their marks when there are any.
+function heldFor(c, why) {
+  return `${c.findings} ${why}` + (c.useful + c.wrong ? ` (${c.useful} marked useful, ${c.wrong} wrong)` : "");
+}
+
 function tiles(t) {
   const asked = t.requests + t.no_answer;
   const v = t.verdicts;
@@ -77,8 +82,9 @@ function tiles(t) {
     tile("Reviews", String(t.reviews), `${t.done} done, ${t.failed} failed`),
     tile("Incomplete", rateValue(t.incomplete, t.done), "of the done reviews"),
     tile("Findings", String(t.findings), `${plural(t.dropped, "proposal", "proposals")} pointing at no line dropped`),
-    tile("Marked useful", rateValue(t.feedback.useful, t.feedback.marked), `of the findings marked; ${t.feedback.marked} of ${t.findings} findings have a mark`),
+    tile("Marked useful", rateValue(t.feedback.useful, t.feedback.marked), `of the findings marked; ${t.feedback.marked} of the ${t.findings - t.held_back.findings} findings not held back have a mark`),
     tile("Marked wrong", rateValue(t.feedback.wrong, t.feedback.marked), "of the findings marked"),
+    tile("Held back", rateValue(t.held_back.findings, t.findings), `not posted: ${heldFor(t.held_back.dismissed, "dismissed before")}; ${heldFor(t.held_back.below_severity, "below the minimum severity")}. These marks are counted only here`),
     tile("Second look", `${v.confirmed} confirmed`, `${v.unsure} unsure, ${v.rejected} rejected, ${v.not_checked} not checked, ${v.unchecked} not sent, of ${t.findings}`),
     tile("Cost", money(t.cost_usd), `of ${t.cost_known} of ${t.reviews} reviews with a known cost`),
     tile("Cost per useful finding", money(t.cost_per_useful_usd), `over ${plural(t.feedback.useful, "finding", "findings")} marked useful`),

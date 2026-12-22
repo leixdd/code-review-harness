@@ -7,6 +7,7 @@
 //! The token is sent only in the `Authorization` header and never appears
 //! in an error or a log line.
 
+use super::merge_check::{CommitStatus, MAX_DESCRIPTION};
 use super::types::{short_sha, CommentReactions, Comparison, FileEntry, PostedReview, PullRequest, PullState, PullStatus, RepoInfo, ReviewPost, Tree};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -69,6 +70,13 @@ pub trait GitHost: Sync {
         let _ = (full_name, number, review_id);
         bail!("this git host cannot list a review's comments")
     }
+    /// Sets a commit's status (the merge check), replacing the one of the
+    /// same context. An error the host answered carries its status as a
+    /// `HostError`. A host that has no commit statuses answers an error.
+    fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
+        let _ = (full_name, sha, status);
+        bail!("this git host cannot set a commit's status")
+    }
 }
 
 /// An answer from the host that was not a success: its HTTP status and a
@@ -77,6 +85,11 @@ pub trait GitHost: Sync {
 pub struct HostError {
     pub status: u16,
     pub message: String,
+    /// It refused for asking too much (a 429, or GitHub's 403 for a rate
+    /// limit), not for what was asked.
+    pub rate_limited: bool,
+    /// How many seconds it said to wait before asking again.
+    pub retry_after: Option<u64>,
 }
 
 impl std::fmt::Display for HostError {
@@ -304,6 +317,28 @@ fn review_comments_of(v: &Value) -> Result<Vec<CommentReactions>> {
         .collect()
 }
 
+/// What GitHub's commit status API takes.
+fn status_body(s: &CommitStatus) -> Value {
+    let mut body = json!({"state": s.state.name(), "context": s.context, "description": s.description.chars().take(MAX_DESCRIPTION).collect::<String>()});
+    if let Some(url) = &s.target_url {
+        body["target_url"] = json!(url);
+    }
+    body
+}
+
+/// A refused status in words that name the permission: GitHub answers 403
+/// to a token without it, or 404 to a classic one (as for a commit it does
+/// not have). A rate limit keeps its own sentence.
+fn status_refused(h: HostError, sha: &str, full_name: &str) -> HostError {
+    const NEEDS: &str = "the token needs to write commit statuses (a fine-grained token: \"Commit statuses: Read and write\"; a classic one: repo or repo:status; a GitHub Actions token: statuses: write)";
+    let message = match h.status {
+        403 if !h.rate_limited => format!("GitHub refused to set a commit status on {full_name} (403): {NEEDS}."),
+        404 => format!("GitHub would not set a status on commit {} of {full_name} (404): {NEEDS}, or the commit is not there.", short_sha(sha)),
+        _ => return h,
+    };
+    HostError { message, ..h }
+}
+
 /// Each `/`-separated part of a path, percent-encoded where needed.
 fn encode_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
@@ -392,12 +427,16 @@ impl GitHubApi {
         }
         let status = resp.status().as_u16();
         let remaining = resp.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
         let reset = resp.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
         let text = resp.text().unwrap_or_default();
         let said: String = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().map(str::to_owned)).unwrap_or_default().chars().take(300).collect();
+        let rate_limited = status == 429 || (status == 403 && (remaining.as_deref() == Some("0") || said.to_ascii_lowercase().contains("rate limit")));
+        // Without Retry-After, a used-up limit says when it starts again.
+        let retry_after = retry_after.or_else(|| reset.filter(|_| rate_limited && remaining.as_deref() == Some("0")).map(|r| (r - chrono::Utc::now().timestamp()).max(0) as u64));
         let message = match status {
             401 => "GitHub refused the token (401): it may be wrong or expired; check REVIEWER_GITHUB_TOKEN, GITHUB_TOKEN or GH_TOKEN, or log in again with `gh auth login`.".to_string(),
-            403 | 429 if remaining.as_deref() == Some("0") || status == 429 || said.to_ascii_lowercase().contains("rate limit") => {
+            _ if rate_limited => {
                 let when = reset.and_then(|r| chrono::DateTime::from_timestamp(r, 0)).map(|t| format!(" after {}", t.format("%H:%M UTC"))).unwrap_or_default();
                 format!("GitHub's rate limit was reached ({status}); try again{when}.")
             }
@@ -407,7 +446,7 @@ impl GitHubApi {
             422 => format!("GitHub would not accept this for {what} (422): {said}"),
             _ => format!("GitHub answered {status} for {what}. {said}"),
         };
-        Err(HostError { status, message: message.trim().to_string() }.into())
+        Err(HostError { status, message: message.trim().to_string(), rate_limited, retry_after }.into())
     }
 
     fn json(&self, path: &str, what: &str) -> Result<Value> {
@@ -508,6 +547,24 @@ impl GitHost for GitHubApi {
         let resp = self.send(Self::client()?.post(self.url(&format!("/repos/{full_name}/pulls/{number}/reviews"))).json(&body), "application/vnd.github+json", &what)?;
         let v: Value = resp.json().context("GitHub's answer to the posted review could not be read")?;
         Ok(PostedReview { html_url: str_of(&v, "html_url") })
+    }
+
+    fn set_status(&self, full_name: &str, sha: &str, status: &CommitStatus) -> Result<()> {
+        if !crate::shared::git::is_commit_id(sha) {
+            bail!("\"{}\" is not a full commit id, so no status can be set on it.", sha.chars().take(80).collect::<String>());
+        }
+        if self.token.is_none() {
+            bail!("No GitHub token is set, so no commit status can be set: set REVIEWER_GITHUB_TOKEN (or GITHUB_TOKEN).");
+        }
+        let what = format!("the status of commit {} of {full_name}", short_sha(sha));
+        let url = self.url(&format!("/repos/{full_name}/statuses/{sha}"));
+        match self.send(Self::client()?.post(url).json(&status_body(status)), "application/vnd.github+json", &what) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(match e.downcast::<HostError>() {
+                Ok(h) => status_refused(h, sha, full_name).into(),
+                Err(e) => e,
+            }),
+        }
     }
 }
 
@@ -678,6 +735,24 @@ mod tests {
         assert!(!format!("{got:?}").contains("ann") && !format!("{got:?}").contains("IGNORED"));
         // No reaction summary: not read as zero.
         assert!(review_comments_of(&serde_json::json!([{"path": "a.ts", "line": 1}])).is_err());
+    }
+
+    #[test]
+    fn a_status_is_sent_within_githubs_limits_and_a_refusal_names_the_permission() {
+        use crate::shared::merge_check::{CheckState, CONTEXT};
+        let s = |target_url| CommitStatus { state: CheckState::Failure, context: CONTEXT.into(), description: "x".repeat(200), target_url };
+        let b = status_body(&s(None));
+        assert_eq!((b["state"].as_str(), b["context"].as_str(), b["description"].as_str().unwrap().len()), (Some("failure"), Some("reviewer"), 140));
+        assert!(b.get("target_url").is_none());
+        assert_eq!(status_body(&s(Some("https://github.com/a/b/pull/1#r".into())))["target_url"], "https://github.com/a/b/pull/1#r");
+        let refused = |status, message: &str| status_refused(HostError { status, message: message.into(), rate_limited: message.contains("rate limit"), retry_after: None }, &"a".repeat(40), "a/b").message;
+        assert!(refused(403, "GitHub refused access to x (403)").contains("Commit statuses: Read and write"));
+        assert!(refused(404, "GitHub has no x").contains("or the commit is not there"));
+        assert_eq!(refused(403, "GitHub's rate limit was reached (403); try again."), "GitHub's rate limit was reached (403); try again.");
+        // Checked before anything is sent.
+        let api = |token: Option<&str>| GitHubApi { api_url: "http://127.0.0.1:9".into(), token: token.map(str::to_string) };
+        assert!(api(Some("t")).set_status("a/b", "main", &s(None)).unwrap_err().to_string().contains("not a full commit id"));
+        assert!(api(None).set_status("a/b", &"a".repeat(40), &s(None)).unwrap_err().to_string().contains("No GitHub token"));
     }
 
     #[test]

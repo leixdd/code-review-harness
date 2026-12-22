@@ -17,7 +17,7 @@ A run reads the stored texts once, when it starts (`config::guidelines::Store`, 
 
 ## Safety
 
-Guideline text is the owner's, but it goes to a model. It is placed where the built-in guidelines go (before the diff's block), never inside the diff block; every opening and closing tag of the blocks in it (`<diff`, `</diff`, `<context`, `</context`, any case, spaces allowed) is written with `&lt;`, so it cannot open or close a block. It is at most 20,000 characters per file (a longer one is refused with a sentence), `<!-- comments -->` are left out as in the files, and an empty text is refused: `general` and `owasp` can be replaced but never switched off. A stored text is never executed or interpreted beyond being sent; the page sets it only as a textarea's value or a `<pre>`'s text. There is no sign-in (see the warning above).
+Guideline text is the owner's, but it goes to a model. It is placed where the built-in guidelines go (before the diff's block), never inside the diff block; every opening and closing tag of the blocks in it (`<diff`, `</diff`, `<context`, `</context`, any case, spaces allowed) is written with `&lt;`, so it cannot open or close a block. It is at most 20,000 characters per file (a longer one is refused with a sentence), `<!-- comments -->` are left out as in the files, and an empty text is refused: `general` and `owasp` can be replaced but never switched off. A stored text is never executed or interpreted beyond being sent; the page sets it only as a textarea's value or a `<pre>`'s text. Who may change one: see the note above.
 
 ## API (under `/api`)
 

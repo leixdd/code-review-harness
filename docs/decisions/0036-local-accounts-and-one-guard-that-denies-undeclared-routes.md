@@ -32,6 +32,8 @@ Decided by the implementer, not yet reviewed by the owner:
 - **`accounts` cannot be switched off.** Leaving it out of `REVIEWER_MODULES` would otherwise open the server.
 - **A viewer sees everything but accounts and the audit log**, diffs and findings of every connected repository included. An estimate needs `reviewer`: it reads a checkout or a pull request for the caller.
 - **A token cannot make tokens**, so a leaked one ends when it is revoked. Changing a password ends the tokens too.
+- **Passing a merge check is an admin's**, since it opens a merge the check holds back; sending one again is a reviewer's.
+- **Dismissing a finding stays a reviewer's, although it can turn later merge checks green** (decision 0037: a kind dismissed before does not count). It never covers a critical finding, a secret or a known vulnerability, it is in the audit log with the reviewer's name, and the check says how many findings it left out. Typing a learning by hand, changing and removing one is an admin's: the first two share a route, so that handler looks at the role itself, the only one that does.
 - **The audit entry of a write is made after it succeeded**, in the same task, which a client going away does not stop. If the log cannot be written the change stands and the server's own log says so.
 - **Past data has no author**: "not recorded", as is what is done while there is no account.
 
@@ -46,4 +48,4 @@ Decided by the implementer, not yet reviewed by the owner:
 
 ## More Information
 
-Backlog B-11. Decisions 0017 (the API is independent), 0021 (events), 0031 (guidelines). Revisit for roles per repository, single sign-on, or several server processes (B-25: ending a WebSocket at once is per process, 5 seconds otherwise).
+Backlog B-11. Decisions 0017 (the API is independent), 0021 (events), 0031 (guidelines), 0035 (learnings), 0037 (the merge check). This replaces what 0028, 0030, 0031, 0035 and 0037 say of anyone being able to change things until B-11. Revisit for roles per repository, single sign-on, or several server processes (B-25: ending a WebSocket at once is per process, 5 seconds otherwise).

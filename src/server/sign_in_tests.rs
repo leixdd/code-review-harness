@@ -36,6 +36,7 @@ fn everything(door: Door) -> Parts {
         auto_gate: None,
         auto_paused: Default::default(),
         automatic: Arc::new(|_, _, _| Box::pin(async {})),
+        check_locks: Default::default(),
     };
     Parts {
         enabled: Enabled::parse(DEFAULT_MODULES).unwrap(),
@@ -43,7 +44,8 @@ fn everything(door: Door) -> Parts {
         code_reviewer: Some(Arc::new(reviewer)),
         insights: Some(insights::start(pool.clone(), events.clone(), None, None)),
         costs: Some(costs::start(pool.clone(), events.clone(), None)),
-        guidelines: Some(guidelines::start(pool.clone(), events, config, None)),
+        guidelines: Some(guidelines::start(pool.clone(), events.clone(), config, None)),
+        learnings: Some(learnings::start(pool.clone(), events, None)),
         accounts: Some(accounts::state(pool, false)),
         door,
         front: Front::default(),
