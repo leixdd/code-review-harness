@@ -9,6 +9,7 @@
 import { get } from "../../shell/api.js";
 import { hook } from "../../shell/registry.js";
 import { h, clear } from "../../shell/dom.js";
+import { needs } from "../../shell/session.js";
 import { money, pullLabel, statusBadge } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
@@ -123,7 +124,7 @@ function pullCard(r, reload) {
         open.focus();
       }));
     });
-    lines.push(h("div", { class: "actions" }, open));
+    lines.push(needs("reviewer", h("div", { class: "actions" }, open)));
   } else if (r.status === "failed") {
     lines.push(h("p", { class: "muted" }, "Not posted: the review failed."));
   } else {

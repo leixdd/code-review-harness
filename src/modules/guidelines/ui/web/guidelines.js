@@ -9,6 +9,7 @@
 
 import { get, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { may, session, why } from "../../shell/session.js";
 import { on, off } from "../../shell/registry.js";
 
 const STACKS = [
@@ -156,6 +157,12 @@ function sourceOf(g) {
   return "given with the request";
 }
 
+// Who saved it, where the server has accounts.
+function by(view) {
+  if (view.updated_by) return " by " + view.updated_by;
+  return session().sign_in ? " (by whom: not recorded)" : "";
+}
+
 // ---------- The editor: one default file, or one repository's ----------
 
 function drawEditor(main, what, go) {
@@ -193,7 +200,7 @@ function drawEditor(main, what, go) {
     h("section", { class: "card" },
       h("div", { class: "field" }, h("label", { for: "gl-text" }, isDefault ? "Text a review is told" : "Guidelines for this repository"), area, count, help),
       error,
-      h("div", { class: "actions" }, save, reset, discard),
+      may("admin") ? h("div", { class: "actions" }, save, reset, discard) : h("p", { class: "help gate-why" }, why("admin")),
       message));
   if (builtInBox) main.append(builtInBox);
 
@@ -209,10 +216,10 @@ function drawEditor(main, what, go) {
     reset.disabled = busy;
     if (isDefault && view) {
       const differs = area.value.trim() !== builtInText.trim();
-      state.textContent = (view.overridden ? `Edited here${view.updated_at ? ", saved " + when(view.updated_at) : ""}` : "Built in: no edit is saved") +
+      state.textContent = (view.overridden ? `Edited here${view.updated_at ? ", saved " + when(view.updated_at) + by(view) : ""}` : "Built in: no edit is saved") +
         `. ${differs ? "The text below differs from the built-in." : "The text below is the built-in text."}` + (dirty() ? " Unsaved changes." : "");
     } else if (view) {
-      state.textContent = (view.stored ? `Stored here${view.updated_at ? ", saved " + when(view.updated_at) : ""}` : "Nothing stored: reviews use the default files") +
+      state.textContent = (view.stored ? `Stored here${view.updated_at ? ", saved " + when(view.updated_at) + by(view) : ""}` : "Nothing stored: reviews use the default files") +
         (view.connected === false ? ". This repository is not connected." : ".") + (dirty() ? " Unsaved changes." : "");
     }
   }
@@ -230,7 +237,7 @@ function drawEditor(main, what, go) {
       reset.hidden = !v.stored;
     }
     area.value = saved;
-    area.readOnly = false;
+    area.readOnly = !may("admin");
     elsewhere.hidden = true;
     changed();
   }

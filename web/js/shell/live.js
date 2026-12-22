@@ -8,7 +8,9 @@
 // when the server says this page fell behind ("resync"), it emits
 // "live.resync": refetch, do not trust the gap. Every change of state is
 // "live.state" {connected}; connected() says it now. While not connected,
-// views fall back to asking the API every few seconds.
+// views fall back to asking the API every few seconds. The server closes the
+// connection when the sign-in ends, and refuses one without: before each
+// reconnect the shell looks whether it still holds (start's `before`).
 
 import { emit } from "./registry.js";
 
@@ -16,6 +18,7 @@ let socket = null;
 let open = false;
 let wait = 1000;
 let opened = false;
+let before = async () => {};
 
 export function connected() {
   return open;
@@ -63,11 +66,12 @@ function connect() {
 }
 
 function later() {
-  setTimeout(connect, wait);
+  setTimeout(() => before().then(connect, connect), wait);
   wait = Math.min(wait * 2, 15000);
 }
 
 // Starts once, from the shell.
-export function start() {
+export function start(look) {
+  if (look) before = look;
   if (!socket) connect();
 }
