@@ -57,33 +57,32 @@ const CURSOR = () => {
     mark("the Webhooks card");
     await p.goto(`${base}/settings`);
     const card = p.locator("#webhooks");
+    const steps = card.locator("summary", { hasText: "Set it up on GitHub" });
     await card.getByText(/^Webhooks are (on|off)/).waitFor();
-    await card.scrollIntoViewIfNeeded();
+    await card.evaluate((e) => e.scrollIntoView({ block: "start" }));
     await pause(2000);
     if (await card.getByRole("button", { name: "Copy address" }).count()) {
       mark("the address copied");
       await click(card.getByRole("button", { name: "Copy address" }));
       await pause(1200);
     }
-    if (await card.locator("summary").count()) {
+    if (await steps.count()) {
       mark("the steps for GitHub");
-      await click(card.locator("summary"));
-      await card.locator("details").scrollIntoViewIfNeeded();
+      await click(steps);
       await pause(4000);
     }
     if (secret) {
       const pings = card.locator("tbody tr").filter({ hasText: "GitHub reached this server" });
-      const before = await card.locator("tbody tr").count();
+      const pushes = card.locator("tbody tr").filter({ hasText: /push.*Nothing to do for this event/ });
       mark("a signed ping arrives");
       await send("ping", { zen: "Keep it logically awesome.", repository: { full_name: "ann/shop" } });
       await pings.first().waitFor();
-      await card.locator("table").scrollIntoViewIfNeeded();
+      await card.getByText("Last deliveries").evaluate((e) => e.scrollIntoView({ block: "start" }));
       await pause(1800);
       mark("a push, which nothing depends on");
       await send("push", { ref: "refs/heads/main", repository: { full_name: "ann/shop" } });
-      await p.waitForFunction((n) => document.querySelectorAll("#webhooks tbody tr").length >= n, Math.min(before + 2, 30));
+      await pushes.first().waitFor();
     }
-    await p.mouse.wheel(0, 2000);
     await pause(2500);
     mark("end");
   } catch (e) {

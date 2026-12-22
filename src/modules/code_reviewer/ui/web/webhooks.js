@@ -61,11 +61,21 @@ function row(d) {
     h("td", { "data-label": "Outcome" }, d.says, d.review_id ? [" ", h("a", { href: "/reviews/" + d.review_id }, "Open the review")] : null));
 }
 
-function deliveries(w) {
-  if (!w.deliveries.length) return h("p", { class: "muted" }, w.secret_set ? "No signed delivery yet." : "No deliveries.");
-  return h("table", { class: "pulls webhook-deliveries" },
+const SHOWN = 8;
+
+function table(rows) {
+  return h("table", { class: "pulls" },
     h("thead", {}, h("tr", {}, ["Time", "Event", "Repository", "Outcome"].map((t) => h("th", { scope: "col" }, t)))),
-    h("tbody", {}, w.deliveries.map(row)));
+    h("tbody", {}, rows.map(row)));
+}
+
+// The newest ones; the others behind a line that stays open (`open`) when
+// the list is drawn again.
+function deliveries(w, open) {
+  if (!w.deliveries.length) return h("p", { class: "muted" }, w.secret_set ? "No signed delivery yet." : "No deliveries.");
+  const older = w.deliveries.slice(SHOWN);
+  return [table(w.deliveries.slice(0, SHOWN)),
+    older.length ? h("details", { class: "older", open }, h("summary", {}, `${older.length} older`), table(older)) : null];
 }
 
 export function webhooksCard() {
@@ -86,7 +96,8 @@ export function webhooksCard() {
         shown = now;
         clear(setup).append(...setUp(w));
       }
-      clear(last).append(h("h3", {}, "Last deliveries"), deliveries(w));
+      const open = Boolean(last.querySelector("details.older[open]"));
+      clear(last).append(h("div", {}, h("h3", {}, "Last deliveries"), deliveries(w, open)));
       if (w.refused.count) {
         last.append(h("p", { class: "muted" }, `${w.refused.count} refused since the server started because the signature was missing or not right, the last one ${when(w.refused.last_at)}. If GitHub shows 401 for its deliveries, the two secrets differ.`));
       }
