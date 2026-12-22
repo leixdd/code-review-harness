@@ -149,9 +149,10 @@ groups:
         expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="failed"}[1h])) >= 3
         annotations: {summary: "3 or more reviews failed in an hour: each one's page says why"}
       - alert: ReviewerIncompleteRising
-        expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="incomplete"}[6h])) > 0.2 * sum by (instance, job) (increase(reviewer_reviews_finished_total[6h]))
+        # Without those only a ceiling cut: that is a limit somebody set.
+        expr: sum by (instance, job) (increase(reviewer_reviews_finished_total{outcome="incomplete"}[6h])) - sum by (instance, job) (increase(reviewer_reviews_cut_by_ceiling_total[6h])) > 0.2 * sum by (instance, job) (increase(reviewer_reviews_finished_total[6h]))
         for: 30m
-        annotations: {summary: "More than a fifth of the reviews were incomplete"}
+        annotations: {summary: "More than a fifth of the reviews were incomplete, not counting those only their ceiling cut"}
       - alert: ReviewerModelNotAnswering
         expr: sum by (instance, job) (rate(reviewer_model_requests_total{outcome="no_answer"}[30m])) > 0.2 * sum by (instance, job) (rate(reviewer_model_requests_total[30m]))
         for: 10m

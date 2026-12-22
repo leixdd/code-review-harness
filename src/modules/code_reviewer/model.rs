@@ -994,8 +994,7 @@ pub fn unposted_findings(id: Uuid, review: &Review) -> Vec<EarlierFinding> {
 /// The files a ceiling left out are not meant: they are known by name
 /// (`Review::not_yet_reviewed`).
 pub fn left_unreviewed(review: &Review) -> bool {
-    let only_cut = review.cut.as_ref().is_some_and(|c| !c.left_out.is_empty()) && review.skipped.iter().all(|s| s.by_design);
-    (review.status == Status::Incomplete && !only_cut) || left_before(review)
+    (review.status == Status::Incomplete && !review.only_cut()) || left_before(review)
 }
 
 /// Whether a review before `review` left part unreviewed that it did not

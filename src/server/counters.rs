@@ -60,6 +60,9 @@ pub struct Used {
 pub struct Counted {
     /// Reviews ended, by outcome.
     pub reviews: BTreeMap<&'static str, u64>,
+    /// Of the incomplete ones, those that are only because their ceiling
+    /// left files out (`Review::only_cut`): nothing went wrong.
+    pub cut_by_ceiling: u64,
     /// By repository and outcome; empty unless asked for.
     pub by_repository: BTreeMap<(String, &'static str), u64>,
     /// Reviews by the first bucket their duration fits (the last: longer).
@@ -144,6 +147,7 @@ impl Counters {
     pub fn review(&self, outcome: &'static str, secs: f64, repository: Option<&str>, review: Option<&Review>) {
         let mut c = self.lock();
         *c.reviews.entry(outcome).or_default() += 1;
+        c.cut_by_ceiling += u64::from(review.is_some_and(Review::only_cut));
         let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
         c.durations[BUCKETS.iter().position(|b| secs <= *b).unwrap_or(BUCKETS.len())] += 1;
         c.duration_secs += secs;
@@ -262,6 +266,24 @@ mod tests {
         c.used(&odd);
         let s = c.snapshot();
         assert!(s.used.contains_key(&Calls { job: "other", provider: "unknown" }) && s.cost_unknown == 1);
+    }
+
+    #[test]
+    fn a_review_only_its_ceiling_cut_is_told_from_one_where_something_went_wrong() {
+        let review = |left: bool, failed: bool| -> Review {
+            let skipped = if failed { serde_json::json!([{"file": "c.rs", "reason": "no answer", "by_design": false}]) } else { serde_json::json!([{"file": "x.lock", "reason": "a lock file", "by_design": true}]) };
+            let left_out = if left { serde_json::json!([{"file": "b.md", "why": "documentation"}]) } else { serde_json::json!([]) };
+            serde_json::from_value(serde_json::json!({"status": if left || failed { "incomplete" } else { "complete" }, "scope": "s", "files_reviewed": ["a.rs"], "skipped": skipped, "dropped": 0, "checked": true, "findings": [],
+                "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+                "cut": {"limit": {"usd": 0.5}, "used": 0.4, "files": 2, "reviewed": 1, "taken": [], "left_out": left_out, "unchecked": 1}})).unwrap()
+        };
+        let c = Counters::default();
+        // Cut; cut and a request failed; only failed; only second looks did not fit.
+        for (left, failed, outcome, cut) in [(true, false, "incomplete", 1), (true, true, "incomplete", 1), (false, true, "incomplete", 1), (false, false, "complete", 1), (true, false, "incomplete", 2)] {
+            c.review(outcome, 1.0, None, Some(&review(left, failed)));
+            assert_eq!(c.snapshot().cut_by_ceiling, cut, "{left} {failed}");
+        }
+        assert_eq!(c.snapshot().reviews["incomplete"], 4);
     }
 
     #[test]

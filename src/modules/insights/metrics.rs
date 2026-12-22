@@ -164,6 +164,7 @@ impl Figures {
             "since_start": self.counted.as_ref().map(|c| json!({
                 "reviews": c.reviews,
                 "review_secs": c.duration_secs,
+                "cut_by_ceiling": c.cut_by_ceiling,
                 "cost_unknown": c.cost_unknown,
                 "models": c.used.iter().map(|(k, u)| used_json(u, k.job, k.provider)).collect::<Vec<_>>(),
                 "findings": c.findings.iter().map(|((severity, verdict), n)| json!({"severity": severity, "verdict": verdict, "count": n})).collect::<Vec<_>>(),
@@ -242,6 +243,8 @@ fn counted_lines(t: &mut Text, c: &Counted) {
     for (outcome, n) in &c.reviews {
         t.line("", &[("outcome", outcome)], *n as f64);
     }
+    t.counter("reviewer_reviews_cut_by_ceiling_total", "Of the incomplete reviews in reviewer_reviews_finished_total, those incomplete only because their ceiling left files out: nothing went wrong. A review of the files left out is a review of its own.");
+    t.line("", &[], c.cut_by_ceiling as f64);
     if !c.by_repository.is_empty() {
         t.counter("reviewer_repository_reviews_finished_total", "The same by repository, for the first REVIEWER_METRICS_REPOSITORIES of them; the rest are `other`, and a review of no pull request is `none`.");
         for ((repository, outcome), n) in &c.by_repository {
@@ -451,7 +454,7 @@ mod tests {
         let (_, f) = full("m");
         let text = f.prometheus();
         let families = read(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        for name in ["build_info", "queue_reviews", "queue_running_limit", "queue_oldest_wait_seconds", "reviews_finished_total", "review_duration_seconds", "model_tokens_total", "model_cost_usd_total", "model_requests_total", "findings_total", "webhook_deliveries_total", "polls_total", "replies_total", "model_cost_unknown_total", "github_rate_limit_remaining", "subscription_used_ratio", "automatic_reviews_held"] {
+        for name in ["build_info", "queue_reviews", "queue_running_limit", "queue_oldest_wait_seconds", "reviews_finished_total", "reviews_cut_by_ceiling_total", "review_duration_seconds", "model_tokens_total", "model_cost_usd_total", "model_requests_total", "findings_total", "webhook_deliveries_total", "polls_total", "replies_total", "model_cost_unknown_total", "github_rate_limit_remaining", "subscription_used_ratio", "automatic_reviews_held"] {
             assert!(families.contains_key(&format!("reviewer_{name}")), "{name}\n{text}");
         }
         let of = |family: &str, label: &str, value: &str| families[&format!("reviewer_{family}")].1.iter().find(|s| s.1.get(label).is_some_and(|v| v == value)).map(|s| s.2);

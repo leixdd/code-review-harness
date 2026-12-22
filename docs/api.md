@@ -957,14 +957,14 @@ The server's health now, as JSON; there in API-only mode too. The same figures a
  "github": {"rate_limit": {"remaining": 4321, "limit": 5000, "resets_at": "2026-12-21T12:40:00Z", "seen_at": "2026-12-21T11:59:02Z"}},
  "subscription": {"windows": [{"window": "five_hour", "used": 0.24}], "automatic_reviews_held": {"subscription": false, "budget": false}},
  "started_at": "2026-12-20T08:00:00Z",
- "since_start": {"reviews": {"complete": 40, "incomplete": 3, "nothing_to_review": 1, "failed": 2}, "review_secs": 3120.5, "cost_unknown": 0,
+ "since_start": {"reviews": {"complete": 40, "incomplete": 3, "nothing_to_review": 1, "failed": 2}, "cut_by_ceiling": 1, "review_secs": 3120.5, "cost_unknown": 0,
                  "models": [{"job": "review", "provider": "api", "answered": 180, "no_answer": 6, "out_of_tokens": 1, "unusable": 2, "given_up": 0, "retries": 8, "input_tokens": 900000, "output_tokens": 61000, "cost_usd": 0.21}],
                  "findings": [{"severity": "major", "verdict": "confirmed", "count": 21}, "..."],
                  "webhook_deliveries": {"queued": 12, "refused": 0, "...": 0}, "polls": {"queued": 3, "nothing_new": 900, "failed": 1, "paused": 0},
                  "replies": {"answered": 4, "withdrawn": 1, "nothing": 2, "skipped": 3, "failed": 0, "dropped": 1}}}
 ```
 
-`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery, and `replies` one for each reply to a review comment once it is dealt with (a draft when a person sends or drops it).
+`queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start.cut_by_ceiling` is how many of the `incomplete` reviews are so only because their ceiling left files out (decision 0041); a review of the rest is counted as a review of its own, here and in the insights. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery, and `replies` one for each reply to a review comment once it is dealt with (a draft when a person sends or drops it).
 
 ### `GET /api/metrics/prometheus`
 
@@ -981,6 +981,7 @@ The same figures in Prometheus's text format (version 0.0.4), there in API-only 
 | `metrics_read_failed` | gauge | `read` (`queue`, `last_day`) | 1 when the last read of the database for these metrics failed: its gauges are then missing, the counters are not |
 | `reviews_last_day` | gauge | `outcome` | database; falls as reviews age |
 | `reviews_finished_total` | counter | `outcome` (`complete`, `incomplete`, `nothing_to_review`, `failed`) | memory |
+| `reviews_cut_by_ceiling_total` | counter | | memory; of the `incomplete` ones, those incomplete only because their ceiling left files out |
 | `repository_reviews_finished_total` | counter | `repository`, `outcome` | memory; only with `REVIEWER_METRICS_REPOSITORIES` |
 | `review_duration_seconds` | histogram | `le` | memory |
 | `model_requests_total` | counter | `model_job`, `provider`, `outcome` (`answered`, `no_answer`, `out_of_tokens`, `unusable`, `given_up`) | memory |

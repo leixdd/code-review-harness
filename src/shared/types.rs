@@ -1100,6 +1100,12 @@ impl Review {
         l.line(l.matches.iter().filter(|m| !self.dismissed(&m.finding_id)).count())
     }
 
+    /// Whether it is incomplete only because its ceiling left files out,
+    /// which are known by name; nothing went wrong.
+    pub fn only_cut(&self) -> bool {
+        self.status == Status::Incomplete && self.cut.as_ref().is_some_and(|c| !c.left_out.is_empty()) && self.skipped.iter().all(|s| s.by_design)
+    }
+
     /// The files of the change a ceiling left out that nothing has reviewed
     /// yet: this review's, then those an earlier one left out; each once.
     pub fn not_yet_reviewed(&self) -> Vec<&RankedFile> {

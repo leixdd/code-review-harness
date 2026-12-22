@@ -1149,6 +1149,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_fact_beside_a_sentence_changes_neither_what_is_shown_nor_what_is_logged() {
+        let told = || Told::and("chat request failed ({}): ", &[&502u16], "the key is hunter2");
+        let plain: anyhow::Error = told().into();
+        let with: anyhow::Error = ToldWith::new(told(), 7u8).into();
+        assert_eq!((with.to_string(), with.why()), (plain.to_string(), plain.why()));
+        assert!(!with.why().0.contains("hunter2") && with.context("reviewing").downcast_ref::<ToldWith>().and_then(|t| t.fact::<u8>()) == Some(&7));
+    }
+
     /// The server writes nothing past the log, and only its start logs
     /// settings: a new `eprintln!` in a module fails here.
     #[test]
