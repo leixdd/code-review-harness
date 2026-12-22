@@ -84,7 +84,7 @@ fn post(host: &dyn GitHost, repo: &str, number: u64, review: &ReviewPost) -> Res
         }
     }
     Err(match unread {
-        None => instead("{} The review was looked for and is not there.", &[&e.why()], format!("{e} The review was looked for on the pull request and is not there.")),
+        None => instead("{} The review was looked for and not found.", &[&e.why()], format!("{e} The review was looked for on the pull request and not found; GitHub can take longer to show it, so look there before posting it again.")),
         Some(why) => instead("{} Looking for the review failed: {}", &[&e.why(), &why.why()], format!("{e} The review may be on the pull request all the same, and looking for it failed ({why}): look there before posting it again.")),
     })
 }
@@ -224,7 +224,7 @@ mod tests {
             // Not stored: failed as before, and said to be looked for.
             let (host, hub) = serve(Hub { answers: Mutex::new(vec![how]), stored: Mutex::new(others.clone()), ..Hub::default() });
             let e = send(&host, "a/b", 12, "h1", &draft()).unwrap_err().to_string();
-            assert!(e.contains(if how == "502" { "502" } else { "could not be reached" }) && e.contains("was looked for on the pull request and is not there"), "{e}");
+            assert!(e.contains(if how == "502" { "502" } else { "could not be reached" }) && e.contains("was looked for on the pull request and not found"), "{e}");
             assert_eq!((*hub.created.lock().unwrap(), *hub.listed.lock().unwrap()), (1, 2));
             // It could not be looked for: said, and not posted again.
             let (host, hub) = hub_blind(how);
