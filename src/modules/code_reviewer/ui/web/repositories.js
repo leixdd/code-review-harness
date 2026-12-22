@@ -14,6 +14,7 @@ import { postPanel } from "./post-preview.js";
 import { checkInShort } from "./merge-check.js";
 import { reviewHistory } from "./follow-up.js";
 import { rulesCard, rulesText } from "./review-rules.js";
+import { waitingWords } from "./limits.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const AUTO_REVIEW = "Review new pull requests automatically";
@@ -136,6 +137,7 @@ function reviewCell(review, openPost, panelFor) {
     opener.addEventListener("click", () => openPost(opener));
     parts.push(opener);
   } else if (review.status === "queued" || review.status === "running") {
+    if (review.waiting) parts.push(h("span", { class: "muted small block" }, waitingWords(review.waiting)));
     parts.push(h("span", { class: "muted small block" }, review.post ? "Posted when it finishes." : "Not posted by itself."));
   }
   parts.push(checkInShort(review.check));
@@ -154,6 +156,7 @@ export function drawRepository(main, id) {
   let panelOpen = false;
   let panelFor = null;
   let busy = false;
+  let autoQueued = false;
   // The reviews the table shows: their events refetch it.
   let shown = new Set();
   const poll = fallback(() => loadPulls(), 5000, () => busy && !panelOpen);
@@ -225,7 +228,8 @@ export function drawRepository(main, id) {
     button.disabled = true;
     clear(note);
     try {
-      await post(`/repositories/${id}/pulls/${number}/reviews`, body || {});
+      const review = await post(`/repositories/${id}/pulls/${number}/reviews`, body || {});
+      if (review.limit_warning) note.append(h("p", { class: "notice" }, review.limit_warning));
       // One refetch with the "pulls.changed" this causes.
       refreshPulls();
     } catch (err) {
@@ -257,11 +261,13 @@ export function drawRepository(main, id) {
           // what changed). Reviewed at this head: the whole pull request again.
           const reviewed = (p.reviews || []).some((v) => v.status === "done");
           const again = reviewed && p.review && p.review.stale;
-          const label = !reviewed ? "Review" : again ? "Review again" : "Review whole again";
+          // One held for the subscription's limit can be run by hand now.
+          const held = p.review && p.review.waiting;
+          const label = held ? "Review now" : !reviewed ? "Review" : again ? "Review again" : "Review whole again";
           const button = h("button", { type: "button", class: (reviewed && !again ? "secondary" : "primary") + " small-button", "aria-label": `${label}: pull request #${p.number}` }, label);
-          button.addEventListener("click", () => startReview(p.number, button, reviewed && !again ? { full: true } : {}));
+          button.addEventListener("click", () => startReview(p.number, button, reviewed && !again && !held ? { full: true } : {}));
           const busy = p.review && (p.review.status === "queued" || p.review.status === "running");
-          if (busy) button.disabled = true;
+          if (busy && !held) button.disabled = true;
           return h("tr", {},
             h("td", { "data-label": "Pull request" }, h("a", { href: p.html_url, target: "_blank", rel: "noopener" }, `#${p.number}`), " ", p.title,
               p.draft ? [" ", h("span", { class: "badge muted" }, "draft")] : null),
@@ -280,6 +286,7 @@ export function drawRepository(main, id) {
         pulls.length ? table : h("p", { class: "muted" }, "No open pull requests."));
       drawInfo();
       shown = new Set(pulls.filter((p) => p.review).map((p) => p.review.id));
+      autoQueued = pulls.some((p) => p.review && p.review.status === "queued" && p.review.trigger === "auto");
       busy = pulls.some((p) => p.review && (p.review.status === "queued" || p.review.status === "running"));
     } catch (err) {
       if (!stopped) clear(pullsArea).append(h("p", { class: "error" }, err.message));
@@ -347,6 +354,8 @@ export function drawRepository(main, id) {
     ["pulls.changed", (d) => d.repository_id === id && refreshPulls()],
     ["repository.changed", (d) => d.id === id && refreshRepo()],
     [REVIEW_STATUS, (d) => shown.has(d.id) && refreshPulls()],
+    // Each refetch asks GitHub, so only while an automatic review is queued.
+    ["limits.changed", () => autoQueued && !panelOpen && refreshPulls()],
     ["live.resync", () => {
       refreshRepo();
       refreshPulls();

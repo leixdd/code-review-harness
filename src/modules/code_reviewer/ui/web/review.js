@@ -15,6 +15,7 @@ import { postPanel } from "./post-preview.js";
 import { followsCard, labelFinding, linesChangedSection } from "./follow-up.js";
 import { checkCard } from "./merge-check.js";
 import { dismissed, heldBack, labelHeld, learningLabel, learningsLine } from "./held-back.js";
+import { waitingWords } from "./limits.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
@@ -91,7 +92,9 @@ function finding(f, marks, dismiss) {
 
 function running(r) {
   const p = r.progress || {};
-  const waiting = r.queued_ahead === undefined || r.queued_ahead === null
+  const waiting = r.waiting
+    ? `${waitingWords(r.waiting)} It then starts by itself. To run it now, press Review now on its repository's page.`
+    : r.queued_ahead === undefined || r.queued_ahead === null
     ? "Waiting for a free slot…"
     : `Waiting for a free slot (${r.queued_ahead} ahead).`;
   const working = r.stage === "dependencies" ? "Checking dependencies for known vulnerabilities…"
@@ -281,7 +284,7 @@ export function drawReview(main, id) {
     ["review.progress", mine((d) => patch({ progress: { ...(r && r.progress), ...d } }))],
     [REVIEW_STATUS, mine(refresh)],
     // A queued review says how many are ahead of it.
-    ["queue.changed", () => r && r.status === "queued" && refresh()],
+    [["queue.changed", "limits.changed"], () => r && r.status === "queued" && refresh()],
     // The merge check of its commit was set, or refused.
     ["pulls.changed", (d) => r && r.check && d.repository_id === r.repository_id && refresh()],
     ["live.resync", refresh],

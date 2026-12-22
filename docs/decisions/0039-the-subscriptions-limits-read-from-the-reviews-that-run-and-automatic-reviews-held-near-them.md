@@ -1,0 +1,41 @@
+---
+status: accepted
+date: 2026-12-22
+decision-makers: the owner (leixdd) asked to see the limits before automatic reviews run into one; how they are read, kept, shown and held on was decided by the implementer, not yet reviewed by the owner
+---
+
+# The subscription's limits, read from the reviews that run anyway, and automatic reviews held near them
+
+## Context and Problem Statement
+
+Reviews on a Claude Code login (decision 0020) share the subscription's 5-hour and 7-day limits with everything else the owner does on that login. The owner wants to see how much is used and when it resets, before automatic reviews run into a limit (backlog B-31). Claude Code 2.1.354's `stream-json` output has a `rate_limit_event`. The Agent SDK documents the event (a status, one window, an optional share used, sent when the status changes); it does not document `unifiedWindows` (every window's share), nor that `claude -p` always sends one.
+
+## Considered Options
+
+- Call the endpoint the CLI's own usage page uses, with the stored login
+- A small call now and then, only to read the limits
+- Read the event in the output of the reviews that run anyway
+
+## Decision Outcome
+
+Chosen option: **read the event in the output of reviews that run anyway** (the brief: never read the login, never call an undocumented endpoint, no call made only to ask). The rest is **decided by the implementer, not yet reviewed by the owner**.
+
+- **The output format.** Claude Code is now run with `--output-format stream-json --verbose` in place of `json`; every other argument is the same (no tools, no MCP servers, nothing saved, an empty folder, the prompt on standard input). The reply is the event of type `result` only: a stream cut before it is an error, never another event read as the reply.
+- **What is read** (`platform/limits.rs`): each window's share, reset time and status, the overall status, whether extra usage is in use, and the time. Every field is optional; a share outside 0 to 2 or a reset time more than 35 days away is left out; a shape not known is no reading. Only names like `five_hour`, `seven_day`, `seven_day_opus` are kept, so no id is stored. A call that failed is read too: that is how a reached limit shows.
+- **Kept** as one row per provider (`subscription_limits`, migration 1012), written before the call returns. Windows an answer leaves out are kept with their own time. Calls overlap, so one started before the last reading neither lowers a share in the same window nor takes back "reached". Past its reset time a window shows no share.
+- **Shown** as `limits` in `GET /api/settings` and `GET /api/reviews` (no new route), with an event `limits.changed`. Nothing reported is said as "not reported", never 0%. A share is rounded down to a whole percent, the same number the setting is compared with.
+- **Holding automatic reviews.** `hold_auto_at_percent` (off by default): while a window is at or above it, reviews with trigger `auto` are not claimed; they stay queued until the last such window resets. When the CLI refused a call and gave a reset time, they wait for that in any case. This is worked out from the database at every claim, so a restart changes nothing and the usual limit on reviews at once applies afterwards. A window with no reset time holds nothing, since nothing would say when to go on. A limit of one family of models (`seven_day_opus`) counts only when the review's model has that name. It applies only while the review job runs on Claude Code.
+- **The review that meets the limit.** An automatic review stopped by it before any file was reviewed goes back to the queue rather than end as an incomplete review posted to the pull request. One that got part of the way is kept, incomplete, as before.
+- **Reviews by hand always run**, and the answer has a `limit_warning`. Since only one review of a pull request may be in flight, one asked for by hand takes the place of a held automatic one (same row and place in the queue).
+- **OpenCode** reports no limits in `opencode run --format json` (read in its source at a9c4e4f9: text, reasoning, tool, step, retry, wait and error events; its own usage limits are only in its server's API and terminal page). The page says so, and nothing is held.
+
+### Consequences
+
+- Good: no extra call, no credentials touched, and automatic reviews no longer fail one after another at a limit.
+- Bad: a figure is as old as the last review that ran, and other use of the login in between is not in it.
+- Bad: while automatic reviews are held by the setting, nothing refreshes the figure but a review by hand or the reset. A window that the vendor resets early is held to the old time; switching the setting off, or a review by hand that reads a lower share, ends that.
+- Bad: `unifiedWindows` is undocumented. If it goes, only the window the event names is shown, and perhaps with no share; reviews are not affected.
+
+## More Information
+
+Backlog B-31. Revisit if the CLI gets a documented way to read the limits.

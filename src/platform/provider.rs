@@ -7,6 +7,7 @@
 //! per call, and `CliChat`, a command-line coding agent (Claude Code or
 //! OpenCode) run in headless mode on the machine's own login.
 
+use super::limits::{self, LimitsSink};
 use super::usage::{ChatUsage, TokenUsage};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -542,6 +543,9 @@ pub struct CliSettings {
     /// `medium`; `default`: no flag, the session's own. OpenCode's `run`
     /// has no such flag, so it is not passed there.
     pub effort: Option<String>,
+    /// Where the subscription's limits go when a call's output has them
+    /// (Claude Code; `platform::limits`); `None`: they are not read.
+    pub on_limits: Option<LimitsSink>,
 }
 
 /// Seconds one command-line call may take by default.
@@ -562,7 +566,7 @@ impl CliSettings {
     /// at least one second.
     pub fn new(claude_bin: String, opencode_bin: String, opencode_agent: Option<String>, timeout_secs: u64, effort: Option<String>) -> CliSettings {
         let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
-        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)), effort }
+        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)), effort, on_limits: None }
     }
 
     /// The effort passed to an agent of this flavour: Claude Code's, its
@@ -592,7 +596,7 @@ pub fn parse_cli_effort(s: &str) -> Result<String, String> {
 
 impl Default for CliSettings {
     fn default() -> CliSettings {
-        CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS), effort: None }
+        CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS), effort: None, on_limits: None }
     }
 }
 
@@ -805,7 +809,8 @@ impl Drop for EmptyDir {
 /// output read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliFlavour {
-    /// `claude -p --output-format json`: one JSON result on stdout.
+    /// `claude -p --output-format stream-json --verbose`: one JSON event
+    /// per line on stdout, the result last.
     ClaudeCode,
     /// `opencode run --format json`: one JSON event per line on stdout.
     OpenCode,
@@ -825,6 +830,8 @@ pub struct CliChat {
     /// Claude Code only: its `--effort`.
     pub effort: Option<String>,
     pub timeout: Duration,
+    /// Claude Code only: where the limits its output reports go.
+    pub on_limits: Option<LimitsSink>,
     pub runner: Box<dyn RunProgram>,
 }
 
@@ -846,6 +853,7 @@ impl CliChat {
             agent: settings.opencode_agent.clone().filter(|a| !a.trim().is_empty()),
             effort: settings.effort_for(flavour),
             timeout: settings.timeout,
+            on_limits: settings.on_limits.clone().filter(|_| flavour == CliFlavour::ClaudeCode),
             runner: Box::new(SystemPrograms::default()),
         }
     }
@@ -856,11 +864,12 @@ impl CliChat {
         let mut push = |a: &str| args.push(a.to_string());
         match self.flavour {
             CliFlavour::ClaudeCode => {
-                // Print mode, one JSON result, no built-in tools, no MCP
-                // servers from any config, nothing saved to resume. The
+                // Print mode, its events as JSON lines (the result, and the
+                // subscription's limits; `-p` takes stream-json only with
+                // --verbose), no built-in tools, no MCP servers from any config, nothing saved to resume. The
                 // system prompt is the harness's own instructions; the
                 // request (with the diff) goes on stdin.
-                for a in ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence"] {
+                for a in ["-p", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config", "--no-session-persistence"] {
                     push(a);
                 }
                 // `=` keeps instructions that start with a dash a value.
@@ -911,17 +920,24 @@ impl CliChat {
         }
     }
 
-    /// Claude Code's one JSON result: `result` (the text), `is_error`,
-    /// `usage` (input, cache and output tokens) and `total_cost_usd`.
+    /// Claude Code's result, the event of type `result`: `result` (the
+    /// text), `is_error`, `usage` (input, cache and output tokens) and
+    /// `total_cost_usd`. No other event is ever read as the reply; an
+    /// object with no type is taken as the result.
     fn read_claude(&self, out: &ProgramOutput) -> Result<ChatReply> {
-        let parsed: Option<serde_json::Value> = serde_json::from_str(out.stdout.trim())
+        let is_result = |v: &serde_json::Value| v.is_object() && (v["type"].is_null() || v["type"] == "result");
+        let parsed = serde_json::from_str::<serde_json::Value>(out.stdout.trim())
             .ok()
-            .or_else(|| out.stdout.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok().filter(|v| v.is_object())));
-        let Some(v) = parsed.filter(|v| v.is_object()) else {
+            .filter(is_result)
+            .or_else(|| out.stdout.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok().filter(is_result)));
+        let Some(v) = parsed else {
             if out.code != Some(0) {
                 return Err(self.failed(out.code, &out.stderr));
             }
-            let shown: String = out.stdout.trim().chars().take(STDERR_KEPT).collect();
+            // Events with no result among them are named, not quoted.
+            let text = out.stdout.trim();
+            let events = text.lines().last().is_some_and(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v.is_object()));
+            let shown: String = if events { "its output ended without one".into() } else { text.chars().take(STDERR_KEPT).collect() };
             bail!("`{}` sent no JSON result: {shown}", self.program);
         };
         let subtype = v["subtype"].as_str().unwrap_or("");
@@ -993,6 +1009,7 @@ impl ChatModel for CliChat {
         let dir = EmptyDir::new()?;
         let env = [("NO_COLOR".to_string(), "1".to_string())];
         let run = ProgramRun { program: &self.program, args: &args, stdin: &stdin, dir: dir.path(), env: &env, timeout: self.timeout };
+        let asked = chrono::Utc::now();
         let out = match self.runner.run(&run) {
             Ok(out) => out,
             Err(ProgramFailure::NotFound) => bail!("`{}` was not found on the PATH of the server's machine: install it and log in there", self.program),
@@ -1001,6 +1018,12 @@ impl ChatModel for CliChat {
             Err(ProgramFailure::Other(e)) => bail!("`{}` could not be run: {e}", self.program),
         };
         drop(dir);
+        // Also from a call that failed: that is how a reached limit shows.
+        if let Some(sink) = &self.on_limits {
+            if let Some(reading) = limits::read_events(&out.stdout, chrono::Utc::now()) {
+                (sink.0)(reading, asked);
+            }
+        }
         self.read(&out)
     }
 }
@@ -1223,7 +1246,7 @@ impl Classifier for NovitaClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     struct Canned(Mutex<Vec<Result<ChatReply>>>);
     impl ChatModel for Canned {
@@ -1341,6 +1364,7 @@ mod tests {
             agent: None,
             effort: None,
             timeout: Duration::from_secs(600),
+            on_limits: None,
             runner: Box::new(FakeRunner { answer, seen: seen.clone() }),
         };
         (chat, seen)
@@ -1358,7 +1382,7 @@ mod tests {
         chat.complete_json("- Be strict.", PROMPT).unwrap();
         let (program, args, stdin, dir, empty) = seen.lock().unwrap().remove(0);
         assert_eq!(program, "claude");
-        assert_eq!(args, ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt=- Be strict."]);
+        assert_eq!(args, ["-p", "--output-format", "stream-json", "--verbose", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--system-prompt=- Be strict."]);
         assert_eq!(stdin, PROMPT);
         assert!(args.iter().all(|a| !a.contains("Review this diff")));
         // A fresh empty folder, removed afterwards.
@@ -1421,6 +1445,55 @@ mod tests {
         assert!(e.starts_with("`claude` failed (exit code 2): not logged in xxx") && e.len() < 360, "{e}");
         let out = ProgramOutput { stdout: "not json".into(), stderr: String::new(), code: Some(0) };
         assert!(agent(CliFlavour::ClaudeCode, None, Ok(out)).complete_json("s", "u").unwrap_err().to_string().contains("no JSON result"));
+    }
+
+    /// Claude Code 2.1.354's output, cut down: its ids replaced, the events
+    /// that matter to the reader kept.
+    const RECORDED: &str = concat!(
+        r#"{"type":"system","subtype":"init","cwd":"/tmp/x","session_id":"S","tools":[],"mcp_servers":[]}"#, "\n",
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":2,"output_tokens":4}},"session_id":"S"}"#, "\n",
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797931800,"rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.24,"resetsAt":1797931800,"status":"allowed"}}},"session_id":"S"}"#, "\n",
+        r#"{"type":"system","subtype":"post_turn_summary","status_detail":"OK","session_id":"S"}"#, "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"OK","total_cost_usd":0.00281122,"usage":{"input_tokens":2,"cache_creation_input_tokens":13326,"cache_read_input_tokens":14382,"output_tokens":4},"session_id":"S"}"#, "\n",
+    );
+
+    #[test]
+    fn claude_codes_stream_gives_the_same_reply_and_the_limits_go_to_the_sink() {
+        let (mut chat, _) = recording(CliFlavour::ClaudeCode, None, ok(RECORDED));
+        let same = |r: ChatReply| assert_eq!(r, ChatReply { content: Some("OK".into()), usage: Some(TokenUsage { prompt_tokens: 27710, completion_tokens: 4 }), cost_usd: Some(0.00281122) });
+        same(chat.complete_json("s", "u").unwrap());
+        let got: Arc<Mutex<Vec<limits::Reading>>> = Arc::default();
+        let into = got.clone();
+        let sink = LimitsSink(Arc::new(move |r, _| into.lock().unwrap().push(r)));
+        chat.on_limits = Some(sink.clone());
+        same(chat.complete_json("s", "u").unwrap());
+        // No event (an older CLI): the same reply, no reading.
+        chat.runner = Box::new(FakeRunner { answer: ok(&RECORDED.replace("rate_limit_event", "something_else")), seen: Seen::default() });
+        same(chat.complete_json("s", "u").unwrap());
+        assert_eq!(got.lock().unwrap().len(), 1);
+        // A refused call fails with the CLI's words, and its limits are read.
+        let refused = concat!(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":RESET}}"#, "\n",
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit"}"#,
+        )
+        .replace("RESET", &(chrono::Utc::now().timestamp() + 600).to_string());
+        chat.runner = Box::new(FakeRunner { answer: Ok(ProgramOutput { stdout: refused, stderr: String::new(), code: Some(1) }), seen: Seen::default() });
+        assert_eq!(chat.complete_json("s", "u").unwrap_err().to_string(), "`claude` failed (exit code 1): You've hit your session limit");
+        assert!(got.lock().unwrap()[1].reached.is_some());
+        // Only Claude Code's are read.
+        let settings = CliSettings { on_limits: Some(sink), ..CliSettings::default() };
+        assert!(CliChat::new(CliFlavour::OpenCode, &settings, "").on_limits.is_none() && CliChat::new(CliFlavour::ClaudeCode, &settings, "").on_limits.is_some());
+    }
+
+    #[test]
+    fn a_stream_cut_before_its_result_is_never_read_as_the_reply() {
+        let cut: String = RECORDED.lines().take(2).collect::<Vec<_>>().join("\n");
+        let e = agent(CliFlavour::ClaudeCode, None, ok(&cut)).complete_json("s", "u").unwrap_err().to_string();
+        assert!(e.starts_with("`claude` sent no JSON result:"), "{e}");
+        let only = RECORDED.lines().next().unwrap();
+        assert!(agent(CliFlavour::ClaudeCode, None, ok(only)).complete_json("s", "u").is_err());
+        let out = ProgramOutput { stdout: cut, stderr: "killed".into(), code: Some(137) };
+        assert_eq!(agent(CliFlavour::ClaudeCode, None, Ok(out)).complete_json("s", "u").unwrap_err().to_string(), "`claude` failed (exit code 137): killed");
     }
 
     #[test]
@@ -1509,7 +1582,7 @@ mod tests {
     #[test]
     fn the_cli_settings_are_built_in_one_place_and_the_timeout_is_at_least_a_second() {
         let s = CliSettings::new("c".into(), "o".into(), Some("review".into()), 0, Some(" HIGH ".into()));
-        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1), effort: Some("high".into()) });
+        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1), effort: Some("high".into()), on_limits: None });
         assert_eq!(CliSettings::new("claude".into(), "opencode".into(), None, DEFAULT_CLI_TIMEOUT_SECS, None), CliSettings::default());
         // Claude Code thinks at medium unless set; `default` passes no flag; OpenCode never gets one.
         assert_eq!(CliSettings::default().effort_for(CliFlavour::ClaudeCode).as_deref(), Some("medium"));

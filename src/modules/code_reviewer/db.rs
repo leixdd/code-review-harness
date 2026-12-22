@@ -2,6 +2,7 @@
 //! which it owns.
 
 use super::model::{CheckedJobs, CheckedRules, Progress, QueuedPull, RepositorySettings, StoredRequest};
+use crate::platform::limits::Reading;
 use crate::platform::prompts::PromptsUsed;
 use crate::platform::usage::Usage;
 use crate::shared::types::{CalibrationPoint, HeldFinding, PointLabel, Review, ReviewRules, Severity};
@@ -119,7 +120,9 @@ pub enum Queued {
 /// (`model::follow_from`). The check, the choice and the insert are one
 /// transaction under an advisory lock for this repository and pull request,
 /// so two cannot both pass the check and a review finishing meanwhile
-/// cannot leave a follow-up of an older one.
+/// cannot leave a follow-up of an older one. One the poller queued that
+/// waits for the subscription's limit gives way to a person's
+/// (`q.over_held`): its row becomes the one asked for, in its place.
 pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Result<Queued> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text), $2)").bind(q.repository_id).bind(q.number).execute(&mut *tx).await?;
@@ -128,7 +131,17 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
         .bind(q.number)
         .fetch_one(&mut *tx)
         .await?;
-    if busy {
+    // Locked, so a worker claiming it at this moment is waited for.
+    let held: Option<Uuid> = if busy && q.over_held {
+        sqlx::query_scalar("SELECT id FROM reviews WHERE repository_id = $1 AND pr_number = $2 AND status = 'queued' AND trigger = 'auto' FOR UPDATE")
+            .bind(q.repository_id)
+            .bind(q.number)
+            .fetch_optional(&mut *tx)
+            .await?
+    } else {
+        None
+    };
+    if busy && held.is_none() {
         return Ok(Queued::InFlight);
     }
     let (follows, since_sha) = if q.follow {
@@ -146,11 +159,12 @@ pub async fn insert_pull(pool: &PgPool, id: Uuid, q: &QueuedPull) -> sqlx::Resul
     } else {
         (None, None)
     };
-    let row = sqlx::query_as(concat!(
-        "INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post, follows, since_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
-        columns!()
-    ))
-    .bind(id)
+    let row = sqlx::query_as(if held.is_some() {
+        concat!("UPDATE reviews SET request = $2, repository_id = $3, pr_number = $4, head_sha = $5, trigger = $6, post = $7, follows = $8, since_sha = $9 WHERE id = $1 RETURNING ", columns!())
+    } else {
+        concat!("INSERT INTO reviews (id, request, repository_id, pr_number, head_sha, trigger, post, follows, since_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ", columns!())
+    })
+    .bind(held.unwrap_or(id))
     .bind(Json(&q.stored))
     .bind(q.repository_id)
     .bind(q.number)
@@ -312,16 +326,20 @@ const CLAIM_LOCK: i64 = 1_000_001;
 /// `started_at` is `clock_timestamp()`, not `now()`: `now()` is the time
 /// the transaction began, taken before the wait for the lock, so a review
 /// queued during that wait would seem to start before it was created.
-pub async fn claim(pool: &PgPool) -> sqlx::Result<Option<ReviewRow>> {
+///
+/// `hold_auto`: the ones the poller queued are left waiting (the
+/// subscription's limit, `limits::Now::hold`); a person's never are.
+pub async fn claim(pool: &PgPool, hold_auto: bool) -> sqlx::Result<Option<ReviewRow>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(CLAIM_LOCK).execute(&mut *tx).await?;
     let row = sqlx::query_as(concat!(
         "UPDATE reviews SET status = 'running', started_at = clock_timestamp(), stage = NULL, progress = NULL, error = NULL
-         WHERE id = (SELECT id FROM reviews WHERE status = 'queued' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+         WHERE id = (SELECT id FROM reviews WHERE status = 'queued' AND NOT ($1 AND trigger = 'auto') ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
            AND (SELECT count(*) FROM reviews WHERE status = 'running') < (SELECT max_concurrent_reviews FROM settings WHERE id)
          RETURNING ",
         columns!()
     ))
+    .bind(hold_auto)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -386,9 +404,64 @@ pub async fn job_models(pool: &PgPool) -> sqlx::Result<serde_json::Value> {
     Ok(v.0)
 }
 
-/// How many queued reviews were queued before this one.
-pub async fn queued_ahead(pool: &PgPool, id: Uuid) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT count(*) FROM reviews WHERE status = 'queued' AND created_at < (SELECT created_at FROM reviews WHERE id = $1)").bind(id).fetch_one(pool).await
+/// How many queued reviews were queued before this one and start before
+/// it: with `hold_auto`, the waiting ones of the poller do not count for a
+/// person's.
+pub async fn queued_ahead(pool: &PgPool, id: Uuid, hold_auto: bool) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM reviews v, (SELECT created_at, trigger FROM reviews WHERE id = $1) me
+         WHERE v.status = 'queued' AND v.created_at < me.created_at AND NOT ($2 AND v.trigger = 'auto' AND me.trigger <> 'auto')",
+    )
+    .bind(id)
+    .bind(hold_auto)
+    .fetch_one(pool)
+    .await
+}
+
+/// The setting that holds automatic reviews (a percent, or off) and the
+/// newest reading of a provider's limits. A reading this build cannot read
+/// is none.
+pub async fn limits(pool: &PgPool, provider: &str) -> sqlx::Result<(Option<i32>, Option<Reading>)> {
+    let (hold_at, reading): (Option<i32>, Option<Json<serde_json::Value>>) =
+        sqlx::query_as("SELECT hold_auto_at_percent, (SELECT reading FROM subscription_limits WHERE provider = $1) FROM settings WHERE id").bind(provider).fetch_one(pool).await?;
+    Ok((hold_at, reading.and_then(|r| serde_json::from_value(r.0).ok())))
+}
+
+pub async fn set_hold_auto_at(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, percent: Option<i32>) -> sqlx::Result<()> {
+    sqlx::query("UPDATE settings SET hold_auto_at_percent = $1, updated_at = now() WHERE id").bind(percent).execute(&mut **tx).await.map(|_| ())
+}
+
+/// The advisory lock a write of the limits takes (another fixed number).
+const LIMITS_LOCK: i64 = 1_000_002;
+
+/// Puts a reading, of a call started at `asked`, on top of the stored one
+/// (`merge`), one write at a time.
+pub async fn save_limits(pool: &PgPool, provider: &str, reading: Reading, asked: DateTime<Utc>, merge: fn(Reading, Reading, DateTime<Utc>) -> Reading) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(LIMITS_LOCK).execute(&mut *tx).await?;
+    let old: Option<Json<serde_json::Value>> = sqlx::query_scalar("SELECT reading FROM subscription_limits WHERE provider = $1").bind(provider).fetch_optional(&mut *tx).await?;
+    let reading = match old.and_then(|o| serde_json::from_value(o.0).ok()) {
+        Some(old) => merge(old, reading, asked),
+        None => reading,
+    };
+    sqlx::query("INSERT INTO subscription_limits (provider, reading, read_at) VALUES ($1, $2, $3) ON CONFLICT (provider) DO UPDATE SET reading = EXCLUDED.reading, read_at = EXCLUDED.read_at")
+        .bind(provider)
+        .bind(Json(&reading))
+        .bind(reading.read_at)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// Puts a running review of the poller's back in the queue, in its place;
+/// false when it is not one, or its repository was removed meanwhile.
+pub async fn requeue_auto(pool: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE reviews SET status = 'queued', stage = NULL, progress = NULL, started_at = NULL WHERE id = $1 AND status = 'running' AND trigger = 'auto' AND repository_id IS NOT NULL")
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 pub async fn set_stage(pool: &PgPool, id: Uuid, stage: &str) -> sqlx::Result<()> {
@@ -792,6 +865,69 @@ mod tests {
             sqlx::query("UPDATE settings SET job_models = '[1, null]'::jsonb WHERE id").execute(&pool).await.unwrap();
             assert_eq!(write(Some(checked(serde_json::json!({"review": null, "check": {"provider": "chat"}})))).await, serde_json::json!({"check": {"provider": "chat"}}));
             sqlx::query("UPDATE settings SET job_models = '{}'::jsonb WHERE id").execute(&pool).await.unwrap();
+        });
+    }
+
+    /// Against a real database only when `REVIEWER_TEST_DATABASE_URL` names
+    /// one: a held review of the poller's is not claimed, a person's is; a
+    /// person's review of the same pull request takes the held one's place;
+    /// readings are kept merged, and one no build knows is none.
+    #[test]
+    fn held_automatic_reviews_wait_and_give_way_to_a_persons() {
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        use crate::platform::limits::{merge, read_events};
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let mut migrator = sqlx::migrate::Migrator::with_migrations(super::super::MIGRATIONS.iter().cloned().collect());
+            migrator.set_ignore_missing(true);
+            migrator.run(&pool).await.unwrap();
+            let repo = Uuid::new_v4();
+            sqlx::query("INSERT INTO repositories (id, full_name) VALUES ($1, $2)").bind(repo).bind(format!("test/{repo}")).execute(&pool).await.unwrap();
+            let auto = |n: i32| QueuedPull { trigger: super::super::model::Trigger::Auto, ..queued(repo, n, &sha('a'), true) };
+            let Queued::Inserted(held) = insert_pull(&pool, Uuid::new_v4(), &auto(1)).await.unwrap() else { panic!("not queued") };
+            // First in the queue, whatever other tests queue meanwhile.
+            sqlx::query("UPDATE reviews SET created_at = '2000-01-01' WHERE id = $1").bind(held.id).execute(&pool).await.unwrap();
+            let status = |id: Uuid| {
+                let pool = pool.clone();
+                async move { get(&pool, id).await.unwrap().unwrap().status }
+            };
+            // Held: a claim passes it by (one it takes instead goes back).
+            if let Some(other) = claim(&pool, true).await.unwrap() {
+                sqlx::query("UPDATE reviews SET status = 'queued', started_at = NULL WHERE id = $1").bind(other.id).execute(&pool).await.unwrap();
+            }
+            assert_eq!(status(held.id).await, "queued");
+            // A person's review of it: in flight as ever, unless it may take a held one's place.
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &sha('b'), true)).await.unwrap(), Queued::InFlight));
+            let Queued::Inserted(mine) = insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &sha('b'), true).over_held(true)).await.unwrap() else { panic!("not queued") };
+            assert_eq!((mine.id, mine.trigger.as_str(), mine.head_sha), (held.id, "manual", Some(sha('b'))));
+            // Now a person's: never replaced again, and claimed during the hold.
+            assert!(matches!(insert_pull(&pool, Uuid::new_v4(), &queued(repo, 1, &sha('b'), true).over_held(true)).await.unwrap(), Queued::InFlight));
+            assert_eq!(claim(&pool, true).await.unwrap().map(|r| r.id), Some(held.id));
+            assert!(!requeue_auto(&pool, held.id).await.unwrap(), "a person's review is not put back");
+            sqlx::query("UPDATE reviews SET trigger = 'auto' WHERE id = $1").bind(held.id).execute(&pool).await.unwrap();
+            assert!(requeue_auto(&pool, held.id).await.unwrap());
+            assert_eq!(status(held.id).await, "queued");
+            // A person's queued after it has none ahead of it for the hold.
+            let Queued::Inserted(second) = insert_pull(&pool, Uuid::new_v4(), &queued(repo, 2, &sha('a'), false)).await.unwrap() else { panic!("not queued") };
+            assert_eq!(queued_ahead(&pool, second.id, false).await.unwrap() - queued_ahead(&pool, second.id, true).await.unwrap(), 1);
+            sqlx::query("DELETE FROM reviews WHERE repository_id = $1").bind(repo).execute(&pool).await.unwrap();
+            sqlx::query("DELETE FROM repositories WHERE id = $1").bind(repo).execute(&pool).await.unwrap();
+
+            sqlx::query("DELETE FROM subscription_limits").execute(&pool).await.unwrap();
+            assert_eq!(limits(&pool, "claude-cli").await.unwrap().1, None);
+            let now = Utc::now();
+            let reading = |info: serde_json::Value| read_events(&serde_json::json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string(), now).unwrap();
+            let reset = now.timestamp() + 600;
+            for (w, u) in [("five_hour", 0.24), ("seven_day", 0.34)] {
+                save_limits(&pool, "claude-cli", reading(serde_json::json!({"status": "allowed", "rateLimitType": w, "utilization": u, "resetsAt": reset})), now, merge).await.unwrap();
+            }
+            let kept = limits(&pool, "claude-cli").await.unwrap().1.unwrap();
+            assert_eq!((kept.windows["five_hour"].used, kept.windows["seven_day"].used), (Some(0.24), Some(0.34)));
+            sqlx::query("UPDATE subscription_limits SET reading = '{\"odd\": 1}'::jsonb").execute(&pool).await.unwrap();
+            assert_eq!(limits(&pool, "claude-cli").await.unwrap().1, None);
+            sqlx::query("DELETE FROM subscription_limits").execute(&pool).await.unwrap();
+            assert!(sqlx::query("UPDATE settings SET hold_auto_at_percent = 0 WHERE id").execute(&pool).await.is_err());
         });
     }
 

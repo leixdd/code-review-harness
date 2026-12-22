@@ -63,7 +63,7 @@ Queues a review of a checkout or a pasted diff. The same body as `/estimates`. A
 
 ### `GET /api/reviews`
 
-The newest 50, as `{"reviews": [Review]}`, each with `review`, `usage` and `prompts` null (the other keys as below).
+The newest 50, as `{"reviews": [Review], "limits": {…}}` (`limits`: the subscription's, as in `GET /api/settings`), each with `review`, `usage` and `prompts` null (the other keys as below).
 
 ### `GET /api/reviews/{id}`
 
@@ -130,7 +130,9 @@ One review:
 
 Errors: 404 for an id that is not a review.
 
-For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it.
+For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many reviews were queued before it (for one started by hand, without the automatic ones that wait for a limit).
+
+`waiting` (also in the list, and on a pull request's `review`): `{"why", "until"}` for a queued automatic review held for the subscription's limit, a sentence and the time it goes on; else null. The answer to `POST /api/reviews` and to a pull request's review has `limit_warning`, a sentence, when the subscription is near or past a limit; the review runs all the same.
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
@@ -237,6 +239,26 @@ How many reviews may run at the same time, the queue now, and (read-only) which 
 
 When the stored choice cannot be read, `job_models` is `{"error": "<sentence>"}`.
 
+`limits` is what is known of the Claude subscription's limits (decision 0039), and `hold_auto_at_percent` the share that holds automatic reviews (null: off):
+
+```json
+"hold_auto_at_percent": 80,
+"limits": {
+  "provider": "claude-cli", "applies": true, "reported": true, "read_at": "2026-12-22T07:04:51Z", "extra_usage": false,
+  "windows": [
+    {"window": "five_hour", "label": "5-hour limit", "used_percent": 84, "resets_at": "2026-12-22T09:30:00Z",
+     "reset_since": false, "status": "allowed", "read_at": "2026-12-22T07:04:51Z"},
+    {"window": "seven_day", "label": "7-day limit", "used_percent": 34, "…": "…"}],
+  "hold": {"why": "The Claude subscription's 5-hour limit is 84% used; automatic reviews wait from 80%.", "until": "2026-12-22T09:30:00Z"},
+  "warning": "… A review started by hand still runs, and may fail if the limit is reached.",
+  "note": "Other use of the same Claude login counts too, …"}
+```
+
+- Read from the output of reviews that ran on Claude Code; nothing is asked only to read them. `read_at` says how old a figure is. `provider` is the review job's; `applies` is true when it is `claude-cli`, the only one automatic reviews are held for. OpenCode reports no limits, and `note` says so.
+- `reported` false: Claude Code has not said (an older version, or no review yet); `windows` is empty. `used_percent` (rounded down), `resets_at` and `status` (`allowed`, `allowed_warning`, `rejected`) are null when not reported: never read null as 0.
+- `reset_since` true: the window has reset since, so its share is not known.
+- `hold` is why automatic reviews wait now and until when, else null; `warning` what to know before starting one by hand, else null. `extra_usage`: calls run past the limits, on extra usage.
+
 More than `max_concurrent_reviews` wait in the queue, oldest first, and start as others finish.
 
 ### `PUT /api/settings`
@@ -244,6 +266,8 @@ More than `max_concurrent_reviews` wait in the queue, oldest first, and start as
 Request: `{"max_concurrent_reviews": 4}`, a whole number from 1 to 16, and/or `{"vulnerability_sources": ["osv", "kev"]}`, a list of known source ids (`[]` turns the check off), and/or `{"job_models": {"review": {"provider": "claude-cli", "model": "sonnet", "effort": "high"}, "check": null}}`; only the keys given change, all are checked first, and they are written in one statement (all or nothing). Answers the same as `GET`. The limit applies to the next review that starts (reviews already running are never stopped); the sources and the models per job to the next review that starts (a running review keeps what it started with).
 
 `job_models` stores, per job given, its `provider` (required; one of the job's `providers`), `model`, `effort` and `base_url` (each optional; empty means the default), replacing what was stored for that job; `null` removes it (back to the environment's values and the defaults); jobs not given keep theirs. Each is checked as a review would use it, against the server's environment, and refused with a sentence: an unknown provider or job; `decision` for the review job; an effort the provider does not take; a base URL for a provider that has none, one that is not `https` (`http` to this machine is taken only from the server's environment, never stored), or one with a user name or password; a command-line agent not installed on the server's machine; a value the server's environment fixes; a base URL no key in the environment is given for (a key is only sent to the host and port it was given for, so a stored base URL can only name a place the server's environment already gave a key for: never a new host, nor an internal, loopback, link-local or metadata address the operator did not configure; `"No key in the environment is given for 127.0.0.1:9102 (the check job's base URL): keys are only sent to the place they were given for. Set REVIEWER_CHECK_BASE_URL=http://127.0.0.1:9102/v1 and REVIEWER_CHECK_API_KEY in the environment."`); any key (`api_key` and the like: `"Keys are never stored: …"`). With `auto` or `chat`, the check takes no model, effort or base URL. A changed base URL receives the redacted diff and the findings.
+
+`{"hold_auto_at_percent": 80}`, a whole number from 1 to 100, keeps automatic reviews queued while a window of the Claude subscription is at least that full, until it resets; `null` switches it off. It applies at once, to queued reviews too. Whatever it is, they wait when Claude Code said a limit is reached and gave its reset time.
 
 Errors: 400 with a sentence for anything else (an unknown source: `"nvd" is not a known vulnerability source; the known ones are osv, kev.`; none of the keys given).
 
@@ -379,7 +403,7 @@ Queues a review of the pull request now (the Review and Review again buttons). W
 
 Request (all optional): `{"guidelines": "text that wins over the repository's own", "checks": true, "full": false}`. Answers `201` with the review (`trigger: "manual"`).
 
-Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see; 409 when a review of the pull request is queued or running ("A review of this pull request is queued or running already; …"), and when there are no new commits since the last review ("There are no new commits since the last review (c2bbbbb), so there is nothing to review again; send {"full": true} to review the whole pull request again.").
+Errors: 404 for no such repository or a number that is not a positive integer; 400 for guidelines over 20,000 characters, or a pull request GitHub does not have or the token cannot see; 409 when a review of the pull request is queued or running ("A review of this pull request is queued or running already; …"; an automatic one that waits for the subscription's limit gives way instead: this one takes its row and its place), and when there are no new commits since the last review ("There are no new commits since the last review (c2bbbbb), so there is nothing to review again; send {"full": true} to review the whole pull request again.").
 
 ## Code reviewer: calibration
 
@@ -742,6 +766,7 @@ Every frame from the server is one JSON text message:
 | `queue.changed` | `{running, queued, max_concurrent_reviews}` | After a review is queued, claimed, finished or failed, and after a settings change; once per repository for the reviews one look of automatic review queued. |
 | `repository.changed` | `{id}` | Connected, removed, switched (`PUT`), or a look by automatic review changed what it shows (its first look, an error appearing or going, reviews queued); not on a look that changed only its time. |
 | `pulls.changed` | `{repository_id}` | A review of one of its pull requests was queued (by the Review button; by automatic review, once per look however many it queued), or a merge check of one was set on GitHub or refused. |
+| `limits.changed` | `{provider}` | The subscription's limits were read from a call's output, a window reset, or automatic reviews began or stopped waiting for one: read `GET /settings` (or `/reviews`). |
 | `settings.changed` | `{max_concurrent_reviews, vulnerability_sources}` | `PUT /settings` (also a change of the models per job, which are not in the event: read `GET /settings`). |
 | `calibration.changed` | `{id, status, what}` | `what: "run"`: a calibration run was queued, started, finished or failed (`id`, `status`); `what: "labels"`: a point of run `id` was relabelled; `what: "lines"`: the decision model's lines were saved or put back to the default (`id` and `status` null). |
 | `insights.feedback` | `{review_id, finding_id, mark: "useful" \| "wrong" \| null}` | A person marked a finding, or took the mark back (`null`). |

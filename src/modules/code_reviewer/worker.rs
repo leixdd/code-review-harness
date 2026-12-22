@@ -7,9 +7,10 @@
 //! published to the event bus once it is written (`notify`).
 
 use super::model::Progress;
-use super::{check, db, model, notify, ReviewerState};
+use super::{check, db, limits, model, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source, Stage};
 use crate::shared::types::Since;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,7 +22,8 @@ enum Report {
 
 pub async fn run(state: Arc<ReviewerState>) {
     loop {
-        match db::claim(&state.pool).await {
+        let hold = limits::now(&state).await.hold().is_some();
+        match db::claim(&state.pool, hold).await {
             Ok(Some(row)) => {
                 state.events.publish("review.started", notify::id(row.id));
                 notify::queue_changed(&state.pool, &state.events).await;
@@ -83,7 +85,7 @@ async fn request_of(state: &ReviewerState, row: &db::ReviewRow) -> Result<Reques
 
 async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     let request = request_of(state, &row).await;
-    let (id, stored, post) = (row.id, row.request.0, row.post);
+    let (id, stored, post, follows) = (row.id, row.request.0, row.post, row.follows);
     let request = match request {
         Ok(r) => r,
         Err(why) => {
@@ -167,6 +169,10 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // The decision check's lines (the server's flag, else the profile of
     // the decision model in force, else the instruction file's) were read
     // with the models per job.
+    // What the run's output says of the subscription's limits is stored
+    // as it is read.
+    let reached = Arc::new(AtomicBool::new(false));
+    config.cli.on_limits = Some(limits::sink(state, reached.clone()));
     let result = tokio::task::spawn_blocking(move || {
         let progress_tx = tx.clone();
         pipeline::run(
@@ -184,6 +190,20 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // Every report is written before the end is, so the end is never
     // overwritten by a late stage.
     let _ = writer.await;
+
+    // An automatic review the limit stopped before anything was reviewed
+    // goes back to the queue and waits there, not reported as failed.
+    if reached.load(Ordering::Relaxed) && nothing_done(&result) && limits::now(state).await.hold().is_some() {
+        match db::requeue_auto(&state.pool, id).await {
+            Ok(true) => {
+                eprintln!("review {id}: the subscription's limit is reached, so it waits in the queue for the reset");
+                notify::review_queued(&state.pool, &state.events, id, &stored, model::Trigger::Auto.name(), follows, true).await;
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("review {id}: putting it back in the queue failed: {e}"),
+        }
+    }
 
     // What to publish once the end is written.
     let mut ended: Vec<(&str, serde_json::Value)> = Vec::new();
@@ -239,6 +259,18 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     if let Some(file) = &stored.diff_file {
         let _ = tokio::fs::remove_file(state.diffs_dir.join(file)).await;
     }
+}
+
+/// Whether a run ended with no file reviewed and nothing asked of the
+/// decision model (paid per call): there is nothing to lose in running it
+/// again. A review that got part of the way is kept as it is, incomplete.
+fn nothing_done<E>(result: &Result<Result<pipeline::RunResult, pipeline::RunFailure>, E>) -> bool {
+    let (reviewed, usage) = match result {
+        Ok(Ok(done)) => (!done.review.files_reviewed.is_empty(), &done.usage),
+        Ok(Err(failure)) => (false, &*failure.usage),
+        Err(_) => return false,
+    };
+    !reviewed && usage.classifier_by_tool.is_empty()
 }
 
 /// Posts a finished review as drafted, off the async runtime. The posted

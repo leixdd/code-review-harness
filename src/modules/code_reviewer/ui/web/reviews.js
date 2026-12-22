@@ -8,6 +8,7 @@ import { get, post } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { money, pullLabel, statusBadge, when } from "./parts.js";
 import { debounced, fallback, listen } from "./live.js";
+import { limitsLine, waitingWords } from "./limits.js";
 
 export function drawList(main, go) {
   let source = "repo";
@@ -71,6 +72,7 @@ export function drawList(main, go) {
     }
   }
 
+  const limits = limitsLine();
   const list = h("div", { class: "list" }, h("p", { class: "muted" }, "Loading…"));
   main.append(
     h("h1", {}, "Reviews"),
@@ -84,6 +86,7 @@ export function drawList(main, go) {
       h("div", { class: "actions" },
         h("button", { type: "button", class: "secondary", onclick: estimate }, "Check cost and guidelines"),
         h("button", { type: "button", class: "primary", onclick: start }, "Start review")),
+      limits.el,
       note),
     h("section", {}, h("h2", {}, "Recent"), list));
 
@@ -100,8 +103,9 @@ export function drawList(main, go) {
   const poll = fallback(() => load(), 3000, () => busy);
   async function load() {
     try {
-      const { reviews } = await get("/reviews");
+      const { reviews, limits: known } = await get("/reviews");
       if (stopped) return;
+      limits.show(known);
       clear(list);
       if (!reviews.length) list.append(h("p", { class: "muted" }, "No reviews yet."));
       for (const r of reviews) {
@@ -110,7 +114,7 @@ export function drawList(main, go) {
           statusBadge(r.status),
           h("span", { class: "grow" }, h("strong", {}, what), r.trigger === "auto" ? [" ", h("span", { class: "badge" }, "auto")] : null,
             r.posted_url ? [" ", h("span", { class: "badge status-done" }, "posted")] : null,
-            h("span", { class: "muted block" }, r.headline || r.error || (r.stage === "dependencies" ? "checking dependencies…" : r.stage ? r.stage + "…" : ""))),
+            h("span", { class: "muted block" }, r.headline || r.error || (r.waiting ? waitingWords(r.waiting) : r.stage === "dependencies" ? "checking dependencies…" : r.stage ? r.stage + "…" : ""))),
           h("span", { class: "muted" }, r.ran_on ? r.ran_on : r.actual_usd === null ? "" : money(r.actual_usd)),
           h("span", { class: "muted" }, when(r.created_at))));
       }
@@ -123,12 +127,13 @@ export function drawList(main, go) {
   const refresh = debounced(load);
   // The list shows each review's status and stage, not its progress.
   const unlisten = listen([
-    [["review.queued", "review.started", "review.stage", "review.finished", "review.failed", "review.posted", "review.post_failed", "live.resync"], refresh],
+    [["review.queued", "review.started", "review.stage", "review.finished", "review.failed", "review.posted", "review.post_failed", "limits.changed", "live.resync"], refresh],
     ["live.state", poll.state],
   ]);
   load();
   return () => {
     stopped = true;
+    limits.stop();
     poll.stop();
     refresh.cancel();
     unlisten();

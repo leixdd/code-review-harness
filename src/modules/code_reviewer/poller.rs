@@ -27,7 +27,7 @@
 //! its page says why automatic review is paused.
 
 use super::model::{self, Trigger};
-use super::{check, db, notify, ReviewerState};
+use super::{check, db, limits, notify, ReviewerState};
 use crate::shared::types::PullRequest;
 use crate::tools::list_pull_requests;
 use std::sync::Arc;
@@ -111,6 +111,7 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
     } else {
         Vec::new()
     };
+    let held = limits::now(state).await.hold().is_some();
     let mut queued = 0;
     let mut failed = None;
     for q in to_queue(repository, &pulls, &reviewed, &history, since) {
@@ -118,7 +119,7 @@ async fn one(state: &Arc<ReviewerState>, repository: &db::RepositoryRow) -> Resu
             Ok(db::Queued::Inserted(row)) => {
                 queued += 1;
                 check::queued(state, &row, repository.rules.0.fail_check_at).await;
-                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows).await;
+                notify::queued_only(&state.pool, &state.events, row.id, &q.stored, Trigger::Auto.name(), row.follows, held).await;
             }
             // One was queued meanwhile (the Review button), or a review
             // finished at this head meanwhile: nothing to do.

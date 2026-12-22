@@ -10,6 +10,7 @@ src/
   platform/        0  knows no code, no diff, no finding, no tool by name
     provider.rs       the ChatModel trait; the OpenAI-compatible API; Claude Code and OpenCode headless;
                       the Classifier trait (the decision model: Novita's decision endpoint)
+    limits.rs         a subscription's limits, as Claude Code's output reports them (every field optional)
     prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
     usage.rs          counting what calls used; prices and cost
   shared/          1  plain data and running git
@@ -40,7 +41,7 @@ src/
   server/module.rs 4  what a module says about itself: Module, Bridge
   server/events.rs 4  the in-process event bus a module publishes to: Events, Event
   modules/         5  the features, one folder each (docs/modules.md); closed and sealed
-    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
+    code_reviewer/    mod.rs api.rs model.rs db.rs worker.rs poller.rs limits.rs notify.rs symbols.rs records.rs migrations/ ui/web/ README.md
     insights/         mod.rs api.rs model.rs outcomes.rs jobs.rs db.rs migrations/ ui/web/ README.md (records added up, marks on findings, what happened to findings afterwards, reactions, /api/metrics)
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)

@@ -3,8 +3,9 @@
 //! handler that changes something publishes it (`notify`) once written.
 
 use super::model::{self, Checked, NewPullReview, NewRepository, NewReview, PostEdit, RepositoryJson, RepositorySettings, ReviewJson, StoredRequest, Trigger};
-use super::{check, db, notify, ReviewerState};
+use super::{check, db, limits, notify, ReviewerState};
 use crate::pipeline::{self, Request, Source};
+use crate::platform::provider::Provider;
 use crate::server::http::{self, ApiError, ApiJson};
 use crate::shared::github::GitHost;
 use crate::shared::vulns;
@@ -92,16 +93,27 @@ pub async fn create(State(state): AppState, ApiJson(new): ApiJson<NewReview>) ->
     let row = db::insert(&state.pool, id, &stored).await?;
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
-    notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger, None).await;
+    let now = limits::now(&state).await;
+    notify::review_queued(&state.pool, &state.events, row.id, &stored, &row.trigger, None, now.hold().is_some()).await;
     state.queued.notify_one();
-    Ok((StatusCode::CREATED, Json(ReviewJson::from_row(row, true))))
+    let mut review = ReviewJson::from_row(row, true);
+    review.limit_warning = now.warning();
+    Ok((StatusCode::CREATED, Json(review)))
 }
 
-/// `GET /api/reviews`: the newest 50, without their findings.
+/// `GET /api/reviews`: the newest 50, without their findings; and the
+/// subscription's limits, as `GET /api/settings` has them.
 pub async fn list(State(state): AppState) -> Result<Json<serde_json::Value>, ApiError> {
     let rows = db::newest(&state.pool, 50).await?;
-    let reviews: Vec<ReviewJson> = rows.into_iter().map(|r| ReviewJson::from_row(r, false)).collect();
-    Ok(Json(json!({ "reviews": reviews })))
+    let now = limits::now(&state).await;
+    let reviews: Vec<ReviewJson> = rows
+        .into_iter()
+        .map(|r| {
+            let waiting = now.waiting(&r.status, &r.trigger);
+            ReviewJson { waiting, ..ReviewJson::from_row(r, false) }
+        })
+        .collect();
+    Ok(Json(json!({ "reviews": reviews, "limits": now.json() })))
 }
 
 pub(super) async fn find(state: &ReviewerState, id: &str) -> Result<db::ReviewRow, ApiError> {
@@ -112,9 +124,14 @@ pub(super) async fn find(state: &ReviewerState, id: &str) -> Result<db::ReviewRo
 /// `GET /api/reviews/{id}`; a queued one says how many are ahead of it.
 pub async fn one(State(state): AppState, Path(id): Path<String>) -> Result<Json<ReviewJson>, ApiError> {
     let row = find(&state, &id).await?;
-    let ahead = if row.status == "queued" { Some(db::queued_ahead(&state.pool, row.id).await?) } else { None };
+    let (mut ahead, mut waiting) = (None, None);
+    if row.status == "queued" {
+        let now = limits::now(&state).await;
+        waiting = now.waiting(&row.status, &row.trigger);
+        ahead = Some(db::queued_ahead(&state.pool, row.id, now.hold().is_some()).await?);
+    }
     let mut review = whole(&state, row).await?;
-    review.queued_ahead = ahead;
+    (review.queued_ahead, review.waiting) = (ahead, waiting);
     Ok(Json(review))
 }
 
@@ -150,6 +167,7 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
         }
         Err(why) => (state.config.clone(), json!({ "error": why })),
     };
+    let subscription = limits::now(state).await;
     let (provider, model) = (shown.provider, &shown.model);
     let state_config = &shown;
     Ok(Json(json!({
@@ -167,6 +185,9 @@ async fn settings_json(state: &ReviewerState) -> Result<Json<serde_json::Value>,
         "check_source": pipeline::describe_checks(state_config),
         "models": pipeline::combination(state_config),
         "job_models": jobs,
+        // What is known of the subscription's limits, and what holds automatic reviews.
+        "limits": subscription.json(),
+        "hold_auto_at_percent": subscription.hold_at,
     })))
 }
 
@@ -176,7 +197,7 @@ pub async fn settings(State(state): AppState) -> Result<Json<serde_json::Value>,
 }
 
 /// `PUT /api/settings`: `{max_concurrent_reviews, vulnerability_sources,
-/// job_models}`; the models per job apply to reviews started afterwards;
+/// job_models, hold_auto_at_percent}`; the models per job apply to reviews started afterwards;
 /// only the keys given change, and all are checked before any is written.
 /// The limit applies to the next review claimed (running reviews are never
 /// stopped); the sources to the next review that starts.
@@ -209,10 +230,16 @@ pub async fn update_settings(State(state): AppState, ApiJson(new): ApiJson<model
         None => None,
     };
     let (limit, sources) = db::change_settings(&mut tx, change.max_concurrent_reviews, change.vulnerability_sources.as_deref(), jobs.as_ref()).await?;
+    if let Some(percent) = change.hold_auto_at_percent {
+        db::set_hold_auto_at(&mut tx, percent).await?;
+    }
     tx.commit().await?;
-    if change.max_concurrent_reviews.is_some() {
-        // Idle workers look again now, in case the limit went up.
+    if change.max_concurrent_reviews.is_some() || change.hold_auto_at_percent.is_some() || jobs.is_some() {
+        // Idle workers look again now, in case more may start.
         state.queued.notify_waiters();
+    }
+    if change.hold_auto_at_percent.is_some() || jobs.is_some() {
+        state.events.publish("limits.changed", notify::limits(Provider::ClaudeCli.name()));
     }
     state.events.publish("settings.changed", notify::settings(limit, &sources));
     notify::queue_changed(&state.pool, &state.events).await;
@@ -329,6 +356,7 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
     let history = if row.auto_review && row.review_new_commits { db::pull_history(&state.pool, row.id).await? } else { Vec::new() };
     let reviewed: Vec<i32> = latest.iter().filter_map(|r| r.pr_number).collect();
     let skipped = model::skipped_now(&row, &pulls, &reviewed, &history);
+    let now = limits::now(&state).await;
     let list: Vec<serde_json::Value> = pulls
         .into_iter()
         .map(|p| {
@@ -346,6 +374,7 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
                     "posted_url": r.posted_url,
                     "post_error": r.post_error,
                     "error": r.error,
+                    "waiting": now.waiting(&r.status, &r.trigger),
                     "stale": r.head_sha.as_deref().is_some_and(|h| h != p.head_sha),
                 })
             });
@@ -365,7 +394,8 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
 /// of the pull request (the Review and Review again buttons). When an
 /// earlier review of it finished, only the commits since its head are
 /// reviewed (a follow-up), unless `full` is true; 409 when there are none,
-/// or when a review of it is queued or running. Whether it is posted when
+/// or when a review of it is queued or running (an automatic one that
+/// waits for the subscription's limit gives way to this one). Whether it is posted when
 /// it finishes is the repository's `auto_post`.
 pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(String, String)>, ApiJson(new): ApiJson<NewPullReview>) -> Result<impl IntoResponse, ApiError> {
     let row = find_repository(&state, &id).await?;
@@ -377,6 +407,8 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     if new.full != Some(true) {
         queued = queued.following();
     }
+    let now = limits::now(&state).await;
+    let queued = queued.over_held(now.hold().is_some());
     let review = match db::insert_pull(&state.pool, Uuid::new_v4(), &queued).await? {
         db::Queued::Inserted(review) => *review,
         db::Queued::InFlight => return Err(ApiError::new(StatusCode::CONFLICT, model::IN_FLIGHT)),
@@ -385,10 +417,11 @@ pub async fn review_pull(State(state): AppState, Path((id, number)): Path<(Strin
     check::queued(&state, &review, row.rules.0.fail_check_at).await;
     // Published before a worker is woken, so `review.queued` comes before
     // its `review.started`.
-    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), review.follows).await;
+    notify::review_queued(&state.pool, &state.events, review.id, &queued.stored, Trigger::Manual.name(), review.follows, now.hold().is_some()).await;
     state.events.publish("pulls.changed", notify::pulls(row.id));
     state.queued.notify_one();
-    Ok((StatusCode::CREATED, Json(done(&state, review).await)))
+    let review = ReviewJson { limit_warning: now.warning(), ..done(&state, review).await };
+    Ok((StatusCode::CREATED, Json(review)))
 }
 
 /// `GET /api/repositories/{id}/pulls/{number}/reviews`: every review of
