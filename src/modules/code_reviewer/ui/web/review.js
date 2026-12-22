@@ -240,18 +240,20 @@ export function drawReview(main, id) {
   const marks = feedbackFor ? feedbackFor(id) : null;
   const dismissFor = hook("learnings.dismiss");
   const dismiss = dismissFor ? dismissFor(id) : null;
-  const replies = repliesFor(id, () => load());
+  // Only a pull request's review has any; made once it is known to be one.
+  let replies = null;
   let card = null;
   const under = () => r && (r.status === "queued" || r.status === "running");
   // The post preview, the merge check's reason or an answer is open: what the person
   // is writing stays.
-  const editing = () => body.querySelector(".post-panel, .pass-panel") !== null || replies.editing();
+  const editing = () => body.querySelector(".post-panel, .pass-panel") !== null || Boolean(replies && replies.editing());
   // The fallback keeps an open preview too: it waits and asks again.
   const poll = fallback(() => (editing() ? poll.arm() : load()), 2000, under);
   async function load() {
     try {
       r = await get("/reviews/" + id);
       if (stopped) return;
+      if (r.pull && !replies) replies = repliesFor(id, refresh);
       card = null;
       clear(title).append("Review ", statusBadge(r.status));
       clear(body);
@@ -259,7 +261,7 @@ export function drawReview(main, id) {
       if (pull) body.append(pull);
       const check = checkCard(r, load);
       if (check) body.append(check);
-      if (r.status === "done") body.append(...done(r, marks, dismiss, r.pull ? replies : null));
+      if (r.status === "done") body.append(...done(r, marks, dismiss, replies));
       else if (r.status === "failed") {
         body.append(h("section", { class: "card warn" }, h("p", { class: "headline" }, "The review failed. This is not a clean result."), h("p", { class: "error" }, r.error || ""),
           r.usage_note ? h("p", { class: "muted" }, r.usage_note)
@@ -304,15 +306,28 @@ export function drawReview(main, id) {
     ["live.state", poll.state],
   ]);
   load();
-  return () => {
+  // A changed answer that is not saved: asked before leaving, by the shell
+  // (stay) or the browser.
+  const unsaved = () => Boolean(replies && replies.unsaved());
+  const onUnload = (event) => {
+    if (unsaved()) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  };
+  window.addEventListener("beforeunload", onUnload);
+  const leave = () => {
     stopped = true;
     poll.stop();
     refresh.cancel();
     unlisten();
+    window.removeEventListener("beforeunload", onUnload);
     if (marks) marks.stop();
     if (dismiss) dismiss.stop();
-    replies.stop();
+    if (replies) replies.stop();
   };
+  leave.stay = () => unsaved() && !window.confirm("Leave without saving? What you wrote in a draft answer is lost.");
+  return leave;
 }
 
 // "Models: review: api m (effort low) at api.novita.ai, all default;

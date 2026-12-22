@@ -20,7 +20,7 @@ It proposes. Which findings a model may withdraw at all, what a withdrawal does 
 
 ## What is taken from the reply
 
-A JSON object. The text is cut to 1,200 characters. A `withdraw` must quote its reason: the quote is looked for in the code shown or in people's messages (never our own); one with fewer than 6 letters and digits shows nothing. The second look's line is 80% (`prompts/settings.md`), not measured.
+A JSON object. The text is cut to 1,200 characters. A `withdraw` must quote its reason: the quote is looked for in the code or in people's messages (never our own) as the model was shown them, cut and with tags made harmless; one with fewer than 6 letters and digits shows nothing. The second look's line is 80% (`prompts/settings.md`), not measured.
 
 | File | What |
 |---|---|

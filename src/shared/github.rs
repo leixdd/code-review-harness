@@ -84,6 +84,10 @@ pub trait GitHost: Sync {
         let _ = (full_name, sha, status);
         bail!("this git host cannot set a commit's status")
     }
+    /// The login this host is asked and posted to as.
+    fn login(&self) -> Result<String> {
+        bail!("this git host cannot say whose login it is asked with")
+    }
     /// The line comments of one posted review, with their ids and texts.
     fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
         let _ = (full_name, number, review_id);
@@ -669,36 +673,65 @@ impl GitHost for GitHubApi {
 
     fn posted_comments(&self, full_name: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
         let what = format!("the comments of review {review_id} on pull request #{number} of {full_name}");
-        comments_of(&self.json(&format!("/repos/{full_name}/pulls/{number}/reviews/{review_id}/comments?per_page=100"), &what)?)
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let items = comments_of(&self.json(&format!("/repos/{full_name}/pulls/{number}/reviews/{review_id}/comments?per_page=100&page={page}"), &what)?)?;
+            let full = items.len() >= 100;
+            out.extend(items);
+            if !full {
+                return Ok(out);
+            }
+        }
+        bail!("{what} are more than are read ({})", out.len())
+    }
+
+    fn login(&self) -> Result<String> {
+        let what = "whose the token is";
+        let resp = self.send(Self::client()?.post(self.graphql_url()).json(&json!({"query": "query{viewer{login}}"})), "application/vnd.github+json", what)?;
+        let v: Value = resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))?;
+        v["data"]["viewer"]["login"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("GitHub did not say {what}"))
     }
 
     fn comments_since(&self, full_name: &str, since: chrono::DateTime<chrono::Utc>, tag: Option<&str>) -> Result<Heard> {
         let what = format!("the review comments of {full_name}");
-        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let mut out = Vec::new();
-        let mut first_tag = None;
-        for page in 1..=MAX_PAGES {
-            let mut req = Self::client()?.get(self.url(&format!("/repos/{full_name}/pulls/comments?sort=updated&direction=asc&since={since}&per_page=100&page={page}")));
-            if let (1, Some(tag)) = (page, tag) {
+        // Each page is asked for from the newest change of the one before: by
+        // number, one edited meanwhile would move another off its page unseen.
+        let (mut from, mut page) = (since, 1);
+        let mut out: Vec<ReviewComment> = Vec::new();
+        for n in 1..=MAX_PAGES {
+            let at = from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut req = Self::client()?.get(self.url(&format!("/repos/{full_name}/pulls/comments?sort=updated&direction=asc&since={at}&per_page=100&page={page}")));
+            if let (1, Some(tag)) = (n, tag) {
                 req = req.header("If-None-Match", tag);
             }
             let resp = match self.send(req, "application/vnd.github+json", &what) {
-                Err(e) if page == 1 && host_status(&e) == Some(304) => return Ok(Heard::Unchanged),
+                Err(e) if n == 1 && host_status(&e) == Some(304) => return Ok(Heard::Unchanged),
                 other => other?,
             };
-            if page == 1 {
-                first_tag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            }
+            let tag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let items = comments_of(&resp.json().with_context(|| format!("GitHub's answer about {what} could not be read"))?)?;
             let full = items.len() >= 100;
-            out.extend(items);
-            if !full {
-                break;
+            // One second back: more may have been written in the last one's.
+            let next = items.iter().map(|c| c.updated_at - chrono::Duration::seconds(1)).max();
+            for c in items {
+                out.retain(|o| o.id != c.id);
+                out.push(c);
             }
-            // More than one page: the first one's tag says nothing of the others.
-            first_tag = None;
+            if !full {
+                // The first answer's tag says nothing of further pages.
+                return Ok(Heard::New(out, tag.filter(|_| n == 1)));
+            }
+            (from, page) = match next {
+                Some(t) if t > from => (t, 1),
+                _ => (from, page + 1),
+            };
         }
-        Ok(Heard::New(out, first_tag))
+        // Not all: the caller goes on from the newest of these. From nowhere,
+        // it would read the same ones for ever.
+        if from == since {
+            bail!("{what} changed within one second are more than are read ({})", out.len());
+        }
+        Ok(Heard::New(out, None))
     }
 
     fn comment(&self, full_name: &str, id: i64) -> Result<Option<ReviewComment>> {
@@ -768,6 +801,7 @@ fn comment_body(c: &InlineComment) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::threads::of_the_repository;
     use super::*;
 
     #[test]
@@ -779,9 +813,10 @@ mod tests {
             comment_of(&v)
         };
         let r = c(json!({})).unwrap();
-        assert_eq!((r.id, r.in_reply_to, r.pull, r.line, r.from_a_writer(), r.author_is_bot), (3_000_000_001, Some(5), 12, Some(7), true, false));
-        assert!(!c(json!({"author_association": "CONTRIBUTOR"})).unwrap().from_a_writer());
-        assert!(!c(json!({"author_association": null})).unwrap().from_a_writer());
+        assert_eq!((r.id, r.in_reply_to, r.pull, r.line, of_the_repository(&r.association), r.author_is_bot), (3_000_000_001, Some(5), 12, Some(7), true, false));
+        for other in [json!("CONTRIBUTOR"), Value::Null] {
+            assert!(!of_the_repository(&c(json!({ "author_association": other })).unwrap().association));
+        }
         assert!(c(json!({"user": {"login": "x[bot]", "type": "User"}})).unwrap().author_is_bot);
         assert!(c(json!({"user": null})).is_ok());
         assert!(c(json!({"pull_request_url": null})).is_err());
@@ -799,6 +834,79 @@ mod tests {
         assert!(thread_of(&json!({"data": null, "errors": [{"message": "nope"}]}), 5).unwrap_err().to_string().ends_with("nope"));
         let at = |u: &str| GitHubApi { api_url: u.into(), token: None }.graphql_url();
         assert_eq!((at("https://api.github.com"), at("https://git.example.com/api/v3/")), ("https://api.github.com/graphql".into(), "https://git.example.com/api/graphql".into()));
+    }
+
+    /// GitHub's lists of review comments over HTTP: `n` of them, a second
+    /// apart unless `at_once`, with a tag and a 304 for it; what was asked.
+    fn listed(n: usize, at_once: bool) -> (GitHubApi, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::extract::Query;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let list = move |Query(q): Query<std::collections::HashMap<String, String>>, headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(format!("{} p{}", q.get("since").cloned().unwrap_or_default(), q["page"]));
+                if headers.get("if-none-match").is_some_and(|t| t == "\"t\"") {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+                let since: chrono::DateTime<chrono::Utc> = q.get("since").map_or(start, |s| s.parse().unwrap());
+                let all: Vec<Value> = (0..n)
+                    .map(|i| (i, start + chrono::Duration::seconds(if at_once { 0 } else { i as i64 })))
+                    .filter(|(_, at)| *at >= since)
+                    .map(|(i, at)| json!({"id": i + 1, "pull_request_url": "https://api.github.com/repos/o/r/pulls/1", "path": "a.rs", "original_line": 1, "body": "b", "user": {"login": "ann", "type": "User"}, "author_association": "OWNER", "html_url": "https://github.com/x", "created_at": at, "updated_at": at}))
+                    .collect();
+                let page: usize = q["page"].parse().unwrap();
+                ([("etag", "\"t\"")], axum::Json(all.into_iter().skip((page - 1) * 100).take(100).collect::<Vec<_>>())).into_response()
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(l.local_addr().unwrap()).unwrap();
+                let app = axum::Router::new().route("/repos/o/r/pulls/comments", axum::routing::get(list.clone())).route("/repos/o/r/pulls/1/reviews/7/comments", axum::routing::get(list));
+                axum::serve(l, app).await.unwrap();
+            });
+        });
+        (GitHubApi { api_url: format!("http://{}", rx.recv().unwrap()), token: None }, asked)
+    }
+
+    #[test]
+    fn comments_are_read_over_every_page_and_nothing_new_is_a_304() {
+        let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let heard = |n: usize, at_once: bool, tag: Option<&str>| {
+            let (host, asked) = listed(n, at_once);
+            let got = host.comments_since("o/r", start, tag);
+            let asked = asked.lock().unwrap().clone();
+            (got, asked)
+        };
+        let ids = |h: Heard| match h {
+            Heard::New(c, tag) => (c.iter().map(|c| c.id).collect::<Vec<_>>(), tag),
+            Heard::Unchanged => panic!("unchanged"),
+        };
+        let all = |n: i64| (1..=n).collect::<Vec<_>>();
+        // The tag asked with is known: nothing is new, in one request.
+        let (h, asked) = heard(3, false, Some("\"t\""));
+        assert_eq!((h.unwrap(), asked.len()), (Heard::Unchanged, 1));
+        // One page, an old tag: its new tag.
+        assert_eq!(ids(heard(3, false, Some("\"old\"")).0.unwrap()), (all(3), Some("\"t\"".into())));
+        // More: each page goes on from the newest of the one before; one
+        // page's tag says nothing of the others.
+        let (h, asked) = heard(250, false, None);
+        assert_eq!(ids(h.unwrap()), (all(250), None));
+        assert_eq!(asked, ["2027-01-15T08:00:00Z p1", "2027-01-15T08:01:38Z p1", "2027-01-15T08:03:16Z p1"]);
+        // All of one second: by number.
+        assert_eq!(ids(heard(150, true, None).0.unwrap()).0, all(150));
+        // More than are read: the caller goes on from the newest of these.
+        let (some, tag) = ids(heard(1_500, false, None).0.unwrap());
+        assert!(some.len() > 900 && some == all(some.len() as i64) && tag.is_none());
+        // From which it could not go on: said, never as all there is.
+        assert!(heard(1_001, true, None).0.unwrap_err().to_string().contains("more than are read"));
+        assert_eq!(listed(230, false).0.posted_comments("o/r", 1, 7).unwrap().len(), 230);
+        assert!(listed(1_001, false).0.posted_comments("o/r", 1, 7).unwrap_err().to_string().contains("more than are read"));
     }
 
     #[test]

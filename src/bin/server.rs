@@ -258,6 +258,10 @@ async fn main() -> Result<()> {
     if let Some(problem) = pipeline::summary_problem(&config) {
         eprintln!("Warning: {problem}. Reviews have no summary of the change until it is put right.");
     }
+    // Nor does the replies'.
+    if let Some(problem) = pipeline::reply::problem(&config) {
+        eprintln!("Warning: {problem}. Replies to review comments are not answered until it is put right.");
+    }
     for j in config.jobs.resolved.iter().filter(|j| !matches!(j.job, Job::Summary | Job::Reply)) {
         if let Some(problem) = &j.problem {
             // Any value of the job the environment set: the operator asked for it.

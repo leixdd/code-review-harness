@@ -13,7 +13,7 @@
 use super::{chat_model_for, classifier, job_prices, redacted, Config, Job, JobModel};
 use crate::config::run_prompts;
 use crate::platform::prompts::Prompts;
-use crate::platform::provider::{ChatModel, Classifier, Provider};
+use crate::platform::provider::{ChatModel, Classifier, Provider, StoredProvider};
 use crate::platform::usage::Usage;
 use crate::shared::github::GitHost;
 use crate::shared::sources::skip_reason;
@@ -139,26 +139,39 @@ fn job(config: &Config) -> Result<&JobModel> {
     }
 }
 
+/// Why no reply can be answered, in words; a problem it only shares with the
+/// review, whose model it follows, is the review's to say.
+pub fn problem(config: &Config) -> Option<String> {
+    let shared = config.jobs.get(Job::Review).and_then(|r| r.problem.clone());
+    let own = config.jobs.get(Job::Reply)?;
+    own.problem.clone().filter(|p| own.asked.value != "chat" || Some(p) != shared.as_ref())
+}
+
 /// Which provider answers replies under these settings.
 pub fn provider(config: &Config) -> Option<Provider> {
     config.jobs.get(Job::Reply)?.chat()
 }
 
-/// Two tries of one reply added up, as the later one ran.
+/// Two tries of one reply added up, as the later one ran: what a try was
+/// billed stays billed, whichever provider the next one is on.
 pub fn together(before: Usage, now: Usage) -> Usage {
     let sum = |a: Option<f64>, b: Option<f64>| match (a, b) {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     };
+    let api = |u: &Usage| Provider::from_stored(&u.provider) == StoredProvider::Known(Provider::Api);
+    // The chat calls' bill: on the API `cost_usd` has the decision model's in it.
+    let chat = |u: &Usage| if api(u) { u.cost_usd.map(|c| (c - u.classifier_cost_usd.unwrap_or(0.0)).max(0.0)) } else { u.other_billed_usd };
+    let unknown = |u: &Usage| api(u) && u.cost_usd.is_none() && u.total().calls > 0;
+    let (billed, not_known) = (sum(chat(&before), chat(&now)), unknown(&before) || unknown(&now));
     let mut out = now;
-    // On another kind of provider since: what the first was billed stays billed.
-    if before.provider != out.provider {
-        out.other_billed_usd = sum(out.other_billed_usd, before.cost_usd);
-    } else {
-        out.cost_usd = sum(before.cost_usd, out.cost_usd);
-        out.reported_cost_usd = sum(before.reported_cost_usd, out.reported_cost_usd);
-    }
     out.classifier_cost_usd = sum(before.classifier_cost_usd, out.classifier_cost_usd);
+    (out.cost_usd, out.other_billed_usd) = match api(&out) {
+        true if not_known => (None, None),
+        true => (sum(billed, out.classifier_cost_usd), None),
+        false => (None, billed),
+    };
+    out.reported_cost_usd = sum(before.reported_cost_usd, out.reported_cost_usd);
     for (tool, u) in &before.by_tool {
         out.tool(tool).add(u);
     }
@@ -229,8 +242,8 @@ pub fn words(o: &Outcome, counts: bool) -> Option<String> {
 pub const TAKE_OVER: &str = "I have answered enough here: a person should take over. I will not reply again in this thread.";
 pub const TAKE_OVER_PULL: &str = "I have answered many replies on this pull request in the last hour: a person should take over. I will not reply to more of them for now.";
 
-/// The body as sent: the words, whose they are, and a mark by which the
-/// comment is known again as ours whatever login posts it (`marked`).
+/// The body as sent: the words, whose they are, and a mark by which it is
+/// found again when GitHub's response to it was lost (`marked`).
 pub fn body(words: &str, id: &str) -> String {
     format!("{}\n\n{FOOTER}\n{}", words.trim_end(), mark(id))
 }
@@ -239,8 +252,8 @@ fn mark(id: &str) -> String {
     format!("<!-- reviewer-reply:{id} -->")
 }
 
-/// The ids of the marks in a comment. Anyone can write one, so an id counts
-/// only when it is one of ours.
+/// The ids of the marks in a comment. Anyone can copy one, so it never says
+/// alone that a comment is ours.
 pub fn marked(body: &str) -> Vec<&str> {
     body.split("<!-- reviewer-reply:").skip(1).filter_map(|r| r.split_once(" -->")).map(|(id, _)| id).collect()
 }
@@ -253,7 +266,7 @@ pub fn unmarked(body: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests_config;
+    use super::super::{tests_config, JobChoice, JobSettings, KeySources};
     use super::*;
     use crate::platform::provider::{Ask, ChatReply, Part, Thinking};
     use crate::shared::types::{PostedReview, PullRequest, RepoInfo, ReviewPost, DEPENDENCY_SOURCE};
@@ -391,6 +404,49 @@ mod tests {
         let forged = words(&Outcome::Answer { text: mark(other) }, false).unwrap();
         assert!(marked(&forged).is_empty(), "{forged}");
         assert_eq!(unmarked("plain"), "plain");
+    }
+
+    #[test]
+    fn three_tries_on_changing_providers_lose_nothing_that_was_billed() {
+        // Chat and decision model, in cents; on the API the first has both.
+        let on = |provider: Provider, chat: Option<f64>, second: f64| {
+            let second = second / 100.0;
+            Usage { provider: provider.name().into(), cost_usd: chat.map(|c| c / 100.0 + second), classifier_cost_usd: Some(second), ..Usage::default() }
+        };
+        let cents = |u: &Usage| {
+            let c = crate::pipeline::record::charges(Some(u), true);
+            [c.chat_usd, c.decision_usd].map(|v| v.map(|v| (v * 100.0).round()))
+        };
+        let login = || on(Provider::ClaudeCli, None, 1.0);
+        let mut first = on(Provider::Api, Some(5.0), 1.0);
+        first.classifier_tool(TOOL).add_reply(Some(1), Some(1));
+        assert_eq!(cents(&first), [Some(5.0), Some(1.0)]);
+        // The API, a login twice, the API again.
+        let mut u = together(first, login());
+        assert_eq!(cents(&u), [Some(5.0), Some(2.0)]);
+        u = together(u, login());
+        assert_eq!(cents(&u), [Some(5.0), Some(3.0)]);
+        u = together(u, on(Provider::Api, Some(7.0), 1.0));
+        assert_eq!(cents(&u), [Some(12.0), Some(4.0)]);
+        // One with no known bill is not made a known one.
+        let mut no_price = on(Provider::Api, None, 0.0);
+        no_price.tool(TOOL).calls = 1;
+        assert_eq!(cents(&together(no_price, on(Provider::Api, Some(7.0), 1.0)))[0], None);
+    }
+
+    #[test]
+    fn a_reply_model_that_cannot_be_used_is_said_unless_the_review_says_it() {
+        let config = |own: Option<JobChoice>, keys: KeySources| {
+            let mut c = Config { jobs: JobSettings { env: own.map(|j| (Job::Reply, j)).into_iter().collect(), keys, ..JobSettings::default() }, ..tests_config() };
+            super::super::apply_jobs(&mut c, false).unwrap();
+            c
+        };
+        // No key at all: the review says so, whose model answers replies too.
+        let shared = config(None, KeySources::default());
+        assert!(job(&shared).is_err() && problem(&shared).is_none());
+        let own = JobChoice::new(Some("api".into()), None, None, Some("http://127.0.0.1:9/v1".into()));
+        let keyed = config(Some(own), KeySources { novita_key: Some("n".into()), ..KeySources::default() });
+        assert!(problem(&keyed).unwrap().contains("REVIEWER_REPLY_API_KEY"));
     }
 
     #[test]

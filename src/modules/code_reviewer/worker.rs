@@ -322,17 +322,17 @@ fn refused_for_good(ran: Ran) -> Ran {
 
 /// Posts a finished review as drafted, off the async runtime. The posted
 /// review, or why it could not be posted, as a sentence.
-async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
+pub(super) async fn post_now(state: &ReviewerState, id: uuid::Uuid, review: &crate::shared::types::Review, pull: &pipeline::PullInfo) -> Result<pipeline::Posted, String> {
     let mut draft = pipeline::draft(review);
     // Not those found again on changed lines: they count again from now on.
     let again = |r: &str, f: &str| review.follow_up.iter().flat_map(|u| &u.already_reported).any(|s| s.lines_changed && s.review_id == r && s.earlier_id == f);
-    match withdrawals::confirmed(&state.pool, id, review).await {
-        Ok(mut gone) => {
-            gone.retain(|(r, f)| !again(r, f));
-            model::with_check_line(review, &mut draft, None, id, &gone);
-        }
-        Err(e) => eprintln!("review {id}: reading the withdrawn findings for its summary failed: {e}"),
-    }
+    let mut gone = withdrawals::confirmed(&state.pool, id, review).await.unwrap_or_else(|e| {
+        // The drafted line stays, which counts every finding.
+        eprintln!("review {id}: reading the withdrawn findings for its summary failed, so it counts them all: {e}");
+        Vec::new()
+    });
+    gone.retain(|(r, f)| !again(r, f));
+    model::with_check_line(review, &mut draft, None, id, &gone);
     let (config, pull) = (state.config.clone(), pull.clone());
     match tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await {
         Ok(Ok(posted)) => {

@@ -27,15 +27,10 @@ pub struct ReviewComment {
     pub updated_at: DateTime<Utc>,
 }
 
-impl ReviewComment {
-    /// Whether the host says its author can write to the repository.
-    pub fn from_a_writer(&self) -> bool {
-        writes(&self.association)
-    }
-}
-
-/// The associations of people who can write to a repository.
-pub fn writes(association: &str) -> bool {
+/// Whether the host calls somebody one of the repository's own people: its
+/// owner, a member of the organisation that owns it, a collaborator. Not
+/// that they can write to it: a member or a collaborator may only read.
+pub fn of_the_repository(association: &str) -> bool {
     matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 

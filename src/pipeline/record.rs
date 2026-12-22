@@ -489,6 +489,20 @@ mod tests {
         }
     }
 
+    /// A record is written out and never read back: it is made each time from
+    /// the stored review, so it is that which has to load, however old.
+    #[test]
+    fn a_review_stored_before_there_were_withdrawals_makes_a_record() {
+        let old = json!({"status": "complete", "scope": "x", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true,
+            "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+            "findings": [{"id": "f-1", "file": "a.rs", "line": 1, "severity": "major", "title": "T", "comment": "C", "suggestion": null, "source": "review-changes"}]});
+        let review: Review = serde_json::from_value(old).unwrap();
+        let r = record(row("done"), Some(&review), None, None);
+        assert!(r.findings.len() == 1 && !r.findings[0].withdrawn);
+        let written = serde_json::to_value(&r.findings[0]).unwrap();
+        assert!(written.get("withdrawn").is_none(), "{written}");
+    }
+
     fn review() -> Review {
         serde_json::from_value(json!({
             "status": "incomplete", "scope": "x", "files_reviewed": ["a.rs"], "dropped": 2, "checked": true,

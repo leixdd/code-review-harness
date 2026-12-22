@@ -534,8 +534,17 @@ pub struct Posting<'a> {
 /// review is never seen done but not yet posted. A withdrawn finding it
 /// found again on changed lines counts again in the same update.
 pub async fn finish(pool: &PgPool, id: Uuid, review: &Review, usage: &Usage, prompts: &PromptsUsed, head_sha: Option<&str>, posting: Posting<'_>) -> sqlx::Result<()> {
-    let (first, found): (Vec<Uuid>, Vec<&str>) =
-        review.follow_up.iter().flat_map(|u| &u.already_reported).filter(|s| s.lines_changed).filter_map(|s| Some((Uuid::parse_str(&s.review_id).ok()?, s.earlier_id.as_str()))).unzip();
+    let again = review.follow_up.iter().flat_map(|u| &u.already_reported).filter(|s| s.lines_changed);
+    let (first, found): (Vec<Uuid>, Vec<&str>) = again
+        .filter_map(|s| match Uuid::parse_str(&s.review_id) {
+            Ok(first) => Some((first, s.earlier_id.as_str())),
+            // No withdrawal is of it: `withdrawals::confirmed` reads the id the same way.
+            Err(_) => {
+                eprintln!("review {id}: finding {} is said to be reported first by \"{}\", which is no review's id", s.finding_id, s.review_id.escape_debug());
+                None
+            }
+        })
+        .unzip();
     sqlx::query(
         "WITH again AS (UPDATE withdrawals w SET found_again_in = $1 FROM unnest($9::uuid[], $10::text[]) AS x (r, f) WHERE w.review_id = x.r AND w.finding_id = x.f)
          UPDATE reviews SET status = 'done', stage = NULL, finished_at = now(), result = $2, usage = $3, prompts = $4,

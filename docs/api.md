@@ -360,7 +360,7 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
                "fix": {"as": "one_click", "text": "  const start = page * size;"}}]}
 ```
 
-- `body`, when given, replaces the summary: not empty, at most 60,000 characters.
+- `body`, when given, replaces the summary: not empty, at most 60,000 characters. Its line on the merge check, when it stands there as drafted or as the preview showed it, is made true for what is ticked and confirmed now, and said once; one a person changed is left, and none is added.
 - `change_summary`: absent, the summary of the change is posted as drafted; `null` or blank, it is left out; text (at most 4,000 characters) replaces it. 400 for a text when the review has none.
 - `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's `comments` or `held_back`, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
 - `fix` of a comment: what to do with its one-click block. Absent, or `{"as": "one_click"}`: posted as drafted (400 for `one_click` on a comment that was drafted without a block). With `text`: posted with that text, which passes the same checks a model's does (400 with a sentence when it does not; nothing is posted). `{"as": "prose"}`: the fix in words. `{"as": "leave_out"}`: only `body`. The lines cannot be changed. 400 for a `text` when the comment has no fix.
@@ -546,7 +546,7 @@ Role: admin.
 
 ### Replies to review comments
 
-With `rules.answer_replies` on (decision 0043), a reply on GitHub to one of the harness's own review comments is read, and answered in its thread, or the finding is withdrawn. Answered are the pull request's author and those GitHub calls `OWNER`, `MEMBER` or `COLLABORATOR`; never a bot, never the harness itself, nothing in a resolved thread or on a closed pull request, and each reply once (one edited later is not read again). After 3 answers in a thread, or 10 replies of a pull request read by the model within an hour, it says once that a person should take over. While the month's budget is spent with `pause_auto`, or automatic reviews wait for the subscription's limit, replies wait too. With the repository's `auto_post` off every answer is a draft.
+With `rules.answer_replies` on (decision 0043), a reply on GitHub to one of the harness's own review comments is read, and answered in its thread, or the finding is withdrawn. Answered are the pull request's author and the people of the repository, those GitHub calls `OWNER`, `MEMBER` or `COLLABORATOR` (which does not say that they can write to it); never a bot, never the harness itself, nothing in a resolved thread or on a closed pull request, and each reply once (one edited later is not read again). After 3 answers in a thread, or 10 replies of a pull request read by the model within an hour, it says once that a person should take over. While the month's budget is spent with `pause_auto`, or automatic reviews wait for the subscription's limit, replies wait too. With the repository's `auto_post` off every answer is a draft.
 
 Withdrawn is a finding only when the model quotes a reason that is in the code or in a person's message and, with the check job on, the decision model agrees. A critical finding, a secret and a known vulnerability are never withdrawn by it. A withdrawn finding is not repeated by follow-ups while its lines stay as they are, and **still counts for the merge check until an admin confirms it**.
 
@@ -564,7 +564,7 @@ Role: viewer.
                 "confirmed_at": null, "confirmed_by": null, "counts": true}]}
 ```
 
-- `status`: `waiting`, `working`, `posting`, `answered`, `draft` (for a person to send), `nothing` (it needs no answer), `skipped` (not one to answer), `dropped`, `failed`. `why` says why not, in words. `held`: why waiting replies wait, or null.
+- `status`: `waiting`, `working`, `posting`, `answered`, `draft` (for a person to send), `nothing` (it needs no answer), `skipped` (not one to answer), `dropped`, `failed`. `why` says why not, in words, or what the last try failed with. A reply that cannot be read or answered is tried 3 times and then `failed`; an answer that cannot be posted is tried 3 times and then a `draft`, for a person to send. GitHub's rate limit is waited out and is no try, for a day at most. `held`: why waiting replies wait, or null.
 - `decision`: `answer`, `withdraw`, `nothing`, `take_over`. `reason` is set only for a withdrawal, `evidence` what it stands on. `handled_by`: the person who sent or dropped a draft; null when nobody did.
 - `withdrawn`: every withdrawn finding this review knows of; `finding_id` is null for one an earlier review reported and this one did not find again. `counts`: the merge check still counts it. A finding found again on changed lines is no longer in it.
 - `body`, `answer`, `reason` and `evidence` are other people's or a model's text: show them as text.
@@ -581,7 +581,7 @@ Role: reviewer.
 
 Role: reviewer.
 
-Posts the draft in its thread, with the same optional body. Answers the reply, `answered`, with `handled_by`. Errors as above; 409 also when somebody else is sending it; 502 when GitHub refuses: it is a draft again and `why` says what GitHub said.
+Posts the draft in its thread, with the same optional body. Answers the reply, `answered`, with `handled_by`. Errors as above; 409 also when somebody else is sending it; 502 when it was not posted, with why: refused by GitHub, or the thread is resolved or gone, it is a draft again; with no response, or a rate limit, it stays `posting` and is tried again. An answer an earlier try posted, its response lost, is found in the thread and not posted twice (`answer` is then what is there). For a withdrawal also when a later review found the finding again on changed lines: send it with `withdraw: false`, or drop it.
 
 ### `POST /api/replies/{id}/drop`
 
@@ -620,7 +620,7 @@ Changes its settings; only the keys given change.
   - `one_click_fixes` (on by default): the reviewer is asked for an exact fix where one is possible, and those that pass the checks are posted as a block the author applies with one click (decision 0042). Off: nothing is asked for, and every fix is in words.
   - `answer_replies` (off by default): replies to the harness's review comments are read and answered ([below](#replies-to-review-comments), decision 0043). Off, neither GitHub nor a model is asked anything for them. Replies written before it was switched on are not answered.
   - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
-  - `ignore_paths`, `min_severity`, `fail_check_at`, `summary` and `one_click_fixes` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
+  - `ignore_paths`, `min_severity`, `fail_check_at`, `summary` and `one_click_fixes` are read when a review starts; `base_branches`, `skip_drafts` and `skip_bots` when the server looks for pull requests to queue, and a manual review is never held to those. `answer_replies` is read when a reply is seen, when its turn comes and before anything is posted; it holds for the comments of every posted review, manual ones too.
 
 Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
@@ -820,7 +820,7 @@ The dashboard over the reviews that **finished** (done or failed) in the last `d
 
 - `outcomes`: the findings of the group's pull request reviews, each once as first reported (in the example, the three findings are of pull request reviews: the confirmed one addressed, the rejected one left as is, and the one never sent to the second look unknown, which `outcomes_by_verdict` has no row for) (one a follow-up found again is the earlier one): `known` is `addressed + still_there + left_as_is`; the acted-on rate is `addressed` of `known`. `outcomes_by_verdict`: the same per second-look verdict (`confirmed`, `unsure`, `rejected`), so the decision model's labels can be judged against what people did. `cost_per_addressed_usd`: `cost_usd` over `outcomes.addressed`, `null` with none (and in `finding_level` groups).
 - `held_back`: findings held back from posting (decisions 0034 and 0035), each under one reason, and the marks on them. They are in `findings` and `verdicts`, never in `feedback`, `reactions` or `outcomes`.
-- `withdrawn`: findings the model withdrew after a reply (decision 0043), each once as first reported, confirmed or not. Apart from people's marks: in no other figure here.
+- `withdrawn`: findings the model withdrew after a reply (decision 0043), each once as first reported, confirmed or not. A count beside the others, which it does not change: a withdrawn finding is in `findings`, `verdicts`, `outcomes`, `feedback` and `reactions` as any other, and the withdrawal itself is no mark of a person's in `feedback`.
 - `reactions` (source `github`, apart from `feedback`, source `page`): of the `read` findings whose posted comment's reactions were read, `useful` with more `+1` than `-1`, `wrong` with more `-1`, `even` with as many (at least one), `none` with neither; `up` and `down` the reactions themselves.
 - `github_reads`: how often GitHub is read for them (0: never; all 0 with the code reviewer off).
 
@@ -939,7 +939,7 @@ The costs module (decision 0030): what the reviews cost and one monthly budget. 
 
 **What is billed.** `billed_usd` = `chat_usd` + `decision_usd` (`summary_usd` is the part of `chat_usd` that summaries of changes cost; `at_least` counts the known reviews that gave up a call that may have been billed, so the sums are the least it was; in `top`, `given_up` is the number of those calls, and `summary_usd` is null when the summary was one of them or its model has no price), over the reviews whose cost is known (`known`). A review on a login (Claude Code, OpenCode; `login`) has no charge for the chat model; its decision-model calls are billed. The tool's own figure on a login is `reported_usd` (`reported`: how many had one): **reported by the tool, not a charge**, never part of `billed_usd`. A review whose cost is not known (a provider this build does not know, a missing price, nothing stored though it ran) is counted in `unknown` and in no sum, never as 0. A month is read whole, page by page (10,000 reviews a page, at most 50 pages); a month that could not be read whole is said (`truncated: true` on the month, `complete: false` on the budget) and its sums are a lower bound.
 
-A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, at_least, unknown, api, login, reported_usd, reported, replies, replies_usd, replies_unknown}`. `replies`: the replies to review comments a model was asked about (decision 0043), by when, with `replies_usd` what of `billed_usd` they cost and `replies_unknown` how many have no known cost or gave up a call; they are not in `reviews`, `known` or `unknown`.
+A **sums** object: `{reviews, billed_usd, chat_usd, summary_usd, decision_usd, known, at_least, unknown, api, login, reported_usd, reported, replies, replies_usd, replies_unknown, replies_at_least, replies_reported_usd, replies_reported}`. `replies`: the replies to review comments a model was asked about (decision 0043), by when, with `replies_usd` what of `billed_usd` they cost `replies_unknown` how many have no known cost (in no sum), `replies_at_least` how many of the others gave up a call that may have been billed (in the sums with the least it was), and `replies_reported_usd` what the tool reported for the `replies_reported` of them on a login (not a charge). They are in none of the counts of reviews, `reported_usd` and `reported` included.
 
 ### `GET /api/costs?month=YYYY-MM`
 
@@ -949,7 +949,7 @@ One month; the current one without `month`. 400 for a month that is not `YYYY-MM
 
 ```json
 {"month": "2026-12", "timezone": "UTC", "reviews_available": true, "truncated": false,
- "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "at_least": 0, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1, "replies": 0, "replies_usd": 0.0, "replies_unknown": 0},
+ "totals": {"reviews": 6, "billed_usd": 0.96, "chat_usd": 0.96, "summary_usd": 0.02, "decision_usd": 0.0, "known": 5, "at_least": 0, "unknown": 1, "api": 4, "login": 1, "reported_usd": 0.012, "reported": 1, "replies": 0, "replies_usd": 0.0, "replies_unknown": 0, "replies_at_least": 0, "replies_reported_usd": 0.0, "replies_reported": 0},
  "by_repository": [{"repository": "ann/shop", "reviews": 6, "billed_usd": 0.96, "...": "the same sums"}],
  "top": [{"id": "…", "finished_at": "…", "status": "done", "repository": "ann/shop", "pull_number": 4, "trigger": "auto",
           "billing": "api", "billed_usd": 0.24, "chat_usd": 0.24, "summary_usd": 0.01, "given_up": 0, "decision_usd": 0.0, "reported_usd": null}],

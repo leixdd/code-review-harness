@@ -1278,22 +1278,31 @@ pub fn mark_ticked(review: &Review, sent: &Draft) -> Option<Vec<HeldFinding>> {
     review.held_back.iter().any(ticked).then(|| review.held_back.iter().map(|h| HeldFinding { posted_by_hand: h.posted_by_hand || ticked(h), ..h.clone() }).collect())
 }
 
-/// The summary's lines on the merge check made true for what a person
+/// The summary's line on the merge check made true for what a person
 /// ticked (a dismissed finding posted all the same counts) and for the
-/// withdrawals a person confirmed (they do not; decision 0043). Lines a
-/// person changed are left as written.
+/// withdrawals a person confirmed (they do not; decision 0043), in the order
+/// they were confirmed. The line is ours when it is, whole, one we drafted or
+/// a preview showed: then it is replaced where it stands, and said once. One a
+/// person changed is left as written, and none is ever added.
 pub fn with_check_line(review: &Review, sent: &mut Draft, ticked: Option<&[HeldFinding]>, id: Uuid, confirmed: &[(String, String)]) {
-    let Some(line) = review.rules.as_ref().and_then(|r| r.fail_check_at).filter(|_| ticked.is_some() || !confirmed.is_empty()) else { return };
-    let without = |r: &Review| merge_check::without(r, &id.to_string(), confirmed);
+    let Some(line) = review.rules.as_ref().and_then(|r| r.fail_check_at) else { return };
+    let said = |r: &Review, gone: &[(String, String)]| merge_check::summary(&merge_check::without(r, &id.to_string(), gone), line);
     let after = ticked.map_or_else(|| review.clone(), |t| Review { held_back: t.to_vec(), ..review.clone() });
-    let now = merge_check::summary(&without(&after), line);
-    // As drafted, or as the preview said it.
-    for before in [merge_check::summary(review, line), merge_check::summary(&without(review), line)] {
-        if sent.body.contains(&before) {
-            sent.body = sent.body.replacen(&before, &now, 1);
-            return;
-        }
-    }
+    let now = said(&after, confirmed);
+    // As drafted, and as a preview said it when fewer were confirmed.
+    let ours: Vec<String> = (0..=confirmed.len()).map(|n| said(review, &confirmed[..n])).chain([now.clone()]).collect();
+    let mut there = false;
+    let lines: Vec<&str> = sent
+        .body
+        .split('\n')
+        .filter_map(|l| {
+            if !ours.iter().any(|o| o == l.trim()) {
+                return Some(l);
+            }
+            (!std::mem::replace(&mut there, true)).then_some(now.as_str())
+        })
+        .collect();
+    sent.body = lines.join("\n");
 }
 
 /// The lines a review started now uses: the server's flag or environment
@@ -2222,6 +2231,48 @@ mod tests {
             d.body = "Mine.".into();
             with_check_line(&r, &mut d, ticked.as_deref(), Uuid::nil(), &[]);
             assert_eq!(d.body, "Mine.");
+        }
+        // Withdrawals a person confirmed (B-14): neither counted nor said
+        // twice, however often the text goes from the preview to the post.
+        {
+            let id = Uuid::from_u128(7);
+            let mut r = Review { rules: Some(ReviewRules { fail_check_at: Some(Severity::Minor), ..ReviewRules::default() }), held_back: vec![], ..review.clone() };
+            let gone: Vec<(String, String)> = ["f-1", "f-2"].map(|f| (id.to_string(), f.to_string())).into();
+            let says = |d: &Draft| d.body.lines().filter(|l| l.starts_with("Merge check")).map(str::to_owned).collect::<Vec<_>>();
+            let drafted = crate::pipeline::draft(&r);
+            let shown = |gone: &[(String, String)]| {
+                let mut d = drafted.clone();
+                with_check_line(&r, &mut d, None, id, gone);
+                d
+            };
+            assert_eq!(says(&shown(&[])), ["Merge check `reviewer` fails: 2 findings at or above minor."]);
+            assert_eq!(says(&shown(&gone[..1])), ["Merge check `reviewer` fails: 1 finding at or above minor."]);
+            assert!(says(&shown(&gone))[0].starts_with("Merge check `reviewer` passes: "));
+            // Previewed with none, one or both confirmed, edited around the
+            // line, in a browser's or Windows' line breaks, even pasted twice.
+            for seen in 0..=2 {
+                let text = shown(&gone[..seen]).body;
+                let line = says(&shown(&gone[..seen]))[0].clone();
+                for body in [text.clone(), format!("Hello.\n{text}\nBye."), text.replace('\n', "\r\n"), format!("{text}\n\n{line}")] {
+                    let mut d = apply_edit(drafted.clone(), Some(PostEdit { body: Some(body), ..PostEdit::default() })).unwrap();
+                    with_check_line(&r, &mut d, None, id, &gone);
+                    assert_eq!(says(&d), says(&shown(&gone)), "{seen}");
+                }
+            }
+            // Ticked by hand as well.
+            let mut d = shown(&gone[..1]);
+            with_check_line(&r, &mut d, Some(&[]), id, &gone[..1]);
+            assert_eq!(says(&d), ["Merge check `reviewer` fails: 1 finding at or above minor."]);
+            // A person's own line, or none, stays so.
+            for own in ["Merge check `reviewer` fails: see me.", "No word on it."] {
+                let mut d = Draft { body: own.into(), ..drafted.clone() };
+                with_check_line(&r, &mut d, None, id, &gone);
+                assert_eq!(d.body, own);
+            }
+            r.rules = None;
+            let mut d = crate::pipeline::draft(&r);
+            with_check_line(&r, &mut d, None, id, &gone);
+            assert!(says(&d).is_empty());
         }
         review.held_back = mark_ticked(&review, &sent).unwrap();
         assert_eq!(review.held_back.iter().map(|h| h.posted_by_hand).collect::<Vec<_>>(), [true, false]);

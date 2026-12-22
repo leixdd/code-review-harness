@@ -122,8 +122,15 @@ pub struct Sums {
     /// `decision_usd` too, never in the counts of reviews.
     pub replies: u32,
     pub replies_usd: f64,
-    /// Of them, those whose bill is not known, or only the least it was.
+    /// Of them, those whose bill is not known: in no sum, never as 0.
     pub replies_unknown: u32,
+    /// Of those with a known bill, the ones that gave up a call that may have
+    /// been billed: their part of the sums is the least it was.
+    pub replies_at_least: u32,
+    /// What the tool reported for replies answered on a login, and how many
+    /// had a figure: not a charge, and not in the reviews' `reported_usd`.
+    pub replies_reported_usd: f64,
+    pub replies_reported: u32,
 }
 
 /// One reply a model was asked about.
@@ -163,13 +170,18 @@ impl Sums {
     pub fn add_reply(&mut self, r: &Reply) {
         let c = &r.charges;
         self.replies += 1;
-        self.replies_unknown += u32::from(c.billed_usd().is_none() || c.given_up > 0);
-        self.reported_usd += c.reported_usd.unwrap_or(0.0);
+        if let Some(reported) = c.reported_usd {
+            self.replies_reported_usd += reported;
+            self.replies_reported += 1;
+        }
         if let (Some(chat), Some(decision)) = (c.chat_usd, c.decision_usd) {
+            self.replies_at_least += u32::from(c.given_up > 0);
             self.chat_usd += chat;
             self.decision_usd += decision;
             self.billed_usd += chat + decision;
             self.replies_usd += chat + decision;
+        } else {
+            self.replies_unknown += 1;
         }
     }
 }
@@ -758,11 +770,11 @@ mod tests {
     fn answers_to_replies_are_billed_and_counted_apart_from_the_reviews() {
         let at = t("2026-12-20T10:00:00Z");
         let reply = |charges: Charges| Reply { at, repository: Some("o/a".into()), charges };
-        let replies = [reply(api(0.02, 0.01)), reply(login(Some(0.005), Some(0.4))), reply(unknown())];
+        let replies = [reply(api(0.02, 0.01)), reply(login(Some(0.005), Some(0.4))), reply(unknown()), reply(Charges { given_up: 1, ..api(0.01, 0.0) })];
         let m = month_costs(&[rec(1, "2026-12-20T09:00:00Z", Some("o/a"), api(0.1, 0.0))], &replies, Month { year: 2026, month: 12 }, true, false);
         let s = &m.totals;
-        assert_eq!((s.reviews, s.known, s.unknown, s.replies, s.replies_unknown), (1, 1, 0, 3, 1));
-        assert!((s.replies_usd - 0.035).abs() < 1e-9 && (s.billed_usd - 0.135).abs() < 1e-9 && (s.reported_usd - 0.4).abs() < 1e-9);
+        assert_eq!((s.reviews, s.known, s.unknown, s.replies, s.replies_unknown, s.replies_at_least, s.replies_reported, s.reported), (1, 1, 0, 4, 1, 1, 1, 0));
+        assert!((s.replies_usd - 0.045).abs() < 1e-9 && (s.billed_usd - 0.145).abs() < 1e-9 && (s.replies_reported_usd - 0.4).abs() < 1e-9 && s.reported_usd == 0.0);
         // Another month's are in no sum of this one.
         assert_eq!(month_costs(&[], &replies, Month { year: 2026, month: 11 }, true, false).totals.replies, 0);
     }

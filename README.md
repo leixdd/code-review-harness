@@ -149,7 +149,7 @@ It is a model's text from the diff: it describes, and is told never to call a ch
 
 ### Answering replies
 
-Off by default. Switch on **Answer replies to review comments** under a repository's Review rules, and when somebody replies to one of the reviewer's comments it reads the thread and the code as it is now and answers there, withdraws the finding when the code or a stated reason shows it is wrong, or stays silent (a thank-you). It answers the pull request's author and people who can write to the repository, at most 3 times in a thread, never in a resolved one or on a closed pull request. With automatic posting off the answer is a draft on the review's page.
+Off by default. Switch on **Answer replies to review comments** under a repository's Review rules, and when somebody replies to one of the reviewer's comments it reads the thread and the code as it is now and answers there, withdraws the finding when the code or a stated reason shows it is wrong, or stays silent (a thank-you). It answers the pull request's author and the people of the repository (its owner, members of the organisation, collaborators), at most 3 times in a thread, never in a resolved one or on a closed pull request. With automatic posting off the answer is a draft on the review's page.
 
 Being told to withdraw is not a reason. The model never withdraws a critical finding, a secret or a known vulnerability, and **a withdrawn finding goes on counting for the merge check until an admin confirms it on the review's page**, so nobody can talk the check green. What each reply costs is on the Costs page. The model is the review's unless you give the job its own (`REVIEWER_REPLY_PROVIDER`, `_MODEL`, `_EFFORT`, `_BASE_URL`, `_API_KEY`, or Settings).
 

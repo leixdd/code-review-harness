@@ -7,7 +7,7 @@ What the reviews cost, and one monthly budget that warns, so automatic review ca
 
 ## What is counted
 
-- **Answers to replies** (decision 0043): each reply a model was asked about, by when, in the billed sums, with their own count and part (`replies`, `replies_usd`, `replies_unknown`); not among the reviews. The budget counts them.
+- **Answers to replies** (decision 0043): each reply a model was asked about, by when, in the billed sums, with their own count and part (`replies`, `replies_usd`; `replies_unknown` with no known bill, `replies_at_least` with only the least it was, `replies_reported_usd` of `replies_reported` on a login); in none of the reviews' counts. The budget counts them.
 - **At least:** a summary of the change given up before it answered may have been billed, for an amount nobody told us: the review stays in the sums and `at_least` counts it.
 - **Billed** is what was charged per call: the chat model's calls on the API, and the decision model's calls (on a login too, where they are the only charge). The figures are `pipeline::record::Charges` on each review's record, worked out from the review's stored usage.
 - **On a login** (Claude Code, OpenCode): the chat calls are not charged. These reviews are counted apart, and the tool's own dollar figure is shown apart as "reported by the tool, not a charge". It is never added into a billed sum.

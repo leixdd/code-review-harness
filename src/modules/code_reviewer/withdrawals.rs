@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -23,6 +23,22 @@ use uuid::Uuid;
 /// reported it.
 pub async fn of(pool: &PgPool, review: Uuid, finding: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM withdrawals WHERE review_id = $1 AND finding_id = $2 AND found_again_in IS NULL)").bind(review).bind(finding).fetch_one(pool).await
+}
+
+/// Whether a review that finished since the model was asked for this reply
+/// found the finding again on changed lines: what it saw is then old, and a
+/// withdrawal made of it would outlive the finding coming back.
+pub async fn came_back(db: impl PgExecutor<'_>, review: Uuid, finding: &str, reply: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM replies r JOIN reviews v ON v.repository_id = r.repository_id AND v.pr_number = r.pr_number
+         WHERE r.id = $3 AND v.status = 'done' AND v.finished_at > COALESCE(r.asked_at, r.noticed_at)
+           AND v.result->'follow_up'->'already_reported' @> jsonb_build_array(jsonb_build_object('review_id', $1::text, 'earlier_id', $2::text, 'lines_changed', true)))",
+    )
+    .bind(review.to_string())
+    .bind(finding)
+    .bind(reply)
+    .fetch_one(db)
+    .await
 }
 
 /// False when it was withdrawn before.
@@ -52,7 +68,7 @@ async fn rows(pool: &PgPool, firsts: &[First]) -> sqlx::Result<Vec<Row>> {
     }
     sqlx::query_as(
         "SELECT w.review_id, w.finding_id, w.withdrawn_at, w.confirmed_at, w.confirmed_by, r.reason, r.evidence, r.author, r.answer_url, r.handled_by
-         FROM withdrawals w JOIN replies r ON r.id = w.reply_id WHERE w.found_again_in IS NULL AND (w.review_id, w.finding_id) IN (SELECT * FROM unnest($1::uuid[], $2::text[]))",
+         FROM withdrawals w JOIN replies r ON r.id = w.reply_id WHERE w.found_again_in IS NULL AND (w.review_id, w.finding_id) IN (SELECT * FROM unnest($1::uuid[], $2::text[])) ORDER BY w.confirmed_at, w.withdrawn_at",
     )
     .bind(reviews)
     .bind(findings)
@@ -62,7 +78,7 @@ async fn rows(pool: &PgPool, firsts: &[First]) -> sqlx::Result<Vec<Row>> {
 
 /// Which of the findings a review knows of are withdrawn and confirmed by a
 /// person, which the merge check no longer counts: by the review and id each
-/// was first reported under.
+/// was first reported under, the first confirmed first.
 pub async fn confirmed(pool: &PgPool, id: Uuid, review: &Review) -> sqlx::Result<Vec<(String, String)>> {
     let found = rows(pool, &first_reported(review, &id.to_string())).await?;
     Ok(found.into_iter().filter(|w| w.confirmed_at.is_some()).map(|w| (w.review_id.to_string(), w.finding_id)).collect())
@@ -94,7 +110,9 @@ pub async fn shown(pool: &PgPool, row: &db::ReviewRow) -> sqlx::Result<Vec<Value
 
 /// `POST /api/reviews/{id}/findings/{finding}/withdrawal/confirm`: a person
 /// agrees that the finding does not hold: the merge check of its pull
-/// request no longer counts it.
+/// request no longer counts it. An admin's: `ROUTES` declares the role, and
+/// the shell's guard (`server/guard.rs`, decision 0036) refuses everybody
+/// else before this runs, as for every route.
 pub async fn confirm(State(state): State<Arc<ReviewerState>>, actor: Actor, note: Note, Path((id, finding)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
     let row = api::find(&state, &id).await?;
     let own = row.id.to_string();

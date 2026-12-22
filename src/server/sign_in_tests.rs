@@ -437,6 +437,38 @@ async fn each_role_by_cookie_and_by_token_does_what_it_may() {
     assert_eq!(budget, [("session", Some("ada"), "monthly budget", detail), ("token", Some("ada"), "monthly budget", detail)]);
 }
 
+/// Confirming a withdrawal takes a finding out of the merge check (B-14):
+/// the guard keeps it an admin's, over HTTP, by session and by token.
+#[tokio::test]
+async fn only_an_admin_confirms_a_withdrawal() {
+    let Some(s) = Server::with_everyone("si_withdrawal").await else { return };
+    let (review, reply) = (uuid::Uuid::from_u128(1401), uuid::Uuid::from_u128(1402));
+    sqlx::query("DELETE FROM reviews WHERE id = $1").bind(review).execute(&s.pool).await.unwrap();
+    let request = json!({"repo": null, "base": null, "head": null, "diff_file": null, "guidelines": null, "checks": true, "pull_repo": "o/r", "pull_number": 1});
+    let result = json!({"status": "complete", "scope": "s", "files_reviewed": ["a.rs"], "skipped": [], "dropped": 0, "checked": true, "guidelines": {"source": "default", "stacks": [], "defaults": [], "notice": null},
+        "findings": [{"id": "f-1", "file": "a.rs", "line": 2, "severity": "major", "title": "T", "comment": "c", "suggestion": null, "source": "review-changes"}]});
+    sqlx::query("INSERT INTO reviews (id, status, request, result, pr_number, finished_at) VALUES ($1, 'done', $2, $3, 1, now())").bind(review).bind(request).bind(result).execute(&s.pool).await.unwrap();
+    sqlx::query("INSERT INTO replies (id, comment_id, review_id, finding_id, pr_number, root_id, author, association, body, url, written_at, status) VALUES ($1, 1402, $2, 'f-1', 1, 1, 'ann', 'OWNER', 'b', '', now(), 'answered')").bind(reply).bind(review).execute(&s.pool).await.unwrap();
+    sqlx::query("INSERT INTO withdrawals (review_id, finding_id, reply_id) VALUES ($1, 'f-1', $2)").bind(review).bind(reply).execute(&s.pool).await.unwrap();
+    let path = format!("/api/reviews/{review}/findings/f-1/withdrawal/confirm");
+    let confirmed_by = || async { sqlx::query_scalar::<_, Option<String>>("SELECT confirmed_by FROM withdrawals WHERE review_id = $1").bind(review).fetch_one(&s.pool).await.unwrap() };
+    assert_eq!(s.call("POST", &path, &[], Some(json!({}))).await.status, 401);
+    for name in ["vic", "rex"] {
+        let (cookie, token) = (s.sign_in(name).await, s.token(name).await);
+        for by in [("cookie", cookie.as_str()), ("authorization", token.as_str())] {
+            let a = s.call("POST", &path, &[by], Some(json!({}))).await;
+            assert!(a.status == 403 && a.body["error"].as_str().unwrap().starts_with("This needs an admin"), "{name} {}", a.body);
+        }
+    }
+    assert_eq!(confirmed_by().await, None);
+    let token = s.token("ada").await;
+    let a = s.call("POST", &path, &[("authorization", &token)], Some(json!({}))).await;
+    assert_eq!((a.status, a.body["withdrawn"][0]["confirmed_by"].as_str()), (200, Some("ada")), "{}", a.body);
+    assert_eq!(confirmed_by().await.as_deref(), Some("ada"));
+    let log: Vec<_> = s.audit().await.into_iter().filter(|e| e.2 == "withdrawal.confirmed").map(|e| (e.1.unwrap(), e.3)).collect();
+    assert_eq!(log, [("ada".to_string(), format!("review {review}"))]);
+}
+
 /// The summary of a change (B-16): switching it on for a repository and
 /// choosing its model are an admin's, and the log names both.
 #[tokio::test]

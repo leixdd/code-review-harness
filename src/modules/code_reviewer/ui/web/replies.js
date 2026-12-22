@@ -9,7 +9,8 @@
 //   r.stop();                                       // when it is left
 //
 // A finding keeps its one node, and a draft its one form while something in
-// it is not saved, so nothing being typed is lost.
+// it is not saved, so nothing being typed is lost; what was typed into a draft
+// that somebody else sent or dropped meanwhile stays, to copy.
 
 import { get, post, put } from "../../shell/api.js";
 import { clear, h } from "../../shell/dom.js";
@@ -35,7 +36,7 @@ const GOING = ["waiting", "working", "posting"];
 
 export function repliesFor(reviewId, changed) {
   const boxes = new Map(); // finding id -> its node
-  const forms = new Map(); // reply id -> {node, dirty()}
+  const forms = new Map(); // reply id -> {node, finding, answer, typed(), dirty()}
   const others = h("div", {});
   let data = null;
   let asked = 0;
@@ -57,7 +58,10 @@ export function repliesFor(reviewId, changed) {
 
   function draft(r) {
     const kept = forms.get(r.id);
-    if (kept && (kept.dirty() || kept.answer === r.answer)) return kept.node;
+    if (kept && kept.left) return kept.node;
+    // Saved or sent from here meanwhile: shown anew, as it is now.
+    const stored = kept && kept.typed() !== null && !kept.busy() && kept.typed().trim() === r.answer;
+    if (kept && !stored && (kept.dirty() || kept.answer === r.answer)) return kept.node;
     const id = "reply-" + r.id;
     const text = h("textarea", { id, rows: "5", maxlength: "10000", "aria-describedby": id + "-help" });
     text.value = r.answer || "";
@@ -71,19 +75,28 @@ export function repliesFor(reviewId, changed) {
       return b;
     };
     let busy = false;
+    // Nothing is typed while it is sent; the answer is the reply as it is
+    // now, so what is shown is right also when it cannot be read again.
     const act = async (fn, words) => {
       if (busy) return;
       busy = true;
+      text.readOnly = true;
       error.textContent = "";
       said.textContent = words;
       try {
-        await fn();
+        const now = await fn();
         forms.delete(r.id);
-        await load();
+        seen.delete(r.finding_id);
+        if (data) data.replies = data.replies.map((x) => (x.id === now.id ? now : x));
+        paint();
+        load();
       } catch (err) {
         error.textContent = err.message;
+        // Refused, it may be with GitHub all the same, or no draft any more.
+        load();
       }
       said.textContent = "";
+      text.readOnly = false;
       busy = false;
     };
     const body = () => ({ text: text.value, ...(keep && !keep.checked ? { withdraw: false } : {}) });
@@ -98,7 +111,34 @@ export function repliesFor(reviewId, changed) {
           button("secondary", "Save draft", () => act(() => put(`/replies/${r.id}`, body()), "Saving…")),
           button("secondary", "Drop draft", () => act(() => post(`/replies/${r.id}/drop`, {}), "Dropping…")), said)),
       error);
-    forms.set(r.id, { node, answer: r.answer, dirty: () => busy || text.value !== (r.answer || "") || Boolean(keep && !keep.checked) || document.activeElement === text });
+    const typed = () => (text.value !== (r.answer || "") ? text.value : null);
+    forms.set(r.id, { node, finding: r.finding_id, answer: r.answer, busy: () => busy, typed, dirty: () => busy || typed() !== null || Boolean(keep && !keep.checked) || document.activeElement === text });
+    return node;
+  }
+
+  // The words typed into a form whose reply is no draft any more.
+  function left(r) {
+    const form = forms.get(r.id);
+    if (!form) return null;
+    if (form.left) return form.node;
+    const words = form.typed();
+    if (words === null || words.trim() === r.answer) {
+      forms.delete(r.id);
+      return null;
+    }
+    // On its way from here: it may come back as a draft.
+    if (form.busy()) return null;
+    const id = "reply-left-" + r.id;
+    const text = h("textarea", { id, rows: "5" });
+    text.value = words;
+    const gone = h("button", { type: "button", class: "secondary" }, "Discard my text");
+    const node = h("div", { class: "reply-draft" }, h("p", { class: "notice small" }, "This draft was sent, or dropped, meanwhile. What you had written was not posted; it is kept here to copy."),
+      h("label", { for: id }, "Your text, not posted"), text, h("div", { class: "actions" }, gone));
+    gone.addEventListener("click", () => {
+      forms.delete(r.id);
+      node.remove();
+    });
+    forms.set(r.id, { node, left: true, answer: null, typed: () => text.value, dirty: () => true });
     return node;
   }
 
@@ -115,6 +155,7 @@ export function repliesFor(reviewId, changed) {
     }
     if (r.status !== "draft" && r.why) out.push(h("p", { class: r.status === "failed" ? "error small" : "muted small" }, r.why));
     if (r.status === "dropped" && r.handled_by) out.push(h("p", { class: "muted small" }, `Dropped by ${r.handled_by}.`));
+    if (r.status !== "draft") out.push(left(r));
     if (r.status === "waiting" && data.held) out.push(h("p", { class: "muted small" }, data.held));
     return h("li", { class: "reply" }, out);
   }
@@ -191,6 +232,8 @@ export function repliesFor(reviewId, changed) {
     earlier: () => others,
     // Somebody is writing an answer.
     editing: () => [...forms.values()].some((f) => f.node.isConnected && f.dirty()),
+    // Somebody's words that leaving the page would lose.
+    unsaved: () => [...forms.values()].some((f) => f.typed() !== null),
     stop() {
       stopped = true;
       poll.stop();
