@@ -2,8 +2,10 @@
 //!
 //! Its one job: turn a `Review` into the words of one pull request review
 //! (`draft`: a summary, and one comment on the line of each finding the
-//! check did not reject, at most 30) and send it (`send`: one review that
-//! only comments; never approves or requests changes). Nothing the model
+//! check did not reject and no rule holds back, at most 30) and send it (`send`: one review that
+//! only comments; never approves or requests changes). `hold_back` says
+//! which findings the repository's rules keep out of it, and why; the
+//! summary says how many (`held_back_line`). Nothing the model
 //! or the repository wrote can mention a person or inject HTML: mentions
 //! are broken and `<` escaped. When the host refuses the line comments
 //! (a line it does not show), it is sent again with every comment in the
@@ -15,7 +17,7 @@
 mod draft;
 mod send;
 
-pub use draft::{draft, neutralise, Draft, DraftComment, MAX_INLINE};
+pub use draft::{draft, held_back_line, hold_back, neutralise, Draft, DraftComment, HeldComment, MAX_INLINE};
 pub use send::{send, Posted};
 
 use crate::shared::types::Material;

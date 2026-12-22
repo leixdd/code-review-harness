@@ -4,13 +4,15 @@
 // a repository's and a model's words are put in as text. Both pages follow
 // the server's events ("repository.changed", "pulls.changed", and the
 // status of the reviews a pull request table shows), refetching once per
-// burst; the forms and an open post preview are never redrawn by an event.
+// burst; the forms, the review rules being typed and an open post preview
+// are never redrawn by an event.
 
 import { get, post, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
 import { field, statusBadge, toggle, when } from "./parts.js";
 import { postPanel } from "./post-preview.js";
 import { reviewHistory } from "./follow-up.js";
+import { rulesCard, rulesText } from "./review-rules.js";
 import { REVIEW_STATUS, debounced, fallback, listen } from "./live.js";
 
 const AUTO_REVIEW = "Review new pull requests automatically";
@@ -154,6 +156,15 @@ export function drawRepository(main, id) {
   let shown = new Set();
   const poll = fallback(() => loadPulls(), 5000, () => busy && !panelOpen);
 
+  // The review rules, drawn once; what is typed there is never replaced.
+  const rulesArea = h("div", { class: "rules-area" });
+  let rules = null;
+  let rulesSaved = 0;
+  // What the table's "Not reviewed automatically" notes were worked out
+  // from: when it changes, the table is asked for again.
+  const settingsOf = (r) => JSON.stringify([r.auto_review, r.auto_since, r.review_new_commits, rulesText(r.rules)]);
+  let pullsFor = null;
+
   const info = h("div", {});
   // The switches are drawn once (so focus stays put); the line under them
   // follows each answer.
@@ -223,10 +234,14 @@ export function drawRepository(main, id) {
 
   async function loadPulls() {
     poll.stop();
+    const before = rulesSaved;
     try {
       const { pulls, repository } = await get(`/repositories/${id}/pulls`);
       if (stopped) return;
       repo = repository;
+      pullsFor = settingsOf(repo);
+      // Asked for before the rules were saved here: it may have the old ones.
+      if (rules && before === rulesSaved) rules.show(repo.rules);
       const table = h("table", { class: "pulls" },
         h("thead", {}, h("tr", {}, ["Pull request", "Author", "Branch", "Updated", "Review", ""].map((t) => h("th", { scope: "col" }, t)))),
         h("tbody", {}, pulls.map((p) => {
@@ -240,11 +255,13 @@ export function drawRepository(main, id) {
           const busy = p.review && (p.review.status === "queued" || p.review.status === "running");
           if (busy) button.disabled = true;
           return h("tr", {},
-            h("td", { "data-label": "Pull request" }, h("a", { href: p.html_url, target: "_blank", rel: "noopener" }, `#${p.number}`), " ", p.title),
+            h("td", { "data-label": "Pull request" }, h("a", { href: p.html_url, target: "_blank", rel: "noopener" }, `#${p.number}`), " ", p.title,
+              p.draft ? [" ", h("span", { class: "badge muted" }, "draft")] : null),
             h("td", { "data-label": "Author" }, p.author),
             h("td", { "data-label": "Branch" }, h("code", {}, p.head_ref), " → ", h("code", {}, p.base_ref)),
             h("td", { "data-label": "Updated" }, when(p.updated_at)),
             h("td", { "data-label": "Review" }, reviewCell(p.review, (opener) => openPost(p.review.id, opener), panelFor),
+              (p.auto_skipped || []).length ? h("span", { class: "muted small block auto-skipped" }, `Not reviewed automatically: ${p.auto_skipped.map((s) => s.why).join(", ")}.`) : null,
               (p.reviews || []).length > 1 ? reviewHistory(p.reviews) : null),
             h("td", { "data-label": "" }, button));
         })));
@@ -252,7 +269,7 @@ export function drawRepository(main, id) {
         h("p", { class: "muted" }, repo.auto_post
           ? "The review is posted to the pull request when it finishes."
           : "When a review finishes, preview it and post it with the Post button."),
-        pulls.length ? table : h("p", { class: "muted" }, "No open pull requests (drafts are not listed)."));
+        pulls.length ? table : h("p", { class: "muted" }, "No open pull requests."));
       drawInfo();
       shown = new Set(pulls.filter((p) => p.review).map((p) => p.review.id));
       busy = pulls.some((p) => p.review && (p.review.status === "queued" || p.review.status === "running"));
@@ -274,7 +291,9 @@ export function drawRepository(main, id) {
         const input = document.getElementById(inputId);
         if (input && !input.disabled) input.checked = on;
       }
+      if (rules) rules.show(repo.rules);
       drawInfo();
+      if (pullsFor !== null && pullsFor !== settingsOf(repo)) refreshPulls();
     } catch (err) {
       if (!stopped) clear(note).append(h("p", { class: "error" }, err.message));
     }
@@ -286,6 +305,13 @@ export function drawRepository(main, id) {
       repo = await get("/repositories/" + id);
       clear(title).append(repo.full_name);
       drawConfig();
+      rules = rulesCard(id, repo.rules, (next) => {
+        repo = next;
+        rulesSaved += 1;
+        drawInfo();
+        refreshPulls();
+      });
+      clear(rulesArea).append(rules.el);
     } catch (err) {
       clear(config).append(h("p", { class: "error" }, err.message));
       return;
@@ -298,6 +324,7 @@ export function drawRepository(main, id) {
     title,
     notice,
     config,
+    rulesArea,
     h("section", {}, h("h2", {}, "Open pull requests"), note, pullsArea),
     panelArea);
   githubNotice(notice);
@@ -312,11 +339,22 @@ export function drawRepository(main, id) {
     }],
     ["live.state", poll.state],
   ]);
-  return () => {
+  // Unsaved rules: asked before leaving, by the shell (stay) or the browser.
+  const onUnload = (event) => {
+    if (rules && rules.dirty()) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  };
+  window.addEventListener("beforeunload", onUnload);
+  const leave = () => {
     stopped = true;
     poll.stop();
     refreshPulls.cancel();
     refreshRepo.cancel();
     unlisten();
+    window.removeEventListener("beforeunload", onUnload);
   };
+  leave.stay = () => Boolean(rules && rules.dirty()) && !window.confirm("Leave without saving? Your changes to the review rules are lost.");
+  return leave;
 }

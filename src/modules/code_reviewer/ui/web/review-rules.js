@@ -1,0 +1,145 @@
+// A repository's review rules (decision 0034): the card on its page. A
+// form saved whole with its button, drawn once: a change made elsewhere
+// fills the fields only while nothing here is unsaved, and never takes
+// what is being typed. The checks and their sentences are the server's.
+
+import { put } from "../../shell/api.js";
+import { h } from "../../shell/dom.js";
+import { field } from "./parts.js";
+
+const SEVERITIES = ["critical", "major", "minor", "trivial", "info"];
+const minimum = (r) => (r.min_severity === "info" ? null : r.min_severity);
+const kept = (r) => ({ base_branches: r.base_branches, skip_drafts: r.skip_drafts, skip_bots: r.skip_bots, ignore_paths: r.ignore_paths, min_severity: minimum(r) });
+// The rules as text to compare: the API's routes do not all give the keys
+// in the same order.
+export const rulesText = (r) => JSON.stringify(kept(r));
+const lines = (text) => text.split("\n").map((l) => l.trim()).filter(Boolean);
+
+// The card for repository `id`. `saved(repository)` is called with the
+// server's answer. `show(rules)` follows the server; `dirty()` says
+// whether something is unsaved.
+export function rulesCard(id, first, saved) {
+  let server = first;
+  let saving = false;
+  const area = (name, rows) => h("textarea", { id: name, rows, spellcheck: "false", autocapitalize: "off", "aria-describedby": name + "-help" });
+  const branches = area("rules-branches", "3");
+  const paths = area("rules-paths", "4");
+  const drafts = h("input", { id: "rules-drafts", type: "checkbox" });
+  const bots = h("input", { id: "rules-bots", type: "checkbox", "aria-describedby": "rules-bots-help" });
+  const severity = h("select", { id: "rules-severity", "aria-describedby": "rules-severity-help" },
+    h("option", { value: "" }, "Post every finding"),
+    // "Info" is the least: the same as every finding.
+    SEVERITIES.slice(0, 4).map((s) => h("option", { value: s }, s === "critical" ? "critical only" : `${s} and above`)));
+  // Never disabled: that would take the keyboard focus away.
+  const save = h("button", { type: "submit", class: "primary" }, "Save rules");
+  const undo = h("button", { type: "button", class: "secondary", hidden: true }, "Undo changes");
+  const status = h("p", { class: "muted small rules-status", role: "status" });
+  const error = h("p", { class: "error", role: "alert" });
+  const elsewhere = h("p", { class: "notice small", hidden: true }, "These rules were changed elsewhere meanwhile. Saving replaces them; undo your changes to see them.");
+
+  const here = () => ({
+    base_branches: lines(branches.value),
+    skip_drafts: drafts.checked,
+    skip_bots: bots.checked,
+    ignore_paths: lines(paths.value),
+    min_severity: severity.value || null,
+  });
+  const same = (a, b) => rulesText(a) === rulesText(b);
+  const dirty = () => !same(here(), server);
+
+  function fill() {
+    branches.value = server.base_branches.join("\n");
+    paths.value = server.ignore_paths.join("\n");
+    drafts.checked = server.skip_drafts;
+    bots.checked = server.skip_bots;
+    severity.value = minimum(server) || "";
+    elsewhere.hidden = true;
+    changed();
+  }
+  function changed() {
+    const unsaved = dirty();
+    undo.hidden = !unsaved || saving;
+    if (unsaved) status.textContent = saving ? "Saving…" : "Not saved.";
+    else if (status.textContent !== "Saved.") status.textContent = "";
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    if (saving) return;
+    if (!dirty()) {
+      error.textContent = "";
+      status.textContent = "Nothing to save.";
+      return;
+    }
+    saving = true;
+    error.textContent = "";
+    changed();
+    const sent = here();
+    try {
+      const repository = await put("/repositories/" + id, { rules: sent });
+      const untouched = same(here(), sent);
+      server = repository.rules;
+      saving = false;
+      // Typed on while it was saving: that stays, unsaved.
+      if (untouched) {
+        status.textContent = "Saved.";
+        fill();
+      } else {
+        changed();
+      }
+      saved(repository);
+    } catch (err) {
+      saving = false;
+      error.textContent = err.message;
+      changed();
+    }
+  }
+  undo.addEventListener("click", () => {
+    error.textContent = "";
+    fill();
+    branches.focus();
+  });
+
+  const check = (input, label, help) => h("div", { class: "toggle" },
+    h("label", { class: "switch", for: input.id }, input, h("span", {}, label)),
+    help ? h("p", { class: "help", id: input.id + "-help" }, help) : null);
+  const text = (control, label, help) => h("div", { class: "field" }, h("label", { for: control.id }, label), control, h("p", { class: "help", id: control.id + "-help" }, help));
+
+  const form = h("form", { class: "card rules-card", onsubmit: submit, "aria-label": "Review rules" },
+    h("h2", {}, "Review rules"),
+    h("fieldset", { class: "plain" },
+      h("legend", { class: "rules-legend" }, "Automatic reviews"),
+      h("p", { class: "help" }, "Which pull requests the server reviews by itself, first reviews and follow-ups. A review you start is never held to these."),
+      text(branches, "Base branches to review", "One per line; empty means all. The whole name of the branch the pull request merges into: main, release/*."),
+      check(drafts, "Skip drafts", null),
+      check(bots, "Skip pull requests opened by bots", "GitHub's own mark for a bot account, such as Dependabot's.")),
+    h("fieldset", { class: "plain" },
+      h("legend", { class: "rules-legend" }, "Every review"),
+      text(paths, "Paths to ignore", "One per line: dist/** for a folder, *.snap for a file name anywhere. Ignored files are listed as not reviewed; secrets and known vulnerabilities in them are still reported."),
+      h("div", { class: "rules-severity" }, field("rules-severity", "Findings to post", severity)),
+      h("p", { class: "help", id: "rules-severity-help" }, "Findings below this stay in the review and are held back from the pull request. Secrets and known vulnerabilities are always posted.")),
+    elsewhere,
+    error,
+    h("div", { class: "actions" }, save, undo, status));
+  form.addEventListener("input", changed);
+  form.addEventListener("change", changed);
+  fill();
+
+  return {
+    el: form,
+    dirty,
+    show(rules) {
+      if (same(rules, server)) return;
+      const unsaved = dirty();
+      server = rules;
+      // The fields may already say what was changed elsewhere.
+      if (unsaved && dirty()) {
+        elsewhere.hidden = false;
+        changed();
+      } else {
+        status.textContent = "";
+        fill();
+      }
+    },
+  };
+}

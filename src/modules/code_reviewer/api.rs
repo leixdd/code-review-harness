@@ -262,10 +262,11 @@ pub async fn repository(State(state): AppState, Path(id): Path<String>) -> Resul
     Ok(Json(RepositoryJson::from(row).paused(state.auto_paused_now().await)))
 }
 
-/// `PUT /api/repositories/{id}`: `{auto_review?, auto_post?}`; only the
-/// keys given change. Switching automatic review on starts it from now.
+/// `PUT /api/repositories/{id}`: `{auto_review?, auto_post?,
+/// review_new_commits?, rules?}`; only the keys given change, each of
+/// `rules` too, and all are checked before any is written. Switching automatic review on starts it from now.
 pub async fn update_repository(State(state): AppState, Path(id): Path<String>, ApiJson(settings): ApiJson<RepositorySettings>) -> Result<Json<RepositoryJson>, ApiError> {
-    model::check_settings(&settings).map_err(ApiError::bad_request)?;
+    let rules = model::check_settings(&settings).map_err(ApiError::bad_request)?;
     let row = find_repository(&state, &id).await?;
     if let Some(on) = settings.auto_review {
         db::set_auto_review(&state.pool, row.id, on).await?;
@@ -275,6 +276,9 @@ pub async fn update_repository(State(state): AppState, Path(id): Path<String>, A
     }
     if let Some(on) = settings.review_new_commits {
         db::set_review_new_commits(&state.pool, row.id, on).await?;
+    }
+    if let Some(rules) = &rules {
+        db::set_rules(&state.pool, row.id, rules).await?;
     }
     state.events.publish("repository.changed", notify::repository(row.id));
     let row = find_repository(&state, &id).await?;
@@ -294,8 +298,9 @@ pub async fn remove_repository(State(state): AppState, Path(id): Path<String>) -
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/repositories/{id}/pulls`: its open, non-draft pull requests
-/// from GitHub now, each with its newest review here.
+/// `GET /api/repositories/{id}/pulls`: its open pull requests from
+/// GitHub now, drafts included, each with its newest review here and, when
+/// a rule keeps automatic review from it, why (`auto_skipped`).
 pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
     let row = find_repository(&state, &id).await?;
     let name = row.full_name.clone();
@@ -303,6 +308,9 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
     let latest = db::latest_per_pull(&state.pool, row.id).await?;
     let numbers: Vec<i32> = pulls.iter().map(|p| p.number.min(i32::MAX as u64) as i32).collect();
     let all = db::reviews_of_pulls(&state.pool, row.id, &numbers).await?;
+    let history = if row.auto_review && row.review_new_commits { db::pull_history(&state.pool, row.id).await? } else { Vec::new() };
+    let reviewed: Vec<i32> = latest.iter().filter_map(|r| r.pr_number).collect();
+    let skipped = model::skipped_now(&row, &pulls, &reviewed, &history);
     let list: Vec<serde_json::Value> = pulls
         .into_iter()
         .map(|p| {
@@ -326,6 +334,7 @@ pub async fn pulls(State(state): AppState, Path(id): Path<String>) -> Result<Jso
             let mut v = serde_json::to_value(&p).unwrap_or_default();
             v["review"] = review.unwrap_or(serde_json::Value::Null);
             v["reviews"] = serde_json::Value::Array(reviews);
+            v["auto_skipped"] = skipped.get(&p.number).into_iter().flatten().map(|s| json!({ "rule": s, "why": s.why() })).collect();
             v
         })
         .collect();
@@ -446,6 +455,7 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         let row = find(&state, &work_id).await?;
         let (review, pull) = model::postable(&row).map_err(ApiError::bad_request)?;
         let draft = model::apply_edit(pipeline::draft(&review), edit).map_err(ApiError::bad_request)?;
+        let ticked = model::mark_ticked(&review, &draft);
         let config = state.config.clone();
         let sent = tokio::task::spawn_blocking(move || pipeline::post(&draft, &pull, &config)).await;
         let attempt = match sent {
@@ -461,7 +471,7 @@ pub async fn post(State(state): AppState, Path(id): Path<String>, body: Result<B
         // Written while the guard is still held: the review is free to be
         // posted again only once this is stored.
         let changed = match &attempt {
-            Ok(url) => db::set_posted(&state.pool, row.id, url).await,
+            Ok(url) => db::set_posted(&state.pool, row.id, url, ticked.as_deref()).await,
             Err(sentence) => db::set_post_error(&state.pool, row.id, sentence).await,
         }?;
         match post_event(row.id, attempt.as_deref().map_err(|_| ()), changed) {

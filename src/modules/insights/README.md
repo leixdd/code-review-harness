@@ -30,7 +30,7 @@ Every route with its shapes: [docs/api.md](../../../docs/api.md#insights).
 - `addressed`: a later follow-up found its lines changed and did not find it again. Always worded "its lines were changed afterwards", never "fixed".
 - `still_there`: later follow-ups found it again or its lines unchanged, and the pull request was open when last read.
 - `left_as_is`: merged or closed at the head the last review covered, the finding still there.
-- `unknown`: no later review, a whole review after a force-push that did not find it, a fresh whole review after it, a rejected finding a later follow-up did not follow, closed after commits no review covered, or the state not read.
+- `unknown`: no later review, a whole review after a force-push that did not find it, a fresh whole review after it, a rejected finding a later follow-up did not follow, a finding the repository's rules held back from posting (its author was not shown it, decision 0034), closed after commits no review covered, or the state not read.
 
 Worked out each time it is asked (decided by the implementer): a later follow-up changes an earlier answer with nothing stored to correct. Every endpoint works it out from the pull request's whole history (one read for all the pull requests in view), so a finding reads the same in a list as on its own. A finding a follow-up found again has the first one's outcome (`first`) and is counted once.
 

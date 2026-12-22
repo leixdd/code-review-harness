@@ -14,7 +14,8 @@
 //! - `left_as_is`: the pull request was merged or closed, and the last
 //!   review here covered the head it was closed at and still had it (found
 //!   again, its lines left as they were, or reported by that review itself).
-//! - `unknown`: anything else. Never a guess.
+//! - `unknown`: anything else, a finding held back from posting included
+//!   (decision 0034). Never a guess.
 
 use crate::pipeline::record::{EarlierRef, ReviewRecord};
 use crate::shared::types::PullStatus;
@@ -196,7 +197,13 @@ pub fn outcomes(records: &[ReviewRecord], states: &HashMap<PullKey, PullState>) 
                     },
                     None => (i, EarlierRef { review_id: r.id.to_string(), finding_id: f.id.clone() }, f.verdict.as_deref() != Some("rejected")),
                 };
-                let (outcome, why, told_by) = follow(&list, start, &first, tracked, state);
+                // Held back from posting: its author was never shown it, so what
+                // became of its lines is no answer to it (decision 0034).
+                let (outcome, why, told_by) = if f.held_back {
+                    unknown("The repository's review rules held it back from posting, so its author was not shown it and later reviews did not follow it.", None)
+                } else {
+                    follow(&list, start, &first, tracked, state)
+                };
                 out.insert((r.id, f.id.clone()), FindingOutcome { finding_id: f.id.clone(), outcome, why, told_by, first: again });
             }
         }
@@ -240,7 +247,7 @@ mod tests {
     }
 
     fn f(id: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None }
+        FindingRecord { id: id.into(), severity: "major".into(), tool: "review-changes".into(), verdict: verdict.map(str::to_owned), probability: Some(0.9), confidence: None, owasp: None, held_back: false }
     }
 
     fn r(n: u128, m: i64, head: &str, findings: Vec<FindingRecord>, follow_up: Option<FollowUpRecord>) -> ReviewRecord {
@@ -364,6 +371,15 @@ mod tests {
         }
         // A state this build does not know: unknown.
         assert_eq!(of(&outcomes(std::slice::from_ref(&first), &state("draft", "h1")), 1, "f-1"), Outcome::Unknown);
+    }
+
+    #[test]
+    fn a_finding_held_back_from_posting_has_no_outcome_whatever_happened_to_its_lines() {
+        let held = FindingRecord { held_back: true, ..f("f-1", Some("confirmed")) };
+        let first = r(1, 0, "h1", vec![held, f("f-2", Some("confirmed"))], None);
+        let o = outcomes(std::slice::from_ref(&first), &state("merged", "h1"));
+        assert_eq!((of(&o, 1, "f-1"), of(&o, 1, "f-2")), (Outcome::Unknown, Outcome::LeftAsIs));
+        assert!(o[&(Uuid::from_u128(1), "f-1".to_string())].why.contains("held it back from posting"));
     }
 
     #[test]

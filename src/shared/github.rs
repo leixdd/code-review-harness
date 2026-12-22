@@ -226,6 +226,7 @@ fn pull_of(v: &Value) -> Result<PullRequest> {
         number: v["number"].as_u64().ok_or_else(|| anyhow!("GitHub's answer is not a pull request"))?,
         title: str_of(v, "title"),
         author: v["user"]["login"].as_str().unwrap_or("someone").to_string(),
+        author_is_bot: v["user"]["type"].as_str() == Some("Bot"),
         draft: v["draft"].as_bool().unwrap_or(false),
         head_sha: str_of(&v["head"], "sha"),
         base_ref: str_of(&v["base"], "ref"),

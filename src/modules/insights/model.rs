@@ -487,7 +487,7 @@ mod tests {
     }
 
     fn finding(id: &str, severity: &str, tool: &str, verdict: Option<&str>) -> FindingRecord {
-        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None }
+        FindingRecord { id: id.into(), severity: severity.into(), tool: tool.into(), verdict: verdict.map(str::to_owned), probability: None, confidence: None, owasp: None, held_back: false }
     }
 
     #[test]

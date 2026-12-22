@@ -153,6 +153,15 @@ function guidelinesSource(g) {
   return "given with the request";
 }
 
+// A finding a rule of the repository held back from posting says so, and why.
+function labelHeld(card, held) {
+  if (!held) return card;
+  const header = card.querySelector("header");
+  if (header) header.append(h("span", { class: "badge label-held" }, held.posted_by_hand ? "posted by hand" : "held back"));
+  card.append(h("p", { class: "muted small" }, held.posted_by_hand ? `Held back by the rules (${held.why}); posted by hand.` : `Not posted to the pull request: ${held.why}.`));
+  return card;
+}
+
 function done(r, marks) {
   const review = r.review;
   const kept = review.findings.filter((f) => !rejected(f)).sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
@@ -166,6 +175,8 @@ function done(r, marks) {
       g.texts && g.texts.length ? h("p", { class: "muted small guideline-texts" }, "Guideline texts: " + g.texts.map((t) => `${t.name} ${t.fingerprint}`).join(", ") + ".") : null,
       g.notice ? h("p", { class: "notice" }, g.notice) : null,
       review.context ? h("p", { class: review.context.error ? "notice" : "muted" }, contextLine(review.context)) : null,
+      // The repository's review rules in force when it started, unless they were the defaults.
+      r.rules ? h("p", { class: "muted rules-used" }, r.rules) : null,
       // The models each job used, and where each value came from.
       modelsLine(r),
       // Which decision model labelled the findings, at which lines, and where they came from.
@@ -176,7 +187,8 @@ function done(r, marks) {
   const follow = review.follow_up || null;
   const card = followsCard(r);
   if (card) out.push(card);
-  const findingOf = (f) => labelFinding(finding(f, marks), f, follow);
+  const heldBack = new Map((r.held_back || []).map((x) => [x.finding_id, x]));
+  const findingOf = (f) => labelHeld(labelFinding(finding(f, marks), f, follow), heldBack.get(f.id));
   const security = byOwasp(kept);
   if (security.length) {
     out.push(h("section", { class: "card" }, h("h2", {}, "Security findings by OWASP category"),

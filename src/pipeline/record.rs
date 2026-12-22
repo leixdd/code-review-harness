@@ -257,6 +257,10 @@ pub struct FindingRecord {
     /// The chat model's own confidence in its verdict.
     pub confidence: Option<f64>,
     pub owasp: Option<String>,
+    /// A rule of the repository held it back from posting (and nobody
+    /// posted it by hand), so its author was not shown it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held_back: bool,
 }
 
 /// The row's facts the caller knows.
@@ -286,6 +290,18 @@ fn secs(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Option<f64> {
 
 fn some(s: &str) -> Option<String> {
     Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The draft's line comments, and those of held-back findings a person
+/// ticked when posting (over the draft's limit too).
+fn with_ticked(draft: super::Draft, review: &Review) -> Vec<super::DraftComment> {
+    let mut comments = draft.comments;
+    for h in review.held_back.iter().filter(|h| h.posted_by_hand) {
+        if let Some(f) = review.findings.iter().find(|f| f.id == h.finding_id && !comments.iter().any(|c| c.finding_id == f.id)) {
+            comments.push(super::DraftComment { finding_id: f.id.clone(), path: f.file.clone(), line: f.line, body: String::new() });
+        }
+    }
+    comments
 }
 
 /// The record of one review from what was stored with it.
@@ -339,6 +355,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
             probability: f.check.as_ref().and_then(|c| c.probability),
             confidence: f.check.as_ref().and_then(|c| c.confidence),
             owasp: f.owasp.clone(),
+            held_back: review.is_some_and(|r| r.held(&f.id).is_some()),
         });
     }
     look.lines = usage.and_then(|u| u.decision_lines.clone());
@@ -365,7 +382,7 @@ pub fn record(row: Row, review: Option<&Review>, usage: Option<&Usage>, prompts:
     let posted = match (row.posted_at, review) {
         (Some(_), Some(r)) if row.source == "pull" => Some(PostedComments {
             host_review_id: row.posted_url.as_deref().and_then(host_review_id),
-            comments: super::draft(r).comments.into_iter().map(|c| (c.finding_id, c.path, c.line)).collect(),
+            comments: with_ticked(super::draft(r), r).into_iter().map(|c| (c.finding_id, c.path, c.line)).collect(),
         }),
         _ => None,
     };

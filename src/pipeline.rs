@@ -32,9 +32,10 @@ use crate::platform::provider::{
 use crate::platform::usage::{ChatUsage, LinesUsed, Prices, Usage};
 use crate::shared::git;
 use crate::shared::github::{GitHost, GitHubApi};
+use crate::shared::globs::{self, Globs};
 use crate::shared::sources::{Checkout, Folder, HostTree, Remembering, SourceFiles};
 use crate::shared::symbols::{Index, MemoryCache, SymbolCache};
-use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesSource, GuidelinesUsed, Review, Since, Skipped, Status};
+use crate::shared::types::{ContextUsed, DiffFile, Finding, GuidelinesSource, GuidelinesUsed, Review, ReviewRules, Since, Skipped, Status};
 use crate::shared::vulns::{self, VulnSource};
 use crate::tools::detect_stack::{self, Manifests};
 use crate::tools::estimate::{self, Estimate};
@@ -107,6 +108,10 @@ pub struct Config {
     /// run starts (the guidelines module's store, put here by the shell;
     /// decision 0031). `None`: the files alone, as on the CLI.
     pub guidelines: Option<Arc<dyn guidelines::Store>>,
+    /// The review rules of the pull request's connected repository, read
+    /// when the review starts (decision 0034); `None`: no rules (the CLI,
+    /// a checkout, a pasted diff).
+    pub rules: Option<ReviewRules>,
 }
 
 /// Whether the reviewer is given unchanged code from the repository beside
@@ -581,7 +586,7 @@ pub struct PullInfo {
     pub html_url: String,
 }
 
-pub use post_review::{Draft, DraftComment, Posted};
+pub use post_review::{held_back_line, Draft, DraftComment, HeldComment, Posted};
 
 /// A run that failed, with what it used up to the failure.
 #[derive(Debug)]
@@ -778,7 +783,10 @@ fn prepare(req: &Request, config: &Config, prompts: &Prompts, stored: Option<&st
     // The repository's own guidelines come from the base revision, so the
     // change under review cannot rewrite the rules it is reviewed by.
     let (guidelines, guidelines_used) = guidelines::resolve_with(prompts, req.guidelines.as_deref(), from_repo.as_deref(), stored, &stacks, has_repo);
-    let plan = split_diff::plan(files, config.batch_chars);
+    // After the scans above: a secret or a vulnerable package in an
+    // ignored file is still reported.
+    let ignore = config.rules.as_ref().map_or_else(Globs::none, |r| Globs::stored(&r.ignore_paths, globs::Kind::Path));
+    let plan = split_diff::plan(files, config.batch_chars, &ignore);
     Ok(Prepared { scope, plan, secrets, dependencies, guidelines, guidelines_used, pull, files: files_from, follow })
 }
 
@@ -1295,7 +1303,23 @@ fn stages(
     };
     // A follow-up: which findings were reported before, which earlier lines changed.
     let follow_up = follow.map(|f| f.finish(&findings));
-    Ok((Review { status, scope, files_reviewed, findings, skipped, dropped, checked: req.checks, guidelines: guidelines_used, context: context.map(|c| c.used), follow_up }, pull))
+    // What the repository's rules keep out of the post, worked out once here.
+    let held_back = post_review::hold_back(&findings, follow_up.as_ref(), config.rules.as_ref());
+    let review = Review {
+        status,
+        scope,
+        files_reviewed,
+        findings,
+        skipped,
+        dropped,
+        checked: req.checks,
+        guidelines: guidelines_used,
+        context: context.map(|c| c.used),
+        follow_up,
+        rules: config.rules.clone(),
+        held_back,
+    };
+    Ok((review, pull))
 }
 
 /// A finished review as Markdown (`report::markdown`), with the second
@@ -1417,7 +1441,7 @@ diff --git a/package-lock.json b/package-lock.json
 ";
 
     pub(crate) fn config() -> Config {
-        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, jobs: Default::default() }
+        Config { provider: Provider::Api, cli: CliSettings::default(), llm_url: String::new(), api_key: String::new(), model: "test".into(), input_price: 1.0, output_price: 2.0, prompts_dir: "/nonexistent/prompts".into(), batch_chars: 24_000, github_api_url: "http://127.0.0.1:9".into(), github_token: None, classifier: ClassifierConfig::default(), vuln_sources: vec![], osv_url: "http://127.0.0.1:9".into(), kev_url: "http://127.0.0.1:9".into(), vuln_sources_unreadable: None, check_lines: None, context: crate::pipeline::ContextSetting::default(), guidelines: None, rules: None, jobs: Default::default() }
     }
 
     fn request(text: &str) -> Request {
@@ -1639,6 +1663,7 @@ diff --git a/package-lock.json b/package-lock.json
                 number,
                 title: "Show the query".into(),
                 author: "ann".into(),
+                author_is_bot: false,
                 draft: false,
                 head_sha: "head1".into(),
                 base_ref: "main".into(),
@@ -2478,5 +2503,80 @@ diff --git a/Cargo.lock b/Cargo.lock
         assert!(failed.error.starts_with("The guidelines stored on this server could not be read, so nothing was sent to a model"), "{}", failed.error);
         assert!(llm.seen.lock().unwrap().is_empty());
         assert!(estimate(&request(DIFF), &with).is_err());
+    }
+
+    /// The host of `Host`, its pull request changing also a file of secrets
+    /// and a lock file under an ignored folder.
+    struct Legacy;
+    impl GitHost for Legacy {
+        fn repository(&self, _: &str) -> Result<crate::shared::types::RepoInfo> {
+            unreachable!()
+        }
+        fn open_pulls(&self, _: &str) -> Result<Vec<crate::shared::types::PullRequest>> {
+            unreachable!()
+        }
+        fn pull(&self, name: &str, number: u64) -> Result<crate::shared::types::PullRequest> {
+            host().pull(name, number)
+        }
+        fn pull_diff(&self, _: &str, _: u64) -> Result<String> {
+            Ok(format!("{}{}{}", DIFF, LOCK_ONLY.replace("package-lock.json", "legacy/package-lock.json"), DIFF.split("diff --git a/package-lock.json").next().unwrap().replace("app/page.tsx", "legacy/page.tsx")))
+        }
+        fn file_at(&self, name: &str, path: &str, git_ref: &str) -> Result<Option<String>> {
+            host().file_at(name, path, git_ref)
+        }
+        fn post_review(&self, _: &str, _: u64, _: &crate::shared::types::ReviewPost) -> Result<crate::shared::types::PostedReview> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn an_ignored_path_is_kept_from_the_model_but_its_secret_and_vulnerable_package_are_still_reported() {
+        let rules = ReviewRules { ignore_paths: vec!["legacy/**".into()], min_severity: Some(Severity::Critical), ..ReviewRules::default() };
+        let c = Config { rules: Some(rules.clone()), ..config() };
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: false };
+        let minor: &'static str = r#"{"findings": [{"file": "app/page.tsx", "line": 3, "severity": "minor", "title": "Nit", "comment": "c", "suggestion": null}]}"#;
+        let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(minor) };
+        let r = run_with_sources(&req, &c, &llm, &Legacy, &[&Osv], &mut |_| {}, &|_| {}).unwrap().review;
+        assert!(llm.seen.lock().unwrap().iter().all(|s| !s.contains("legacy/page.tsx")));
+        // Listed, by design: the review is complete.
+        assert_eq!(r.status, Status::Complete);
+        assert!(r.skipped.iter().any(|s| s.file == "legacy/page.tsx" && s.by_design && s.reason == "ignored by this repository's review rules (legacy/**)"), "{:?}", r.skipped);
+        let found: Vec<(&str, &str)> = r.findings.iter().map(|f| (f.source.as_str(), f.file.as_str())).collect();
+        assert!(found.contains(&(scan_secrets::SOURCE, "legacy/page.tsx")) && found.contains(&(scan_dependencies::SOURCE, "legacy/package-lock.json")), "{found:?}");
+        // Held back: the reviewer's minor finding alone, never what the two
+        // checks found, whatever its severity. The names post_review keeps
+        // for them are the tools' own.
+        let held: Vec<&str> = r.findings.iter().filter(|f| r.held(&f.id).is_some()).map(|f| f.source.as_str()).collect();
+        assert_eq!(held, [review_changes::SOURCE]);
+        for source in [scan_secrets::SOURCE, scan_dependencies::SOURCE] {
+            let f = Finding { source: source.into(), severity: Severity::Info, check: None, ..r.findings[0].clone() };
+            assert!(post_review::hold_back(&[f], None, Some(&rules)).is_empty(), "{source}");
+        }
+        // The rules in force are recorded; a review stored before them loads.
+        assert_eq!(r.rules, Some(rules));
+        let mut old = serde_json::to_value(&r).unwrap();
+        old.as_object_mut().unwrap().retain(|k, _| k != "rules" && k != "held_back");
+        let old: Review = serde_json::from_value(old).unwrap();
+        assert_eq!((old.rules, old.held_back.len()), (None, 0));
+    }
+
+    #[test]
+    fn the_default_rules_review_and_post_exactly_as_no_rules() {
+        let req = Request { source: Source::Pull { repo: "ann/shop".into(), number: 12, since: None }, guidelines: None, checks: true };
+        let run = |rules: Option<ReviewRules>| {
+            let llm = Fake { seen: Mutex::new(Vec::new()), review: Some(ONE) };
+            let c = Config { rules, context: ContextSetting { on: false, ..ContextSetting::default() }, ..config() };
+            let r = run_with_sources(&req, &c, &llm, &Legacy, &[&Osv], &mut |_| {}, &|_| {}).unwrap().review;
+            let seen = llm.seen.lock().unwrap().clone();
+            (r, seen)
+        };
+        let (without, asked) = run(None);
+        let (with, asked_with) = run(Some(ReviewRules::default()));
+        // Without a rule the legacy folder is sent like any other.
+        assert!(asked.iter().any(|s| s.contains("legacy/page.tsx")));
+        assert_eq!(asked, asked_with);
+        assert_eq!(draft(&without), draft(&with));
+        assert_eq!(report_markdown(&without, None), report_markdown(&with, None));
+        assert_eq!(Review { rules: None, ..with }, without);
     }
 }

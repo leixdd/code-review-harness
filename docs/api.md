@@ -125,11 +125,13 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 `models` (on `GET /api/reviews/{id}` and in the list): the models each job used, in one line ("review: claude-cli sonnet (effort high) · check: decision autotrust/jev-27b-vl at api.novita.ai"); null for a review stored before they were recorded. `usage.jobs` has, per job, `{provider, model, effort, base_url, asked, from}`, `from` saying where each value came from (`env`, `saved`, `default`; decision 0032). A second look on a chat model of its own is priced as its provider: `usage.tool_prices` and `usage.other_billed_usd`, which `actual_usd` includes on a login.
 
+`rules` (on `GET /api/reviews/{id}` and in the list): the repository's review rules in force when the review started, in words ("Review rules: automatic reviews only into main; drafts not reviewed automatically; findings below major not posted."); null when they were the defaults, when there were none, and for a review stored before them. `review.rules` has them whole. `held_back` (on `GET /api/reviews/{id}`; empty in the list): the findings held back from posting, each `{"finding_id": "f-4", "why": "…", "posted_by_hand": false}` (decision 0034). They are in `review.findings` like any other, and a follow-up does not count them as already reported unless they were posted by hand.
+
 `second_look` (on `GET /api/reviews/{id}` and in the list): "Second look: decision model autotrust/jev-27b-vl, confirmed at 95%, rejected at 30% (profile)", null when the decision model did not check (or for a review stored before the lines were recorded).
 
 ### `GET /api/reviews/{id}/report`
 
-For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed".
+For a follow-up it carries the follow-up line, each finding labelled `_new_` or `_already reported_`, and "Earlier findings whose lines were changed". It says the repository's review rules when they are not the defaults, and labels each finding they held back from posting with why.
 
 (When the decision model checked, the report says under the guidelines which model and which lines labelled the findings, and where the lines came from.)
 
@@ -142,8 +144,13 @@ The words a finished pull request review would be posted with, to show and edit 
 ```json
 {"body": "**Review complete: …**\n\nCompared: …",
  "comments": [{"finding_id": "f-2", "path": "app/page.tsx", "line": 3, "body": "**CRITICAL**: …"}],
- "listed_in_body": ["f-31"]}
+ "listed_in_body": ["f-31"],
+ "held_back": [{"finding_id": "f-4", "path": "app/page.tsx", "line": 9, "body": "**MINOR**: …", "severity": "minor",
+                "reason": {"kind": "below_severity", "minimum": "major"},
+                "why": "below this repository's minimum severity to post, major"}]}
 ```
+
+`held_back`: the findings the repository's rules hold back (decision 0034), as they would be posted. They are not posted unless their ids are sent in `comments`; `body` says how many there are and why ("Held back, not posted here: …"). `reason.kind` may gain values: show `why`.
 
 `comments` are one per finding the check did not reject, most serious first, at most 30; the rest are in `body` and named in `listed_in_body`. Mentions (`@name`, `#12`) are broken with a zero-width space, `<` is escaped, links are made inert (`https:` + a zero-width space + `//`, `www` + a zero-width space, `](` written `]\(`) and a heading's `#` gets a `\` in everything the model or the repository wrote (not in a suggestion's fenced block). A title is one line; an unclosed code fence in a comment is closed.
 
@@ -161,8 +168,8 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
 ```
 
 - `body`, when given, replaces the summary: not empty, at most 60,000 characters.
-- `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
-- The text is posted as written (it is the person's own words).
+- `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's `comments` or `held_back`, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
+- The text is posted as written (it is the person's own words), but for the draft's own sentence on held-back findings: when some of them are in `comments` and `body` still has that sentence word for word, it counts only the others. The ones posted are marked `posted_by_hand` in the review's `held_back`, and a later follow-up counts them as already reported.
 - A review whose repository was removed can still be posted this way (a person chose it); only posting by itself stops when the repository is removed.
 - Two requests for the same review never both post: the guard for the review is taken before its row is read and checked.
 - If GitHub refuses the line comments (a line it does not show), the review is posted once more with every comment in the summary under its `path:line`.
@@ -251,8 +258,11 @@ Request: `{"url": "owner/name"}` or `{"url": "https://github.com/owner/name"}` (
 
 ```json
 {"id": "…", "full_name": "ann/shop", "auto_review": false, "auto_since": null, "auto_post": true,
- "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null}
+ "last_polled_at": null, "last_error": null, "created_at": "…", "reviews": 0, "review_new_commits": true, "auto_paused": null,
+ "rules": {"base_branches": [], "skip_drafts": true, "skip_bots": false, "ignore_paths": [], "min_severity": null}}
 ```
+
+`rules`: its review rules (decision 0034), always whole; these are the defaults. See `PUT /api/repositories/{id}`.
 
 `auto_paused`: with automatic review on, the sentence saying why nothing is queued automatically now (the costs module's monthly budget is spent and set to `pause_auto`, [Costs](#costs)); null otherwise, and always null with the costs module off. While it is set the poller does not look at the repository, so `last_polled_at` stays as it was; a pull request opened meanwhile is reviewed at the first look once it is null again.
 
@@ -271,14 +281,23 @@ One repository. 404 when there is none.
 Changes its settings; only the keys given change.
 
 ```json
-{"auto_review": true, "auto_post": false, "review_new_commits": true}
+{"auto_review": true, "auto_post": false, "review_new_commits": true,
+ "rules": {"base_branches": ["main", "release/*"], "skip_drafts": true, "skip_bots": true,
+           "ignore_paths": ["dist/**", "*.snap"], "min_severity": "major"}}
 ```
 
 - `auto_review`: review each pull request opened from now on, once, as soon as the server sees it (every `REVIEWER_POLL_SECS`). Switching it on sets `auto_since` to now; pull requests opened before get no first review. Off clears `auto_since`. With `review_new_commits` on, new commits on any pull request reviewed here are reviewed, also on one opened before `auto_since` (see below).
 - `review_new_commits` (on by default; it acts only while `auto_review` is on): when a pull request reviewed here (by hand or automatically) has a head other than the one its newest finished review covered, a follow-up of the commits since is queued (`trigger: "auto"`), never while a review of it is queued or running; commits that arrive meanwhile are reviewed once, at the newest head, after it. A head whose newest review failed is not tried again on every look (the next commit is). Not limited by `auto_since`: a pull request opened before automatic review was switched on and reviewed by hand gets follow-ups too. Off: new commits are reviewed only with Review again.
 - `auto_post` (on by default): each review of its pull requests, asked for or automatic, is posted when it finishes. Off: a finished review waits to be posted with `POST /api/reviews/{id}/post`. A review takes the setting as it is when the review is queued.
+- `rules`: the review rules; only the keys given change, and all are checked before anything is written.
+  - `base_branches`: automatic review, first reviews and follow-ups, takes only pull requests into a branch one of these patterns matches whole; `[]`: every branch.
+  - `skip_drafts` (on by default), `skip_bots` (off by default; GitHub's user type `Bot`, not the name): automatic review leaves those. A draft that becomes ready is taken on the next look.
+  - `ignore_paths`: files not sent to the model, in every review, manual ones too. They are in `review.skipped` with `by_design: true` and the reason "ignored by this repository's review rules (dist/**)"; secrets and known vulnerabilities in them are still reported.
+  - `min_severity`: `critical`, `major`, `minor`, `trivial`, `info` or `null` (post everything). Findings below it are held back from posting (`held_back` on the review), in every review; secrets and known vulnerabilities never are.
+  - Patterns: `*` is any run of characters but `/`, `?` one of them, `**` as a whole part between slashes any number of folders (`dist/**`, `src/**/gen.ts`); every other character is itself. A path pattern with no `/` matches the file's name in any folder; a leading `/` means the repository's root. At most 100 per list, 200 characters each; blanks and repeats are left out.
+  - `ignore_paths` and `min_severity` are read when a review starts; the other rules when the server looks for pull requests to queue. A manual review is never held to those.
 
-Answers `200` with the repository. Errors: 400 when no key is given or a value is not true or false; 404.
+Answers `200` with the repository. Errors: 400 when no key is given, a value is not true or false, or a rule is not usable (a sentence naming the pattern or value; an unknown key in `rules` too); 404. Publishes `repository.changed`.
 
 ### `DELETE /api/repositories/{id}`
 
@@ -286,16 +305,18 @@ Removes it: `204`. Its reviews are kept (their `repository_id` becomes null). It
 
 ### `GET /api/repositories/{id}/pulls`
 
-Its open pull requests from GitHub now, drafts left out, newest first, each with its newest review here:
+Its open pull requests from GitHub now, drafts included (`draft: true`), newest first, each with its newest review here:
 
 ```json
 {"repository": Repository,
- "pulls": [{"number": 12, "title": "Add search", "author": "ann", "draft": false, "head_sha": "9f2c…", "base_ref": "main", "head_ref": "feature/search",
+ "pulls": [{"number": 12, "title": "Add search", "author": "ann", "author_is_bot": false, "draft": false, "head_sha": "9f2c…", "base_ref": "main", "head_ref": "feature/search",
             "html_url": "https://github.com/ann/shop/pull/12", "created_at": "…", "updated_at": "…",
             "review": {"id": "…", "status": "done", "headline": "…", "head_sha": "9f2c…", "trigger": "auto", "post": true,
                        "posted_at": "…", "posted_url": "…", "post_error": null, "error": null, "stale": false},
-            "reviews": [PullReview]}]}
+            "reviews": [PullReview], "auto_skipped": []}]}
 ```
+
+`auto_skipped`: with automatic review on, the rules that keep it from a pull request its next look would otherwise take, each `{"rule": "draft" | "base_branch" | "bot_author", "why": "base branch not in the rules"}`; empty for one it takes, or would not take anyway (reviewed with no new commits, opened before automatic review was switched on). Such a pull request can be reviewed with the request below.
 
 `review` is null when the pull request has none. `stale` is true when the pull request has new commits since that review. `reviews` is every review of it here, oldest first (the first review, then follow-ups), each a `PullReview`:
 

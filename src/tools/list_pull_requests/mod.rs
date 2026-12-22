@@ -1,15 +1,16 @@
-//! Tool: list the pull requests of a repository that are open for review.
+//! Tool: list the pull requests of a repository that are open.
 //!
-//! Its one job: say which of a repository's pull requests a reviewer
-//! should see: the open ones that are not drafts, newest first. In: a
+//! Its one job: list a repository's open pull requests, newest first,
+//! drafts included and marked (whether one is reviewed by itself is the
+//! repository's rule, not this tool's). In: a
 //! `GitHost` and `owner/name`. Out: `Vec<PullRequest>`. It calls no model;
 //! it costs one or more requests to the git host.
 
 mod list;
 
-pub use list::{list, open_for_review};
+pub use list::list;
 
 use crate::shared::types::Material;
 
 pub const CATEGORY: Material = Material::Code;
-pub const NAME: &str = "List a repository's pull requests open for review";
+pub const NAME: &str = "List a repository's open pull requests";

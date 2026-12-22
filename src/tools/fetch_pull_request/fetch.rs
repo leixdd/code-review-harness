@@ -114,6 +114,7 @@ mod tests {
                 number,
                 title: "Add search".into(),
                 author: "ann".into(),
+                author_is_bot: false,
                 draft: false,
                 head_sha: H1.into(),
                 base_ref: "main".into(),
