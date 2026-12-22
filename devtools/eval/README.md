@@ -8,7 +8,7 @@ REVIEWER_PROVIDER=claude-cli REVIEWER_MODEL=sonnet ./target/release/reviewer --e
 ./target/release/reviewer --eval devtools/eval/cases --eval-only rust-csv-export,trap-js-shadowed-import
 ```
 
-Each case is reviewed as a pasted diff by the same `pipeline::run` a real review uses, checks on, three cases at a time; a case with a `repo/` folder is given context beyond the diff from it unless the run says `--context off` (`REVIEWER_CONTEXT=off`). The run says which when it starts, and `eval.md` ends with it. The run writes `eval.json` (everything, each case's findings included) and `eval.md` (the summary, a table of cases and each case's misses and false alarms), and prints the summary. It exits 0 when it ran (the numbers are the result, not a pass or a fail) and 2 when a case's review was incomplete or failed, since its numbers then undercount.
+Each case is reviewed as a pasted diff by the same `pipeline::run` a real review uses, checks on, three cases at a time; a case with a `repo/` folder is given context beyond the diff from it unless the run says `--context off` (`REVIEWER_CONTEXT=off`). Exact fixes are asked for as in a real review; `--no-one-click-fixes` runs the set without them, to see what they cost (decision 0042). The run says which when it starts, and `eval.md` ends with it. The run writes `eval.json` (everything, each case's findings included) and `eval.md` (the summary, a table of cases and each case's misses and false alarms), and prints the summary. It exits 0 when it ran (the numbers are the result, not a pass or a fail) and 2 when a case's review was incomplete or failed, since its numbers then undercount.
 
 ## A case
 

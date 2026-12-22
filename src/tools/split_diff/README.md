@@ -12,7 +12,7 @@
 
 ## How it works
 
-- `parse` reads git's unified diff. Inside a hunk the header's line counts decide what is content, so a removed line starting with `-- ` is never taken for a file header.
+- `parse` reads git's unified diff. Inside a hunk the header's line counts decide what is content, so a removed line starting with `-- ` is never taken for a file header. `parse_whole` also names the files that are not plain lines (a carriage return in a line, a symbolic link, a submodule), read in the same pass.
 - Left out on purpose: binary files, deleted files, lock files, minified and generated files, vendored and build folders, and files that usually hold secrets (`.env`, `*.pem`, `id_rsa`).
 - Also left out on purpose, first of all: a file whose path a rule of the repository ignores, with the pattern in its reason (decision 0034). The caller scans the whole diff for secrets and dependencies before planning.
 - A file over the budget is split by hunk into parts, and a hunk over the budget (a long new file is one hunk) is cut by lines into numbered parts. Only a single line over the budget is skipped and marked `by_design: false`, which makes the review incomplete.
@@ -22,7 +22,7 @@
 | File | What |
 |---|---|
 | `mod.rs` | The tool's job, its `CATEGORY` and `NAME`, and what it exports. |
-| `parse.rs` | `parse`: diff text to `Vec<DiffFile>`. |
+| `parse.rs` | `parse`: diff text to `Vec<DiffFile>`; `parse_whole`: that and the files that are not plain lines. |
 | `plan.rs` | `plan`, `Plan`, `DEFAULT_BATCH_CHARS`. The skip rule by path is `shared::sources::skip_reason`, shared with the context beyond the diff, so a file left out of the diff is never read as context either. |
 
 ## Limits

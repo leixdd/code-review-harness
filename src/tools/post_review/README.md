@@ -6,7 +6,7 @@
 |---|---|
 | Category | code |
 | In | `draft`: a `Review`. `send`: a `GitHost`, `owner/name`, the number, the reviewed commit, and a `Draft` (as drafted or as a person edited it). |
-| Out | `Draft { body, comments, listed_in_body, held_back, change_summary }`; `Posted { html_url, inline, one_click, one_click_refused }`. `hold_back`: the findings a repository's rules and learnings keep out, with why. |
+| Out | `Draft { body, comments, listed_in_body, held_back, change_summary }`; `Posted { html_url, inline, one_click, one_click_refused }`, whose `note` says in a sentence what the host would not take. `hold_back`: the findings a repository's rules and learnings keep out, with why. |
 | Model | None. One request to the git host; one more when it refuses the one-click blocks, and one more when it refuses the line comments. |
 | Used by | `src/pipeline.rs` (`draft`, `post`), and through it the CLI (`--post`) and the code reviewer module |
 

@@ -241,7 +241,7 @@ One review:
   "created_at": "…", "started_at": "…", "finished_at": "…",
   "pull": {"repo": "ann/shop", "number": 12, "head_sha": "9f2c…", "html_url": "https://github.com/ann/shop/pull/12"},
   "repository_id": "…", "trigger": "manual", "post": true,
-  "posted_at": "…", "posted_url": "https://github.com/ann/shop/pull/12#pullrequestreview-1", "post_error": null,
+  "posted_at": "…", "posted_url": "https://github.com/ann/shop/pull/12#pullrequestreview-1", "post_error": null, "post_note": null,
   "follows": null, "since_sha": null
 }
 ```
@@ -260,7 +260,7 @@ One review:
 - `check.by` says which model took the second look: `decision` (the decision model) or `chat` (the chat model; also every check stored before there was a choice). For `decision`, `probability` is the model's chance that the finding is a real problem (0 to 1) and `confidence` is null; the verdict follows from the probability and the tool's lines (today, provisionally: `confirmed` at 0.7 or more, `rejected` at 0.3 or less, `unsure` between). `reason` is the model's own reasoning when it gave some (only in the unsure band), else a sentence built from the numbers. For `chat`, `confidence` is the chat model's own confidence in its verdict and `probability` is absent. A front end shows "91% likely real · decision model" or "90% sure".
 - `usage.classifier_by_tool` (present only when the decision model was used) has its calls per tool: `{"check-finding": {"calls", "failed_calls", "calls_without_usage", "prompt_tokens", "completion_tokens"}}` (input tokens are billed; `completion_tokens` is its thinking, not billed); `usage.classifier_model` the model, `usage.classifier_price_per_m` its price (dollars per million input tokens), `usage.classifier_cost_usd` what its calls cost. On the API that cost is also part of `usage.cost_usd` and `actual_usd`. On a command-line agent's login, `usage.cost_usd` stays null and `actual_usd` is the decision model's cost alone (it is billed per call there too), and `usage_note` ends with "The second look used the decision model: $0.0001."; a login review checked with the chat model still has `actual_usd` null. `usage.by_tool` has no `check-finding` entry when the decision model checked.
 - `pull` is null unless the review was of a pull request. `pull.head_sha` is the head when it was queued, then the commit that was reviewed. `repository_id` is null once its repository is removed.
-- `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed.
+- `trigger`: `manual` (asked for) or `auto` (found by automatic review). `post`: whether it is posted when it finishes. `posted_at`/`posted_url` once posted; `post_error` is the sentence when posting failed. `post_note`: a sentence when it was posted but GitHub would not take a part of it as drafted (the one-click fixes, then posted in words; the comments on their lines, then posted in the summary); null when it took everything, and for reviews posted before this was kept.
 - A **follow-up** (decision 0029) reviews the commits a pull request got since an earlier review: `follows` is that review's id and `since_sha` the head it covered (a full commit id). Both are null only for a first review and for a review of the whole pull request asked for with `full`; a follow-up that fell back to the whole pull request keeps them, and its `review.follow_up.whole` says why. The worker uses the earlier review only after checking that it is a finished review of the same repository and pull request at `since_sha`; otherwise the follow-up fails with a sentence. Its `review.follow_up`:
 
   ```json
@@ -363,11 +363,11 @@ The body is optional. Empty, the draft is posted as it is. Otherwise:
 - `body`, when given, replaces the summary: not empty, at most 60,000 characters.
 - `change_summary`: absent, the summary of the change is posted as drafted; `null` or blank, it is left out; text (at most 4,000 characters) replaces it. 400 for a text when the review has none.
 - `comments`, when given, are the only line comments posted, with this text: each `finding_id` must be one of the draft's `comments` or `held_back`, at most once, the text not empty and at most 10,000 characters. `[]` posts no line comments. The file and line always come from the stored review, never from the request.
-- `fix` of a comment: what to do with its one-click block. Absent, or `{"as": "one_click"}`: posted as drafted. With `text`: posted with that text, which passes the same checks a model's does (400 with a sentence when it does not; nothing is posted). `{"as": "prose"}`: the fix in words. `{"as": "leave_out"}`: only `body`. The lines cannot be changed. 400 for a `text` when the comment has no fix.
+- `fix` of a comment: what to do with its one-click block. Absent, or `{"as": "one_click"}`: posted as drafted (400 for `one_click` on a comment that was drafted without a block). With `text`: posted with that text, which passes the same checks a model's does (400 with a sentence when it does not; nothing is posted). `{"as": "prose"}`: the fix in words. `{"as": "leave_out"}`: only `body`. The lines cannot be changed. 400 for a `text` when the comment has no fix.
 - The text is posted as written (it is the person's own words), but for the sentence on held-back findings: a line that starts "Held back, not posted here: " and a number is corrected to count exactly those not posted (and left out when there are none), also when the number was edited. A `body` without it gets none. The ones posted are marked `posted_by_hand` in the review's `held_back`, and a later follow-up counts them as already reported.
 - A review whose repository was removed can still be posted this way (a person chose it); only posting by itself stops when the repository is removed.
 - Two requests for the same review never both post: the guard for the review is taken before its row is read and checked.
-- If GitHub refuses a review that has one-click blocks, it is posted once more with every fix in words, each comment on its finding's line. If GitHub refuses the line comments of that, or of one without blocks (a line it does not show), the review is posted once more with every comment in the summary under its `path:line`.
+- If GitHub refuses a review that has one-click blocks, it is posted once more with every fix in words, each comment on its finding's line. If GitHub refuses the line comments of that, or of one without blocks (a line it does not show), the review is posted once more with every comment in the summary under its `path:line`. The answer's `post_note` says which.
 
 Errors: 400 for any of the preview's reasons, a bad edit (each a sentence naming the comment), or a post already under way; 502 with the sentence when GitHub refused or could not be reached (the sentence is also stored as `post_error`, and the review can be posted again).
 
@@ -1006,10 +1006,10 @@ What the reviewer will be told: the first request of a review, built by the run'
 ```json
 {"system": "You are a careful senior engineer …", "user": "Review the change below. …<diff>\n\n</diff>…",
  "guidelines": {"source": "default", "stacks": ["React"], "defaults": ["general", "owasp", "react"], "notice": "…", "overridden": ["react"], "texts": […]},
- "instructions": "92b8e532", "repository": null, "note": null}
+ "instructions": "92b8e532", "repository": null, "note": null, "one_click_fixes": true}
 ```
 
-`user` is exactly what a review sends except that the diff's block is empty (a review puts each part of the change there). `instructions`: the fingerprint a review would record. With a repository, `note` says that its own `.reviewer/guidelines.md`, if it has one, would be used instead: the preview does not read the repository. 400 for an unknown stack or a repository name that is not `owner/name`.
+`user` is exactly what a review sends except that the diff's block is empty (a review puts each part of the change there). `instructions`: the fingerprint a review would record. With a repository, `note` says that its own `.reviewer/guidelines.md`, if it has one, would be used instead: the preview does not read the repository. `one_click_fixes`: whether the request asks for exact fixes, as that repository's rules say; true with no repository or one that is not connected. 400 for an unknown stack or a repository name that is not `owner/name`.
 
 ## Learnings
 
