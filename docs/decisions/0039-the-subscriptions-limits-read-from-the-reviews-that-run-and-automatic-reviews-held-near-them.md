@@ -33,7 +33,7 @@ Chosen option: **read the event in the output of reviews that run anyway** (the 
 
 - Good: no extra call, no credentials touched, and automatic reviews no longer fail one after another at a limit.
 - Bad: a figure is as old as the last review that ran, and other use of the login in between is not in it.
-- Bad: while automatic reviews are held by the setting, nothing refreshes the figure but a review by hand or the reset. A window that the vendor resets early is held to the old time; switching the setting off, or a review by hand that reads a lower share, ends that.
+- Bad: while automatic reviews are held by the setting, nothing refreshes the figure but a review by hand or the reset. A window that the vendor resets early is held to the old time; a review by hand that reads a lower share ends that, and so does switching the setting off, unless Claude Code said the limit is reached: that holds whatever the setting.
 - Bad: `unifiedWindows` is undocumented. If it goes, only the window the event names is shown, and perhaps with no share; reviews are not affected.
 
 ## More Information

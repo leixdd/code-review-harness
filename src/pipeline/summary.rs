@@ -290,14 +290,23 @@ mod tests {
     /// review's answers, or fails.
     struct Hangs {
         review: Option<&'static str>,
+        /// The summary's call has started: the review answers only after that, or
+        /// there might be no call yet to give up.
+        asked: std::sync::atomic::AtomicBool,
         given_up: std::sync::atomic::AtomicBool,
     }
     impl ChatModel for Hangs {
         fn complete_json(&self, _: &str, _: &str) -> Result<ChatReply> {
+            let until = Instant::now() + Duration::from_secs(60);
+            while !self.asked.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(Instant::now() < until, "the summary was never asked for");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let content = self.review.ok_or_else(|| anyhow!("HTTP 500"))?;
             Ok(ChatReply { content: Some(content.into()), usage: Some(TokenUsage { prompt_tokens: 1000, completion_tokens: 100 }), cost_usd: None })
         }
         fn complete_json_unless(&self, _: &str, _: &str, stop: &Stop) -> Result<ChatReply> {
+            self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
             let until = Instant::now() + Duration::from_secs(60);
             while !stop.is_set() {
                 assert!(Instant::now() < until, "never given up");
@@ -312,7 +321,7 @@ mod tests {
     fn a_review_that_failed_reports_at_once_whatever_the_summary_does() {
         let on = Config { summary: true, ..config() };
         // No request of the review was answered.
-        let llm = Hangs { review: None, given_up: Default::default() };
+        let llm = Hangs { review: None, asked: Default::default(), given_up: Default::default() };
         let at = Instant::now();
         let done = run_with_models(&request(), &on, Models::new(&llm, None), &on.github(), &mut |s| assert_ne!(s, Stage::Summary), &|_| {}).unwrap();
         // Well within the time a finished one waits.
@@ -327,7 +336,7 @@ mod tests {
         }
         let unusable = Config { check_lines: Some(super::super::CheckLines { confirm_at: 0.3, reject_at: 0.7, source: crate::platform::usage::LinesSource::Flag }), ..on };
         let finding = r#"{"findings": [{"file": "a.rs", "line": 2, "severity": "major", "title": "T", "comment": "C"}]}"#;
-        let llm = Hangs { review: Some(finding), given_up: Default::default() };
+        let llm = Hangs { review: Some(finding), asked: Default::default(), given_up: Default::default() };
         let at = Instant::now();
         let failed = run_with_models(&request(), &unusable, Models::new(&llm, Some(&Unasked)), &unusable.github(), &mut |_| {}, &|_| {}).unwrap_err();
         assert!(at.elapsed() < WAIT / 2 && failed.error.contains("must be lower"), "{:?} {}", at.elapsed(), failed.error);
@@ -336,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_finished_review_waits_a_bounded_time_then_goes_on_and_says_so() {
-        let llm = Hangs { review: None, given_up: Default::default() };
+        let llm = Hangs { review: None, asked: Default::default(), given_up: Default::default() };
         let prompts = Prompts::built_in(&[&summarize_changes::DECLARATION]);
         let input = || Input::new(&crate::tools::split_diff::parse(DIFF), &Globs::none(), None);
         let mut usage = Usage::new("m");
