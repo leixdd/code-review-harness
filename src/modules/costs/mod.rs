@@ -118,6 +118,25 @@ pub fn router(state: Arc<CostsState>) -> Router {
         .with_state(state)
 }
 
+/// The budget's last crossing, for whoever tells people of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub month: String,
+    /// `warning` or `over`.
+    pub level: &'static str,
+    pub warn_at_percent: i32,
+    /// Over it, automatic reviews are paused.
+    pub pauses: bool,
+}
+
+/// The highest level published (`costs.budget`) and its month; `None` with
+/// no budget, or while nothing was crossed.
+pub async fn alert(pool: &PgPool) -> sqlx::Result<Option<Alert>> {
+    let (budget, published) = db::read(pool).await?;
+    let published = published.filter(|_| budget.monthly_usd.is_some());
+    Ok(published.map(|(month, level)| Alert { month, level: level.name(), warn_at_percent: budget.warn_at_percent, pauses: budget.on_exceed == model::OnExceed::PauseAuto }))
+}
+
 /// Every review that finished in a month, oldest first, read page by page,
 /// and whether the month was read whole. `None` with no module that runs
 /// reviews.

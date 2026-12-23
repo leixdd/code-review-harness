@@ -8,6 +8,7 @@ The features people use. Each module is one folder you can carry: its routes (`a
 | [`insights`](insights/README.md) | See how the reviewer is doing: review records added up, marks on findings, the server's health. |
 | [`costs`](costs/README.md) | What the reviews cost per review, repository and month, and a monthly budget that warns and can pause automatic review. |
 | [`guidelines`](guidelines/README.md) | Edit the review guidelines in the page. |
+| [`notifications`](notifications/README.md) | Tell Slack, LINE, a mailbox or another tool when a review finds something serious, fails or needs a person. |
 | [`accounts`](accounts/README.md) | Sign in, roles, API tokens, and the audit log. Always on. |
 
 ## Rules

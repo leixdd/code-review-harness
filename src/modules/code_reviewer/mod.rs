@@ -31,7 +31,8 @@
 //! Pages: `/reviews`, `/repositories`, `/settings`, `/calibration`. It
 //! offers other modules, through the shell, each finished review as a
 //! `pipeline::record::ReviewRecord` and the queue now (`records.rs`:
-//! `finished_since`, `finished_between`, `finished_one`, `finished_of_pulls`, `queue_now`), and uses none. It takes
+//! `finished_since`, `finished_between`, `finished_one`, `finished_of_pulls`, `queue_now`)
+//! and what there is to notify of (`told.rs`), and uses none. It takes
 //! from the shell one plain function, `AutoGate` ("may automatic reviews
 //! be queued now?", the costs module's budget); without it, yes.
 //!
@@ -55,6 +56,7 @@ mod records;
 mod replies;
 mod signed;
 mod symbols;
+mod told;
 mod webhooks;
 mod withdrawals;
 mod worker;
@@ -63,6 +65,7 @@ pub use signed::Secrets as WebhookSecrets;
 pub use webhooks::{Setup as WebhookSetup, Webhooks};
 
 pub use replies::charged_between as replies_charged;
+pub use told::{EndedReview, ended_since, held_until, waiting_since};
 pub use records::{finding_of, finished_between, finished_of_pulls, finished_one, finished_since, learnings_applied, queue_now, MAX_RECORDS};
 
 use crate::pipeline::Config;

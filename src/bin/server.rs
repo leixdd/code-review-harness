@@ -11,6 +11,7 @@ use reviewer::shared::github::{self, TokenSource, DEFAULT_API_URL};
 use reviewer::shared::vulns;
 use reviewer::modules::accounts;
 use reviewer::modules::code_reviewer::WebhookSecrets;
+use reviewer::modules::notifications::{Channels, Pace};
 use reviewer::server::guard::{Front, PublicUrl};
 use reviewer::server::{self, Enabled, Settings, DEFAULT_MODULES};
 use reviewer::tools::read_context::DEFAULT_BUDGET_CHARS;
@@ -157,6 +158,15 @@ struct Args {
     /// The metrics also count reviews by repository, for so many of them, the rest as `other`; 0: not at all.
     #[arg(long, env = "REVIEWER_METRICS_REPOSITORIES", default_value_t = 0)]
     metrics_repositories: usize,
+    /// Seconds after a notification in which what else happens is gathered into the channel's next one.
+    #[arg(long, env = "REVIEWER_NOTIFY_GATHER_SECS", default_value_t = 300, value_parser = clap::value_parser!(u32).range(0..=86_400))]
+    notify_gather_secs: u32,
+    /// The most notifications a channel gets in an hour.
+    #[arg(long, env = "REVIEWER_NOTIFY_HOURLY", default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..=100))]
+    notify_hourly: u32,
+    /// Seconds before a notification that was not taken is tried again; four times as long before each next of 5 tries.
+    #[arg(long, env = "REVIEWER_NOTIFY_RETRY_SECS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=600))]
+    notify_retry_secs: u32,
 
     /// Each job's own provider, model, effort and base URL (see the CLI's
     /// --review-provider): over the old global ones and the Settings page's
@@ -333,6 +343,9 @@ async fn run(args: Args) -> Result<()> {
         github_source: github.map(|(_, s)| s),
         // From the environment only: an argument is seen by whoever lists the processes.
         webhook_secrets: WebhookSecrets::from_env(&|name| std::env::var_os(name))?,
+        // The addresses and secrets from the environment only, likewise.
+        channels: Channels::from_env(&|name| std::env::var_os(name)),
+        notify_pace: Pace { gather_secs: args.notify_gather_secs, hourly: args.notify_hourly, retry_secs: args.notify_retry_secs },
         modules: Enabled::parse(&args.modules)?,
         modules_dir: args.modules_dir,
         eval_dir: args.eval_dir,

@@ -16,6 +16,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tower::ServiceExt;
 
+/// The notifications with every channel, none set up.
+fn no_channels() -> notifications::Given {
+    notifications::Given { channels: notifications::Channels::from_env(&|_| None), pace: Default::default(), sources: Default::default(), origin: None, counters: Default::default(), redact: |_| 0 }
+}
+
 /// Every module on, over a database that is not there: enough to route.
 fn everything(door: Door) -> Parts {
     let pool = PgPoolOptions::new().acquire_timeout(Duration::from_millis(50)).connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
@@ -49,7 +54,8 @@ fn everything(door: Door) -> Parts {
         insights: Some(insights::start(pool.clone(), events.clone(), None, None, Default::default())),
         costs: Some(costs::start(pool.clone(), events.clone(), None, None)),
         guidelines: Some(guidelines::start(pool.clone(), events.clone(), config, None)),
-        learnings: Some(learnings::start(pool.clone(), events, None)),
+        learnings: Some(learnings::start(pool.clone(), events.clone(), None)),
+        notifications: Some(notifications::state(pool.clone(), events, no_channels())),
         accounts: Some(accounts::state(pool, false)),
         door,
         front: Front::default(),
@@ -92,7 +98,7 @@ fn registered(router: &Router) -> BTreeSet<(String, String)> {
 }
 
 fn at(path: &str) -> String {
-    path.replace("{id}", "00000000-0000-0000-0000-000000000001").replace("{number}", "1").replace("{finding}", "f-1").replace("{key}", "k").replace("{name}", "react").replace("{owner}", "o")
+    path.replace("{id}", "00000000-0000-0000-0000-000000000001").replace("{number}", "1").replace("{finding}", "f-1").replace("{key}", "k").replace("{name}", "react").replace("{owner}", "o").replace("{channel}", "slack")
 }
 
 #[tokio::test]

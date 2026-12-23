@@ -271,7 +271,7 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_MAX_OUTPUT_TOKENS` | 32000 | The most output tokens one reply may use, thinking included (environment only). A reply that uses them all without answering is not asked again: raise this or lower the batch size. |
 | `REVIEWER_REASONING_EFFORT` | low | How hard a reasoning model thinks before answering: `minimal`, `low`, `medium`, `high`, or `default` to send no setting (environment only). Higher costs much more and takes much longer; left to the model's own default, large batches never got an answer. |
 | `DATABASE_URL` | none (server) | Postgres. |
-| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines,learnings,accounts` | The modules switched on. |
+| `REVIEWER_MODULES` | `code_reviewer,insights,costs,guidelines,learnings,notifications,accounts` | The modules switched on. |
 | `REVIEWER_DATA_DIR`, `REVIEWER_REPOS_DIR` | `data`, `<data>/repos` | The server's files; the checkouts it may review. |
 | `REVIEWER_BIND` | `127.0.0.1:8090` | Where the server listens. |
 | `REVIEWER_PUBLIC_URL` | none | The address people open when a proxy is in front, `https://reviews.example.com` ([docs/deploying.md](docs/deploying.md)) (server). |
@@ -287,6 +287,13 @@ REVIEWER_CHECK_API_KEY=... ./target/release/reviewer <checkout> --base main \
 | `REVIEWER_POLL_SECS` | 60 (at least 15) | How often the server looks for new pull requests to review automatically (server). |
 | `REVIEWER_WEBHOOK_SECRET` | none (webhooks off) | What GitHub signs its webhook deliveries with, at least 32 characters; environment only ([docs/deploying.md](docs/deploying.md#webhooks)) (server). |
 | `REVIEWER_WEBHOOK_SECRET_PREVIOUS` | none | The secret before it, accepted too while it is being changed (server). |
+| `REVIEWER_NOTIFY_SLACK_URL` | none | Notifications: Slack's incoming webhook. This and the next ones from the environment only; what each means and how to get it: [docs/notifications.md](docs/notifications.md) (server). |
+| `REVIEWER_NOTIFY_LINE_TOKEN`, `REVIEWER_NOTIFY_LINE_TO` | none | LINE: the Messaging API's channel access token, and the group's or user's id (server). |
+| `REVIEWER_NOTIFY_LINE_API_URL` | https://api.line.me | LINE's API, for tests (server). |
+| `REVIEWER_NOTIFY_SMTP_HOST`, `REVIEWER_NOTIFY_SMTP_USER`, `REVIEWER_NOTIFY_SMTP_PASSWORD`, `REVIEWER_NOTIFY_EMAIL_FROM`, `REVIEWER_NOTIFY_EMAIL_TO` | none | Email: the mail server, the sign-in, the sender, the receivers with commas between them (server). |
+| `REVIEWER_NOTIFY_SMTP_PORT`, `REVIEWER_NOTIFY_SMTP_TLS` | 465, `implicit` | `starttls` by default on any other port; `off` only for a mail server on this machine (server). |
+| `REVIEWER_NOTIFY_WEBHOOK_URL`, `REVIEWER_NOTIFY_WEBHOOK_SECRET` | none | A signed JSON POST to another tool; the secret at least 32 characters (server). |
+| `REVIEWER_NOTIFY_GATHER_SECS`, `REVIEWER_NOTIFY_HOURLY`, `REVIEWER_NOTIFY_RETRY_SECS` | 300, 6, 30 | Seconds gathered into the next message, messages an hour per channel, seconds before a second try (server). |
 | `REVIEWER_REACTIONS_MINS` | 60 (0: never) | How often the insights module reads the +1/-1 reactions on posted review comments (one list per posted review) (server). |
 | `REVIEWER_REACTIONS_DAYS` | 14 (1 to 90) | Reviews posted in the last this many days have their reactions read (server). |
 | `REVIEWER_PULL_STATES_MINS` | 60 (0: never) | How often the insights module reads whether reviewed pull requests are open, merged or closed, for what happened to their findings (server). |

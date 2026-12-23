@@ -25,7 +25,7 @@ The accounts module (decision 0036) and the shell's guard. Accounts are local: a
 |---|---|
 | `viewer` | read everything but the accounts and the audit log; manage their own password, sessions and tokens |
 | `reviewer` | also estimate, start and post reviews, mark findings, dismiss a finding ("Don't flag this here"), send a merge check again |
-| `admin` | also repositories and their rules, settings and models, calibration, the budget, guidelines, learnings, passing a merge check, accounts, the audit log |
+| `admin` | also repositories and their rules, settings and models, calibration, the budget, guidelines, learnings, notifications, passing a merge check, accounts, the audit log |
 
 Each route below says the role it needs. The open ones: `GET /api/health`, `GET /api/session`, `POST /api/session`, and the page's own files, which hold no data. One route is "Signed": no account opens it, only a signature made with a secret the server shares with GitHub: `POST /api/webhooks/github`.
 
@@ -804,7 +804,7 @@ Role: admin.
 
 ## Insights
 
-The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines,learnings,accounts`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. A mark carries who gave it (`marked_by`, null when not recorded: given before accounts existed, or while there was none); any reviewer can change or take back another's. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
+The insights module (decision 0028): each finished review's record added up, a person's mark on a finding, the server's health. It is on by default (`REVIEWER_MODULES` defaults to every module: `code_reviewer,insights,costs,guidelines,learnings,notifications,accounts`): a server upgraded without that variable runs its migration (2001, the `finding_feedback` table) and serves these routes, the marking ones included; `REVIEWER_MODULES=code_reviewer` keeps it off. A mark carries who gave it (`marked_by`, null when not recorded: given before accounts existed, or while there was none); any reviewer can change or take back another's. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`). Every rate is answered as its two counts (`incomplete` of `done`, `feedback.useful` of `feedback.marked`), never as a fraction alone.
 
 **What happened afterwards** (decision 0033). Each finding of a pull request review has an outcome, worked out on demand (no model, nothing stored) from the later reviews of its pull request and the pull request's state as last read from GitHub:
 
@@ -961,7 +961,8 @@ The server's health now, as JSON; there in API-only mode too. The same figures a
                  "models": [{"job": "review", "provider": "api", "answered": 180, "no_answer": 6, "out_of_tokens": 1, "unusable": 2, "given_up": 0, "retries": 8, "input_tokens": 900000, "output_tokens": 61000, "cost_usd": 0.21}],
                  "findings": [{"severity": "major", "verdict": "confirmed", "count": 21}, "..."],
                  "webhook_deliveries": {"queued": 12, "refused": 0, "...": 0}, "polls": {"queued": 3, "nothing_new": 900, "failed": 1, "paused": 0},
-                 "replies": {"answered": 4, "withdrawn": 1, "nothing": 2, "skipped": 3, "failed": 0, "dropped": 1}}}
+                 "replies": {"answered": 4, "withdrawn": 1, "nothing": 2, "skipped": 3, "failed": 0, "dropped": 1},
+                 "notifications": [{"channel": "slack", "result": "sent", "count": 7}, "..."]}}
 ```
 
 `queue`, `last_hour` and `last_day` are `null` with the code reviewer off. The windows count reviews by when they finished; `no_answer` is the provider errors (requests that got no reply), of `requests + no_answer` attempts. `oldest_wait_secs` is `null` with nothing queued. `github.rate_limit` is what GitHub's last answer to this process said (its `x-ratelimit-*` headers), `null` until one did. `since_start.cut_by_ceiling` is how many of the `incomplete` reviews are so only because their ceiling left files out (decision 0041); a review of the rest is counted as a review of its own, here and in the insights. `since_start` is counted in memory: it starts at 0 with the server (`started_at`). It and `subscription` are `null` with the code reviewer off. The queue is read from the database at most every 5 seconds and the windows at most every minute, however many ask. When the database does not give one of them, the answer is still **200** with the rest: what is missing is `null` and named in `database_reads_failed` (`queue`, which also leaves out `subscription`, or `last_day`, which is both windows). `polls` has one for each repository in each round, `webhook_deliveries` one for each delivery, and `replies` one for each reply to a review comment once it is dealt with (a draft when a person sends or drops it).
@@ -994,6 +995,7 @@ The same figures in Prometheus's text format (version 0.0.4), there in API-only 
 | `webhook_deliveries_total` | counter | `result` | memory |
 | `polls_total` | counter | `result` (`queued`, `nothing_new`, `failed`, `paused`) | memory |
 | `replies_total` | counter | `outcome` (`answered`, `withdrawn`, `nothing`, `skipped`, `failed`, `dropped`) | memory; each reply once, when it is dealt with |
+| `notifications_total` | counter | `channel` (`slack`, `line`, `email`, `webhook`), `result` (`sent`, `refused`, `gave_up`, `unsure`, `expired`) | memory; each message once, when it ends; tests too |
 | `github_rate_limit_remaining`, `github_rate_limit`, `github_rate_limit_reset_time_seconds` | gauge | | GitHub's last answer; not there before one |
 | `subscription_used_ratio` | gauge | `window` | the last review on the subscription; not there when not reported |
 | `automatic_reviews_held` | gauge | `reason` (`subscription`, `budget`) | the database, and the last poll |
@@ -1002,7 +1004,7 @@ What comes from memory starts at 0 with the server, which `rate()` and `increase
 
 ## Costs
 
-The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines,learnings,accounts`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
+The costs module (decision 0030): what the reviews cost and one monthly budget. On by default (`REVIEWER_MODULES` defaults to every module, `code_reviewer,insights,costs,guidelines,learnings,notifications,accounts`; its migration is 3001, the `cost_budget` table); every route works in API-only mode. It reads the code reviewer's reviews through the shell; with the code reviewer off its routes still answer, with no reviews (`reviews_available: false`), and the budget can still be set. Months are calendar months in UTC, by when a review finished; failed reviews count.
 
 **Who can change the budget:** an admin. Each change is in the audit log.
 
@@ -1196,6 +1198,62 @@ Role: admin.
 
 204. Findings held back earlier stay so in their reviews. 404 when it is not there.
 
+## Notifications
+
+What is told to a channel (Slack, LINE, email, a signed webhook) when a review finds something serious, fails or needs a person (decision 0046). Off until ticked. How to connect a channel, the errors, and the webhook's form for its receiver: [notifications.md](notifications.md).
+
+> Every address, token and password is the server's environment. No answer holds one, and nobody with a sign-in can make the server call an address of their choice.
+
+### `GET /api/notifications`
+
+Role: viewer.
+
+```json
+{"channels": [{"name": "slack", "label": "Slack", "state": "ready", "variables": [], "problem": null, "waiting": 0},
+              {"name": "line", "label": "LINE", "state": "missing", "variables": ["REVIEWER_NOTIFY_LINE_TO"], "problem": null, "waiting": 0}],
+ "kinds": [{"name": "findings", "label": "A serious finding", "help": "…", "channels": ["slack"]}],
+ "findings_at": "critical", "include_titles": false,
+ "deliveries": [Delivery], "public_url_set": true, "gather_secs": 300, "hourly": 6, "expires_hours": 24, "kept_days": 30}
+```
+
+- `channels`: always `slack`, `line`, `email`, `webhook`. `state`: `ready`; `missing` (`variables`: those not set); `wrong` (one is set and cannot be used; `problem` says how, never its value). `waiting`: notices for the next message.
+- `kinds`: `findings`, `failed`, `incomplete`, `check` (the merge check does not pass), `waiting` (a draft answer, or a withdrawal the merge check still counts), `budget`, `held` (automatic reviews held for the subscription's limit, and going on again); `channels`: where each goes. Only reviews of pull requests are told of.
+- `deliveries`: the last 30 messages, newest first.
+
+A `Delivery`:
+
+```json
+{"id": "…", "channel": "slack", "test": false, "at": "…", "ended_at": "…", "result": "refused", "says": "Refused", "tries": 1, "next_try_at": null,
+ "answered": 404, "why": "Slack does not know this webhook any more: make a new one and set REVIEWER_NOTIFY_SLACK_URL.",
+ "what": [{"kind": "findings", "label": "A serious finding", "repository": "ann/shop", "number": 12, "review_id": "…"}], "more": 0}
+```
+
+`result`: `waiting` (for its first or next try), `sending`, `sent` (the service took it), `refused` (it will not take it), `gave_up` (5 tries), `unsure` (no answer came: it may have arrived), `expired` (not within 24 hours). `why` is a sentence of ours, never the service's words.
+
+### `PUT /api/notifications`
+
+Role: admin.
+
+Any of `{"findings_at": "critical" | "major", "include_titles": true, "switches": {"findings": {"slack": true, "line": false}}}`: only the keys and switches given change. Answers as `GET`. What happened before a switch is on, or before `findings_at` changes, is not told; what waits for a switch that goes off is dropped. 400 with a sentence for an unknown kind, channel or key, or to switch on a channel that is not set up.
+
+### `POST /api/notifications/channels/{channel}/test`
+
+Role: admin.
+
+Sends one fixed sentence now, once, whatever the switches and the pace. Answers its `Delivery` when the service has answered (at most 18 seconds): 200 also when it was refused, which `result` and `why` say. 404 for an unknown channel; 409 when it is not set up, or a test is on its way.
+
+### `GET /api/notifications/repositories`
+
+Role: viewer.
+
+`{"repositories": [{"repository": "ann/shop", "silent": false}], "repositories_known": true}`: the connected ones (`repositories_known: false` when the code reviewer is off).
+
+### `PUT /api/notifications/repositories/{owner}/{name}`
+
+Role: admin.
+
+`{"silent": true}`: nothing about this repository is told until it is `false` again; what happened in between is not told then. Names compare without case. 404 for a repository that is not connected.
+
 ## Events
 
 ### `GET /api/events` (WebSocket)
@@ -1242,6 +1300,7 @@ Every frame from the server is one JSON text message:
 | `costs.changed` | `{month}` | The budget's settings were saved (`PUT /costs/budget`). |
 | `guidelines.changed` | `{scope: "default" \| "repository", name, overridden}` | A default file's override was saved or removed (`name`: `react`), or a repository's guidelines were stored or removed (`name`: `owner/name`); `overridden` says whether a stored text is now in force. Never the text. |
 | `learnings.changed` | `{id, repository, change: "added" \| "updated" \| "removed"}` | A learning was added, changed or removed; never its text. |
+| `notifications.changed` | `{}` | A notification setting changed, a notice was written, or a message was sent, refused or put off. |
 
 New kinds may be added; a client ignores kinds it does not know.
 

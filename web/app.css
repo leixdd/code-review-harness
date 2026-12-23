@@ -407,3 +407,19 @@ fieldset:disabled { cursor: not-allowed; }
 .lrn-add { margin-top: 20px; }
 .lrn-add summary { cursor: pointer; color: var(--accent); font-weight: 600; }
 .lrn-add form { margin-top: 12px; }
+/* Notifications: the channels, the matrix of what goes where. */
+.ntf-card { margin-bottom: 16px; }
+.ntf-channels { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin-top: 12px; }
+.ntf-channel { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; min-width: 0; overflow-wrap: anywhere; }
+.ntf-channel h3 { margin: 0 0 6px; }
+.ntf-channel p { margin: 6px 0; }
+.ntf-ok { color: var(--ok); } .ntf-bad { color: var(--critical); } .ntf-warn { color: var(--minor); } .ntf-off { color: var(--muted); }
+.ntf-matrix td:first-child { overflow-wrap: break-word; }
+.ntf-tick label { display: inline-flex; align-items: center; gap: 6px; }
+.ntf-tick input { width: 18px; height: 18px; accent-color: var(--accent); margin: 0; }
+.ntf-name { display: none; }
+.ntf-at { max-width: 260px; margin-top: 14px; }
+@media (max-width: 600px) {
+  .ntf-matrix .ntf-tick { display: inline-block; width: auto; }
+  .ntf-name { display: inline; }
+}

@@ -54,6 +54,7 @@ src/
     costs/            mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what reviews cost, the monthly budget, the auto-review gate)
     guidelines/       mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (default files' overrides, a repository's own, the preview)
     learnings/        mod.rs api.rs model.rs db.rs migrations/ ui/web/ README.md (what a repository's team dismissed)
+    notifications/    mod.rs look.rs sender.rs words.rs channels/ api.rs model.rs db.rs migrations/ ui/web/ README.md (a channel told of what happened)
     accounts/         mod.rs api.rs model.rs db.rs secrets.rs cookies.rs throttle.rs command.rs migrations/ ui/web/ README.md (accounts, sessions, tokens, the audit log)
   server/          6  the shell: mod.rs (MODULES, Enabled, router, serve), guard.rs (who may, around every route), migrate.rs, pages.rs,
                       live.rs (the bus as a WebSocket at GET /api/events)

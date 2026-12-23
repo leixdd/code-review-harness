@@ -9,6 +9,7 @@
 
 import { get, post, put, del } from "../../shell/api.js";
 import { h, clear } from "../../shell/dom.js";
+import { hook } from "../../shell/registry.js";
 import { may, needs } from "../../shell/session.js";
 import { field, statusBadge, toggle, when } from "./parts.js";
 import { postPanel } from "./post-preview.js";
@@ -165,6 +166,9 @@ export function drawRepository(main, id) {
 
   // The review rules, drawn once; what is typed there is never replaced.
   const rulesArea = h("div", { class: "rules-area" });
+  // The notifications module's switch, when that module is on.
+  const toldArea = h("div", { class: "rules-area" });
+  let told = null;
   let rules = null;
   let rulesSaved = 0;
   // What the table's "Not reviewed automatically" notes were worked out
@@ -338,6 +342,11 @@ export function drawRepository(main, id) {
         refreshPulls();
       });
       clear(rulesArea).append(rules.el);
+      const card = hook("notifications.repository");
+      if (card && !stopped) {
+        told = card(repo.full_name);
+        clear(toldArea).append(told.el);
+      }
     } catch (err) {
       clear(config).append(h("p", { class: "error" }, err.message));
       return;
@@ -351,6 +360,7 @@ export function drawRepository(main, id) {
     notice,
     config,
     rulesArea,
+    toldArea,
     h("section", {}, h("h2", {}, "Open pull requests"), note, pullsArea),
     panelArea);
   githubNotice(notice);
@@ -377,6 +387,7 @@ export function drawRepository(main, id) {
   window.addEventListener("beforeunload", onUnload);
   const leave = () => {
     stopped = true;
+    if (told) told.stop();
     poll.stop();
     refreshPulls.cancel();
     refreshRepo.cancel();

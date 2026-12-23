@@ -114,6 +114,10 @@ GitHub's addresses change and are listed at `https://api.github.com/meta` (`hook
 
 If GitHub shows **401** for its deliveries, the secrets differ; **404**, no secret is set on the server; **400**, the content type is not `application/json`; **413**, the event was over 1 MB, and polling takes the pull request.
 
+## Notifications
+
+Slack, LINE, email or another tool, told by the server: [notifications.md](notifications.md) says which variables each needs. They are secrets, in the server's environment only. The server connects out to `hooks.slack.com`, `api.line.me`, the mail server's port or the webhook's host over TLS; `HTTPS_PROXY` holds for all but mail. A server that sets `REVIEWER_MODULES` itself must add `notifications` to it.
+
 ## Metrics and logs
 
 **Metrics** (decision 0044): `GET /api/metrics/prometheus`. Prometheus signs in with an API token, as any other program. Make an account of its own with the role `viewer`, sign in as it, make a token on "Your account", and put it alone in a file only Prometheus can read. The token reads everything a viewer can, findings included, not only the metrics: treat it so, and revoke it on that page when it is not used any more.

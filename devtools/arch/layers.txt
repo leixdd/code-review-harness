@@ -108,6 +108,7 @@ modules/insights 5       # how the reviewer is doing: records added up, feedback
 modules/costs 5          # what reviews cost, the monthly budget, the auto-review pause
 modules/guidelines 5     # the review guidelines kept on the server: overrides, a repository's own, a preview
 modules/learnings 5      # what each repository's team dismissed, applied to its next reviews
+modules/notifications 5  # a channel told of findings, failures and what waits for a person
 modules/accounts 5       # accounts, sessions, API tokens, the sign-in throttle, the audit log
 
 # Module-to-module imports allowed: none.

@@ -171,6 +171,7 @@ impl Figures {
                 "webhook_deliveries": c.webhooks,
                 "polls": c.polls,
                 "replies": c.replies,
+                "notifications": c.notifications.iter().map(|((channel, result), n)| json!({"channel": channel, "result": result, "count": n})).collect::<Vec<_>>(),
             })),
         })
     }
@@ -305,6 +306,10 @@ fn counted_lines(t: &mut Text, c: &Counted) {
     t.counter("reviewer_replies_total", "Replies on GitHub to the reviewer's comments dealt with since the server started, by what came of each, once: answered, withdrawn (answered, and the finding withdrawn), nothing (nothing to say), skipped (not one to answer), failed, dropped (a person dropped the draft). A draft waiting for a person is counted when it is sent or dropped.");
     for (outcome, n) in &c.replies {
         t.line("", &[("outcome", outcome)], *n as f64);
+    }
+    t.counter("reviewer_notifications_total", "Notifications that ended since the server started, by channel and by what came of each, once: sent, refused (the service will not take it), gave_up (it could not be sent in five tries), unsure (no answer came, so it may have arrived), expired (not sent within a day). Tests are counted too.");
+    for ((channel, result), n) in &c.notifications {
+        t.line("", &[("channel", channel), ("result", result)], *n as f64);
     }
 }
 
@@ -454,7 +459,7 @@ mod tests {
         let (_, f) = full("m");
         let text = f.prometheus();
         let families = read(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        for name in ["build_info", "queue_reviews", "queue_running_limit", "queue_oldest_wait_seconds", "reviews_finished_total", "reviews_cut_by_ceiling_total", "review_duration_seconds", "model_tokens_total", "model_cost_usd_total", "model_requests_total", "findings_total", "webhook_deliveries_total", "polls_total", "replies_total", "model_cost_unknown_total", "github_rate_limit_remaining", "subscription_used_ratio", "automatic_reviews_held"] {
+        for name in ["build_info", "queue_reviews", "queue_running_limit", "queue_oldest_wait_seconds", "reviews_finished_total", "reviews_cut_by_ceiling_total", "review_duration_seconds", "model_tokens_total", "model_cost_usd_total", "model_requests_total", "findings_total", "webhook_deliveries_total", "polls_total", "replies_total", "notifications_total", "model_cost_unknown_total", "github_rate_limit_remaining", "subscription_used_ratio", "automatic_reviews_held"] {
             assert!(families.contains_key(&format!("reviewer_{name}")), "{name}\n{text}");
         }
         let of = |family: &str, label: &str, value: &str| families[&format!("reviewer_{family}")].1.iter().find(|s| s.1.get(label).is_some_and(|v| v == value)).map(|s| s.2);

@@ -29,6 +29,9 @@ const WEBHOOKS: [&str; 17] = ["queued", "in_flight", "reply", "replies_off", "no
 /// How a reply to a review comment may end.
 const REPLIES: [&str; 6] = ["answered", "withdrawn", "nothing", "skipped", "failed", "dropped"];
 const POLLS: [&str; 4] = ["queued", "nothing_new", "failed", "paused"];
+/// The notification channels, and how a message to one may end.
+pub const CHANNELS: [&str; 4] = ["slack", "line", "email", "webhook"];
+const NOTIFICATIONS: [&str; 5] = ["sent", "refused", "gave_up", "unsure", "expired"];
 /// The most repositories the setting may ask for.
 pub const MAX_REPOSITORIES: usize = 200;
 const PROVIDERS: [&str; 4] = ["api", "claude-cli", "opencode-cli", "decision"];
@@ -77,6 +80,8 @@ pub struct Counted {
     pub polls: BTreeMap<&'static str, u64>,
     /// Replies to review comments dealt with, by what came of them.
     pub replies: BTreeMap<&'static str, u64>,
+    /// Notifications that ended, by channel and by what came of them.
+    pub notifications: BTreeMap<(&'static str, &'static str), u64>,
     /// The model each job was last set to: configuration, never an answer.
     pub models: BTreeMap<Calls, String>,
 }
@@ -125,6 +130,7 @@ impl Counters {
             webhooks: zeros(&WEBHOOKS),
             polls: zeros(&POLLS),
             replies: zeros(&REPLIES),
+            notifications: CHANNELS.iter().flat_map(|c| NOTIFICATIONS.iter().map(|r| ((*c, *r), 0))).collect(),
             findings: Severity::ALL.iter().flat_map(|s| VERDICTS.iter().map(|v| ((s.name(), *v), 0))).collect(),
             ..Counted::default()
         };
@@ -226,6 +232,11 @@ impl Counters {
     /// A reply came to its end: once for each.
     pub fn reply(&self, outcome: &'static str) {
         *self.lock().replies.entry(outcome).or_default() += 1;
+    }
+
+    /// A message to a channel came to its end: once for each.
+    pub fn notification(&self, channel: &'static str, result: &'static str) {
+        *self.lock().notifications.entry((channel, result)).or_default() += 1;
     }
 
     pub fn poll(&self, result: &'static str) {
