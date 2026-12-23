@@ -10,6 +10,7 @@
 //! nothing reviewable is `nothing_to_review`. Only `complete` with no
 //! findings means the code came back clean.
 
+mod at_limit;
 mod batches;
 mod budget;
 pub mod evaluate;
@@ -36,15 +37,17 @@ use budget::Rate;
 pub use jobs::{CheckChoice, Globals, Job, JobChoice, JobModel, JobSettings, KeySources};
 
 use crate::config::{guidelines, run_prompts};
+use crate::platform::limits::the_limit;
 use crate::platform::log::{self, instead, ours, Named, Reason, Told, Why};
 use crate::platform::prompts::{chance, Prompts, PromptsUsed};
 use crate::platform::provider::{
-    host_of, origin_of, reasoning_effort, ChatModel, Classifier, CliChat, CliSettings, JobProvider, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL,
+    host_of, limit_reached, origin_of, reasoning_effort, ChatModel, Classifier, CliChat, CliSettings, JobProvider, NovitaClassifier, OpenAiCompatChat, Provider, Route, DEFAULT_CLASSIFIER_MODEL,
     DEFAULT_CLASSIFIER_PRICE, DEFAULT_CLASSIFIER_URL, NOVITA_HOST,
 };
 use crate::platform::usage::{ChatUsage, ClassifierUsage, LinesUsed, Prices, Usage};
 use crate::shared::ceiling::{Ceiling, Cut, Limit, RankedFile};
 use crate::shared::git;
+use crate::shared::limit_stop::LimitStop;
 use crate::shared::learnings::{self, Learning, LearningsApplied};
 use crate::shared::github::{GitHost, GitHubApi};
 use crate::shared::globs::{self, Globs};
@@ -1015,7 +1018,13 @@ fn smaller(r: &batches::Request, files: Vec<DiffFile>, index: Option<&Index>, re
 
 /// Whether a review request of this review was sent and got no answer.
 pub fn requests_failed(review: &Review) -> bool {
-    review.skipped.iter().any(|s| !s.by_design && s.reason.starts_with(NO_ANSWER))
+    stopped_by_limit(review) || review.skipped.iter().any(|s| !s.by_design && s.reason.starts_with(NO_ANSWER))
+}
+
+/// Whether the subscription's limit kept files of this review from being
+/// reviewed.
+pub fn stopped_by_limit(review: &Review) -> bool {
+    review.limited.as_ref().is_some_and(|l| l.files > 0)
 }
 
 /// How the reason of a file whose review request failed begins.
@@ -1370,9 +1379,13 @@ pub fn run_with_files(
     let mut chosen: Option<GuidelinesUsed> = None;
     // With a ceiling every call goes through the one running total.
     let total = ceiling_of(config).map(|limit| budget::Budget::new(limit, ceiling_rates(limit, config, models, req.checks)));
-    let metered = total.as_ref().map(|b| budget::Metered::new(b, models.chat, models.check_chat, models.summary_chat, models.classifier));
-    let asked = metered.as_ref().map_or(models, |m| Models { chat: m.review(), classifier: m.classifier(), check_chat: Some(m.check()), summary_chat: Some(m.summary()) });
-    let result = stages(req, config, asked, metered.as_ref(), host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
+    // And none is asked any more once its login's limit is reached.
+    let met = at_limit::Met::default();
+    let own = met.watch(models.chat, models.check_chat.unwrap_or(models.chat), models.summary_chat.unwrap_or(models.chat));
+    let watched = Models { chat: own.review(), classifier: models.classifier, check_chat: Some(own.check()), summary_chat: Some(own.summary()) };
+    let metered = total.as_ref().map(|b| budget::Metered::new(b, watched.chat, watched.check_chat, watched.summary_chat, watched.classifier));
+    let asked = metered.as_ref().map_or(watched, |m| Models { chat: m.review(), classifier: m.classifier(), check_chat: Some(m.check()), summary_chat: Some(m.summary()) });
+    let result = stages(req, config, asked, metered.as_ref(), &own, host, sources, files, &prompts, stored.as_deref(), &mut chosen, &mut usage, on_stage, on_progress);
     usage.run_secs = started.elapsed().as_secs_f64();
     settle(&mut usage, models, config);
     match result {
@@ -1393,6 +1406,7 @@ fn stages(
     config: &Config,
     models: Models,
     metered: Option<&budget::Metered>,
+    own: &at_limit::Watched,
     host: &dyn GitHost,
     sources: &[&dyn VulnSource],
     given_files: Option<&dyn SourceFiles>,
@@ -1429,7 +1443,7 @@ fn stages(
     }
     std::thread::scope(|s| {
         let mut summary = input.map(|i| summary::Running::start(s, i, summary_problem(config), models.summary_chat.unwrap_or(models.chat), prompts));
-        let review = review_prepared(req, config, models, metered, host, sources, given_files, prompts, prepared, &mut summary, usage, on_stage, on_progress);
+        let review = review_prepared(req, config, models, metered, own, host, sources, given_files, prompts, prepared, &mut summary, usage, on_stage, on_progress);
         // A review that failed part-way is reported at once: the summary is
         // given up, and what it used, if it was done, is counted.
         if let Some(running) = summary {
@@ -1447,6 +1461,7 @@ fn review_prepared<'s>(
     config: &Config,
     models: Models,
     metered: Option<&budget::Metered>,
+    own: &at_limit::Watched,
     host: &dyn GitHost,
     sources: &[&dyn VulnSource],
     given_files: Option<&dyn SourceFiles>,
@@ -1559,6 +1574,7 @@ fn review_prepared<'s>(
     let mut fixes = Vec::new();
     let mut pieces = (0, 0);
     let mut waited_for_summary = false;
+    let mut at_limit: Vec<String> = Vec::new();
     // Once, unless a ceiling lets more in after the findings so far were
     // checked for less than was kept for it.
     loop {
@@ -1596,6 +1612,7 @@ fn review_prepared<'s>(
                     dropped += reviewed.dropped;
                     answered += 1;
                 }
+                Err(e) if limit_reached(&e).is_some() => at_limit.extend(request.files.iter().map(|f| f.path.clone())),
                 // Its first answer was no use, and asking again did not fit.
                 Err(e) if budget::refused(&e) => {}
                 Err(e) => {
@@ -1606,6 +1623,12 @@ fn review_prepared<'s>(
                 }
             }
             sent.extend(request.files);
+        }
+        if let Some(limit) = &queue.stopped {
+            log::warn("review.stopped_at_limit", "the subscription's limit is reached: the rest of the review is not sent").say(|| format!("  {} is reached: the rest of the review is not sent", the_limit(limit.window.as_deref())));
+        }
+        if queue.stopped.is_some() {
+            at_limit.extend(queue.unsent());
         }
         for (n, f) in findings.iter_mut().enumerate() {
             f.id = format!("f-{}", n + 1);
@@ -1651,7 +1674,19 @@ fn review_prepared<'s>(
             break;
         }
     }
-    let left_out = queue.left_out;
+    let (left_out, stopped) = (queue.left_out, queue.stopped);
+    at_limit.retain(|f| !left_out.contains(f));
+    at_limit.sort();
+    at_limit.dedup();
+    // Which limit, for whoever reads the review, and what was not done for it.
+    // A file whose other part failed for another reason is listed for that.
+    at_limit.retain(|f| !skipped.iter().any(|s| !s.by_design && s.file == *f && s.reason.starts_with(NO_ANSWER)));
+    let looks = own.not_checked();
+    let not_looked = looks.as_ref().map_or(0, |(n, _)| *n);
+    let limited = stopped.filter(|_| !at_limit.is_empty()).or(looks.map(|(_, l)| l)).map(|l| LimitStop { window: l.window, until: l.until, files: at_limit.len() as u32, unchecked: not_looked });
+    if let Some(l) = &limited {
+        skipped.extend(at_limit.into_iter().map(|file| Skipped { file, reason: l.why(), by_design: false }));
+    }
     if let Some(c) = &mut context {
         (c.used.pieces, c.used.left_out) = pieces;
     }
@@ -1740,6 +1775,7 @@ fn review_prepared<'s>(
         held_back,
         change_summary,
         cut,
+        limited,
         exact_fixes: fixes,
     };
     Ok((review, pull))

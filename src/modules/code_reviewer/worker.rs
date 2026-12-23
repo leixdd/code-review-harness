@@ -191,6 +191,7 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
     // as it is read.
     let refused = Arc::new(AtomicBool::new(false));
     config.cli.on_limits = Some(limits::sink(state, &config.model, refused.clone()));
+    config.cli.limits_known = Some(limits::last_read(state));
     let on_claude = config.provider == Provider::ClaudeCli;
     let mut result = tokio::task::spawn_blocking(move || {
         let _review = log::about(id).here();
@@ -213,8 +214,15 @@ async fn one(state: &Arc<ReviewerState>, row: db::ReviewRow) {
 
     // An automatic review the limit stopped before anything was reviewed
     // waits in the queue for the reset, not reported as failed.
-    if auto && on_claude && refused.load(Ordering::Relaxed) {
-        match after_refusal(&result, limits::now(state).await.reached().is_some()) {
+    // Refused itself, or not asked since another review just was.
+    let limited = match &result {
+        Ok(Ok(done)) => done.review.limited.as_ref().filter(|l| l.files > 0),
+        _ => None,
+    };
+    if auto && on_claude && (limited.is_some() || refused.load(Ordering::Relaxed)) {
+        // A reset that has come meanwhile is one to go on after as well.
+        let known = limited.is_some_and(|l| l.until.is_some()) || limits::now(state).await.reached().is_some();
+        match after_refusal(&result, known) {
             AfterRefusal::Wait => match db::requeue_auto(&state.pool, id).await {
                 Ok(true) => {
                     if let Ok(run) = &result {
@@ -562,6 +570,135 @@ mod tests {
                     assert_eq!(put_back.await, ("queued".into(), counted(2, 2), 4, 14));
                     // It asked the model, which is told of, and is still to end.
                     assert!(state.counters.snapshot().used.values().map(|u| u.no_answer).sum::<u64>() > 0);
+                }
+            })
+            .await;
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&pool).await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            ran.unwrap();
+        });
+    }
+
+    /// A limit through `one`, with `claude` a script that writes a line per
+    /// call: by hand it ends incomplete after the calls under way, an old
+    /// reading does not keep it from its first call, and an automatic one
+    /// waits whether it was refused itself or another review was. Only when
+    /// `REVIEWER_TEST_DATABASE_URL` names a database.
+    #[cfg(unix)]
+    #[test]
+    fn a_reached_limit_ends_a_review_by_hand_as_incomplete_and_puts_an_automatic_one_back_once() {
+        use crate::platform::limits::{merge, read_events};
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(url) = std::env::var("REVIEWER_TEST_DATABASE_URL") else { return };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let schema = format!("stops_{}", uuid::Uuid::new_v4().simple());
+            let mut state = Arc::try_unwrap(super::super::check::tests::module(&url, &schema, Default::default()).await).ok().unwrap();
+            let pool = state.pool.clone();
+            let dir = std::env::temp_dir().join(&schema);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (claude, made) = (dir.join("claude"), dir.join("made"));
+            state.config.cli.claude_bin = claude.display().to_string();
+            state.config.jobs.globals.provider = Some(Provider::ClaudeCli);
+            state.config.batch_chars = 2_000;
+            state.diffs_dir = dir.clone();
+            let state = Arc::new(state);
+            let now = chrono::Utc::now();
+            let event = move |status: &str| json!({"type": "rate_limit_event", "rate_limit_info": {"status": status, "rateLimitType": "five_hour", "resetsAt": now.timestamp() + 3600}}).to_string();
+            let answers = {
+                let made = made.clone();
+                move |refused: bool| {
+                    let result = json!({"type": "result", "is_error": refused, "result": if refused { "no" } else { "{\"findings\": []}" }, "usage": {"input_tokens": if refused { 0 } else { 7 }, "output_tokens": 0}});
+                    std::fs::write(&claude, format!("#!/bin/sh\ncat > /dev/null\necho x >> '{}'\necho '{}'\necho '{result}'\n", made.display(), event(if refused { "rejected" } else { "allowed" }))).unwrap();
+                    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            };
+            // A reading another review brought, read at `at`.
+            let read = |at: chrono::DateTime<chrono::Utc>| read_events(&event("rejected"), at).unwrap();
+            let store = {
+                let state = state.clone();
+                move |reading: crate::platform::limits::Reading| {
+                    let state = state.clone();
+                    async move {
+                        let at = reading.read_at;
+                        db::save_limits(&state.pool, "claude-cli", reading, at, merge).await.unwrap();
+                    }
+                }
+            };
+            let forget = {
+                let pool = pool.clone();
+                move || {
+                    let pool = pool.clone();
+                    async move { sqlx::query("DELETE FROM subscription_limits").execute(&pool).await.unwrap() }
+                }
+            };
+            let (old, fresh) = (read(now - chrono::Duration::minutes(5)), read(now + chrono::Duration::minutes(5)));
+            let calls = move || std::fs::read_to_string(&made).unwrap_or_default().lines().count();
+            let ran = tokio::spawn({
+                let (state, dir) = (state.clone(), dir.clone());
+                async move {
+                    let add = |auto: bool| {
+                        let (state, dir) = (state.clone(), dir.clone());
+                        async move {
+                            let id = uuid::Uuid::new_v4();
+                            let diff: String = (0..12).map(|i| format!("diff --git a/f{i}.rs b/f{i}.rs\nnew file mode 100644\n--- /dev/null\n+++ b/f{i}.rs\n@@ -0,0 +1 @@\n+const A: &str = \"{}\";\n", "x".repeat(1500))).collect();
+                            std::fs::write(dir.join(format!("{id}.diff")), diff).unwrap();
+                            let stored = model::StoredRequest { repo: None, base: None, head: None, diff_file: Some(format!("{id}.diff")), guidelines: None, checks: false, pull_repo: None, pull_number: None, pull_url: None };
+                            db::insert(&state.pool, id, &stored).await.unwrap();
+                            if auto {
+                                let repository = uuid::Uuid::new_v4();
+                                db::insert_repository(&state.pool, repository, &format!("o/{}", id.simple())).await.unwrap().unwrap();
+                                sqlx::query("UPDATE reviews SET trigger = 'auto', repository_id = $2 WHERE id = $1").bind(id).bind(repository).execute(&state.pool).await.unwrap();
+                            }
+                            id
+                        }
+                    };
+                    let work = || async {
+                        let hold = limits::now(&state).await.hold().is_some();
+                        let row = db::claim(&state.pool, hold).await.unwrap()?;
+                        let id = row.id;
+                        one(&state, row).await;
+                        db::get(&state.pool, id).await.unwrap()
+                    };
+                    // By hand, with an old reading that says it is reached: it
+                    // makes its first calls, and they are all it makes.
+                    answers(true);
+                    store(old.clone()).await;
+                    add(false).await;
+                    let row = work().await.unwrap();
+                    let review = row.result.unwrap().0;
+                    let made = calls();
+                    assert!((1..=3).contains(&made), "{made}");
+                    assert_eq!((row.status.as_str(), review.status, review.limited.as_ref().map(|l| l.files)), ("done", crate::shared::types::Status::Incomplete, Some(12)));
+                    assert!(review.headline().contains("12 files were not reviewed. It resets at"), "{}", review.headline());
+                    // The reading was wrong by now: it runs whole.
+                    answers(false);
+                    forget().await;
+                    store(old).await;
+                    add(false).await;
+                    assert_eq!((work().await.unwrap().result.unwrap().0.status, calls() - made), (crate::shared::types::Status::Complete, 12));
+                    // Automatic: refused itself, it waits and is not taken up again.
+                    answers(true);
+                    let waits = add(true).await;
+                    let before = calls();
+                    assert_eq!(work().await.unwrap().status, "queued");
+                    assert!((1..=3).contains(&(calls() - before)));
+                    let before = calls();
+                    assert!(work().await.is_none() && calls() == before);
+                    // Over, but another review is refused while it runs: back
+                    // in the queue without a call of its own.
+                    forget().await;
+                    let row = db::claim(&state.pool, false).await.unwrap().unwrap();
+                    assert_eq!(row.id, waits);
+                    store(fresh).await;
+                    one(&state, row).await;
+                    assert_eq!((db::get(&state.pool, waits).await.unwrap().unwrap().status.as_str(), calls()), ("queued", before));
+                    // Open again: it runs once, whole, and counts only that.
+                    forget().await;
+                    answers(false);
+                    let row = work().await.unwrap();
+                    let used = row.usage.unwrap().0.total();
+                    assert_eq!((row.id, row.status.as_str(), used.calls, used.prompt_tokens, calls() - before), (waits, "done", 12, 84, 12));
                 }
             })
             .await;

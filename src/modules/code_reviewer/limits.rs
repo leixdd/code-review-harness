@@ -9,7 +9,7 @@
 use super::model::Trigger;
 use super::{db, notify, ReviewerState};
 use crate::platform::log::{self, Reason};
-use crate::platform::limits::{applies_to, known, merge, LimitStatus, LimitsSink, Reading};
+use crate::platform::limits::{applies_to, known, label, merge, LimitStatus, LimitsKnown, LimitsSink, Reading};
 use crate::platform::provider::Provider;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -66,14 +66,6 @@ pub struct Now {
     /// A sentence when what is stored could not be read, so nothing is held.
     pub problem: Option<&'static str>,
     pub at: DateTime<Utc>,
-}
-
-/// A window in words: "5-hour limit", "7-day limit (opus)"; one of a kind
-/// not known here by the name Claude Code gave it: "monthly limit".
-fn label(window: &str) -> String {
-    let Some((base, family)) = known(window) else { return format!("{window} limit") };
-    let words = if base == "five_hour" { "5-hour limit" } else { "7-day limit" };
-    family.map_or_else(|| words.to_string(), |f| format!("{words} ({f})"))
 }
 
 /// A window by a name fixed here, for the metrics and the log.
@@ -262,6 +254,18 @@ pub fn sink(state: &Arc<ReviewerState>, model: &str, refused: Arc<AtomicBool>) -
             Ok(Err(e)) => log::error("limits.write_failed", "storing the subscription's limits failed").reason(e).write(),
             Err(_) => log::error("limits.write_failed", "storing the subscription's limits took too long").write(),
         }
+    }))
+}
+
+/// The newest reading, for a run to look at before each of its calls: a
+/// limit another run just met stops it too. Called from the run's threads,
+/// as `sink`. One that cannot be read in time stops nothing (`watch` logs
+/// that it cannot be read).
+pub fn last_read(state: &Arc<ReviewerState>) -> LimitsKnown {
+    let (state, runtime) = (state.clone(), tokio::runtime::Handle::current());
+    LimitsKnown(Arc::new(move || {
+        let read = db::limits(&state.pool, Provider::ClaudeCli.name());
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), read).await }).ok()?.ok()?.1.ok()?
     }))
 }
 

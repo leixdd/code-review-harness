@@ -224,6 +224,7 @@ mod tests {
             held_back: Vec::new(),
             change_summary: None,
             cut: None,
+            limited: None,
             exact_fixes: Vec::new(),
         }
     }

@@ -27,7 +27,7 @@ use super::{api, db, job_models, limits, notify, withdrawals, ReviewerState};
 use crate::pipeline::record::{charges, host_review_id, posted_lines, Charges};
 use crate::pipeline::{self, reply};
 use crate::platform::log::{self, instead, ours, Reason, Told};
-use crate::platform::provider::Provider;
+use crate::platform::provider::{limit_reached, Provider};
 use crate::platform::usage::Usage;
 use crate::server::access::{Actor, Note};
 use crate::server::http::{ApiError, ApiJson};
@@ -673,6 +673,7 @@ async fn decided(state: &Arc<ReviewerState>, row: &Row, repo: &str, head: &str, 
     let refused = Arc::new(AtomicBool::new(false));
     let model = config.jobs.get(pipeline::Job::Reply).map(|j| j.model.value.clone()).unwrap_or_default();
     config.cli.on_limits = Some(limits::sink(state, &model, refused.clone()));
+    config.cli.limits_known = Some(limits::last_read(state));
     let on_claude = reply::provider(&config) == Some(Provider::ClaudeCli);
     let (repo, head, finding) = (repo.to_string(), head.to_string(), finding.clone());
     // Before the code is read: what a review finds from now on is newer.
@@ -688,7 +689,8 @@ async fn decided(state: &Arc<ReviewerState>, row: &Row, repo: &str, head: &str, 
     // This try's calls, however it goes on: the next try's are its own.
     state.counters.used(&usage);
     sqlx::query("UPDATE replies SET usage = $2, asked_at = $3 WHERE id = $1").bind(row.id).bind(sqlx::types::Json(add(state, row.id, usage).await?)).bind(since).execute(&state.pool).await?;
-    if result.is_err() && on_claude && refused.load(Ordering::Relaxed) {
+    let limited = result.as_ref().is_err_and(|e| refused.load(Ordering::Relaxed) || limit_reached(e).is_some());
+    if limited && on_claude {
         // Not a failure of its own: again once the limit is over.
         let back: Option<Row> = sqlx::query_as(concat!("UPDATE replies SET status = 'waiting', tries = 0, not_before = now() + interval '5 minutes', why = 'The subscription''s limit is reached.' WHERE id = $1 AND status = 'working' RETURNING ", row!()))
             .bind(row.id)
@@ -1409,6 +1411,41 @@ mod tests {
                 w.later().await;
             }
             assert_eq!(w.status(c).await, "draft");
+        });
+    }
+
+    /// `claude` is a script here that writes a line per call.
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_at_the_subscriptions_limit_takes_one_call_and_waits() {
+        use std::os::unix::fs::PermissionsExt;
+        with_world(|w| async move {
+            let w = Arc::try_unwrap(w).ok().unwrap();
+            let mut state = Arc::try_unwrap(w.state).ok().unwrap();
+            let dir = std::env::temp_dir().join(format!("reply-limit-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (claude, made) = (dir.join("claude"), dir.join("made"));
+            state.config.cli.claude_bin = claude.display().to_string();
+            state.config.jobs.globals.provider = Some(Provider::ClaudeCli);
+            let w = World { state: Arc::new(state), ..w };
+            let answers = |status: &str, error: bool, text: Value| {
+                let text = json!({"type": "result", "is_error": error, "result": text.to_string(), "usage": {"input_tokens": 1, "output_tokens": 1}});
+                let event = json!({"type": "rate_limit_event", "rate_limit_info": {"status": status, "rateLimitType": "five_hour"}});
+                std::fs::write(&claude, format!("#!/bin/sh\ncat > /dev/null\necho x >> '{}'\necho '{event}'\necho '{text}'\n", made.display())).unwrap();
+                std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            let calls = || std::fs::read_to_string(&made).unwrap_or_default().lines().count();
+            answers("rejected", true, json!("no"));
+            let c = w.hub.reply(w.root, "why?");
+            w.look().await;
+            w.work().await;
+            let row = w.row(c).await.unwrap();
+            assert_eq!((row.status.as_str(), row.tries, row.why.as_deref(), calls()), ("waiting", 0, Some("The subscription's limit is reached."), 1));
+            // Open again: answered, by the next call.
+            answers("allowed", false, w.hub.says.lock().unwrap().clone());
+            w.later().await;
+            assert_eq!((w.status(c).await.as_str(), calls(), w.hub.answers().len()), ("answered", 2, 1));
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 

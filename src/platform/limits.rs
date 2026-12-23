@@ -70,6 +70,46 @@ impl Reading {
         self.status == Some(LimitStatus::Rejected) && self.overage != Some(true)
     }
 
+    /// The windows this answer calls used up.
+    fn rejected(&self) -> Vec<&str> {
+        self.windows.iter().filter(|(_, w)| w.status == Some(LimitStatus::Rejected)).map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// The limit this answer says is reached: of several, the one that ends
+    /// last. Only of one that was `refused`.
+    pub fn met(&self) -> LimitReached {
+        match self.reached.iter().max_by_key(|r| r.until) {
+            Some(r) => LimitReached { window: r.window.clone(), until: Some(r.until) },
+            None => LimitReached { window: self.rejected().first().map(|w| w.to_string()), until: None },
+        }
+    }
+
+    /// This answer when the call it came with was answered by `model`. One
+    /// that names a limit as reached all the same went through past it, which
+    /// is what extra usage is: nothing is reached for that model.
+    pub fn answered(mut self, model: &str) -> Reading {
+        let other = |w: &str| !applies_to(w, model);
+        let named: Vec<&str> = self.reached.iter().filter_map(|r| r.window.as_deref()).chain(self.rejected()).collect();
+        if self.refused() && (named.is_empty() || !named.into_iter().all(other)) {
+            self.overage = Some(true);
+            self.reached.clear();
+        }
+        self
+    }
+
+    /// The limit `model` has reached, as read at `since` or later: what
+    /// stops a run that started then. An older reading stops nothing.
+    pub fn stops(&self, model: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> Option<LimitReached> {
+        let counts = |w: Option<&str>| w.is_none_or(|w| applies_to(w, model));
+        if let Some(r) = self.reached.iter().filter(|r| r.read_at >= since && r.until > now && counts(r.window.as_deref())).max_by_key(|r| r.until) {
+            return Some(LimitReached { window: r.window.clone(), until: Some(r.until) });
+        }
+        // Refused with no time to wait for.
+        let open_ended = self.refused() && self.reached.is_empty() && self.read_at >= since;
+        let window = self.rejected().into_iter().find(|w| self.windows[*w].resets_at.is_none());
+        (open_ended && counts(window)).then(|| LimitReached { window: window.map(str::to_owned), until: None })
+    }
+
     /// Whether this answer plainly says that `window` is open: by its own
     /// status, or, for a limit that counts for every model, because the
     /// call went through.
@@ -82,6 +122,33 @@ impl Reading {
             None => through && window.and_then(known).is_none_or(|(_, family)| family.is_none()),
         }
     }
+}
+
+/// The subscription's limit a call met, as its output said.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitReached {
+    pub window: Option<String>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl LimitReached {
+    /// Whether it stops calls on `model` too, when one on `on` met it.
+    pub fn stops(&self, on: &str, model: &str) -> bool {
+        on == model || self.window.as_deref().is_none_or(|w| applies_to(w, model))
+    }
+}
+
+/// "the Claude subscription's 5-hour limit".
+pub fn the_limit(window: Option<&str>) -> String {
+    format!("the Claude subscription's {}", window.map_or_else(|| "usage limit".to_string(), label))
+}
+
+/// A window in words: "5-hour limit", "7-day limit (opus)"; one of a kind
+/// not known here by the name Claude Code gave it: "monthly limit".
+pub fn label(window: &str) -> String {
+    let Some((base, family)) = known(window) else { return format!("{window} limit") };
+    let words = if base == "five_hour" { "5-hour limit" } else { "7-day limit" };
+    family.map_or_else(|| words.to_string(), |f| format!("{words} ({f})"))
 }
 
 /// A window of a kind known here: `five_hour` or `seven_day`, and the
@@ -256,6 +323,26 @@ impl PartialEq for LimitsSink {
     }
 }
 
+type Last = dyn Fn() -> Option<Reading> + Send + Sync;
+
+/// Where the newest reading is asked for before a call starts, also one a
+/// run beside this one brought. `None` when there is none or it cannot be
+/// read in time: then nothing is stopped for it.
+#[derive(Clone)]
+pub struct LimitsKnown(pub Arc<Last>);
+
+impl std::fmt::Debug for LimitsKnown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LimitsKnown")
+    }
+}
+
+impl PartialEq for LimitsKnown {
+    fn eq(&self, other: &LimitsKnown) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +501,27 @@ mod tests {
             let again = r(NOW + 601, stale);
             assert!(again.refused() && merge(hit.clone(), again, at(NOW + 600)).reached.is_empty());
         }
+    }
+
+    #[test]
+    fn a_reading_stops_a_run_only_for_a_limit_met_since_it_started() {
+        let r = |info: Value| read_events(&event(info), at(NOW)).unwrap();
+        let hit = r(json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": NOW + 600}));
+        let stops = |r: &Reading, model: &str, since: i64, now: i64| r.stops(model, at(since), at(now)).map(|l| l.until);
+        assert_eq!(stops(&hit, "opus", NOW, NOW + 1), Some(Some(at(NOW + 600))));
+        // Read before it started; past its reset.
+        assert_eq!((stops(&hit, "opus", NOW + 1, NOW + 2), stops(&hit, "opus", NOW, NOW + 600)), (None, None));
+        let opus = r(json!({"status": "rejected", "rateLimitType": "seven_day_opus", "resetsAt": NOW + 600}));
+        assert_eq!((stops(&opus, "claude-opus-5", NOW, NOW).is_some(), stops(&opus, "sonnet", NOW, NOW)), (true, None));
+        let timeless = r(json!({"status": "rejected", "rateLimitType": "five_hour"}));
+        assert_eq!((stops(&timeless, "opus", NOW, NOW), stops(&timeless, "opus", NOW + 1, NOW + 1)), (Some(None), None));
+        for open in [json!({"status": "allowed", "rateLimitType": "five_hour", "utilization": 1.0}), json!({"status": "rejected", "rateLimitType": "five_hour", "isUsingOverage": true})] {
+            assert_eq!(stops(&r(open), "opus", NOW, NOW), None);
+        }
+        // Answered all the same: it went through past the limit, for its model.
+        assert_eq!(stops(&hit.clone().answered("opus"), "opus", NOW, NOW), None);
+        assert_eq!(opus.clone().answered("sonnet"), opus);
+        assert!(merge(hit.clone(), Reading { read_at: at(NOW + 5), ..hit.answered("opus") }, at(NOW + 1)).reached.is_empty());
     }
 
     #[test]

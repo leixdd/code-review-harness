@@ -8,7 +8,7 @@
 //! OpenCode) run in headless mode on the machine's own login.
 
 use super::log::{self, instead, ours, told, Named, Reason, Told, ToldWith};
-use super::limits::{self, LimitsSink};
+use super::limits::{self, LimitReached, LimitsKnown, LimitsSink};
 use super::usage::{ChatUsage, TokenUsage};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -52,6 +52,11 @@ pub trait ChatModel: Sync {
     /// limit: a reply with no text that used them all ran out before
     /// answering, and asking the same again would only pay for it twice.
     fn output_limit(&self) -> Option<u64> {
+        None
+    }
+    /// The login its calls run on and the model asked for there, when they
+    /// share a subscription's limit with other calls; `None`: they do not.
+    fn login(&self) -> Option<(CliFlavour, &str)> {
         None
     }
 }
@@ -183,6 +188,11 @@ pub fn complete_parsed_within<T>(
                     usage.given_up += u64::from(given_up.started);
                     return Err(e);
                 }
+                // The next one would be refused just the same.
+                if limit_reached(&e).is_some() {
+                    usage.failed_calls += u64::from(limit_refused(&e));
+                    return Err(e);
+                }
                 usage.failed_calls += 1;
                 Err(e)
             }
@@ -257,6 +267,9 @@ pub fn spent(e: &anyhow::Error) -> Spent {
     if let Some(s) = e.downcast_ref::<ToldWith>().and_then(|f| f.fact::<Spent>()) {
         return *s;
     }
+    if let Some(limit) = at_limit(e) {
+        return limit.spent.unwrap_or(Spent::Nothing);
+    }
     if let Some(g) = e.downcast_ref::<GivenUp>() {
         return if g.started { Spent::Unknown } else { Spent::Nothing };
     }
@@ -265,6 +278,36 @@ pub fn spent(e: &anyhow::Error) -> Spent {
         return Spent::Nothing;
     }
     Spent::Unknown
+}
+
+/// A call that got no answer because the subscription's limit is reached:
+/// the agent refused it in so many fields, or it was not made because one
+/// just before it was. It is never asked again.
+struct AtLimit {
+    limit: LimitReached,
+    /// What the refused call used; `None`: it was never started.
+    spent: Option<Spent>,
+}
+
+fn at_limit(e: &anyhow::Error) -> Option<&AtLimit> {
+    e.downcast_ref::<ToldWith>()?.fact()
+}
+
+/// The subscription's limit, when that is why a call got no answer. Known
+/// from the fields of the agent's output, never from words in it.
+pub fn limit_reached(e: &anyhow::Error) -> Option<&LimitReached> {
+    at_limit(e).map(|a| &a.limit)
+}
+
+/// Whether the agent itself refused the call for that, rather than the call
+/// not having been made.
+pub fn limit_refused(e: &anyhow::Error) -> bool {
+    at_limit(e).is_some_and(|a| a.spent.is_some())
+}
+
+/// The error of a call not made because `limit` is reached.
+pub fn not_started(limit: &LimitReached) -> anyhow::Error {
+    ToldWith::new(Told::ours("no call was made: {} is reached", &[&Named(limits::the_limit(limit.window.as_deref()))]), AtLimit { limit: limit.clone(), spent: None }).into()
 }
 
 /// An API refuses a request outright with a 4xx status: nothing ran. Not
@@ -715,6 +758,9 @@ pub struct CliSettings {
     /// Where the subscription's limits go when a call's output has them
     /// (Claude Code; `platform::limits`); `None`: they are not read.
     pub on_limits: Option<LimitsSink>,
+    /// Where the newest reading is asked for before each call; `None`: only
+    /// what a run's own calls meet stops it.
+    pub limits_known: Option<LimitsKnown>,
 }
 
 /// Seconds one command-line call may take by default.
@@ -735,7 +781,7 @@ impl CliSettings {
     /// at least one second.
     pub fn new(claude_bin: String, opencode_bin: String, opencode_agent: Option<String>, timeout_secs: u64, effort: Option<String>) -> CliSettings {
         let effort = effort.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty());
-        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)), effort, on_limits: None }
+        CliSettings { claude_bin, opencode_bin, opencode_agent, timeout: Duration::from_secs(timeout_secs.max(1)), effort, on_limits: None, limits_known: None }
     }
 
     /// The effort passed to an agent of this flavour: Claude Code's, its
@@ -765,7 +811,7 @@ pub fn parse_cli_effort(s: &str) -> Result<String, String> {
 
 impl Default for CliSettings {
     fn default() -> CliSettings {
-        CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS), effort: None, on_limits: None }
+        CliSettings { claude_bin: "claude".into(), opencode_bin: "opencode".into(), opencode_agent: None, timeout: Duration::from_secs(DEFAULT_CLI_TIMEOUT_SECS), effort: None, on_limits: None, limits_known: None }
     }
 }
 
@@ -1034,6 +1080,11 @@ pub struct CliChat {
     pub timeout: Duration,
     /// Claude Code only: where the limits its output reports go.
     pub on_limits: Option<LimitsSink>,
+    /// Claude Code only: the newest reading, whichever run brought it.
+    pub limits_known: Option<LimitsKnown>,
+    /// When it was made ready: a limit read before that stops no call, so a
+    /// run always makes its first ones and an old reading is found out.
+    pub since: chrono::DateTime<chrono::Utc>,
     pub runner: Box<dyn RunProgram>,
 }
 
@@ -1056,6 +1107,8 @@ impl CliChat {
             effort: settings.effort_for(flavour),
             timeout: settings.timeout,
             on_limits: settings.on_limits.clone().filter(|_| flavour == CliFlavour::ClaudeCode),
+            limits_known: settings.limits_known.clone().filter(|_| flavour == CliFlavour::ClaudeCode),
+            since: chrono::Utc::now(),
             runner: Box::new(SystemPrograms::default()),
         }
     }
@@ -1218,6 +1271,10 @@ impl CliChat {
         if stop.is_some_and(Stop::is_set) {
             return Err(GivenUp { started: false }.into());
         }
+        let model = self.model.as_deref().unwrap_or_default();
+        if let Some(limit) = self.limits_known.as_ref().and_then(|k| (k.0)()?.stops(model, self.since, chrono::Utc::now())) {
+            return Err(not_started(&limit));
+        }
         let (args, stdin) = self.command(system, user);
         let dir = EmptyDir::new()?;
         let env = [("NO_COLOR".to_string(), "1".to_string())];
@@ -1227,11 +1284,40 @@ impl CliChat {
         drop(dir);
         // Also from a call that failed, which is how a reached limit shows,
         // or was given up: a reading that arrived counts.
-        if let (Some(sink), Ok(ProgramOutput { stdout, .. }) | Err(ProgramFailure::TimedOut(stdout) | ProgramFailure::GivenUp(stdout))) = (&self.on_limits, &ran) {
-            if let Some(reading) = limits::read_events(stdout, chrono::Utc::now()) {
-                (sink.0)(reading, asked, self.model.as_deref());
-            }
+        let mut reading = match &ran {
+            Ok(ProgramOutput { stdout, .. }) | Err(ProgramFailure::TimedOut(stdout) | ProgramFailure::GivenUp(stdout)) if self.flavour == CliFlavour::ClaudeCode => limits::read_events(stdout, chrono::Utc::now()),
+            _ => None,
+        };
+        let ended = ran.is_ok();
+        let reply = self.reply(ran);
+        if reply.as_ref().is_ok_and(|r| r.content.is_some()) {
+            reading = reading.map(|r| r.answered(model));
         }
+        // Refused for the subscription's limit, which its fields say: no
+        // answer came, and no other call would get one. Only of a failure
+        // told in our own words: a call given up is that.
+        let refused = reading.as_ref().filter(|r| r.refused()).cloned();
+        if let (Some(sink), Some(reading)) = (&self.on_limits, reading) {
+            (sink.0)(reading, asked, self.model.as_deref());
+        }
+        reply.map_err(|e| {
+            let Some(reading) = refused else { return e };
+            // It ended with no figure: no model ran. Stopped at its
+            // timeout, what it used is not known.
+            let unsaid = if ended { Spent::Nothing } else { Spent::Unknown };
+            let limit = |used| AtLimit { limit: reading.met(), spent: Some(used) };
+            match e.downcast::<ToldWith>() {
+                Ok(t) => {
+                    let used = t.fact::<Spent>().copied().filter(|s| *s != Spent::Unknown).unwrap_or(unsaid);
+                    ToldWith::new(t.told, limit(used)).into()
+                }
+                Err(e) => e.downcast::<Told>().map_or_else(|e| e, |t| ToldWith::new(t, limit(unsaid)).into()),
+            }
+        })
+    }
+
+    /// The reply of a run that ended, or why there is none.
+    fn reply(&self, ran: Result<ProgramOutput, ProgramFailure>) -> Result<ChatReply> {
         let out = match ran {
             Ok(out) => out,
             Err(ProgramFailure::NotFound) => return Err(failed(Spent::Nothing, Told::ours("`{}` was not found on the PATH of the server's machine: install it and log in there", &[&Named(&self.program)]))),
@@ -1241,17 +1327,7 @@ impl CliChat {
             Err(ProgramFailure::OutputIncomplete(e)) => return Err(told("`{}` ended, but its output could not be read completely, so its reply is not used: ", &[&Named(&self.program)], e)),
             Err(ProgramFailure::Other(e)) => return Err(told("`{}` could not be run: ", &[&Named(&self.program)], e)),
         };
-        self.read(&out).map_err(|e| {
-            // Refused for the subscription's limit: no model ran.
-            let refused = self.flavour == CliFlavour::ClaudeCode && spent(&e) == Spent::Unknown && limits::read_events(&out.stdout, chrono::Utc::now()).is_some_and(|r| r.refused());
-            if !refused {
-                return e;
-            }
-            match e.downcast::<ToldWith>() {
-                Ok(t) => failed(Spent::Nothing, t.told),
-                Err(e) => e.downcast::<Told>().map_or_else(|e| e, |t| failed(Spent::Nothing, t)),
-            }
-        })
+        self.read(&out)
     }
 }
 
@@ -1262,6 +1338,10 @@ impl ChatModel for CliChat {
 
     fn complete_json_unless(&self, system: &str, user: &str, stop: &Stop) -> Result<ChatReply> {
         self.ask(system, user, Some(stop))
+    }
+
+    fn login(&self) -> Option<(CliFlavour, &str)> {
+        Some((self.flavour, self.model.as_deref().unwrap_or_default()))
     }
 }
 
@@ -1638,6 +1718,8 @@ mod tests {
             effort: None,
             timeout: Duration::from_secs(600),
             on_limits: None,
+            limits_known: None,
+            since: chrono::Utc::now(),
             runner: Box::new(FakeRunner { answer, seen: seen.clone() }),
         };
         (chat, seen)
@@ -1735,6 +1817,44 @@ mod tests {
         assert_eq!(said("PLANTED", "", 0), "Why(\"`claude` sent no JSON result: of no kind known here (a text of 7 characters, not logged)\")");
         let gone = agent(CliFlavour::ClaudeCode, None, Err(ProgramFailure::TimedOut("PLANTED".into()))).complete_json("s", "u").unwrap_err();
         assert!(format!("{:?}", gone.why()).contains("gave no answer within") && !format!("{:?}", gone.why()).contains("PLANTED"));
+    }
+
+    /// Only the fields of a call that got no answer say that a limit is
+    /// reached: not the words of an error or an answer, and not a limit the
+    /// call went past.
+    #[test]
+    fn a_reached_limit_is_known_by_its_fields_and_is_not_asked_again() {
+        let event = |info: serde_json::Value| json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string();
+        let said = |event: &str, error: bool, text: &str| ProgramOutput { stdout: format!("{event}\n{}", json!({"type": "result", "is_error": error, "result": text})), stderr: String::new(), code: Some(i32::from(error)) };
+        let (hit, open) = (event(json!({"status": "rejected", "rateLimitType": "five_hour"})), event(json!({"status": "allowed_warning", "rateLimitType": "five_hour"})));
+        let past = event(json!({"status": "rejected", "rateLimitType": "five_hour", "isUsingOverage": true}));
+        let words = "You've hit your session limit: 429, retry after 1 s";
+        let ask = |flavour, answer: Result<ProgramOutput, ProgramFailure>| {
+            let (mut chat, seen) = recording(flavour, None, answer);
+            let last: Arc<Mutex<Option<limits::Reading>>> = Arc::default();
+            let into = last.clone();
+            chat.on_limits = Some(LimitsSink(Arc::new(move |r, _, _| *into.lock().unwrap() = Some(r))));
+            let mut used = ChatUsage::default();
+            let r = complete_parsed(&chat, "s", "u", "review", json_object, &mut used);
+            let calls = seen.lock().unwrap().len();
+            let stored = last.lock().unwrap().as_ref().is_some_and(limits::Reading::refused);
+            (calls, r.is_err_and(|e| limit_reached(&e).is_some()), used.retries, stored)
+        };
+        let claude = |answer| ask(CliFlavour::ClaudeCode, answer);
+        assert_eq!(claude(Ok(said(&hit, true, words))), (1, true, 0, true));
+        // Cut off with no result, or stopped at its timeout, after saying so.
+        assert_eq!(claude(Ok(ProgramOutput { stdout: hit.clone(), stderr: String::new(), code: Some(1) })), (1, true, 0, true));
+        assert_eq!(claude(Err(ProgramFailure::TimedOut(hit.clone()))), (1, true, 0, true));
+        // An overload, a short rate limit, a timeout, a failure on extra usage.
+        for other in [Ok(said("", true, words)), Ok(said(&open, true, words)), Ok(said(&past, true, words)), Err(ProgramFailure::TimedOut(open.clone())), Err(ProgramFailure::Other("x".into()))] {
+            assert_eq!(claude(other), (3, false, 2, false));
+        }
+        assert_eq!(claude(Ok(said("", false, words))), (3, false, 2, false), "an answer's words say nothing");
+        // Answered past the limit: no stop, and nobody else is told of one.
+        for event in [&past, &hit] {
+            assert_eq!(claude(Ok(said(event, false, r#"{"a": 1}"#))), (1, false, 0, false));
+        }
+        assert_eq!(ask(CliFlavour::OpenCode, Ok(ProgramOutput { stdout: hit.clone(), stderr: words.into(), code: Some(1) })), (3, false, 2, false));
     }
 
     /// Claude Code 2.1.354's output, cut down: its ids replaced, the events
@@ -1872,7 +1992,7 @@ mod tests {
     #[test]
     fn the_cli_settings_are_built_in_one_place_and_the_timeout_is_at_least_a_second() {
         let s = CliSettings::new("c".into(), "o".into(), Some("review".into()), 0, Some(" HIGH ".into()));
-        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1), effort: Some("high".into()), on_limits: None });
+        assert_eq!(s, CliSettings { claude_bin: "c".into(), opencode_bin: "o".into(), opencode_agent: Some("review".into()), timeout: Duration::from_secs(1), effort: Some("high".into()), on_limits: None, limits_known: None });
         assert_eq!(CliSettings::new("claude".into(), "opencode".into(), None, DEFAULT_CLI_TIMEOUT_SECS, None), CliSettings::default());
         // Claude Code thinks at medium unless set; `default` passes no flag; OpenCode never gets one.
         assert_eq!(CliSettings::default().effort_for(CliFlavour::ClaudeCode).as_deref(), Some("medium"));

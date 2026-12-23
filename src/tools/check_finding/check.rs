@@ -1,9 +1,10 @@
 use super::decide::decide_one;
 use super::instructions::{CONTEXT, DECLARATION, FIX, SYSTEM, TASK};
 use super::settings::{settings, DecisionSettings};
+use crate::platform::limits::the_limit;
 use crate::platform::log;
 use crate::platform::prompts::{fill, Prompts};
-use crate::platform::provider::{complete_parsed, json_object, ChatModel, Classifier, GivenUp};
+use crate::platform::provider::{complete_parsed, json_object, limit_reached, ChatModel, Classifier, GivenUp};
 use crate::platform::usage::{ChatUsage, ClassifierUsage};
 use crate::shared::exact_fix::ExactFix;
 use crate::shared::types::{neutralise_tag, render_hunks, Check, CheckedBy, DiffFile, Finding, Hunk, Verdict};
@@ -133,7 +134,10 @@ fn check_one(llm: &dyn ChatModel, prompts: &Prompts, finding: &Finding, files: &
     match complete_parsed(llm, &system, &user, "check", parse, usage) {
         Ok(check) => check,
         Err(e) if e.is::<GivenUp>() => not_checked(format!("The check was not made: {e}.")),
-        Err(e) => not_checked(format!("The check could not be made: {e}")),
+        Err(e) => not_checked(match limit_reached(&e) {
+            Some(limit) => format!("The check was not made: {} was reached.", the_limit(limit.window.as_deref())),
+            None => format!("The check could not be made: {e}"),
+        }),
     }
 }
 

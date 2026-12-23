@@ -29,9 +29,25 @@ Chosen option: **read the event in the output of reviews that run anyway** (the 
 - **Reviews by hand always run**, and the answer has a `limit_warning`. Since only one review of a pull request may be in flight, one asked for by hand takes the place of a held automatic one (same row and place in the queue).
 - **OpenCode** reports no limits in `opencode run --format json` (read in its source at a9c4e4f9: text, reasoning, tool, step, retry, wait and error events; its own usage limits are only in its server's API and terminal page). The page says so, and nothing is held.
 
+### Once the limit is reached, no more calls (2026-12-23)
+
+Until now every remaining request was still sent, each up to three times: a review of 40 requests made 120 calls, all refused, before it ended or went back to the queue. The brief asked for it to stop, and set what must stay as it was (a passing overload, a short rate limit, a timeout or a failure is asked again as before; only the fields already trusted decide, never words; extra usage is no stop; per login; a review by hand always makes its first call). How is **decided by the implementer, not yet reviewed by the owner**:
+
+- **A refusal is not asked again**, when the call got no answer and its `rate_limit_event` says `rejected` with no extra usage. That includes a call that ran out of time after saying so.
+- **The rest of the run does not start** (`pipeline/at_limit.rs`): requests, second looks and the summary on that login. Calls under way finish, so at most as many are refused as run at once: 3 requests and the summary. The same 40 requests now make 3 refused calls, 4 at most with a summary.
+- **Per login and family of models.** A limit of one family (`seven_day_opus`) stops only jobs on that family, and always the model that was refused. A job elsewhere goes on where it is of use: the decision model still looks at what was found before the stop, and has nothing to do when nothing was.
+- **Other runs on the login** (reviews, replies, calibrations) look at the stored reading before each call and stop at one that says the limit is reached. Only a reading taken since the run started counts, so an old one never keeps a run from its first call. It is looked at again each time, so a newer one that says otherwise lets calls start again. A reading that cannot be had within 5 s stops nothing. The CLI has no database, so it goes by its own calls only.
+- **A call answered although its event says `rejected`** went through past the limit: it is stored as extra usage, not as a reached limit, and neither stops calls nor holds automatic reviews.
+- **What the review says.** `Review.limited` (window, reset, files, second looks not made; no migration). The files are listed as not reviewed for that reason, the review is `incomplete`, and its headline gives the limit, how many files were not reviewed, and the reset or that it was not reported. The findings made are kept. The merge check and the CLI's exit code are those of any incomplete review. When every file was reviewed and only second looks were stopped, the status stays as it was and the headline says how many findings were not checked.
+- **An automatic review** goes back to the queue as before, also when only another review was refused and it made no call itself.
+- **An evaluation or calibration run** starts no further case; each is failed with "not run" and why.
+- **OpenCode** has no field that says a limit is reached (see above). Its error is an ordinary failure, asked three times per request as before, also when its words mention a limit.
+
 ### Consequences
 
 - Good: no extra call, no credentials touched, and automatic reviews no longer fail one after another at a limit.
+- Good: a reached limit costs a review 3 or 4 refused calls, not three for each request.
+- Bad: a review by hand that the limit stopped is not finished by itself, and "Review the rest" is offered only for a ceiling: it is run again whole.
 - Bad: a figure is as old as the last review that ran, and other use of the login in between is not in it.
 - Bad: while automatic reviews are held by the setting, nothing refreshes the figure but a review by hand or the reset. A window that the vendor resets early is held to the old time; a review by hand that reads a lower share ends that, and so does switching the setting off, unless Claude Code said the limit is reached: that holds whatever the setting.
 - Bad: `unifiedWindows` is undocumented. If it goes, only the window the event names is shown, and perhaps with no share; reviews are not affected.

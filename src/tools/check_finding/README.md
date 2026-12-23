@@ -17,6 +17,7 @@
 - **Chat model** (`check.rs`, `by: chat`): the chat model gives a verdict, its confidence and its reason in its own words.
 - An exact fix proposed with the finding and let through by `check_fix` is shown too (`prompts/fix.md`), after the context, as data. The question stays the one about the finding, and so do the lines: nothing here judges whether the fix itself is right (decision 0042).
 - It only labels. A rejected finding is shown apart, never removed.
+- When the subscription's limit is reached, the check is `not_checked` with that reason, and is not asked again.
 - Findings from `scan_secrets` are not checked.
 
 ## Files
