@@ -86,6 +86,7 @@ export function drawNotifications(main) {
   const last = h("div", {});
   const repositories = h("div", {});
   const error = h("p", { class: "error", role: "alert" });
+  const reposError = h("p", { class: "error", role: "alert" });
   const saveError = h("p", { class: "error", role: "alert" });
   const said = {}; // by channel, what its test came to
   let data = null;
@@ -123,8 +124,9 @@ export function drawNotifications(main) {
   }
 
   async function save(change, input) {
+    const focused = document.activeElement === input ? input.id : null;
     saving += 1;
-    if (input) input.disabled = true;
+    input.disabled = true;
     saveError.textContent = "";
     try {
       const next = await put("/notifications", change);
@@ -134,11 +136,12 @@ export function drawNotifications(main) {
       saveError.textContent = e.message;
     }
     saving -= 1;
-    const focus = input && input.id;
     if (!saving) {
       drawnFor = null;
       draw(data);
-      if (focus) document.getElementById(focus)?.focus();
+      // Focus left the switch when it was disabled; it comes back unless it
+      // went elsewhere meanwhile.
+      if (focused && (!document.activeElement || document.activeElement === document.body)) document.getElementById(focused)?.focus();
     }
   }
 
@@ -161,6 +164,8 @@ export function drawNotifications(main) {
     const now = JSON.stringify([data.channels.map((c) => c.state), data.kinds, data.findings_at, data.include_titles]);
     if (saving || now === drawnFor) return;
     drawnFor = now;
+    // Somebody else's change draws them again: focus stays on the same one.
+    const focus = choices.contains(document.activeElement) ? document.activeElement.id : null;
     const at = h("select", { id: "ntf-at" }, h("option", { value: "critical" }, "Critical only"), h("option", { value: "major" }, "Major and critical"));
     at.value = data.findings_at;
     at.addEventListener("change", () => save({ findings_at: at.value }, at));
@@ -173,6 +178,7 @@ export function drawNotifications(main) {
     clear(options).append(h("div", {},
       h("p", { class: "help" }, `A message goes at once; what happens in the ${minutes(data.gather_secs)} after it comes together in the next, at most ${data.hourly} an hour for each channel. What cannot be sent within ${data.expires_hours} hours is dropped. The same commit reviewed again is not told again.`),
       data.public_url_set ? null : h("p", { class: "notice" }, code("REVIEWER_PUBLIC_URL"), " is not set, so messages link to the pull request instead of the review here.")));
+    if (focus) document.getElementById(focus)?.focus();
   }
 
   function draw(d) {
@@ -191,18 +197,29 @@ export function drawNotifications(main) {
   const live = follow("/notifications", draw, (e) => {
     error.textContent = e.message;
   });
+  // A row for each repository, kept while it is listed: drawn again only
+  // when the list itself changes, and then with the same rows.
+  let rows = new Map();
   let list = null;
   const repos = follow("/notifications/repositories", (d) => {
-    const now = JSON.stringify(d);
+    reposError.textContent = "";
+    d.repositories.forEach((r) => rows.get(r.repository)?.show(r.silent));
+    const now = JSON.stringify([d.repositories_known, d.repositories.map((r) => r.repository)]);
     if (now === list) return;
     list = now;
+    const focus = repositories.contains(document.activeElement) ? document.activeElement : null;
+    rows = new Map(d.repositories.map((r) => [r.repository, rows.get(r.repository) || followSwitch("ntf-repo-" + r.repository, r.repository, r.silent, () => {
+      repos.took();
+      repos.load();
+    }, r.repository)]));
     clear(repositories).append(h("div", {}, d.repositories.length
-      ? needs("admin", h("div", { class: "toggles" }, d.repositories.map((r, i) => followSwitch("ntf-repo-" + i, r.repository, r.silent, () => repos.load(), r.repository))))
+      ? needs("admin", h("div", { class: "toggles" }, [...rows.values()].map((r) => r.el)))
       : h("p", { class: "muted" }, d.repositories_known ? "No repository is connected." : "The code reviewer is off, so there are no repositories."),
-    h("p", { class: "help" }, "On: what happens there is told as ticked above. Off: nothing about it is.")));
+    h("p", { class: "help" }, "On: what happens there is told as ticked above. Off: nothing about it is."), reposError));
+    focus?.focus();
   }, (e) => {
-    list = null;
-    clear(repositories).append(h("p", { class: "error" }, e.message));
+    reposError.textContent = e.message;
+    if (list === null) clear(repositories).append(reposError);
   });
   return () => {
     live.stop();

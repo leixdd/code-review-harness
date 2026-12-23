@@ -57,7 +57,7 @@ impl Kind {
         match self {
             Kind::Findings => "A review found a new problem of the severity chosen below, or worse.",
             Kind::Failed => "The review ended with an error, so nothing was said about the change.",
-            Kind::Incomplete => "Part of the change was not reviewed: an error, or its ceiling was reached.",
+            Kind::Incomplete => "Part of the change was not reviewed: an error, or its ceiling or the Claude subscription's limit was reached.",
             Kind::Check => "The commit status of a pull request blocks its merge, for repositories that use the merge check.",
             Kind::Waiting => "An answer to a reply is a draft to send, or a withdrawn finding still counts until an admin confirms it.",
             Kind::Budget => "The month's spend reached the warning line or the budget.",
@@ -81,8 +81,8 @@ pub struct Facts {
     pub titles: Vec<String>,
     /// The pull request's own page.
     pub pull_url: Option<String>,
-    /// One of a few fixed words, by the kind: `cut`, `failure`, `error`,
-    /// `draft`, `withdrawal`, `warning`, `over`, `held`, `free`.
+    /// One of a few fixed words, by the kind: `cut`, `limit`, `failure`,
+    /// `error`, `draft`, `withdrawal`, `warning`, `over`, `held`, `free`.
     pub word: Option<String>,
     pub until: Option<DateTime<Utc>>,
     pub percent: Option<i32>,
@@ -127,25 +127,28 @@ fn pull_url(url: &str) -> Option<String> {
 /// A title that a model wrote and a repository may have steered, made
 /// harmless in every channel: secrets out, on one line, no unseen or
 /// control character, no mention, no markup, and nothing a program would
-/// make a link of (`main.rs` reads `main[.]rs`). Each channel escapes its
-/// own signs beside this.
+/// make a link of (`main.rs` reads `main[.]rs`). Everything that is dropped
+/// goes before anything is judged by its neighbours, so nothing dropped can
+/// join a link or a mention afterwards, and a title made harmless stays as
+/// it is when done again. Each channel escapes its own signs beside this.
 pub fn inert(title: &str, redact: fn(&mut [String]) -> usize) -> String {
     let mut lines: Vec<String> = unseen::cleared(&title.chars().take(2_000).collect::<String>()).lines().map(str::to_string).collect();
     redact(&mut lines);
     let mut one = [lines.join(" ").split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")];
+    redact(&mut one);
+    // The marks a chat would format by, and what they had broken up.
+    one[0].retain(|c| !matches!(c, '`' | '*' | '~'));
     redact(&mut one);
     let chars: Vec<char> = one[0].chars().collect();
     let mut out = String::new();
     for (i, c) in chars.iter().enumerate() {
         let next = chars.get(i + 1);
         match c {
-            '`' | '*' | '~' => {}
             '@' | '\u{ff20}' | '\u{fe6b}' => out.push_str("(at)"),
             '<' | '>' => out.push(if *c == '<' { '(' } else { ')' }),
             ':' if next == Some(&'/') => out.push_str("[:]"),
-            '.' if next.is_some_and(|n| n.is_alphanumeric()) && i > 0 && !chars[i - 1].is_whitespace() => out.push_str("[.]"),
-            // Others that a program reads as a dot in a host's name.
-            '\u{3002}' | '\u{ff0e}' | '\u{ff61}' if next.is_some_and(|n| n.is_ascii_alphanumeric()) => out.push_str("[.]"),
+            // The last three: others that a program reads as a dot in a host's name.
+            '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}' if next.is_some_and(|n| n.is_alphanumeric()) && i > 0 && !chars[i - 1].is_whitespace() => out.push_str("[.]"),
             c => out.push(*c),
         }
     }
@@ -184,7 +187,10 @@ pub fn of_review(e: &Ended, t: &Telling, redact: fn(&mut [String]) -> usize) -> 
         out.push(notice(Kind::Findings, None, titles));
     }
     if !e.failed && e.incomplete {
-        out.push(notice(Kind::Incomplete, e.only_cut.then_some("cut"), Vec::new()));
+        let word = if e.limited { Some("limit") } else { e.only_cut.then_some("cut") };
+        let mut n = notice(Kind::Incomplete, word, Vec::new());
+        n.facts.until = e.limit_until;
+        out.push(n);
     }
     if let Some(state @ ("failure" | "error")) = e.check.as_deref() {
         out.push(notice(Kind::Check, Some(state), Vec::new()));
@@ -270,6 +276,8 @@ pub(super) mod tests {
             failed: false,
             incomplete: false,
             only_cut: false,
+            limited: false,
+            limit_until: None,
             counts: [1, 2, 0, 0, 0],
             titles: vec![(Severity::Critical, "SQL".into()), (Severity::Major, "M".into())],
             check: None,
@@ -293,6 +301,10 @@ pub(super) mod tests {
         assert_eq!((kinds(&major, &TELL), kinds(&major, &Telling { findings_at: Severity::Major, ..TELL })), (vec![], vec![Kind::Findings]));
         let bad = Ended { incomplete: true, only_cut: true, check: Some("error".into()), ..ended() };
         assert_eq!(kinds(&bad, &TELL), [Kind::Findings, Kind::Incomplete, Kind::Check]);
+        // Stopped by the subscription's limit, and by its ceiling too.
+        let limited = Ended { incomplete: true, only_cut: true, limited: true, limit_until: Some(Utc::now()), ..ended() };
+        let n = &of_review(&limited, &TELL, NO)[1];
+        assert_eq!((n.kind, n.facts.word.as_deref(), n.facts.until), (Kind::Incomplete, Some("limit"), limited.limit_until));
         let failed = Ended { failed: true, counts: [0; 5], check: Some("error".into()), ..ended() };
         assert_eq!(kinds(&failed, &TELL), [Kind::Failed, Kind::Check]);
         assert_eq!(kinds(&Ended { check: Some("success".into()), counts: [0; 5], ..ended() }, &TELL), []);
@@ -323,6 +335,51 @@ pub(super) mod tests {
         assert_eq!(inert(&"長".repeat(500), redact).chars().count(), TITLE_CHARS);
         // A key broken over two lines is put together first, then taken out.
         assert!(!inert(&format!("a\n{key}\nb"), redact).contains(&key));
+    }
+
+    /// Everything `inert` drops, between every two characters of a link and
+    /// of a mention, as each channel then sends it: nothing works, and done
+    /// again it is the same.
+    #[test]
+    fn nothing_dropped_can_join_a_link_or_a_mention_afterwards() {
+        use crate::modules::notifications::channels::tests::forms;
+        let hidden: Vec<char> = (0..=0x10FFFF).filter_map(char::from_u32).filter(|c| unseen::unseen(*c)).collect();
+        assert!(hidden.len() > 4_000);
+        // Every one in one place, and a few of each sort in every place.
+        let few = ['`', '*', '~', '\u{200b}', '\u{200d}', '\u{ad}', '\u{202e}', '\u{2066}', '\u{fe0f}', '\u{feff}', '\u{e0041}', '\u{0}', '\u{1b}', '\r', '\n', '\u{a0}', '\u{3000}', '\u{2028}'];
+        let working = ["https://evil.example/a", "http://1.2.3.4/a", "evil.example", "evil\u{3002}example", "spy@evil.example", "<https://evil.example|ok>", "[ok](https://evil.example)", "<!channel>", "<@U123>", "@everyone", "@here", "<#C1>", "&lt;!here&gt;"];
+        let check = |title: &str| {
+            let out = inert(title, NO);
+            assert_eq!(inert(&out, NO), out, "{title:?}");
+            for form in forms(&out) {
+                assert!(!form.contains("://") && !form.contains(['@', '\u{ff20}', '<', '>', '`', '*', '~']) && !form.chars().any(|c| c != '\n' && unseen::unseen(c)), "{title:?} gives {form:?}");
+                let chars: Vec<char> = form.chars().collect();
+                assert!(!chars.windows(3).any(|w| w[0].is_alphanumeric() && matches!(w[1], '.' | '\u{3002}') && w[2].is_alphanumeric()), "{title:?} gives {form:?}");
+            }
+        };
+        for text in working {
+            check(text);
+            let chars: Vec<char> = text.chars().collect();
+            for mark in few {
+                check(&chars.iter().flat_map(|c| [*c, mark]).collect::<String>());
+                for at in 0..=chars.len() {
+                    let (a, b) = chars.split_at(at);
+                    for marks in [vec![mark], vec![mark, mark], vec!['*', mark, '`']] {
+                        check(&a.iter().chain(&marks).chain(b).collect::<String>());
+                    }
+                }
+            }
+        }
+        for mark in hidden {
+            check(&format!("https:{mark}/{mark}/evil{mark}.{mark}example {mark}@{mark}here <{mark}!channel>"));
+        }
+        // Nor can what is dropped keep a key from being known as one.
+        let key = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+        for mark in few {
+            let broken: String = key.chars().enumerate().flat_map(|(i, c)| [Some(c), (i == 9).then_some(mark)]).flatten().collect();
+            let out = inert(&broken, crate::tools::scan_secrets::redact_lines);
+            assert!(!out.contains(&key), "{mark:?} gives {out}");
+        }
     }
 
     #[test]

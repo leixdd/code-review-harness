@@ -26,7 +26,7 @@ impl Webhook {
             if secret.chars().count() < MIN_SECRET_CHARS {
                 return Err(Setup::Wrong(SECRET, "it is shorter than 32 characters: make one with `openssl rand -hex 32`"));
             }
-            let client = client(&url);
+            let client = client(URL, &url)?;
             Ok((url, secret, client))
         }))
     }

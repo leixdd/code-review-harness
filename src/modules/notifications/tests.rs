@@ -185,6 +185,9 @@ struct Stage {
     ended: Arc<Held<Vec<Ended>>>,
     held: Arc<Held<Option<DateTime<Utc>>>>,
     budget: Arc<Held<Option<BudgetNow>>>,
+    waiting: Arc<Held<Vec<Waiting>>>,
+    /// The sources that cannot be read now.
+    broken: Arc<Held<Vec<&'static str>>>,
     n: AtomicU32,
 }
 
@@ -197,25 +200,33 @@ impl Stage {
         let options = url.parse::<sqlx::postgres::PgConnectOptions>().unwrap().options([("search_path", schema)]);
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(8).connect_with(options).await.unwrap();
         MIGRATIONS.run(&pool).await.unwrap();
-        Some(Stage { pool, ended: Arc::default(), held: Arc::default(), budget: Arc::default(), n: AtomicU32::new(1) })
+        Some(Stage { pool, ended: Arc::default(), held: Arc::default(), budget: Arc::default(), waiting: Arc::default(), broken: Arc::default(), n: AtomicU32::new(1) })
     }
 
     /// The module as after a start, with no task of its own running.
     async fn state(&self, channel: &Arc<Fake>, pace: Pace) -> Arc<NotificationsState> {
-        let (ended, held, budget) = (self.ended.clone(), self.held.clone(), self.budget.clone());
+        let (ended, held, budget, waiting) = (self.ended.clone(), self.held.clone(), self.budget.clone(), self.waiting.clone());
+        let up = |name: &'static str| {
+            let broken = self.broken.clone();
+            move || if broken.lock().unwrap().contains(&name) { Err(anyhow::anyhow!("away")) } else { Ok(()) }
+        };
+        let (a, b, c, d) = (up("ended"), up("waiting"), up("held"), up("budget"));
         let sources = Sources {
             ended: Some(Arc::new(move |since| {
-                let list: Vec<Ended> = ended.lock().unwrap().iter().filter(|e| e.finished_at >= since).cloned().collect();
-                Box::pin(async move { Ok(list) })
+                let list = a().map(|()| ended.lock().unwrap().iter().filter(|e| e.finished_at >= since).cloned().collect());
+                Box::pin(async move { list })
             })),
-            waiting: None,
+            waiting: Some(Arc::new(move |since| {
+                let list = b().map(|()| waiting.lock().unwrap().iter().filter(|w| w.at >= since).cloned().collect());
+                Box::pin(async move { list })
+            })),
             held: Some(Arc::new(move || {
-                let now = *held.lock().unwrap();
-                Box::pin(async move { Ok(now) })
+                let now = c().map(|()| *held.lock().unwrap());
+                Box::pin(async move { now })
             })),
             budget: Some(Arc::new(move || {
-                let now = budget.lock().unwrap().clone();
-                Box::pin(async move { Ok(now) })
+                let now = d().map(|()| budget.lock().unwrap().clone());
+                Box::pin(async move { now })
             })),
             connected: Some(Arc::new(|| Box::pin(async { Ok(vec!["Ann/Shop".into()]) }))),
         };
@@ -253,7 +264,8 @@ impl Stage {
 const FAST: Pace = Pace { gather_secs: 0, hourly: 100, retry_secs: 1 };
 
 async fn seen(state: &NotificationsState) {
-    assert!(look::look(state, chrono::Duration::hours(24)).await);
+    let read = look::look(state, chrono::Duration::hours(24)).await;
+    assert_eq!(read, look::Read { reviews: true, waiting: true, held: true, budget: true });
 }
 
 #[tokio::test]
@@ -445,4 +457,219 @@ async fn switching_titles_or_a_kind_off_takes_them_from_what_waits() {
     change(db::Change { findings_at: Some(Severity::Major), ..Default::default() }).await;
     seen(&state).await;
     assert_eq!(db::waiting(&s.pool).await.unwrap()["slack"], 1);
+}
+
+/// A request as the page or a script makes it.
+async fn call(state: &Arc<NotificationsState>, method: &str, path: &str, body: Value) -> (u16, Value) {
+    use tower::ServiceExt;
+    let body = if body.is_null() { String::new() } else { body.to_string() };
+    let request = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body)).unwrap();
+    let res = router(state.clone()).oneshot(request).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_repository_is_silenced_whatever_the_case_of_its_name() {
+    let Some(s) = Stage::new("notify_case").await else { return };
+    let c = fake("slack", false, vec![]);
+    let state = s.state(&c, FAST).await;
+    s.on(&[Kind::Findings], "slack").await;
+    for (asked, of_review) in [("Ann/Shop", "ann/shop"), ("ann/shop", "ANN/Shop"), ("ANN/SHOP", "Ann/Shop")] {
+        let silent = |v: &Value| (v["repositories"][0]["repository"].as_str().unwrap().to_string(), v["repositories"][0]["silent"].as_bool().unwrap());
+        // One that waits already goes too.
+        s.end(|e| e.repository = of_review.into());
+        seen(&state).await;
+        assert!(db::any_waiting(&s.pool, "slack").await.unwrap());
+        let path = format!("/notifications/repositories/{asked}");
+        assert_eq!(call(&state, "PUT", &path, json!({ "silent": true })).await, (200, json!({ "repository": "Ann/Shop", "silent": true })));
+        assert_eq!(silent(&call(&state, "GET", "/notifications/repositories", Value::Null).await.1), ("Ann/Shop".into(), true), "{asked}");
+        s.end(|e| e.repository = of_review.into());
+        seen(&state).await;
+        assert!(!db::any_waiting(&s.pool, "slack").await.unwrap(), "{asked}, {of_review}");
+        assert_eq!(call(&state, "PUT", &path, json!({ "silent": false })).await.0, 200);
+        assert!(!silent(&call(&state, "GET", "/notifications/repositories", Value::Null).await.1).1);
+    }
+}
+
+#[tokio::test]
+async fn a_change_is_refused_when_what_came_before_it_could_be_told_wrongly() {
+    let Some(s) = Stage::new("notify_unread").await else { return };
+    let c = fake("slack", false, vec![]);
+    let state = s.state(&c, FAST).await;
+    s.on(&[Kind::Findings], "slack").await;
+    let put = |body: Value| {
+        let state = state.clone();
+        async move { call(&state, "PUT", "/notifications", body).await }
+    };
+    let kept = || async { (db::telling(&s.pool).await.unwrap(), db::switches(&s.pool).await.unwrap()) };
+    let on = |kind: &str, is: bool| json!({ "switches": { kind: { "slack": is } } });
+    let was = kept().await;
+    // A critical finding nobody has seen yet, and the reviews cannot be read:
+    // under another line, or with titles, it would be lost or told otherwise.
+    s.end(|_| {});
+    *s.broken.lock().unwrap() = vec!["ended"];
+    for body in [json!({ "findings_at": "major" }), json!({ "include_titles": true }), json!({ "include_titles": true, "switches": { "failed": { "slack": true } } })] {
+        let (status, answer) = put(body).await;
+        assert!(status == 503 && answer["error"].as_str().unwrap().contains("nothing was changed"), "{answer}");
+        assert_eq!(kept().await, was);
+    }
+    // What tells less always goes, and a switch tells only what comes.
+    assert_eq!((put(json!({ "include_titles": false })).await.0, put(on("failed", true)).await.0, put(on("failed", false)).await.0), (200, 200, 200));
+    // Read again: the change goes, and the finding is told as it was meant.
+    s.broken.lock().unwrap().clear();
+    assert_eq!(put(json!({ "findings_at": "major", "include_titles": true })).await.0, 200);
+    s.run(&state, &c).await;
+    {
+        let sent = c.sent.lock().unwrap();
+        assert_eq!((sent.len(), sent[0].1.items.len(), sent[0].1.items[0].facts.titles.len()), (1, 1, 0));
+    }
+    // A hold that began before its switch is no news, so it must be known.
+    *s.held.lock().unwrap() = Some(Utc::now());
+    *s.broken.lock().unwrap() = vec!["held", "budget"];
+    for kind in ["held", "budget"] {
+        assert_eq!(put(on(kind, true)).await.0, 503, "{kind}");
+        assert_eq!(put(on(kind, false)).await.0, 200, "{kind}");
+    }
+    assert_eq!(put(json!({ "findings_at": "critical" })).await.0, 200);
+    s.broken.lock().unwrap().clear();
+    assert_eq!(put(on("held", true)).await.0, 200);
+    seen(&state).await;
+    assert!(!db::any_waiting(&s.pool, "slack").await.unwrap());
+}
+
+#[tokio::test]
+async fn titles_switched_off_leave_a_message_that_is_tried_again() {
+    let Some(s) = Stage::new("notify_titles").await else { return };
+    let c = fake("slack", false, vec![Answer::Later(Some(500), None, "trouble"), Answer::Unknown("no answer")]);
+    let state = s.state(&c, FAST).await;
+    s.on(&[Kind::Findings], "slack").await;
+    let titles = |on| db::Change { include_titles: Some(on), ..Default::default() };
+    db::change(&s.pool, &titles(true)).await.unwrap();
+    s.end(|_| {});
+    seen(&state).await;
+    s.run(&state, &c).await;
+    assert_eq!(c.sent.lock().unwrap()[0].1.items[0].facts.titles, ["critical: SQL"]);
+    db::change(&s.pool, &titles(false)).await.unwrap();
+    s.sql("UPDATE notify_deliveries SET next_try_at = now()").await;
+    s.run(&state, &c).await;
+    // Also of one the server stopped while sending.
+    s.sql("UPDATE notify_deliveries SET status = 'sending', next_try_at = now()").await;
+    db::change(&s.pool, &titles(true)).await.unwrap();
+    db::change(&s.pool, &titles(false)).await.unwrap();
+    s.sql("UPDATE notify_deliveries SET status = 'waiting'").await;
+    s.run(&state, &c).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM notify_notices WHERE facts ? 'titles'").fetch_one(&s.pool).await.unwrap();
+    assert_eq!(left, 0);
+    let sent = c.sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1..].iter().all(|(id, m)| *id == sent[0].0 && m.items[0].facts.titles.is_empty() && m.items[0].facts.counts == sent[0].1.items[0].facts.counts));
+}
+
+#[tokio::test]
+async fn one_source_or_one_row_that_cannot_be_read_stops_nothing_else() {
+    let Some(s) = Stage::new("notify_odd").await else { return };
+    let c = fake("slack", false, vec![]);
+    let state = s.state(&c, FAST).await;
+    s.on(&Kind::ALL, "slack").await;
+    seen(&state).await;
+    let day = chrono::Duration::hours(24);
+    let texts = || c.sent.lock().unwrap().iter().flat_map(|(_, m)| m.items.iter().map(words::Item::sentence)).collect::<Vec<_>>();
+    // Each source away in turn: the other three are told.
+    for (n, away) in ["ended", "waiting", "held", "budget"].into_iter().enumerate() {
+        c.sent.lock().unwrap().clear();
+        *s.broken.lock().unwrap() = vec![away];
+        s.end(|_| {});
+        s.waiting.lock().unwrap().push(Waiting { reply: Uuid::new_v4(), withdrawal: false, review: Uuid::new_v4(), repository: "Ann/Shop".into(), number: 1, at: Utc::now() });
+        *s.held.lock().unwrap() = (n % 2 == 0).then(Utc::now);
+        *s.budget.lock().unwrap() = Some(BudgetNow { month: format!("2026-0{}", n + 1), level: "over", warn_at_percent: 80, pauses: false });
+        let read = look::look(&state, day).await;
+        assert_eq!((read.reviews, read.waiting, read.held, read.budget), (away != "ended", away != "waiting", away != "held", away != "budget"));
+        s.run(&state, &c).await;
+        assert_eq!(texts().len(), 3, "{away}: {:?}", texts());
+        s.broken.lock().unwrap().clear();
+        look::look(&state, day).await;
+        s.run(&state, &c).await;
+        assert_eq!(texts().len(), 4, "{away}: {:?}", texts());
+    }
+    // Old rows go although a source stays away.
+    s.sql("UPDATE notify_deliveries SET created_at = now() - interval '40 days'").await;
+    *s.broken.lock().unwrap() = vec!["ended", "held"];
+    let task = tokio::spawn(look::run(state.clone()));
+    for _ in 0..80 {
+        if s.deliveries().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    task.abort();
+    assert_eq!(s.deliveries().await.len(), 0);
+    s.broken.lock().unwrap().clear();
+    s.sql("DELETE FROM notify_notices").await;
+    s.ended.lock().unwrap().clear();
+    s.waiting.lock().unwrap().clear();
+    c.sent.lock().unwrap().clear();
+    // A message that cannot be read, or is not there, ends at once and is
+    // listed; so does a notice; the good ones are sent.
+    s.sql("INSERT INTO notify_deliveries (id, channel, message, expires_at, created_at) VALUES (gen_random_uuid(), 'slack', '{\"odd\": 1}', now() + interval '1 day', now() - interval '3 minutes'), (gen_random_uuid(), 'slack', NULL, now() + interval '1 day', now() - interval '2 minutes')").await;
+    s.sql("INSERT INTO notify_notices (id, channel, kind, subject, happened_at, facts) VALUES (gen_random_uuid(), 'slack', 'gone', 'x', now(), '{}'), (gen_random_uuid(), 'slack', 'findings', 'y', now(), '{\"number\": \"twelve\"}'), (gen_random_uuid(), 'slack', 'findings', 'z', now(), '[1]')").await;
+    s.end(|_| {});
+    seen(&state).await;
+    s.run(&state, &c).await;
+    assert_eq!(c.sent.lock().unwrap().len(), 1);
+    assert_eq!(texts().len(), 1);
+    let mut ends: Vec<_> = s.deliveries().await.into_iter().map(|(status, _, why)| (status, why.is_some_and(|w| w == db::UNREADABLE))).collect();
+    ends.sort();
+    assert_eq!(ends, [("gave_up".to_string(), true), ("gave_up".to_string(), true), ("gave_up".to_string(), true), ("sent".to_string(), false)]);
+    assert_eq!(call(&state, "GET", "/notifications", Value::Null).await.0, 200);
+    // Titles can still be switched off beside an odd message.
+    s.sql("INSERT INTO notify_deliveries (id, channel, message, expires_at) VALUES (gen_random_uuid(), 'slack', '[\"odd\"]', now() + interval '1 day')").await;
+    db::change(&s.pool, &db::Change { include_titles: Some(false), ..Default::default() }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_review_the_limit_stopped_is_told_as_incomplete_and_one_that_waits_only_as_held() {
+    let Some(s) = Stage::new("notify_limit").await else { return };
+    let c = fake("slack", false, vec![]);
+    let state = s.state(&c, FAST).await;
+    s.on(&Kind::ALL, "slack").await;
+    seen(&state).await;
+    let reset = DateTime::from_timestamp(1_797_931_800, 0);
+    // By hand: it ended with what it found, and its merge check is an error.
+    s.end(|e| {
+        (e.incomplete, e.limited, e.limit_until) = (true, true, reset);
+        e.check = Some("error".into());
+    });
+    seen(&state).await;
+    seen(&state).await;
+    s.run(&state, &c).await;
+    // Automatic: it is in the queue again, so no review ended; the hold is
+    // seen by each look, and told once.
+    *s.held.lock().unwrap() = reset;
+    seen(&state).await;
+    seen(&*s.state(&c, FAST).await).await;
+    s.run(&state, &c).await;
+    let said: Vec<String> = c.sent.lock().unwrap().iter().flat_map(|(_, m)| m.items.iter().map(words::Item::sentence)).collect();
+    assert_eq!(said, ["Ann/Shop #1: 1 critical, 2 major findings. Not all of it was reviewed: the Claude subscription's limit was reached. It resets at 2026-12-22 09:30 UTC. The merge check does not pass: the review is not whole.", "Automatic reviews wait for the Claude subscription's limit, until 2026-12-22 09:30 UTC."]);
+    assert!(!said.iter().any(|t| t.contains("failed")));
+}
+
+/// Nothing is waited for longer than a try may take, whatever the service does.
+#[tokio::test]
+async fn a_service_that_never_answers_is_left_after_a_while() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let started = std::time::Instant::now();
+    let channels = all(&at);
+    let (s, l, w) = tokio::join!(one(&channels, "slack"), one(&channels, "line"), one(&channels, "webhook"));
+    assert!([s, l, w].iter().all(|a| matches!(a, Answer::Unknown(_))));
+    let took = started.elapsed();
+    assert!(took >= channels::SEND_WITHIN && took < channels::SEND_WITHIN + std::time::Duration::from_secs(3), "{took:?}");
 }

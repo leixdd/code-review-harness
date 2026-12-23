@@ -458,7 +458,7 @@ fn sources_for_notifications(pool: &sqlx::PgPool, reviewer: Option<Arc<code_revi
 fn ended_for_notifications(e: code_reviewer::EndedReview) -> notifications::Ended {
     let of = |s| e.findings.iter().filter(|(f, _)| *f == s).count() as u32;
     let counts = crate::shared::types::Severity::ALL.map(of);
-    notifications::Ended { id: e.id, repository: e.repository, number: e.number, head: e.head, rest: e.rest, failed: e.failed, incomplete: e.incomplete, only_cut: e.only_cut, counts, titles: e.findings, check: e.check, pull_url: e.pull_url, finished_at: e.finished_at }
+    notifications::Ended { id: e.id, repository: e.repository, number: e.number, head: e.head, rest: e.rest, failed: e.failed, incomplete: e.incomplete, only_cut: e.only_cut, limited: e.limited, limit_until: e.limit_until, counts, titles: e.findings, check: e.check, pull_url: e.pull_url, finished_at: e.finished_at }
 }
 
 /// The code reviewer's findings, repositories and what the learnings did in

@@ -91,6 +91,10 @@ pub struct Ended {
     pub incomplete: bool,
     /// Incomplete only for its ceiling.
     pub only_cut: bool,
+    /// Incomplete for the subscription's limit (decision 0039), and when
+    /// that resets, if it was reported.
+    pub limited: bool,
+    pub limit_until: Option<DateTime<Utc>>,
     /// New findings by severity, without those the second look rejected or
     /// the team dismissed.
     pub counts: [u32; 5],

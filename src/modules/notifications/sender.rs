@@ -63,17 +63,22 @@ pub async fn step(state: &NotificationsState, channel: &dyn Channel) -> sqlx::Re
     let until = |t: chrono::DateTime<Utc>| Some((t - Utc::now()).to_std().unwrap_or_default().clamp(Wait::from_millis(50), IDLE));
     if let Some(d) = db::open(&state.pool, name).await? {
         if d.expires_at <= Utc::now() {
-            settle(state, channel, &d, &Answer::Later(None, None, "It could not be sent within a day."), End::Over("expired")).await?;
+            settle(state, channel, &d, &Answer::Later(None, None, db::TOO_OLD), End::Over("expired")).await?;
             return Ok(None);
         }
         if d.next_try_at > Utc::now() {
             return Ok(until(d.next_try_at.min(d.expires_at)));
         }
-        let Some(message) = &d.message else { return Ok(Some(IDLE)) };
-        db::trying(&state.pool, d.id).await?;
-        let d = db::Delivery { tries: d.tries + 1, ..d.clone() };
-        let answer = send(channel, d.id, message.0.clone()).await;
-        let end = after(&state.given.pace, &d, channel.knows_repeats(), &answer);
+        let d = db::trying(&state.pool, d.id).await?;
+        let (answer, end) = match d.message.clone().and_then(|m| serde_json::from_value::<Message>(m.0).ok()) {
+            Some(message) => {
+                let answer = send(channel, d.id, message).await;
+                let end = after(&state.given.pace, &d, channel.knows_repeats(), &answer);
+                (answer, end)
+            }
+            // The channel has one at a time: it must not wait behind this.
+            None => (Answer::Refused(None, db::UNREADABLE), End::Over("gave_up")),
+        };
         // Sent or not, it is not sent again before that is written.
         while let Err(e) = settle(state, channel, &d, &answer, end).await {
             log::error("notify.write_failed", "what came of a notification could not be written; it is tried again").word("channel", name).id("delivery", d.id).reason(e).write();
@@ -81,7 +86,7 @@ pub async fn step(state: &NotificationsState, channel: &dyn Channel) -> sqlx::Re
         }
         return Ok(None);
     }
-    let old = db::expire(&state.pool, name, KEPT_HOURS).await?;
+    let old = db::expire(&state.pool, name).await?;
     if old > 0 {
         state.given.counters.notification(name, "expired");
         state.events.publish("notifications.changed", serde_json::json!({}));
@@ -93,7 +98,12 @@ pub async fn step(state: &NotificationsState, channel: &dyn Channel) -> sqlx::Re
     if next > Utc::now() {
         return Ok(until(next));
     }
-    db::put_together(&state.pool, name, Duration::hours(KEPT_HOURS), |notices| Message::of(notices, state.given.origin.as_deref())).await?;
+    let odd = db::put_together(&state.pool, name, Duration::hours(KEPT_HOURS), |notices| Message::of(notices, state.given.origin.as_deref())).await?;
+    if odd > 0 {
+        log::error("notify.unreadable", "notices kept here could not be read and are not sent").word("channel", name).count("notices", odd as i64).write();
+        state.given.counters.notification(name, "gave_up");
+        state.events.publish("notifications.changed", serde_json::json!({}));
+    }
     Ok(None)
 }
 

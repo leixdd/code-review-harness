@@ -1219,7 +1219,7 @@ Role: viewer.
 ```
 
 - `channels`: always `slack`, `line`, `email`, `webhook`. `state`: `ready`; `missing` (`variables`: those not set); `wrong` (one is set and cannot be used; `problem` says how, never its value). `waiting`: notices for the next message.
-- `kinds`: `findings`, `failed`, `incomplete`, `check` (the merge check does not pass), `waiting` (a draft answer, or a withdrawal the merge check still counts), `budget`, `held` (automatic reviews held for the subscription's limit, and going on again); `channels`: where each goes. Only reviews of pull requests are told of.
+- `kinds`: `findings`, `failed`, `incomplete`, `check` (the merge check does not pass), `waiting` (a draft answer, or a withdrawal the merge check still counts), `budget`, `held` (automatic reviews held for the subscription's limit, and going on again); a review the limit stopped is `incomplete`, one that went back to the queue for it is told only by `held`; `channels`: where each goes. Only reviews of pull requests are told of.
 - `deliveries`: the last 30 messages, newest first.
 
 A `Delivery`:
@@ -1236,7 +1236,7 @@ A `Delivery`:
 
 Role: admin.
 
-Any of `{"findings_at": "critical" | "major", "include_titles": true, "switches": {"findings": {"slack": true, "line": false}}}`: only the keys and switches given change. Answers as `GET`. What happened before a switch is on, or before `findings_at` changes, is not told; what waits for a switch that goes off is dropped. 400 with a sentence for an unknown kind, channel or key, or to switch on a channel that is not set up.
+Any of `{"findings_at": "critical" | "major", "include_titles": true, "switches": {"findings": {"slack": true, "line": false}}}`: only the keys and switches given change. Answers as `GET`. What happened before a switch is on, or before `findings_at` changes, is not told; what waits for a switch that goes off is dropped, but not a message already made that is being tried again; titles switched off go from that one too. 503, and nothing changed, when what happened until now could not be read and the change (`findings_at`, titles on, `held` or `budget` on) would tell it wrongly or lose it. 400 with a sentence for an unknown kind, channel or key, or to switch on a channel that is not set up.
 
 ### `POST /api/notifications/channels/{channel}/test`
 

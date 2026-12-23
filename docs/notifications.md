@@ -9,7 +9,7 @@ Every variable below is a secret, or an address only the server needs. Set them 
 ## Before you start
 
 - Set `REVIEWER_PUBLIC_URL` (docs/deploying.md), so that messages link to our page. Without it they link to the pull request.
-- The server must be able to reach the service over https (`hooks.slack.com`, `api.line.me`, your mail server).
+- The server must be able to reach the service: `hooks.slack.com` and `api.line.me` over https (443), your mail server over SMTP on its port (465, or the one you set, often 587).
 - If the server's environment sets `REVIEWER_MODULES`, add `notifications` to it.
 - Restart the server after changing a variable: they are read once, at the start.
 
@@ -98,7 +98,8 @@ Answer 2xx within 15 seconds. 429 and 5xx are tried again (`Retry-After` is kept
 - Nothing from before a switch was on is told, and nothing about a repository while it is silenced.
 - A channel's first message goes at once. What happens in the 5 minutes after it comes together in one message, and there are at most 6 messages an hour. What cannot be sent within 24 hours is dropped, and listed.
 - The same commit reviewed again is not told again.
-- Messages hold the repository, the number, how many findings of each severity, and a link. Never code or a comment. Finding titles only with **Include finding titles**, which is off: a title can say what is wrong with code that is not public.
+- A review that the Claude subscription's limit stopped is told as incomplete, with when the limit resets. An automatic one that waits in the queue for the reset is not told of by itself: "Automatic reviews held" says it once.
+- Messages hold the repository, the number, how many findings of each severity, and a link. Never code or a comment. Finding titles only with **Include finding titles**, which is off: a title can say what is wrong with code that is not public. Switched off again, they also go from messages still to be sent.
 - If the server stops at the very moment a Slack or email message is sent, that one can arrive twice. LINE sorts a repeat out itself, and a webhook's receiver can.
 - `REVIEWER_NOTIFY_GATHER_SECS` (300), `REVIEWER_NOTIFY_HOURLY` (6) and `REVIEWER_NOTIFY_RETRY_SECS` (30) change the pace; they rarely need it.
 

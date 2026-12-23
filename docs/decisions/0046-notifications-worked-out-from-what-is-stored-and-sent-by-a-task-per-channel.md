@@ -26,9 +26,11 @@ From the brief: the module and its trait, Slack's incoming webhook, LINE's Messa
 - **`lettre` for email** (MIT, maintained, no TLS stack of its own: it uses the rustls, ring and system certificates the server has). SMTP's dialogue, STARTTLS, header encoding and sign-in are where a client of our own would have its security faults. Slack, LINE and the webhook are one POST each on `reqwest`: no crate.
 - **Seven kinds:** serious findings, failed, incomplete, the merge check, something waiting for a person (a draft and a withdrawal together), the budget, automatic reviews held (and going on). Only reviews of pull requests: whoever pastes a diff is watching it.
 - **One notice per commit and kind.** Reviewing the same head again tells nothing, also when it finds something else; the rest of a cut review, which is of other files, may tell again.
+- **A change of the settings first looks at what happened before it,** which the old settings tell. When that cannot be read, a change that would tell it wrongly or lose it (another severity, titles on, a hold or the budget on) is refused with a 503; one that only tells less always goes.
+- **A source or a stored row that cannot be read stops nothing else:** the other sources are told, old rows are removed, and an odd message or notice ends as given up, listed.
 - **A failed try is repeated by what the receiver can tell apart:** LINE and the webhook until there is an answer; Slack and email once more, so at most twice, rather than losing the message.
 - **The pace:** the first message at once, then at most one every 5 minutes and 6 an hour per channel; five tries over about 40 minutes; 24 hours. LINE's used-up month is a refusal, not a wait.
-- **A wrong variable switches off its channel only,** and is named on the page and in the log. Slack's address must be Slack's own, so its messages cannot go elsewhere by a slip.
+- **A wrong variable switches off its channel only,** and so does a client that cannot be made (never one that follows redirects or has no time limit); it is named on the page and in the log. Slack's address must be Slack's own, so its messages cannot go elsewhere by a slip.
 - **A viewer may read the page:** it names no address, and a repository and number they can see already. The server's words for a service's answer are fixed; the service's own are never shown, since they could quote the address.
 
 ### Consequences

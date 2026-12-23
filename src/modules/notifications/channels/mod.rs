@@ -14,7 +14,7 @@ mod webhook;
 
 use super::words::Message;
 use chrono::{DateTime, Utc};
-use reqwest::{redirect, Client, RequestBuilder, StatusCode, Url};
+use reqwest::{redirect, Client, ClientBuilder, RequestBuilder, StatusCode, Url};
 use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
@@ -140,13 +140,17 @@ fn address(name: &'static str, value: &str) -> Result<Url, Setup> {
     Ok(url)
 }
 
-/// The client for one address.
-fn client(to: &Url) -> Client {
+/// The client for one address, given in this variable.
+fn client(name: &'static str, to: &Url) -> Result<Client, Setup> {
     let builder = Client::builder().redirect(redirect::Policy::none()).timeout(SEND_WITHIN).connect_timeout(Duration::from_secs(8)).user_agent("reviewer");
     let builder = if to.host_str().is_some_and(is_loopback) { builder.no_proxy() } else { builder };
-    // It fails only when the machine has no certificates to trust at all;
-    // each try then says that it could not connect.
-    builder.build().unwrap_or_default()
+    built(name, builder)
+}
+
+/// Another client would follow redirects and wait without end: with none,
+/// the channel is off.
+fn built(name: &'static str, builder: ClientBuilder) -> Result<Client, Setup> {
+    builder.build().map_err(|_| Setup::Wrong(name, "this machine cannot make a connection of the kind it needs: look at the certificates it trusts"))
 }
 
 /// What a request came to: a status with the start of the body, only to be
@@ -205,11 +209,27 @@ impl Got {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use serde_json::Value;
     use std::collections::HashMap;
 
     pub fn env(set: &[(&str, &str)]) -> Channels {
         let set: HashMap<String, String> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Channels::from_env(&|name| set.get(name).map(OsString::from))
+    }
+
+    /// A title as each channel puts it into its message.
+    pub fn forms(title: &str) -> Vec<String> {
+        use crate::modules::notifications::{model::{Facts, Kind}, words};
+        let m = Message::of(&[(Kind::Findings, Facts { titles: vec![title.to_string()], ..Facts::default() })], None);
+        let own = |v: Value, at: &str| v.pointer(at).and_then(Value::as_str).unwrap().split_once("\n- ").unwrap().1.to_string();
+        vec![
+            // Slack shows these three as the signs they stand for, and acts on none.
+            own(slack::body(&m), "/text").replace("&lt;", "(").replace("&gt;", ")").replace("&amp;", "&"),
+            own(line::body("C1", &m), "/messages/0/text"),
+            // A mail's text, and the webhook's.
+            words::text(&m, 100_000, str::len).split_once("\n- ").unwrap().1.to_string(),
+            own(words::json(Uuid::nil(), &m), "/text"),
+        ]
     }
 
     fn setup(channel: &str, set: &[(&str, &str)]) -> Setup {
@@ -238,6 +258,16 @@ pub(super) mod tests {
         assert_eq!(hook("https://tools.example/hook", &"k".repeat(32)), Setup::Ready);
         assert!(matches!(hook("https://tools.example/hook", "short"), Setup::Wrong("REVIEWER_NOTIFY_WEBHOOK_SECRET", _)));
         assert!(matches!(hook("http://tools.example/hook", &"k".repeat(32)), Setup::Wrong("REVIEWER_NOTIFY_WEBHOOK_URL", _)));
+    }
+
+    #[test]
+    fn a_client_that_cannot_be_made_switches_the_channel_off() {
+        // A header with a line break in it is one way to fail that a test has.
+        assert!(matches!(built("X", Client::builder().user_agent("a\nb")), Err(Setup::Wrong("X", _))));
+        assert!(built("X", Client::builder()).is_ok());
+        for source in [include_str!("mod.rs").split("#[cfg(test)]").next().unwrap(), include_str!("slack.rs"), include_str!("line.rs"), include_str!("webhook.rs"), include_str!("email.rs")] {
+            assert!(!source.contains("Client::new") && !source.contains("Client::default") && !source.contains("build().unwrap"));
+        }
     }
 
     #[test]

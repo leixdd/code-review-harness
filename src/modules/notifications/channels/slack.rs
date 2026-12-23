@@ -26,7 +26,7 @@ impl Slack {
             if !["hooks.slack.com", "hooks.slack-gov.com"].contains(&host) && !is_loopback(host) {
                 return Err(Setup::Wrong(URL, "it is not a Slack incoming webhook (https://hooks.slack.com/services/...)"));
             }
-            let client = client(&url);
+            let client = client(URL, &url)?;
             Ok((url, client))
         }))
     }

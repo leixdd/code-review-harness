@@ -136,7 +136,10 @@ pub async fn change(State(state): AppState, note: Note, ApiJson(update): ApiJson
     {
         let _one = state.looking.lock().await;
         // What happened under the settings before is told by them.
-        look::looked(&state, Duration::minutes(15)).await;
+        let read = look::looked(&state, Duration::hours(KEPT_HOURS)).await;
+        if !change.may_follow(&read) {
+            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "What happened until now could not be read, so nothing was changed: it would have been told by the new settings, or not at all. Try again in a moment."));
+        }
         db::change(&state.pool, &change).await?;
     }
     note.happened();

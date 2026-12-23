@@ -7,7 +7,7 @@ Tells a channel when a review finds something serious, fails or needs a person, 
 
 ## How it works
 
-- `look.rs` works out what there is to tell from what the other modules have stored, through the plain functions in `Sources` (the shell hands them over): 2 s after an event that matters, every 30 s, and a whole day back at the start and every 10 minutes. The event bus only says when. A notice is a row, unique by channel, kind and subject (`owner/name#12@head`), so looking again tells nothing twice.
+- `look.rs` works out what there is to tell from what the other modules have stored, through the plain functions in `Sources` (the shell hands them over): 2 s after an event that matters, every 30 s, and a whole day back at the start and every 10 minutes. The event bus only says when. A notice is a row, unique by channel, kind and subject (`owner/name#12@head`), so looking again tells nothing twice. Each source is read on its own, and each stored row: one that cannot be read keeps no other from being told.
 - What has no row of its own (the budget's level, a hold) is compared with `notify_states`; the change and its notice are one transaction, and the first look is silent.
 - `sender.rs` has a task per channel: puts what waits into one message, writes it as `sending`, sends it, and writes what came of it.
 - `model.rs` is what makes a notice, the pace and what makes a title harmless; `words.rs` the message; both without a clock, table or network.

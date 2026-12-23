@@ -1,10 +1,12 @@
 //! The notifications module's queries, on its own tables (`notify_*`).
 
-use super::model::{Facts, Kind, Notice, Telling};
+use super::look::Read;
+use super::model::{Facts, Kind, Notice, Telling, KEPT_HOURS};
 use super::sender::End;
 use super::words::Message;
 use crate::shared::types::Severity;
 use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
@@ -97,6 +99,20 @@ pub struct Change {
     pub switches: Vec<(Kind, String, bool)>,
 }
 
+impl Change {
+    /// Whether it may be made after this look. What the look could not read
+    /// is found later and told by the new settings: a finding under another
+    /// line (or, as from before the line moved, not at all), or with its
+    /// title; a hold or a budget as if it turned after its switch went on.
+    /// Harmless is what only tells less, and a switch of the other kinds
+    /// going on: they carry their own time, and nothing before it is told.
+    pub fn may_follow(&self, read: &Read) -> bool {
+        let on = |k: Kind| self.switches.iter().any(|(kind, _, on)| *kind == k && *on);
+        let of_reviews = self.findings_at.is_some() || self.include_titles == Some(true);
+        (read.reviews || !of_reviews) && (read.held || !on(Kind::Held)) && (read.budget || !on(Kind::Budget))
+    }
+}
+
 /// In one transaction. A switch that goes on tells what happens from now,
 /// and so does a lower severity; what waits for one that goes off is gone.
 pub async fn change(pool: &PgPool, c: &Change) -> sqlx::Result<()> {
@@ -110,8 +126,16 @@ pub async fn change(pool: &PgPool, c: &Change) -> sqlx::Result<()> {
     if let Some(titles) = c.include_titles {
         sqlx::query("UPDATE notify_settings SET include_titles = $1 WHERE id").bind(titles).execute(&mut *tx).await?;
         if !titles {
-            // Also of what waits.
-            sqlx::query("UPDATE notify_notices SET facts = facts - 'titles' WHERE delivery_id IS NULL").execute(&mut *tx).await?;
+            // Also of what waits. The notices first: one being put into a
+            // message now is waited for, and that message is then seen.
+            sqlx::query("UPDATE notify_notices SET facts = facts - 'titles' WHERE facts ? 'titles'").execute(&mut *tx).await?;
+            let made: Vec<(Uuid, Json<Value>)> = sqlx::query_as("SELECT id, message FROM notify_deliveries WHERE status IN ('waiting', 'sending') AND message IS NOT NULL FOR UPDATE").fetch_all(&mut *tx).await?;
+            for (id, message) in made {
+                // One that cannot be read is never sent.
+                let Ok(mut message) = serde_json::from_value::<Message>(message.0) else { continue };
+                message.items.iter_mut().for_each(|i| i.facts.titles.clear());
+                sqlx::query("UPDATE notify_deliveries SET message = $2 WHERE id = $1").bind(id).bind(Json(message)).execute(&mut *tx).await?;
+            }
         }
     }
     for (kind, channel, on) in &c.switches {
@@ -151,7 +175,9 @@ pub async fn silence(pool: &PgPool, repository: &str, silent: bool) -> sqlx::Res
 pub struct Delivery {
     pub id: Uuid,
     pub test: bool,
-    pub message: Option<Json<Message>>,
+    /// A `Message`, read when it is sent: one that cannot be read must not
+    /// keep the rows from being read.
+    pub message: Option<Json<Value>>,
     pub tries: i32,
     pub unknown: i32,
     pub next_try_at: DateTime<Utc>,
@@ -168,8 +194,9 @@ pub async fn sending(pool: &PgPool, channel: &str) -> sqlx::Result<Vec<Delivery>
     sqlx::query_as("SELECT * FROM notify_deliveries WHERE channel = $1 AND status = 'sending'").bind(channel).fetch_all(pool).await
 }
 
-pub async fn trying(pool: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("UPDATE notify_deliveries SET status = 'sending', tries = tries + 1 WHERE id = $1").bind(id).execute(pool).await.map(|_| ())
+/// Marks it as being sent, and gives it as it is now.
+pub async fn trying(pool: &PgPool, id: Uuid) -> sqlx::Result<Delivery> {
+    sqlx::query_as("UPDATE notify_deliveries SET status = 'sending', tries = tries + 1 WHERE id = $1 RETURNING *").bind(id).fetch_one(pool).await
 }
 
 /// A test is sent once, by the request that asks for it.
@@ -204,14 +231,18 @@ pub async fn settle(pool: &PgPool, id: Uuid, end: End, answered: Option<i32>, wh
     tx.commit().await
 }
 
+/// Why something was dropped: `KEPT_HOURS`, in words.
+pub const TOO_OLD: &str = "It could not be sent within a day.";
+const _: () = assert!(KEPT_HOURS == 24, "TOO_OLD says a day");
+
 /// Notices that waited too long become one delivery that was never sent, so
 /// they are listed; how many.
-pub async fn expire(pool: &PgPool, channel: &str, hours: i64) -> sqlx::Result<u64> {
+pub async fn expire(pool: &PgPool, channel: &str) -> sqlx::Result<u64> {
     let mut tx = pool.begin().await?;
-    let old: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM notify_notices WHERE channel = $1 AND delivery_id IS NULL AND created_at < now() - make_interval(hours => $2) FOR UPDATE").bind(channel).bind(hours as i32).fetch_all(&mut *tx).await?;
+    let old: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM notify_notices WHERE channel = $1 AND delivery_id IS NULL AND created_at < now() - make_interval(hours => $2) FOR UPDATE").bind(channel).bind(KEPT_HOURS as i32).fetch_all(&mut *tx).await?;
     if !old.is_empty() {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO notify_deliveries (id, channel, status, expires_at, ended_at, why) VALUES ($1, $2, 'expired', now(), now(), 'It could not be sent within a day.')").bind(id).bind(channel).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO notify_deliveries (id, channel, status, expires_at, ended_at, why) VALUES ($1, $2, 'expired', now(), now(), $3)").bind(id).bind(channel).bind(TOO_OLD).execute(&mut *tx).await?;
         sqlx::query("UPDATE notify_notices SET delivery_id = $1, facts = facts - 'titles' WHERE id = ANY($2)").bind(id).bind(&old).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -232,18 +263,45 @@ pub async fn sent_lately(pool: &PgPool, channel: &str) -> sqlx::Result<Vec<DateT
     .await
 }
 
-/// All that waits, in one message: the two are written together.
-pub async fn put_together(pool: &PgPool, channel: &str, keep: Duration, make: impl FnOnce(&[(Kind, Facts)]) -> Message) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
-    let rows: Vec<(Uuid, String, Json<Facts>, DateTime<Utc>)> = sqlx::query_as("SELECT id, kind, facts, created_at FROM notify_notices WHERE channel = $1 AND delivery_id IS NULL ORDER BY happened_at, kind FOR UPDATE").bind(channel).fetch_all(&mut *tx).await?;
-    let Some(oldest) = rows.iter().map(|r| r.3).min() else { return Ok(()) };
-    let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
-    let notices: Vec<(Kind, Facts)> = rows.into_iter().filter_map(|(_, kind, facts, _)| Some((Kind::parse(&kind)?, facts.0))).collect();
-    let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO notify_deliveries (id, channel, message, expires_at) VALUES ($1, $2, $3, $4)").bind(id).bind(channel).bind(Json(make(&notices))).bind(oldest + keep).execute(&mut *tx).await?;
-    sqlx::query("UPDATE notify_notices SET delivery_id = $1 WHERE id = ANY($2)").bind(id).bind(ids).execute(&mut *tx).await?;
-    tx.commit().await
+/// What a notice keeps, read on its own: one that cannot be (an older
+/// version's, or a kind there is no more) keeps no other from being told.
+fn read(kind: &str, facts: Value) -> Option<(Kind, Facts)> {
+    Some((Kind::parse(kind)?, serde_json::from_value(facts).ok()?))
 }
+
+/// All that waits, in one message: the two are written together. Notices
+/// that cannot be read end in a delivery of their own; how many.
+pub async fn put_together(pool: &PgPool, channel: &str, keep: Duration, make: impl FnOnce(&[(Kind, Facts)]) -> Message) -> sqlx::Result<usize> {
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(Uuid, String, Json<Value>, DateTime<Utc>)> = sqlx::query_as("SELECT id, kind, facts, created_at FROM notify_notices WHERE channel = $1 AND delivery_id IS NULL ORDER BY happened_at, created_at, kind FOR UPDATE").bind(channel).fetch_all(&mut *tx).await?;
+    let (mut ids, mut notices, mut odd, mut oldest) = (Vec::new(), Vec::new(), Vec::new(), None);
+    for (id, kind, facts, at) in rows {
+        match read(&kind, facts.0) {
+            Some(notice) => {
+                ids.push(id);
+                notices.push(notice);
+                oldest = Some(oldest.map_or(at, |o: DateTime<Utc>| o.min(at)));
+            }
+            None => odd.push(id),
+        }
+    }
+    const GIVE: &str = "UPDATE notify_notices SET delivery_id = $1 WHERE id = ANY($2)";
+    if !odd.is_empty() {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO notify_deliveries (id, channel, status, expires_at, ended_at, why) VALUES ($1, $2, 'gave_up', now(), now(), $3)").bind(id).bind(channel).bind(UNREADABLE).execute(&mut *tx).await?;
+        sqlx::query(GIVE).bind(id).bind(&odd).execute(&mut *tx).await?;
+    }
+    if let Some(oldest) = oldest {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO notify_deliveries (id, channel, message, expires_at) VALUES ($1, $2, $3, $4)").bind(id).bind(channel).bind(Json(make(&notices))).bind(oldest + keep).execute(&mut *tx).await?;
+        sqlx::query(GIVE).bind(id).bind(&ids).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(odd.len())
+}
+
+/// Why something kept here was not sent.
+pub const UNREADABLE: &str = "What was kept of it could not be read, so it was not sent.";
 
 /// A delivery as listed, with what it was about.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -265,8 +323,9 @@ pub async fn last(pool: &PgPool, most: i64) -> sqlx::Result<Vec<Listed>> {
 }
 
 /// What these deliveries told, by delivery.
-pub async fn told(pool: &PgPool, deliveries: &[Uuid]) -> sqlx::Result<Vec<(Uuid, String, Json<Facts>)>> {
-    sqlx::query_as("SELECT delivery_id, kind, facts FROM notify_notices WHERE delivery_id = ANY($1) ORDER BY happened_at, kind").bind(deliveries).fetch_all(pool).await
+pub async fn told(pool: &PgPool, deliveries: &[Uuid]) -> sqlx::Result<Vec<(Uuid, String, Facts)>> {
+    let rows: Vec<(Uuid, String, Json<Value>)> = sqlx::query_as("SELECT delivery_id, kind, facts FROM notify_notices WHERE delivery_id = ANY($1) ORDER BY happened_at, kind").bind(deliveries).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(id, kind, facts)| (id, kind, serde_json::from_value(facts.0).unwrap_or_default())).collect())
 }
 
 /// Notices that wait, by channel.

@@ -2,7 +2,7 @@
 // state, a test to each one that is set up and what the service answered,
 // serious findings switched on for the first of them and its line moved,
 // a repository silenced on its own page and followed again, the last
-// messages; last, the switches put back and GET /api/notifications.
+// messages; last, the switches put back and the page once more.
 // Same style as rec-costs.js (visible cursor, paced clicks).
 //
 //   REC_STAND_INS=yes node rec-notifications.js <base> <outdir>
@@ -59,12 +59,16 @@ const CURSOR = () => {
   if (!repositories.length) throw new Error("no repository is connected");
   const repo = repositories[0];
   const own = (await json("/notifications/repositories")).repositories.find((r) => r.repository === repo.full_name);
+  if (!own) throw new Error(`${repo.full_name} is not in GET /api/notifications/repositories`);
   const wasOn = before.kinds.find((k) => k.name === "findings").channels.includes(first);
   const switched = (on, at) => put("/notifications", { findings_at: at, switches: { findings: { [first]: on } } });
   const silent = (is) => put("/notifications/repositories/" + repo.full_name, { silent: is });
   const putBack = async () => {
-    await switched(wasOn, before.findings_at);
-    await silent(own.silent);
+    try {
+      await switched(wasOn, before.findings_at);
+    } finally {
+      await silent(own.silent);
+    }
   };
   try {
     await switched(false, "critical");
@@ -103,11 +107,8 @@ const CURSOR = () => {
   }
   await p.goto(base + "/notifications");
   await p.locator(`#ntf-findings-${first}`).waitFor();
-  mark("put back");
-  await pause(1200);
-  await p.goto(base + "/api/notifications");
-  mark("GET /api/notifications");
-  await pause(2000);
+  mark("put back, and the page as it was");
+  await pause(2500);
   await ctx.close();
   await browser.close();
   if (errors.length) {

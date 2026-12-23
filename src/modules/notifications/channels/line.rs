@@ -42,7 +42,7 @@ impl Line {
             let mut push = address(API, &api)?;
             push.set_path("/v2/bot/message/push");
             push.set_query(None);
-            let client = client(&push);
+            let client = client(API, &push)?;
             Ok(Ready { push, token, to, client })
         }))
     }
@@ -84,5 +84,34 @@ impl Channel for Line {
                 _ => got.answer("LINE refused the message."),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::notifications::channels::tests::env;
+
+    /// What LINE answers is in `notifications/tests.rs`: a 409 is taken, a
+    /// used-up month refused.
+    #[test]
+    fn it_is_set_up_with_a_token_and_an_id_from_line_only() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let with = |token: &str, to: &str, api: &str| env(&[(TOKEN, token), (TO, to), (API, api)]).get("line").unwrap().setup();
+        for kind in ["U", "C", "R"] {
+            assert_eq!(with("t0k/e+n=", &format!("{kind}{id}"), ""), Setup::Ready, "{kind}");
+        }
+        let good = format!("C{id}");
+        assert_eq!(with("t", &format!(" {good}\n"), "http://127.0.0.1:1"), Setup::Ready);
+        for bad in [&good[..32], &format!("{good}0"), &format!("X{id}"), &format!("c{id}"), id, "@our-line-id", &format!("C{}", id.replace('a', "g")), &format!("C{}é", &id[..30])] {
+            assert!(matches!(with("t", bad, ""), Setup::Wrong(TO, _)), "{bad}");
+        }
+        for bad in ["a b", "a\u{e9}", "a\tb"] {
+            assert!(matches!(with(bad, &good, ""), Setup::Wrong(TOKEN, _)), "{bad:?}");
+        }
+        for bad in ["http://api.line.me", "api.line.me", "https://u:p@api.line.me"] {
+            assert!(matches!(with("t", &good, bad), Setup::Wrong(API, _)), "{bad}");
+        }
+        assert_eq!((with("", &good, ""), with("t", "", "")), (Setup::Missing(vec![TOKEN]), Setup::Missing(vec![TO])));
     }
 }

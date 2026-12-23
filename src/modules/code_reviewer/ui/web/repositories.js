@@ -343,9 +343,14 @@ export function drawRepository(main, id) {
       });
       clear(rulesArea).append(rules.el);
       const card = hook("notifications.repository");
+      // Another module's: whatever goes wrong in it stays in its place.
       if (card && !stopped) {
-        told = card(repo.full_name);
-        clear(toldArea).append(told.el);
+        try {
+          told = card(repo.full_name);
+          clear(toldArea).append(told.el);
+        } catch (err) {
+          clear(toldArea).append(h("p", { class: "error" }, "The notifications of this repository cannot be shown: " + err.message));
+        }
       }
     } catch (err) {
       clear(config).append(h("p", { class: "error" }, err.message));
@@ -387,7 +392,7 @@ export function drawRepository(main, id) {
   window.addEventListener("beforeunload", onUnload);
   const leave = () => {
     stopped = true;
-    if (told) told.stop();
+    told?.stop?.();
     poll.stop();
     refreshPulls.cancel();
     refreshRepo.cancel();

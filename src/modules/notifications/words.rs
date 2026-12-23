@@ -57,6 +57,9 @@ impl Message {
                 if !facts.titles.is_empty() {
                     item.facts.titles.clone_from(&facts.titles);
                 }
+                // The later notice was worked out later: its counts stand.
+                item.facts.counts = facts.counts.or(item.facts.counts);
+                item.facts.until = facts.until.or(item.facts.until);
                 // `cut` and the check's state are of two kinds: both kept.
                 item.facts.word = match (item.facts.word.take(), &facts.word) {
                     (Some(a), Some(b)) if a != *b => Some(format!("{a} {b}")),
@@ -134,7 +137,12 @@ impl Item {
                     parts.push(format!("{found}."));
                 }
                 if self.kinds.contains(&Kind::Incomplete) {
-                    parts.push(if has(f, "cut") { "Not all of it was reviewed: the ceiling was reached." } else { "Not all of it could be reviewed." }.into());
+                    parts.push(match (has(f, "limit"), f.until) {
+                        (true, Some(t)) => format!("Not all of it was reviewed: the Claude subscription's limit was reached. It resets at {} UTC.", t.format("%Y-%m-%d %H:%M")),
+                        (true, None) => "Not all of it was reviewed: the Claude subscription's limit was reached. When it resets was not reported.".into(),
+                        _ if has(f, "cut") => "Not all of it was reviewed: the ceiling was reached.".into(),
+                        _ => "Not all of it could be reviewed.".into(),
+                    });
                 }
                 if self.kinds.contains(&Kind::Check) {
                     parts.push(if has(f, "failure") { "The merge check fails." } else { "The merge check does not pass: the review is not whole." }.into());
@@ -245,6 +253,25 @@ pub(super) mod tests {
         assert_eq!(subject(&of(&ended())), "Reviewer: Ann/Shop #12: 1 critical, 2 major findings");
         let failed = Message::of(&[(Kind::Failed, Facts { pull_url: Some("https://github.com/a/b/pull/1".into()), repository: Some("a/b".into()), number: Some(1), ..Facts::default() })], None);
         assert_eq!(plain(&failed), "a/b #1: the review failed.\nhttps://github.com/a/b/pull/1");
+    }
+
+    /// The counts are those of the notice worked out last, whichever kinds
+    /// come together and whether the first has any.
+    #[test]
+    fn notices_of_one_review_put_together_keep_the_counts_and_the_reset() {
+        let f = |counts, word: Option<&str>, until| Facts { review_id: Some(Uuid::from_u128(1)), repository: Some("a/b".into()), number: Some(3), counts, word: word.map(Into::into), until, ..Facts::default() };
+        let said = |n: &[(Kind, Facts)]| Message::of(n, None).items.iter().map(Item::sentence).collect::<Vec<_>>();
+        let counts = Some([1, 0, 2, 0, 0]);
+        assert_eq!(said(&[(Kind::Check, f(None, Some("failure"), None)), (Kind::Findings, f(counts, None, None))]), ["a/b #3: 1 critical, 2 minor findings. The merge check fails."]);
+        assert_eq!(said(&[(Kind::Findings, f(counts, None, None)), (Kind::Check, f(None, Some("failure"), None))]), ["a/b #3: 1 critical, 2 minor findings. The merge check fails."]);
+        assert_eq!(said(&[(Kind::Findings, f(Some([3, 0, 0, 0, 0]), None, None)), (Kind::Check, f(counts, Some("failure"), None))]), ["a/b #3: 1 critical, 2 minor findings. The merge check fails."]);
+        // Not added up, and two reviews stay two.
+        assert_eq!(said(&[(Kind::Findings, f(counts, None, None)), (Kind::Findings, f(counts, None, None))]).len(), 1);
+        assert_eq!(said(&[(Kind::Findings, f(counts, None, None)), (Kind::Findings, Facts { review_id: Some(Uuid::from_u128(2)), ..f(counts, None, None) })]).len(), 2);
+        let reset = DateTime::from_timestamp(1_797_931_800, 0);
+        let check = (Kind::Check, f(Some([0; 5]), Some("error"), None));
+        assert_eq!(said(&[check.clone(), (Kind::Incomplete, f(Some([0; 5]), Some("limit"), reset))]), ["a/b #3: Not all of it was reviewed: the Claude subscription's limit was reached. It resets at 2026-12-22 09:30 UTC. The merge check does not pass: the review is not whole."]);
+        assert_eq!(said(&[(Kind::Incomplete, f(Some([0; 5]), Some("limit"), None)), check]), ["a/b #3: Not all of it was reviewed: the Claude subscription's limit was reached. When it resets was not reported. The merge check does not pass: the review is not whole."]);
     }
 
     #[test]
