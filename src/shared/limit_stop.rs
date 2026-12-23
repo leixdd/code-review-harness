@@ -40,7 +40,8 @@ impl LimitStop {
         let checks = (self.unchecked > 0).then(|| plural(self.unchecked, "finding was not checked a second time", "findings were not checked a second time"));
         let done = [files, checks].into_iter().flatten().collect::<Vec<_>>().join(" and ");
         let reset = self.until.map_or_else(|| "When it resets was not reported.".to_string(), |t| format!("It resets at {}.", t.format("%Y-%m-%d %H:%M UTC")));
-        format!("{}, so {done}. {reset}", self.why())
+        let so = if done.is_empty() { String::new() } else { format!(", so {done}") };
+        format!("{}{so}. {reset}", self.why())
     }
 }
 
@@ -54,6 +55,7 @@ mod tests {
         assert_eq!(s.line(), "the Claude subscription's 5-hour limit was reached, so 37 files were not reviewed. It resets at 2026-12-22 09:30 UTC.");
         s = LimitStop { files: 1, unchecked: 2, ..LimitStop::default() };
         assert_eq!(s.line(), "the Claude subscription's usage limit was reached, so 1 file was not reviewed and 2 findings were not checked a second time. When it resets was not reported.");
+        assert_eq!(LimitStop::default().line(), "the Claude subscription's usage limit was reached. When it resets was not reported.");
         assert_eq!(serde_json::from_str::<LimitStop>("{}").unwrap(), LimitStop::default());
     }
 }
