@@ -6,7 +6,7 @@
 
 use crate::platform::log;
 use crate::platform::prompts::Prompts;
-use crate::platform::provider::{ChatModel, GivenUp, Stop};
+use crate::platform::provider::{limit_reached, ChatModel, GivenUp, Stop};
 use crate::platform::usage::{ChatUsage, Usage};
 use crate::shared::change_summary::ChangeSummary;
 use crate::shared::globs::Globs;
@@ -159,6 +159,7 @@ impl<'s> Running<'s> {
                 log::warn("summary.given_up", "the summary of the change was not ready: its call was given up").say(|| "  the summary of the change was not ready: its call was given up".to_string());
                 ChangeSummary::failed("it was not ready in time", if limit.is_zero() { "its call was given up: no request of the review was answered".into() } else { format!("its call was given up {} s after the rest of the review was done", limit.as_secs_f32()) }, self.since)
             }
+            Err(e) if limit_reached(&e).is_some() => ChangeSummary::failed("the subscription's limit was reached", "its call was refused or not made".into(), self.since),
             Err(e) => {
                 log::warn("summary.failed", "the change could not be summarised").reason(&e).say(|| format!("  the change could not be summarised: {e:#}"));
                 let detail = format!("{e:#}").lines().next().unwrap_or("").chars().take(300).collect();

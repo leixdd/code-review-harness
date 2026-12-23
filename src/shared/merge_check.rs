@@ -419,6 +419,16 @@ mod tests {
     }
 
     #[test]
+    fn a_review_the_subscriptions_limit_stopped_is_an_error_as_any_incomplete_one() {
+        let mut r = review("incomplete", vec![]);
+        r.skipped = serde_json::from_value(json!([{"file": "b.rs", "reason": "the Claude subscription's 5-hour limit was reached", "by_design": false}])).unwrap();
+        let before = say(&r, Severity::Major);
+        assert_eq!(before, (CheckState::Error, "The review is incomplete: part of the change was not reviewed".into()));
+        r.limited = serde_json::from_value(json!({"window": "five_hour", "until": null, "files": 1, "unchecked": 0})).unwrap();
+        assert!(r.limited.is_some() && say(&r, Severity::Major) == before);
+    }
+
+    #[test]
     fn a_ceiling_never_lets_it_turn_green_until_every_file_was_reviewed() {
         let left = json!([{"file": "b.rs", "why": "code"}]);
         let mut r = review("incomplete", vec![]);

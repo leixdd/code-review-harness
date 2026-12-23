@@ -5,6 +5,7 @@
 use super::ceiling::{named, Cut, Limit, RankedFile};
 use super::exact_fix::FindingFix;
 use super::learnings::LearningsApplied;
+use super::limit_stop::LimitStop;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -586,6 +587,11 @@ pub struct Review {
     /// before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<Cut>,
+    /// What was not done because the subscription's limit was reached
+    /// (decision 0039): files not reviewed for it make it incomplete; `None`
+    /// when it was not, and in reviews stored before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited: Option<LimitStop>,
     /// What became of each exact fix the reviewer proposed (decision 0042);
     /// empty when none was, and in reviews stored before them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1137,10 +1143,25 @@ impl Review {
         } else {
             format!("{} and {} the check thinks {} wrong", plural(kept, "finding", "findings"), doubtful, if doubtful == 1 { "is" } else { "are" })
         };
-        if let Some(cut) = self.cut.as_ref().filter(|c| !c.left_out.is_empty()) {
-            let failed = self.skipped.iter().filter(|s| !s.by_design).count();
+        let failed = self.skipped.iter().filter(|s| !s.by_design).count();
+        if let Some(stop) = self.limited.as_ref().filter(|s| s.files > 0) {
+            let failed = failed.saturating_sub(stop.files as usize);
             let other = if failed > 0 { format!(" {} could not be reviewed for another reason.", plural(failed, "part", "parts")) } else { String::new() };
-            return format!("{} {} so far.{other} This is not a complete review, and not a clean result.", cut.line(), capital(&found));
+            let cut = self.cut.as_ref().filter(|c| !c.left_out.is_empty()).map(|c| format!(" {}", c.line())).unwrap_or_default();
+            return format!("Review incomplete: {} {} reviewed, {found} so far.{other}{cut} This is not a clean result.", stop.line(), capital(&files));
+        }
+        // Every file was read, and a second look was not made.
+        let after = |said: String| match &self.limited {
+            Some(stop) => format!("{said} {}", capital(&stop.line())),
+            None => said,
+        };
+        after(self.ended(failed, &files, &found))
+    }
+
+    fn ended(&self, failed: usize, files: &str, found: &str) -> String {
+        if let Some(cut) = self.cut.as_ref().filter(|c| !c.left_out.is_empty()) {
+            let other = if failed > 0 { format!(" {} could not be reviewed for another reason.", plural(failed, "part", "parts")) } else { String::new() };
+            return format!("{} {} so far.{other} This is not a complete review, and not a clean result.", cut.line(), capital(found));
         }
         let unseen = self.not_yet_reviewed().len();
         match self.status {

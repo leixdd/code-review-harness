@@ -306,6 +306,8 @@ For a queued review, `GET /api/reviews/{id}` also has `queued_ahead`: how many r
 
 `line` and `detail` are null when this review itself was not cut. `not_reviewed` is whole, riskiest first, each file with why it comes where it does. A review whose ceiling left a file out is `incomplete`, never clean, and the merge check is never `success` until the files are reviewed. When only second looks did not fit, `not_reviewed` is empty, `line` says how many, the status stays as it was, and each such finding has the verdict `not_checked` with that reason. `can_review_rest` and `why_not` (a sentence): whether the request below would review them now. `review.cut` has it as stored (`limit`, `used`, `files`, `reviewed`, `taken`, `left_out`, `unchecked`), and `review.follow_up.not_reviewed` the files an earlier review left out.
 
+`review.limited` (absent when it did not happen): the subscription's limit was reached and the rest of the review was not sent (decision 0039): `{"window": "five_hour", "until": "2026-12-22T09:30:00Z", "files": 37, "unchecked": 2}`. `window` and `until` (when it resets) are null when they were not reported; `files` were not reviewed, each also in `review.skipped`, and the review is `incomplete`; `unchecked` findings had no second look and have the verdict `not_checked`. With `files` 0 every file was reviewed and the status is as without it. `headline` says all of it.
+
 `rest`: true for a review of the files the one it follows left out, at the same commit; its `review.follow_up.rest` is `{"files": [...], "before": 40}` (`before`: the files reviewed before it, 0 when that is not known).
 
 `change_summary` (on `GET /api/reviews/{id}`; null in the list and when none was asked for): the summary of the change (decision 0038).

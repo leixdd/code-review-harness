@@ -8,7 +8,8 @@
 
 use super::budget::{refused, Batch, Metered, Size};
 use crate::platform::log;
-use crate::platform::provider::ChatModel;
+use crate::platform::limits::LimitReached;
+use crate::platform::provider::{limit_reached, ChatModel};
 use crate::platform::usage::ChatUsage;
 use crate::shared::types::DiffFile;
 use crate::tools::review_changes::Reviewed;
@@ -46,11 +47,13 @@ pub(super) type Smaller<'a> = &'a dyn Fn(&Request, Vec<DiffFile>) -> Request;
 pub(super) struct Queue {
     waiting: VecDeque<Request>,
     pub(super) left_out: HashSet<String>,
+    /// The subscription's limit a request met: no further one is sent.
+    pub(super) stopped: Option<LimitReached>,
 }
 
 impl Queue {
     pub(super) fn new(requests: Vec<Request>) -> Queue {
-        Queue { waiting: requests.into(), left_out: HashSet::new() }
+        Queue { waiting: requests.into(), left_out: HashSet::new(), stopped: None }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -76,6 +79,18 @@ impl Queue {
         self.waiting.front()
     }
 
+    /// Empties the queue once the subscription's limit stopped it: the files
+    /// that were still to be sent, but those the ceiling had left out.
+    pub(super) fn unsent(&mut self) -> Vec<String> {
+        let mut files: Vec<String> = Vec::new();
+        for f in self.waiting.drain(..).flat_map(|r| r.files) {
+            if !self.left_out.contains(&f.path) && !files.contains(&f.path) {
+                files.push(f.path);
+            }
+        }
+        files
+    }
+
     /// The later requests with another part of one of the next one's files.
     fn later_parts(&self) -> Vec<&Request> {
         let Some(next) = self.waiting.front() else { return Vec::new() };
@@ -94,7 +109,8 @@ impl Queue {
 }
 
 /// Sends the requests in order and answers them in the plan's order. It
-/// ends when none is left, or when the next one does not fit while findings
+/// ends when none is left, when the subscription's limit turned one away
+/// (`Queue::stopped`; those under way are waited for), or when the next one does not fit while findings
 /// wait for their second look: once they had it (`Budget::checking`), it is
 /// to be called again. `ask` makes one request; `wait` waits for the summary
 /// if that is still being written, and says whether it did.
@@ -111,11 +127,17 @@ pub(super) fn send<'a>(queue: &mut Queue, metered: Option<&Metered<'a>>, model: 
                 if one.result.as_ref().is_err_and(refused) {
                     queue.left_out.extend(one.request.files.iter().map(|f| f.path.clone()));
                 }
+                if let Some(limit) = one.result.as_ref().err().and_then(limit_reached) {
+                    queue.stopped.get_or_insert_with(|| limit.clone());
+                }
                 done.push(one);
                 *under_way -= 1;
                 on_done();
             };
-            if under_way == BATCHES_AT_ONCE {
+            if queue.stopped.is_some() && under_way == 0 {
+                break;
+            }
+            if queue.stopped.is_some() || under_way == BATCHES_AT_ONCE {
                 end_one(queue, &mut under_way);
                 continue;
             }

@@ -2018,6 +2018,7 @@ mod tests {
             change_summary: None,
             exact_fixes: Vec::new(),
             cut: None,
+            limited: None,
         };
         let id = Uuid::from_u128(5);
         let got: Vec<(String, String)> = earlier_findings(id, &review).into_iter().map(|e| (e.review_id, e.finding.id)).collect();

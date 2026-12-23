@@ -6,7 +6,7 @@
 //! here passes or fails a run.
 
 use crate::pipeline::{classifier, model, run_with_models, Config, Models, Request, Source};
-use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, Decision, Part, Route, Thinking};
+use crate::platform::provider::{Ask, ChatModel, ChatReply, Classifier, CliFlavour, Decision, Part, Route, Thinking};
 use crate::shared::types::{CalibrationPoint, GuidelinesSource, GuidelinesUsed, Review, Status};
 use crate::tools::score_review::{self, CaseResult, CaseScore, CaseStatus, EvalReport, Expectations};
 use anyhow::{bail, Context, Result};
@@ -92,6 +92,9 @@ impl ChatModel for Watch<'_> {
     fn output_limit(&self) -> Option<u64> {
         self.inner.output_limit()
     }
+    fn login(&self) -> Option<(CliFlavour, &str)> {
+        self.inner.login()
+    }
 }
 
 /// Passes every decision call through and notes, as `Watch` does, whether
@@ -116,8 +119,12 @@ impl Classifier for WatchDecisions<'_> {
 /// A case's result, and the instructions' fingerprint when it ran.
 type Ran = (CaseResult, Option<String>);
 
+/// Why no further case is run: a review met the subscription's limit, and
+/// the next ones would only meet it again.
+type Halted = Mutex<Option<String>>;
+
 /// One case through the real run, scored.
-fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
+fn run_case(case: &Case, config: &Config, models: Models, halted: &Halted) -> Ran {
     let watch = Watch { inner: models.chat, never: &case.expect.never_sent, sent: Mutex::new(false) };
     let decisions = models.classifier.map(|inner| WatchDecisions { inner, never: &case.expect.never_sent, sent: &watch.sent });
     // An evaluation measures the reviewer, never what a team dismissed: a
@@ -130,6 +137,9 @@ fn run_case(case: &Case, config: &Config, models: Models) -> Ran {
     let check_watch = models.check_chat.map(|inner| Watch { inner, never: &case.expect.never_sent, sent: Mutex::new(false) });
     let watched = Models { chat: &watch, classifier: decisions.as_ref().map(|d| d as &dyn Classifier), check_chat: check_watch.as_ref().map(|w| w as &dyn ChatModel), summary_chat: None };
     let outcome = run_with_models(&req, config, watched, &config.github(), &mut |_| {}, &|_| {});
+    if let Some(stop) = outcome.as_ref().ok().and_then(|done| done.review.limited.as_ref()).filter(|stop| stop.files > 0) {
+        *halted.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.why());
+    }
     let (score, findings, exact_fixes, error, usage, fingerprint) = match outcome {
         Ok(done) => (score_review::score(&done.review, &case.expect), done.review.findings, done.review.exact_fixes, None, done.usage, Some(done.prompts.fingerprint)),
         Err(failure) => (CaseScore::failed(&case.expect), Vec::new(), Vec::new(), Some(failure.error), *failure.usage, None),
@@ -176,12 +186,17 @@ pub fn evaluate_with_models(cases_dir: &Path, only: &[String], config: &Config, 
     let ran_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<Option<Ran>>> = Mutex::new(vec![None; cases.len()]);
+    let halted = Halted::default();
     std::thread::scope(|s| {
         for _ in 0..CASES_AT_ONCE.min(cases.len()) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(case) = cases.get(i) else { break };
-                let (result, fingerprint) = guarded(case, || run_case(case, config, models));
+                let why = halted.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let (result, fingerprint) = match why {
+                    Some(why) => (CaseResult { error: Some(format!("not run: {why}")), ..run_case_failed(case) }, None),
+                    None => guarded(case, || run_case(case, config, models, &halted)),
+                };
                 on_case(&result);
                 done.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((result, fingerprint));
             });
@@ -255,6 +270,7 @@ pub fn rescore(stored: &EvalReport, cases_dir: &Path) -> Result<EvalReport> {
                     change_summary: None,
                     exact_fixes: old.exact_fixes.clone(),
                     cut: None,
+                    limited: None,
                 };
                 score_review::score(&review, &case.expect)
             }
@@ -454,6 +470,32 @@ mod tests {
         assert_eq!((boom.name.as_str(), boom.score.status, boom.score.missed.clone()), ("boom", CaseStatus::Failed, vec!["bug".to_string()]));
         assert!(boom.error.as_deref().unwrap().starts_with("the review stopped with an internal error (a panic:"), "{:?}", boom.error);
         assert_eq!((r.cases[1].score.status, r.totals.failed), (CaseStatus::Complete, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn once_the_subscriptions_limit_is_reached_no_further_case_is_run() {
+        use crate::platform::provider::{CliChat, CliSettings, ProgramFailure, ProgramOutput, ProgramRun, Provider, RunProgram};
+        struct Refuses(std::sync::Arc<AtomicUsize>);
+        impl RunProgram for Refuses {
+            fn run(&self, _: &ProgramRun) -> Result<ProgramOutput, ProgramFailure> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let event = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}"#;
+                Ok(ProgramOutput { stdout: format!("{event}\n{}", r#"{"type":"result","is_error":true,"result":"no"}"#), stderr: String::new(), code: Some(1) })
+            }
+        }
+        let dir = temp("limit");
+        for i in 0..12 {
+            write_case(&dir, &format!("case-{i:02}"), &diff("src/lib.rs", &["fn f() {}"]), r#"{"kind": "clean"}"#);
+        }
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let chat = CliChat { runner: Box::new(Refuses(calls.clone())), ..CliChat::new(CliFlavour::ClaudeCode, &CliSettings::default(), "opus") };
+        let r = evaluate_with(&dir, &[], &Config { provider: Provider::ClaudeCli, model: "opus".into(), ..config() }, &chat, &|_| {}).unwrap();
+        // One call each for the cases under way; no case counts as done.
+        assert!((1..=CASES_AT_ONCE).contains(&calls.load(Ordering::SeqCst)), "{calls:?}");
+        assert!(r.cases.iter().all(|c| c.score.status != CaseStatus::Complete));
+        let last = r.cases.last().unwrap();
+        assert_eq!((last.score.status, last.error.as_deref()), (CaseStatus::Failed, Some("not run: the Claude subscription's 5-hour limit was reached")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

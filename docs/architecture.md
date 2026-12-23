@@ -11,7 +11,7 @@ src/
     provider.rs       the ChatModel trait; the OpenAI-compatible API; Claude Code and OpenCode headless;
                       the Classifier trait (the decision model: Novita's decision endpoint)
     log.rs            the server's log: what a line may hold, both formats, never in the way of the work
-    limits.rs         a subscription's limits, as Claude Code's output reports them (every field optional)
+    limits.rs         a subscription's limits, as Claude Code's output reports them (every field optional); whether one stops a call
     prompts.rs        the prompt engine: files with built-in fallback, comments, placeholders, fingerprint
     usage.rs          counting what calls used; prices and cost
   shared/          1  plain data and running git
@@ -42,6 +42,7 @@ src/
   pipeline/summary.rs 3   the summary of the change beside the review: what it is given, the one call (summary_cases.rs: its cases, tests only)
   pipeline/reply.rs 3     a reply to a posted finding: what is shown, what may be withdrawn, the words posted (reply_cases.rs: its cases, tests only)
   pipeline/record.rs 3    one review's record (counts, times, labels, a follow-up's ids; no model text), for adding reviews up
+  pipeline/at_limit.rs 3  no further call on a login once its subscription's limit is reached, whichever job it is for
   pipeline/jobs.rs 3      a model choice per job (provider, model, effort, base URL) in layers; keys by where they are sent
   server/http.rs   4  what the modules stand on: ApiError, ApiJson
   server/module.rs 4  what a module says about itself: Module, Bridge

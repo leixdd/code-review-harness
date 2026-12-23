@@ -29,6 +29,7 @@ shared/learnings 1     # what a team turned down: Learning, its scope, the Store
 shared/symbols 1       # a repository's names and definitions: Symbol, Index, SymbolCache
 shared/globs 1         # name patterns for branches and paths: Globs
 shared/ceiling 1       # what a review may use, and what one cut by its ceiling says
+shared/limit_stop 1    # what a review its subscription's limit stopped says
 shared/change_summary 1  # a short summary of a change as a review keeps it, and its words
 shared/threads 1       # the conversation under a line comment of a pull request
 shared/unseen 1        # the characters a reader does not see: one list, taken out of prose, refused in a fix
@@ -77,6 +78,7 @@ pipeline/evaluate 3  # the evaluation set run through the review, scored
 pipeline/follow_up 3  # a follow-up review: the earlier findings matched, what changed said
 pipeline/budget 3    # a review's ceiling: what calls are expected to use, the running total around every call
 pipeline/batches 3   # the review requests in order, topped up under a ceiling
+pipeline/at_limit 3    # no call on a login once its subscription's limit is reached, whichever job it is for
 pipeline/summary 3   # the summary of the change: what it is given, the one call beside the review
 pipeline/reply 3     # a reply to a review comment: what the model is given, the second look, the words posted
 pipeline/reply_cases 3  # tests only: the replies' own cases
